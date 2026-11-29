@@ -1058,6 +1058,8 @@ function loadEditorWithDomEnv({ withCreateRange = false, storage = null } = {}) 
     self: null,
     console,
     URL,
+    setTimeout,
+    clearTimeout,
   };
   win.window = win;
   win.document = doc;
@@ -1798,4 +1800,180 @@ test('buildModeExtension source HighlightStyle dims list/task markers without di
   assert.notEqual(markerClass, linkClass);
   assert.match(rulesText, new RegExp(`\\.${markerClass}[^}]*--ui-fg-faint`));
   assert.match(rulesText, new RegExp(`\\.${linkClass}[^}]*--ui-primary`));
+});
+
+test('computeLivePreviewSpecs and buildDecorationSet hide all active-line and active-span syntax when hasFocus is false', () => {
+  const { cm, editor } = loadEditorWithCmInContext();
+  const doc = [
+    '### VFX that still need work:',
+    '- [ ] **Bold** and _italic_ and ~~strike~~ and `code`',
+    '- [Docs](https://example.com)',
+    '> Quoted line',
+    '---',
+  ].join('\n');
+
+  // Test both collapsed cursor and full-row selection on each markdown construct
+  const headingLineEnd = doc.indexOf('\n');
+  const boldStart = doc.indexOf('**Bold**');
+  const linkPos = doc.indexOf('Docs');
+  const quotePos = doc.indexOf('Quoted');
+  const hrPos = doc.indexOf('---') + 1;
+  const checkboxPos = doc.indexOf('[ ]') + 1;
+
+  const focusedHeading = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, 0, headingLineEnd), cm, { hasFocus: true });
+  assert.ok(focusedHeading.some((s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && sliceSpec(doc, s) === '### '));
+
+  for (const [anchor, head] of [
+    [0, headingLineEnd],
+    [4, 4],
+    [boldStart + 2, boldStart + 6],
+    [checkboxPos, checkboxPos],
+    [linkPos, linkPos + 4],
+    [quotePos, quotePos],
+    [hrPos, hrPos],
+  ]) {
+    const state = createMarkdownState(cm, doc, anchor, head);
+    const blurredSpecs = editor.computeLivePreviewSpecs(state, cm, { hasFocus: false });
+
+    assert.equal(
+      blurredSpecs.some((s) => s.kind === 'mark' && (s.className === 'cm-md-syntax' || s.className === 'cm-md-link-url')),
+      false,
+      `Expected no revealed syntax marks when unfocused for selection ${anchor}..${head}`,
+    );
+    assert.ok(blurredSpecs.some((s) => s.kind === 'hide' && sliceSpec(doc, s) === '### '));
+    assert.ok(blurredSpecs.some((s) => s.kind === 'widget' && s.widget === 'checkbox'));
+    assert.ok(blurredSpecs.some((s) => s.kind === 'widget' && s.widget === 'bullet'));
+    assert.ok(blurredSpecs.some((s) => s.kind === 'widget' && s.widget === 'hr'));
+
+    const decoSet = editor.buildDecorationSet(state, cm, { hasFocus: false });
+    assert.ok(decoSet && decoSet.size > 0);
+  }
+});
+
+test('Live Preview ViewPlugin updates decorations on focusChanged and view.hasFocus changes', () => {
+  const { cm, editor } = loadEditorWithCmInContext();
+  const modeExt = editor.buildModeExtension('live', cm);
+  assert.ok(modeExt && typeof modeExt.create === 'function');
+
+  const doc = '### VFX that still need work:\n- [ ] Mana Potion';
+  const state = createMarkdownState(cm, doc, 4, doc.indexOf('\n'));
+
+  // Initial unfocused mount hides ### even though selection sits on line 1
+  const unfocusedView = { state, hasFocus: false };
+  const plugin = modeExt.create(unfocusedView);
+  const hasSyntaxMark = (decoSet) => {
+    let found = false;
+    const iter = decoSet.iter();
+    while (iter.value) {
+      if (iter.value.spec?.class === 'cm-md-syntax') found = true;
+      iter.next();
+    }
+    return found;
+  };
+  assert.equal(hasSyntaxMark(plugin.decorations), false, 'Unfocused initial mount must hide ###');
+
+  // Focus gain reveals ### on active line
+  plugin.update({
+    view: { state, hasFocus: true },
+    state,
+    startState: state,
+    docChanged: false,
+    selectionSet: false,
+    viewportChanged: false,
+    focusChanged: true,
+  });
+  assert.equal(hasSyntaxMark(plugin.decorations), true, 'Focused editor must reveal ### on selected line');
+
+  // Focus loss (focusChanged) hides ### again even when selection remains on line 1
+  plugin.update({
+    view: { state, hasFocus: false },
+    state,
+    startState: state,
+    docChanged: false,
+    selectionSet: false,
+    viewportChanged: false,
+    focusChanged: true,
+  });
+  assert.equal(hasSyntaxMark(plugin.decorations), false, 'Blurred editor must hide ### on selected line');
+});
+
+test('createNotesEditor handles iframe window blur/focus sync, document.hasFocus(), and focus timer cleanup', async () => {
+  const { cm, editor, doc, win, MiniElement } = loadEditorWithDomEnv({ withCreateRange: true });
+
+  let docFocused = true;
+  doc.hasFocus = () => docFocused;
+
+  const mountEl = new MiniElement('div', doc);
+  const fallbackEl = new MiniElement('textarea', doc);
+  let updateCalls = 0;
+  let blurCalls = 0;
+
+  class IframeFakeView {
+    constructor({ state, parent }) {
+      this.state = state;
+      this.dom = doc.createElement('div');
+      this.contentDOM = doc.createElement('div');
+      this.dom.appendChild(this.contentDOM);
+      parent.appendChild(this.dom);
+    }
+    get hasFocus() {
+      return doc.hasFocus() && doc.activeElement === this.contentDOM;
+    }
+    focus() {
+      doc.activeElement = this.contentDOM;
+    }
+    update(txs) {
+      updateCalls += 1;
+      assert.equal(JSON.stringify(txs), '[]');
+    }
+    dispatch(...specs) {
+      const tr = this.state.update(...specs);
+      this.state = tr.state;
+    }
+    setState(next) {
+      this.state = next;
+    }
+    destroy() {}
+  }
+  IframeFakeView.lineWrapping = cm.EditorView.lineWrapping;
+  IframeFakeView.editable = cm.EditorView.editable;
+  IframeFakeView.updateListener = cm.EditorView.updateListener;
+  IframeFakeView.domEventHandlers = cm.EditorView.domEventHandlers;
+  IframeFakeView.contentAttributes = cm.EditorView.contentAttributes;
+
+  const controller = editor.createNotesEditor({
+    mountEl,
+    fallbackEl,
+    cm: { ...cm, EditorView: IframeFakeView },
+    onBlur() {
+      blurCalls += 1;
+    },
+  });
+
+  controller.focus();
+  assert.equal(controller.isFocused(), true);
+
+  // Clicking elsewhere in AGY blurs iframe window: document.hasFocus() -> false while activeElement remains contentDOM
+  docFocused = false;
+  win.dispatchEvent({ type: 'blur' });
+  assert.equal(controller.isFocused(), false, 'isFocused() must return false when document.hasFocus() is false');
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(updateCalls, 1, 'Expected window blur to trigger view.update([]) for focusChanged decorations');
+  assert.equal(blurCalls, 1, 'Expected window blur while editor held activeElement to flush onBlur once');
+
+  // Focusing back into the iframe window triggers view.update([]) to re-reveal active line syntax
+  docFocused = true;
+  win.dispatchEvent({ type: 'focus' });
+  assert.equal(controller.isFocused(), true);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(updateCalls, 2, 'Expected window focus to trigger view.update([])');
+
+  // destroy() clears pending focus timer and removes window listeners
+  win.dispatchEvent({ type: 'blur' });
+  controller.destroy();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(updateCalls, 2);
+  assert.equal(win.listenerCount('focus'), 0);
+  assert.equal(win.listenerCount('blur'), 0);
 });

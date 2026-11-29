@@ -216,10 +216,10 @@
     }
   }
 
-  function addHeadingSpecs(state, node, level, specs, addLineSpec) {
+  function addHeadingSpecs(state, node, level, hasFocus, specs, addLineSpec) {
     var line = state.doc.lineAt(node.from);
     addLineSpec(line.from, 'cm-md-h' + level);
-    var onLine = isSelectionOnLine(state, line);
+    var onLine = hasFocus && isSelectionOnLine(state, line);
 
     var child = node.firstChild;
     while (child) {
@@ -250,7 +250,7 @@
     }
   }
 
-  function addQuoteMarkSpecs(state, node, specs, quoteLinePrefixEnd) {
+  function addQuoteMarkSpecs(state, node, hasFocus, specs, quoteLinePrefixEnd) {
     var line = state.doc.lineAt(node.from);
     var to = node.to;
     if (to < line.to && state.sliceDoc(to, to + 1) === ' ') {
@@ -260,10 +260,10 @@
     if (to > prevEnd) {
       quoteLinePrefixEnd.set(line.from, to);
     }
-    emitSyntaxOrHide(specs, node.from, to, isSelectionOnLine(state, line));
+    emitSyntaxOrHide(specs, node.from, to, hasFocus && isSelectionOnLine(state, line));
   }
 
-  function addHorizontalRuleSpecs(state, node, specs, quoteLinePrefixEnd) {
+  function addHorizontalRuleSpecs(state, node, hasFocus, specs, quoteLinePrefixEnd) {
     var line = state.doc.lineAt(node.from);
     var quoteEnd = quoteLinePrefixEnd.get(line.from);
     var from = quoteEnd && quoteEnd > line.from ? Math.max(quoteEnd, node.from) : line.from;
@@ -271,7 +271,7 @@
     if (from >= to) {
       return;
     }
-    if (isSelectionOnLine(state, line)) {
+    if (hasFocus && isSelectionOnLine(state, line)) {
       specs.push({ kind: 'mark', from: from, to: to, className: 'cm-md-syntax' });
     } else {
       specs.push({ kind: 'widget', from: from, to: to, widget: 'hr' });
@@ -411,7 +411,7 @@
     }
   }
 
-  function addListItemSpecs(state, node, specs) {
+  function addListItemSpecs(state, node, hasFocus, specs) {
     var listMark = null;
     var taskNode = null;
     var child = node.firstChild;
@@ -444,7 +444,7 @@
         var markerText = state.sliceDoc(taskMarker.from, taskMarker.to);
         var checked = markerText === '[x]' || markerText === '[X]';
 
-        if (isSelectionInRange(state.selection, markerFrom, markerTo)) {
+        if (hasFocus && isSelectionInRange(state.selection, markerFrom, markerTo)) {
           specs.push({ kind: 'mark', from: markerFrom, to: markerTo, className: 'cm-md-syntax' });
         } else {
           specs.push({
@@ -473,7 +473,7 @@
 
     var markText = state.sliceDoc(listMark.from, listMark.to);
     if (markText === '-' || markText === '*' || markText === '+') {
-      if (isSelectionInRange(state.selection, listMark.from, listMark.to)) {
+      if (hasFocus && isSelectionInRange(state.selection, listMark.from, listMark.to)) {
         specs.push({ kind: 'mark', from: listMark.from, to: listMark.to, className: 'cm-md-syntax' });
       } else {
         specs.push({ kind: 'widget', from: listMark.from, to: listMark.to, widget: 'bullet' });
@@ -608,11 +608,13 @@
 
   /**
    * Computes sorted, deterministic Live Preview decoration specs for a CodeMirror Markdown state.
+   * When `options.hasFocus === false`, active-line and active-span syntax markers remain hidden.
    * @param {object} state
    * @param {object} [cm]
+   * @param {{ hasFocus?: boolean }} [options]
    * @returns {Array<object>}
    */
-  function computeLivePreviewSpecs(state, cm) {
+  function computeLivePreviewSpecs(state, cm, options) {
     if (!state || !state.doc || state.doc.length === 0) {
       return [];
     }
@@ -626,6 +628,7 @@
       return [];
     }
 
+    var hasFocus = !options || options.hasFocus !== false;
     var specs = [];
     var inlineRevealStack = [];
     var listItemDepth = 0;
@@ -654,7 +657,7 @@
 
         if (INLINE_CONTAINER_TYPES[name]) {
           var parentRevealed = inlineRevealStack.length > 0 && inlineRevealStack[inlineRevealStack.length - 1];
-          var revealed = parentRevealed || isSelectionInRange(state.selection, nodeRef.from, nodeRef.to);
+          var revealed = hasFocus && (parentRevealed || isSelectionInRange(state.selection, nodeRef.from, nodeRef.to));
           inlineRevealStack.push(revealed);
 
           if (INLINE_SPAN_CONFIG[name]) {
@@ -670,14 +673,14 @@
         if (name === 'ListItem') {
           listItemDepth += 1;
           listItems.push({ from: nodeRef.from, to: nodeRef.to, depth: listItemDepth });
-          addListItemSpecs(state, nodeRef.node, specs);
+          addListItemSpecs(state, nodeRef.node, hasFocus, specs);
           return;
         }
 
         if (name.indexOf('ATXHeading') === 0 && name.length === 11) {
           var level = name.charAt(10);
           if (level >= '1' && level <= '6') {
-            addHeadingSpecs(state, nodeRef.node, level, specs, addLineSpec);
+            addHeadingSpecs(state, nodeRef.node, level, hasFocus, specs, addLineSpec);
           }
           return;
         }
@@ -688,12 +691,12 @@
         }
 
         if (name === 'QuoteMark') {
-          addQuoteMarkSpecs(state, nodeRef.node, specs, quoteLinePrefixEnd);
+          addQuoteMarkSpecs(state, nodeRef.node, hasFocus, specs, quoteLinePrefixEnd);
           return;
         }
 
         if (name === 'HorizontalRule') {
-          addHorizontalRuleSpecs(state, nodeRef.node, specs, quoteLinePrefixEnd);
+          addHorizontalRuleSpecs(state, nodeRef.node, hasFocus, specs, quoteLinePrefixEnd);
           return;
         }
 
@@ -1638,14 +1641,18 @@
    * Computes Live Preview specs for a CodeMirror state and builds a DecorationSet.
    * @param {object} state
    * @param {object} [cm]
+   * @param {{ hasFocus?: boolean }} [options]
    * @returns {object | null}
    */
-  function buildDecorationSet(state, cm) {
+  function buildDecorationSet(state, cm, options) {
     var resolvedCm = resolveCodeMirror(cm);
     if (!state || !resolvedCm) {
       return null;
     }
-    var specs = computeLivePreviewSpecs(state, resolvedCm);
+    var opts = options || {};
+    var specs = computeLivePreviewSpecs(state, resolvedCm, {
+      hasFocus: opts.hasFocus !== false,
+    });
     return buildDecorationsFromSpecs(specs, resolvedCm, {
       doc: state.doc,
       disabled: !isEditorEditable(state, resolvedCm),
@@ -1659,15 +1666,29 @@
     return resolvedCm.ViewPlugin.fromClass(
       class {
         constructor(view) {
-          this.decorations = buildDecorationSet(view.state, resolvedCm) || resolvedCm.Decoration.none;
+          this.hasFocus = Boolean(view && view.hasFocus);
+          this.decorations =
+            buildDecorationSet(view.state, resolvedCm, { hasFocus: this.hasFocus }) ||
+            resolvedCm.Decoration.none;
         }
 
         update(update) {
+          var nextFocus = Boolean(update && update.view && update.view.hasFocus);
           var editableChanged =
             Boolean(update.startState) &&
             isEditorEditable(update.startState, resolvedCm) !== isEditorEditable(update.state, resolvedCm);
-          if (update.docChanged || update.selectionSet || update.viewportChanged || editableChanged) {
-            this.decorations = buildDecorationSet(update.state, resolvedCm) || resolvedCm.Decoration.none;
+          if (
+            update.docChanged ||
+            update.selectionSet ||
+            update.viewportChanged ||
+            update.focusChanged ||
+            nextFocus !== this.hasFocus ||
+            editableChanged
+          ) {
+            this.hasFocus = nextFocus;
+            this.decorations =
+              buildDecorationSet(update.state, resolvedCm, { hasFocus: nextFocus }) ||
+              resolvedCm.Decoration.none;
           }
         }
       },
@@ -1925,6 +1946,12 @@
           return handleLinkClick(event, { openUrl: opts.openUrl });
         },
       };
+      if (typeof opts.onFocus === 'function') {
+        domHandlers.focus = function () {
+          opts.onFocus();
+          return false;
+        };
+      }
       if (typeof opts.onBlur === 'function') {
         domHandlers.blur = function (event, view) {
           var related = event ? event.relatedTarget : null;
@@ -2111,6 +2138,8 @@
     var editableCompartment = new resolvedCm.Compartment();
     var isDisabled = Boolean(opts.disabled);
     var destroyed = false;
+    var blurFlushed = false;
+    var focusSyncTimer = null;
     var placeholderText =
       typeof opts.placeholderText === 'string'
         ? opts.placeholderText
@@ -2125,6 +2154,18 @@
         ? opts.initialValue
         : (fallbackEl && typeof fallbackEl.value === 'string' ? fallbackEl.value : '');
 
+    function notifyBlurOnce() {
+      if (blurFlushed || typeof opts.onBlur !== 'function') {
+        return;
+      }
+      blurFlushed = true;
+      opts.onBlur();
+    }
+
+    function markFocusActive() {
+      blurFlushed = false;
+    }
+
     function buildCurrentState(docText) {
       var extensions = buildEditorExtensions({
         cm: resolvedCm,
@@ -2134,8 +2175,14 @@
         ariaLabel: ariaLabel,
         modeCompartment: modeCompartment,
         editableCompartment: editableCompartment,
-        onChange: opts.onChange,
-        onBlur: opts.onBlur,
+        onChange: function (value, viewUpdate) {
+          markFocusActive();
+          if (typeof opts.onChange === 'function') {
+            opts.onChange(value, viewUpdate);
+          }
+        },
+        onFocus: markFocusActive,
+        onBlur: notifyBlurOnce,
         openUrl: opts.openUrl,
       });
       return resolvedCm.EditorState.create({
@@ -2158,6 +2205,31 @@
 
     var win = resolveWindowTarget(opts);
 
+    function clearFocusSyncTimer() {
+      if (focusSyncTimer !== null) {
+        clearTimeout(focusSyncTimer);
+        focusSyncTimer = null;
+      }
+    }
+
+    function flushFocusSync() {
+      focusSyncTimer = null;
+      if (destroyed || typeof view.update !== 'function') {
+        return;
+      }
+      if (view.updateState === undefined || view.updateState === 0) {
+        view.update([]);
+      }
+    }
+
+    function scheduleFocusSync() {
+      clearFocusSyncTimer();
+      if (destroyed || typeof setTimeout !== 'function') {
+        return;
+      }
+      focusSyncTimer = setTimeout(flushFocusSync, 15);
+    }
+
     function onWindowKeyDown(event) {
       toggleElementClass(mountEl, 'cm-mod-held', isModKeyEvent(event, false));
     }
@@ -2166,8 +2238,23 @@
       toggleElementClass(mountEl, 'cm-mod-held', isModKeyEvent(event, true));
     }
 
+    function onWindowFocus() {
+      markFocusActive();
+      scheduleFocusSync();
+    }
+
     function onWindowBlur() {
       toggleElementClass(mountEl, 'cm-mod-held', false);
+      var hadDomFocus = Boolean(
+        typeof document !== 'undefined' &&
+          view.dom &&
+          typeof view.dom.contains === 'function' &&
+          view.dom.contains(document.activeElement)
+      );
+      if (hadDomFocus) {
+        notifyBlurOnce();
+      }
+      scheduleFocusSync();
     }
 
     function onToggleClick() {
@@ -2177,6 +2264,7 @@
     if (win && typeof win.addEventListener === 'function') {
       win.addEventListener('keydown', onWindowKeyDown);
       win.addEventListener('keyup', onWindowKeyUp);
+      win.addEventListener('focus', onWindowFocus);
       win.addEventListener('blur', onWindowBlur);
     }
     if (modeToggleEl && typeof modeToggleEl.addEventListener === 'function') {
@@ -2243,6 +2331,9 @@
         if (destroyed) {
           return false;
         }
+        if (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+          return false;
+        }
         if (view.hasFocus) {
           return true;
         }
@@ -2259,6 +2350,7 @@
       setMode: setMode,
       focus: function () {
         if (!destroyed && typeof view.focus === 'function') {
+          markFocusActive();
           view.focus();
         }
       },
@@ -2267,10 +2359,12 @@
           return;
         }
         destroyed = true;
+        clearFocusSyncTimer();
         toggleElementClass(mountEl, 'cm-mod-held', false);
         if (win && typeof win.removeEventListener === 'function') {
           win.removeEventListener('keydown', onWindowKeyDown);
           win.removeEventListener('keyup', onWindowKeyUp);
+          win.removeEventListener('focus', onWindowFocus);
           win.removeEventListener('blur', onWindowBlur);
         }
         if (modeToggleEl && typeof modeToggleEl.removeEventListener === 'function') {
