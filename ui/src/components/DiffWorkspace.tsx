@@ -27,6 +27,7 @@ import {
 import {
   extractQuoteAndAnchor,
   groupAnnotationsByLine,
+  parsePatchLines,
   reanchorComments,
   type AnnotationLineGroup,
 } from '../lib/anchor';
@@ -34,11 +35,14 @@ import {
   shouldAutoCollapse,
   shouldUseLazyLoading,
 } from '../lib/autoCollapse';
+import { getErrorMessage, statusBadgeKey } from '../lib/format';
 import {
   DiffWorkerProvider,
   buildBaseDiffOptions,
 } from '../lib/pierreConfig';
+import { CommentItem } from './CommentItem';
 import { CommentThread } from './CommentThread';
+import { DiffErrorBoundary } from './DiffErrorBoundary';
 import styles from './DiffWorkspace.module.css';
 
 export interface ActiveBriefInfo {
@@ -61,6 +65,8 @@ export interface AddCommentInput {
 export interface DiffWorkspaceProps {
   baseSha: string | null;
   files: DiffFileSummary[];
+  allBranchFiles?: DiffFileSummary[];
+  showMissingFileOrphans?: boolean;
   patchesByKey: Record<string, FileDiffResponse | undefined>;
   loadingKeys: ReadonlySet<string>;
   onRequestPatch: (file: DiffFileSummary) => void;
@@ -81,6 +87,49 @@ export interface DiffWorkspaceProps {
   onJumpToPlan: (rosterName: string) => void;
 }
 
+export function normalizeSelectedLineRange(
+  patch: string,
+  range: SelectedLineRange,
+): { side: CommentSide; startLine: number; endLine: number } {
+  const startSide: CommentSide = range.side ?? range.endSide ?? 'additions';
+  const endSide: CommentSide = range.endSide ?? range.side ?? 'additions';
+
+  if (startSide !== endSide) {
+    return {
+      side: endSide,
+      startLine: range.end,
+      endLine: range.end,
+    };
+  }
+
+  const parsed = parsePatchLines(patch);
+  const sideMap = endSide === 'additions' ? parsed.additions : parsed.deletions;
+
+  if (!sideMap.has(range.end)) {
+    return {
+      side: endSide,
+      startLine: Math.min(range.start, range.end),
+      endLine: Math.max(range.start, range.end),
+    };
+  }
+
+  const step = range.start <= range.end ? -1 : 1;
+  let bound = range.end;
+  while (bound !== range.start) {
+    const next = bound + step;
+    if (!sideMap.has(next)) {
+      break;
+    }
+    bound = next;
+  }
+
+  return {
+    side: endSide,
+    startLine: Math.min(bound, range.end),
+    endLine: Math.max(bound, range.end),
+  };
+}
+
 interface DraftLineComment {
   side: CommentSide;
   startLine: number;
@@ -95,241 +144,35 @@ interface MergedAnnotationPayload {
   draft?: DraftLineComment;
 }
 
-function getErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : 'Action failed. Please try again.';
-}
-
 function formatLineSpan(start: number, end?: number): string {
   const hi = end ?? start;
   return hi > start ? `L${start}\u2013L${hi}` : `L${start}`;
-}
-
-function statusClass(status: DiffFileSummary['status']): string {
-  switch (status) {
-    case 'A':
-      return styles.statusA;
-    case 'M':
-      return styles.statusM;
-    case 'D':
-      return styles.statusD;
-    case 'R':
-      return styles.statusR;
-    case 'C':
-      return styles.statusC;
-    default:
-      return styles.statusU;
-  }
 }
 
 function fileCardDomId(selectionKey: string): string {
   return `diff-file-${encodeURIComponent(selectionKey)}`;
 }
 
-interface InlineCommentCardProps {
-  comment: ReviewComment;
-  showOrphanInfo?: boolean;
-  onUpdate: (
-    id: string,
-    patch: { body?: string; resolved?: boolean },
-  ) => Promise<void> | void;
-  onDelete: (id: string) => Promise<void> | void;
-}
-
-function InlineCommentCard({
-  comment,
-  showOrphanInfo = false,
-  onUpdate,
-  onDelete,
-}: InlineCommentCardProps) {
-  const [editing, setEditing] = useState(false);
-  const [editBody, setEditBody] = useState(comment.body);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const handleSave = async () => {
-    const trimmed = editBody.trim();
-    if (!trimmed) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await onUpdate(comment.id, { body: trimmed });
-      setEditing(false);
-    } catch (err) {
-      setError(getErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleResolve = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await onUpdate(comment.id, { resolved: !comment.resolved });
-    } catch (err) {
-      setError(getErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDelete = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await onDelete(comment.id);
-      setConfirmDelete(false);
-    } catch (err) {
-      setError(getErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const cardClass = showOrphanInfo
-    ? styles.orphanedCard
-    : `${styles.simpleCommentCard} ${
-        comment.resolved ? styles.simpleCommentCardResolved : ''
-      }`;
-
+function renderStandardCommentMeta(comment: ReviewComment, showOrphanInfo = false) {
   return (
-    <div className={cardClass}>
-      <div className={styles.simpleCommentMeta}>
-        <div className={styles.metaLeft}>
-          {showOrphanInfo ? (
-            <span className={`${styles.pill} ${styles.pillWarning}`}>
-              Was {comment.side === 'additions' ? '+' : '\u2212'}
-              {formatLineSpan(comment.lineNumber, comment.endLineNumber)}
-            </span>
-          ) : null}
-          {comment.roundId ? (
-            <span className={`${styles.pill} ${styles.pillPurple}`}>
-              {comment.roundId}
-            </span>
-          ) : null}
-          {comment.resolved ? (
-            <span className={`${styles.pill} ${styles.pillSuccess}`}>
-              Resolved
-            </span>
-          ) : null}
-        </div>
-
-        {!editing ? (
-          <div className={styles.panelActions}>
-            <button
-              type="button"
-              className={styles.actionBtn}
-              disabled={busy}
-              onClick={() => void handleResolve()}
-            >
-              {comment.resolved ? 'Reopen' : 'Resolve'}
-            </button>
-            <button
-              type="button"
-              className={styles.actionBtn}
-              disabled={busy}
-              onClick={() => {
-                setError(null);
-                setConfirmDelete(false);
-                setEditBody(comment.body);
-                setEditing(true);
-              }}
-            >
-              Edit
-            </button>
-            {confirmDelete ? (
-              <>
-                <button
-                  type="button"
-                  className={`${styles.actionBtn} ${styles.actionBtnDanger}`}
-                  disabled={busy}
-                  onClick={() => void handleDelete()}
-                >
-                  Confirm
-                </button>
-                <button
-                  type="button"
-                  className={styles.actionBtn}
-                  disabled={busy}
-                  onClick={() => setConfirmDelete(false)}
-                >
-                  Cancel
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className={`${styles.actionBtn} ${styles.actionBtnDanger}`}
-                disabled={busy}
-                onClick={() => setConfirmDelete(true)}
-              >
-                Delete
-              </button>
-            )}
-          </div>
-        ) : null}
-      </div>
-
-      {showOrphanInfo && comment.quote ? (
-        <pre className={styles.quotePre}>{comment.quote}</pre>
+    <>
+      {showOrphanInfo ? (
+        <span className={`${styles.pill} ${styles.pillWarning}`}>
+          Was {comment.side === 'additions' ? '+' : '\u2212'}
+          {formatLineSpan(comment.lineNumber, comment.endLineNumber)}
+        </span>
       ) : null}
-
-      {editing ? (
-        <div className={styles.composerCard}>
-          <textarea
-            className={styles.composerTextarea}
-            value={editBody}
-            aria-label="Edit comment"
-            disabled={busy}
-            autoFocus
-            onChange={(e) => setEditBody(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                setEditing(false);
-                setError(null);
-              } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                void handleSave();
-              }
-            }}
-          />
-          <div className={styles.composerFooter}>
-            <span className={styles.composerHint}>Cmd/Ctrl+Enter to save</span>
-            <div className={styles.composerActions}>
-              <button
-                type="button"
-                className={styles.btn}
-                disabled={busy}
-                onClick={() => {
-                  setEditing(false);
-                  setError(null);
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
-                disabled={busy || !editBody.trim()}
-                onClick={() => void handleSave()}
-              >
-                {busy ? 'Saving\u2026' : 'Save'}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : (
-        <p className={styles.commentBody}>{comment.body}</p>
-      )}
-
-      {error ? (
-        <div className={styles.errorText} role="alert">
-          {error}
-        </div>
+      {comment.roundId ? (
+        <span className={`${styles.pill} ${styles.pillPurple}`}>
+          {comment.roundId}
+        </span>
       ) : null}
-    </div>
+      {comment.resolved ? (
+        <span className={`${styles.pill} ${styles.pillSuccess}`}>
+          Resolved
+        </span>
+      ) : null}
+    </>
   );
 }
 
@@ -476,6 +319,11 @@ function FileDiffCard({
   const patchKey = getFilePatchKey(baseSha, file);
   const collapseInfo = useMemo(() => shouldAutoCollapse(file), [file]);
 
+  // Clear stale selection drafts whenever the underlying patch changes.
+  useEffect(() => {
+    setDraft(null);
+  }, [patchKey]);
+
   const patchText = patchResponse?.patch ?? null;
   const reanchored = useMemo(
     () => reanchorComments(fileComments, patchText),
@@ -489,9 +337,9 @@ function FileDiffCard({
     [reanchored.anchored],
   );
 
-  // Lazy-load patch when expanded card scrolls near viewport.
+  // Lazy-load patch when expanded card scrolls near viewport (applies even when lazyMode is false for 16-40 file reviews).
   useEffect(() => {
-    if (!lazyMode || !isExpanded || patchResponse || isLoading) return;
+    if (!isExpanded || patchResponse || isLoading) return;
     if (autoRequestedRef.current.has(patchKey)) return;
 
     const el = cardRef.current;
@@ -512,30 +360,24 @@ function FileDiffCard({
 
     observer.observe(el);
     return () => observer.disconnect();
-  }, [file, isExpanded, isLoading, lazyMode, onRequestPatch, patchKey, patchResponse]);
+  }, [file, isExpanded, isLoading, onRequestPatch, patchKey, patchResponse]);
 
   const handleLineSelectionEnd = useCallback(
     (range: SelectedLineRange | null) => {
       if (!range || !patchResponse?.patch) return;
 
-      const lo = Math.min(range.start, range.end);
-      const hi = Math.max(range.start, range.end);
-      const anchorSide: CommentSide =
-        (range.start <= range.end
-          ? (range.endSide ?? range.side)
-          : (range.side ?? range.endSide)) ?? 'additions';
-
+      const normalized = normalizeSelectedLineRange(patchResponse.patch, range);
       const { quote, anchor } = extractQuoteAndAnchor(
         patchResponse.patch,
-        anchorSide,
-        lo,
-        hi,
+        normalized.side,
+        normalized.startLine,
+        normalized.endLine,
       );
 
       setDraft({
-        side: anchorSide,
-        startLine: lo,
-        endLine: hi,
+        side: normalized.side,
+        startLine: normalized.startLine,
+        endLine: normalized.endLine,
         quote,
         anchor,
         selectedRange: range,
@@ -600,6 +442,7 @@ function FileDiffCard({
         <div>
           {thread ? (
             <CommentThread
+              key={`${thread.side}:${thread.lineNumber}`}
               thread={thread}
               onReply={async (body) => {
                 if (!anchorComment) return;
@@ -626,6 +469,7 @@ function FileDiffCard({
 
           {annotationDraft ? (
             <CommentComposer
+              key={`${annotationDraft.side}:${annotationDraft.startLine}:${annotationDraft.endLine}`}
               className={styles.inlineComposerSlot}
               label={`Comment on ${
                 annotationDraft.side === 'additions' ? '+' : '\u2212'
@@ -706,7 +550,9 @@ function FileDiffCard({
             {isExpanded ? '\u25be' : '\u25b8'}
           </button>
 
-          <span className={`${styles.statusBadge} ${statusClass(file.status)}`}>
+          <span
+            className={`${styles.statusBadge} ${styles[statusBadgeKey(file.status)]}`}
+          >
             {file.status}
           </span>
 
@@ -782,9 +628,11 @@ function FileDiffCard({
           {reanchored.fileLevel.length > 0 ? (
             <div className={styles.simpleCommentList}>
               {reanchored.fileLevel.map((comment) => (
-                <InlineCommentCard
+                <CommentItem
                   key={comment.id}
                   comment={comment}
+                  variant="card"
+                  meta={renderStandardCommentMeta(comment)}
                   onUpdate={onUpdateComment}
                   onDelete={onDeleteComment}
                 />
@@ -835,10 +683,16 @@ function FileDiffCard({
           {orphanedExpanded ? (
             <div className={styles.orphanedList}>
               {orphanedComments.map((comment) => (
-                <InlineCommentCard
+                <CommentItem
                   key={comment.id}
                   comment={comment}
-                  showOrphanInfo
+                  variant="orphan"
+                  meta={renderStandardCommentMeta(comment, true)}
+                  beforeBody={
+                    comment.quote ? (
+                      <pre className={styles.quotePre}>{comment.quote}</pre>
+                    ) : null
+                  }
                   onUpdate={onUpdateComment}
                   onDelete={onDeleteComment}
                 />
@@ -894,13 +748,19 @@ function FileDiffCard({
                   Diff output was truncated due to size limit.
                 </div>
               ) : null}
-              <PatchDiff<MergedAnnotationPayload>
-                patch={patchResponse.patch}
-                options={diffOptions}
-                lineAnnotations={lineAnnotations}
-                selectedLines={draft?.selectedRange ?? null}
-                renderAnnotation={renderAnnotation}
-              />
+              <DiffErrorBoundary
+                key={patchKey}
+                filePath={file.path}
+                rawPatch={patchResponse.patch}
+              >
+                <PatchDiff<MergedAnnotationPayload>
+                  patch={patchResponse.patch}
+                  options={diffOptions}
+                  lineAnnotations={lineAnnotations}
+                  selectedLines={draft?.selectedRange ?? null}
+                  renderAnnotation={renderAnnotation}
+                />
+              </DiffErrorBoundary>
             </>
           )}
         </div>
@@ -912,6 +772,8 @@ function FileDiffCard({
 export function DiffWorkspace({
   baseSha,
   files,
+  allBranchFiles,
+  showMissingFileOrphans = true,
   patchesByKey,
   loadingKeys,
   onRequestPatch,
@@ -931,6 +793,7 @@ export function DiffWorkspace({
   const [generalExpanded, setGeneralExpanded] = useState(false);
   const [generalComposerOpen, setGeneralComposerOpen] = useState(false);
   const [scopeExpanded, setScopeExpanded] = useState(false);
+  const [missingOrphansExpanded, setMissingOrphansExpanded] = useState(true);
   const [expandedOverrides, setExpandedOverrides] = useState<
     Record<string, boolean>
   >({});
@@ -945,6 +808,37 @@ export function DiffWorkspace({
     () => generalComments.filter((c) => !c.resolved).length,
     [generalComments],
   );
+
+  const allBranchFilePathSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of allBranchFiles ?? []) {
+      set.add(f.path);
+    }
+    for (const f of files) {
+      set.add(f.path);
+    }
+    return set;
+  }, [allBranchFiles, files]);
+
+  const missingFileComments = useMemo(() => {
+    if (!showMissingFileOrphans) return [];
+    return comments.filter(
+      (c) => c.filePath !== '' && !allBranchFilePathSet.has(c.filePath),
+    );
+  }, [allBranchFilePathSet, comments, showMissingFileOrphans]);
+
+  const missingFileCommentsByPath = useMemo(() => {
+    const map = new Map<string, ReviewComment[]>();
+    for (const comment of missingFileComments) {
+      let list = map.get(comment.filePath);
+      if (!list) {
+        list = [];
+        map.set(comment.filePath, list);
+      }
+      list.push(comment);
+    }
+    return Array.from(map.entries());
+  }, [missingFileComments]);
 
   const commentsByFile = useMemo(() => {
     const map = new Map<string, ReviewComment[]>();
@@ -1067,9 +961,11 @@ export function DiffWorkspace({
               ) : (
                 <div className={styles.simpleCommentList}>
                   {generalComments.map((comment) => (
-                    <InlineCommentCard
+                    <CommentItem
                       key={comment.id}
                       comment={comment}
+                      variant="card"
+                      meta={renderStandardCommentMeta(comment)}
                       onUpdate={onUpdateComment}
                       onDelete={onDeleteComment}
                     />
@@ -1162,6 +1058,58 @@ export function DiffWorkspace({
                     })}
                   </div>
                 ) : null}
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+
+        {/* Reverted / Removed File Orphaned Comments */}
+        {missingFileComments.length > 0 ? (
+          <section
+            className={styles.orphanedSection}
+            aria-label="Orphaned Comments (Removed / Reverted Files)"
+          >
+            <div className={styles.orphanedSectionHeader}>
+              <button
+                type="button"
+                className={styles.orphanedTitleBtn}
+                aria-expanded={missingOrphansExpanded}
+                onClick={() => setMissingOrphansExpanded((prev) => !prev)}
+              >
+                <span className={styles.chevron} aria-hidden="true">
+                  {missingOrphansExpanded ? '\u25be' : '\u25b8'}
+                </span>
+                <span>Orphaned Comments (Removed / Reverted Files)</span>
+                <span className={`${styles.pill} ${styles.pillWarning}`}>
+                  {missingFileComments.length}
+                </span>
+              </button>
+            </div>
+
+            {missingOrphansExpanded ? (
+              <div className={styles.panelBody}>
+                {missingFileCommentsByPath.map(([filePath, list]) => (
+                  <div key={filePath} className={styles.orphanedFileGroup}>
+                    <div className={styles.orphanedFilePath}>{filePath}</div>
+                    {list.map((comment) => (
+                      <CommentItem
+                        key={comment.id}
+                        comment={comment}
+                        variant="orphan"
+                        meta={renderStandardCommentMeta(comment, true)}
+                        beforeBody={
+                          comment.quote ? (
+                            <pre className={styles.quotePre}>
+                              {comment.quote}
+                            </pre>
+                          ) : null
+                        }
+                        onUpdate={onUpdateComment}
+                        onDelete={onDeleteComment}
+                      />
+                    ))}
+                  </div>
+                ))}
               </div>
             ) : null}
           </section>
