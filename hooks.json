@@ -1,0 +1,11 @@
+{
+  "review-round-capture": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/record-round.mjs",
+        "timeout": 15
+      }
+    ]
+  }
+}
