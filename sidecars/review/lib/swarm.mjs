@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import { isValidConversationId, resolveBrainFile } from './env.mjs';
 
 const SWARM_REL_DIR = '.system_generated/swarm';
+const MAX_FILE_CACHE = 128;
+const MAX_DERIVED_CACHE = 32;
+const MAX_ARTIFACT_LIST_CACHE = 32;
 const PLAN_ARTIFACT_ALLOWLIST = new Set([
   'implementation_plan.md',
   'design_spec.md',
@@ -62,8 +65,20 @@ function makeInactiveState() {
   };
 }
 
+function lruSet(map, key, value, maxSize) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
+  map.set(key, value);
+}
+
 function statKeyOf(stat) {
-  return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+  return `${stat.mtimeNs}:${stat.size}:${stat.ino}`;
 }
 
 function safeResolveSwarmFile(appDataDir, conversationId, filename) {
@@ -80,11 +95,83 @@ function safeResolveSwarmFile(appDataDir, conversationId, filename) {
 function statFileIfPresent(filePath) {
   if (!filePath) return null;
   try {
-    const stat = fs.statSync(filePath);
+    const stat = fs.statSync(filePath, { bigint: true });
     return stat.isFile() ? stat : null;
   } catch {
     return null;
   }
+}
+
+function statDirIfPresent(dirPath) {
+  if (!dirPath) return null;
+  try {
+    const stat = fs.statSync(dirPath, { bigint: true });
+    return stat.isDirectory() ? stat : null;
+  } catch {
+    return null;
+  }
+}
+
+function readFileRangeSync(filePath, offset, length) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(length);
+    let totalRead = 0;
+    while (totalRead < length) {
+      const bytesRead = fs.readSync(fd, buf, totalRead, length - totalRead, offset + totalRead);
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+    }
+    return totalRead === length ? buf : buf.subarray(0, totalRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parseBoardBuffer(buf) {
+  const entries = [];
+  let nonEmptyLines = 0;
+  const lastNewlineIdx = buf.lastIndexOf(0x0a);
+  const completeEnd = lastNewlineIdx >= 0 ? lastNewlineIdx + 1 : 0;
+
+  if (completeEnd > 0) {
+    const completeText = buf.subarray(0, completeEnd).toString('utf8');
+    const lines = completeText.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      nonEmptyLines += 1;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          entries.push(parsed);
+        }
+      } catch {
+        // Silently skip malformed NDJSON line.
+      }
+    }
+  }
+
+  let bytesConsumed = completeEnd;
+  if (completeEnd < buf.length) {
+    const trailingText = buf.subarray(completeEnd).toString('utf8').trim();
+    if (!trailingText) {
+      bytesConsumed = buf.length;
+    } else {
+      nonEmptyLines += 1;
+      try {
+        const parsed = JSON.parse(trailingText);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          entries.push(parsed);
+          bytesConsumed = buf.length;
+        }
+      } catch {
+        // Leave bytesConsumed at completeEnd so the next append re-reads the torn trailing line.
+      }
+    }
+  }
+
+  return { entries, nonEmptyLines, bytesConsumed };
 }
 
 /**
@@ -306,6 +393,7 @@ function normalizeSwarmDerived(planJson, membersJson, entries) {
 export function createSwarmWatcher({ appDataDir }) {
   const fileCache = new Map();
   const derivedCache = new Map();
+  const artifactListCache = new Map();
 
   function cacheKey(conversationId, filename) {
     return `${conversationId}\0${filename}`;
@@ -324,13 +412,14 @@ export function createSwarmWatcher({ appDataDir }) {
     const currentStatKey = statKeyOf(stat);
     const cached = fileCache.get(key);
     if (cached && cached.statKey === currentStatKey) {
+      lruSet(fileCache, key, cached, MAX_FILE_CACHE);
       return { exists: true, statKey: currentStatKey, data: cached.data };
     }
 
     try {
       const raw = fs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(raw);
-      fileCache.set(key, { statKey: currentStatKey, data: parsed });
+      lruSet(fileCache, key, { statKey: currentStatKey, data: parsed }, MAX_FILE_CACHE);
       return { exists: true, statKey: currentStatKey, data: parsed };
     } catch {
       if (cached) {
@@ -348,49 +437,82 @@ export function createSwarmWatcher({ appDataDir }) {
 
     if (!stat) {
       fileCache.delete(key);
-      return { exists: false, statKey: 'missing', data: [] };
+      return { exists: false, statKey: 'missing', data: [], latestSeq: 0 };
     }
 
     const currentStatKey = statKeyOf(stat);
+    const currentSize = Number(stat.size);
     const cached = fileCache.get(key);
     if (cached && cached.statKey === currentStatKey) {
-      return { exists: true, statKey: currentStatKey, data: cached.data };
+      lruSet(fileCache, key, cached, MAX_FILE_CACHE);
+      return { exists: true, statKey: currentStatKey, data: cached.data, latestSeq: cached.latestSeq };
     }
 
-    let raw;
+    // Incremental tail branch: same inode and file strictly grew.
+    if (cached && stat.ino === cached.ino && currentSize > cached.size) {
+      const bytesToRead = currentSize - cached.offset;
+      let buf;
+      try {
+        buf = readFileRangeSync(filePath, cached.offset, bytesToRead);
+      } catch {
+        return { exists: true, statKey: cached.statKey, data: cached.data, latestSeq: cached.latestSeq };
+      }
+
+      const { entries: newEntries, bytesConsumed } = parseBoardBuffer(buf);
+      const nextEntries = newEntries.length > 0 ? [...cached.data, ...newEntries] : cached.data;
+      let latestSeq = cached.latestSeq;
+      for (const entry of newEntries) {
+        if (typeof entry.seq === 'number' && entry.seq > latestSeq) {
+          latestSeq = entry.seq;
+        }
+      }
+
+      const nextCached = {
+        statKey: currentStatKey,
+        ino: stat.ino,
+        size: currentSize,
+        offset: cached.offset + bytesConsumed,
+        data: nextEntries,
+        latestSeq,
+      };
+      lruSet(fileCache, key, nextCached, MAX_FILE_CACHE);
+      return { exists: true, statKey: currentStatKey, data: nextEntries, latestSeq };
+    }
+
+    // Full re-read branch: cold miss, inode replacement, truncation, or same-size rewrite.
+    let buf;
     try {
-      raw = fs.readFileSync(filePath, 'utf8');
+      buf = fs.readFileSync(filePath);
     } catch {
       if (cached) {
-        return { exists: true, statKey: cached.statKey, data: cached.data };
+        return { exists: true, statKey: cached.statKey, data: cached.data, latestSeq: cached.latestSeq };
       }
-      return { exists: true, statKey: 'unparsed', data: [] };
+      return { exists: true, statKey: 'unparsed', data: [], latestSeq: 0 };
     }
 
-    const entries = [];
-    const lines = raw.split(/\r?\n/);
-    let nonEmptyLines = 0;
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      nonEmptyLines += 1;
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          entries.push(parsed);
-        }
-      } catch {
-        // Silently skip torn trailing (or malformed) NDJSON line.
-      }
-    }
+    const { entries, nonEmptyLines, bytesConsumed } = parseBoardBuffer(buf);
 
     if (nonEmptyLines > 0 && entries.length === 0 && cached && cached.data.length > 0) {
-      return { exists: true, statKey: cached.statKey, data: cached.data };
+      return { exists: true, statKey: cached.statKey, data: cached.data, latestSeq: cached.latestSeq };
     }
 
-    fileCache.set(key, { statKey: currentStatKey, data: entries });
-    return { exists: true, statKey: currentStatKey, data: entries };
+    let latestSeq = 0;
+    for (const entry of entries) {
+      if (typeof entry.seq === 'number' && entry.seq > latestSeq) {
+        latestSeq = entry.seq;
+      }
+    }
+
+    const nextCached = {
+      statKey: currentStatKey,
+      ino: stat.ino,
+      size: currentSize,
+      offset: bytesConsumed,
+      data: entries,
+      latestSeq,
+    };
+    lruSet(fileCache, key, nextCached, MAX_FILE_CACHE);
+    return { exists: true, statKey: currentStatKey, data: entries, latestSeq };
   }
 
   function readSwarmState(conversationId, opts = {}) {
@@ -421,15 +543,18 @@ export function createSwarmWatcher({ appDataDir }) {
         signature,
         value: normalizeSwarmDerived(planFile.data, membersFile.data, boardFile.data),
       };
-      derivedCache.set(conversationId, derivedEntry);
     }
+    lruSet(derivedCache, conversationId, derivedEntry, MAX_DERIVED_CACHE);
 
     const { snapshot, summary, provenance, latestSeq } = derivedEntry.value;
+    const includeEntries = opts?.includeEntries !== false;
     const sinceSeq = opts?.sinceSeq;
     const hasSinceSeq = typeof sinceSeq === 'number' && Number.isFinite(sinceSeq);
-    const deltaEntries = hasSinceSeq
-      ? boardFile.data.filter((entry) => typeof entry.seq === 'number' && entry.seq > sinceSeq)
-      : boardFile.data.slice();
+    const deltaEntries = !includeEntries
+      ? []
+      : hasSinceSeq
+        ? boardFile.data.filter((entry) => typeof entry.seq === 'number' && entry.seq > sinceSeq)
+        : boardFile.data.slice();
 
     return {
       active: true,
@@ -455,11 +580,37 @@ export function createSwarmWatcher({ appDataDir }) {
   }
 
   function listPlanArtifacts(conversationId) {
-    return {
+    if (!appDataDir || !isValidConversationId(conversationId)) {
+      return { implementationPlan: false, designSpec: false, walkthrough: false };
+    }
+    let convDir;
+    try {
+      convDir = resolveBrainFile(appDataDir, conversationId, '.');
+    } catch {
+      artifactListCache.delete(conversationId);
+      return { implementationPlan: false, designSpec: false, walkthrough: false };
+    }
+
+    const dirStat = statDirIfPresent(convDir);
+    if (!dirStat) {
+      artifactListCache.delete(conversationId);
+      return { implementationPlan: false, designSpec: false, walkthrough: false };
+    }
+
+    const dirStatKey = `${dirStat.mtimeNs}:${dirStat.ino}`;
+    const cached = artifactListCache.get(conversationId);
+    if (cached && cached.statKey === dirStatKey) {
+      lruSet(artifactListCache, conversationId, cached, MAX_ARTIFACT_LIST_CACHE);
+      return { ...cached.value };
+    }
+
+    const value = {
       implementationPlan: checkArtifactExists(conversationId, 'implementation_plan.md'),
       designSpec: checkArtifactExists(conversationId, 'design_spec.md'),
       walkthrough: checkArtifactExists(conversationId, 'walkthrough.md'),
     };
+    lruSet(artifactListCache, conversationId, { statKey: dirStatKey, value }, MAX_ARTIFACT_LIST_CACHE);
+    return { ...value };
   }
 
   function readPlanArtifact(conversationId, name) {

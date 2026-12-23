@@ -369,5 +369,194 @@ describe('swarm.mjs', () => {
       assert.equal(watcher.readPlanArtifact(convUuid, '.system_generated/swarm/members.json'), null);
       assert.equal(watcher.readPlanArtifact('../escape', 'implementation_plan.md'), null);
     });
+
+    it('tails board.jsonl incrementally across multi-byte UTF-8, non-LF EOF, torn line completion, truncation, rewrite, and plan.json wave updates', () => {
+      const { swarmDir } = setupSwarm(appDataDir, convUuid, {
+        'swarm.json': { version: 1, backend: 'local', swarm_id: 's-tail', created_at: '2026-12-23T17:00:00Z' },
+        'plan.json': {
+          goal: { title: 'Tail Test', line: 'l' },
+          tasks: { 'api-worker': 'API' },
+          threads: [{ id: 'wave-1', title: 'Wave 1', goal: 'g1', tasks: ['api-worker'] }],
+        },
+        'members.json': {
+          title: 'Tail Swarm',
+          members: { 'api-worker': { role: 'worker', phase: 'RUNNING' } },
+        },
+        'board.jsonl':
+          JSON.stringify({
+            seq: 1,
+            agent: 'coordinator',
+            kind: 'brief',
+            time: 't1',
+            text: '@api-worker start — phase → 🚀',
+          }) + '\n',
+      });
+
+      const boardPath = path.join(swarmDir, 'board.jsonl');
+      const planPath = path.join(swarmDir, 'plan.json');
+      const watcher = createSwarmWatcher({ appDataDir });
+
+      const s1 = watcher.readSwarmState(convUuid);
+      assert.equal(s1.latestSeq, 1);
+      assert.equal(s1.snapshot.briefs['api-worker'].text, '@api-worker start — phase → 🚀');
+
+      // (a) Append valid final JSON line WITHOUT trailing newline (including multi-byte UTF-8).
+      const line2 = JSON.stringify({
+        seq: 2,
+        agent: 'api-worker',
+        time: 't2',
+        text: 'done — commit → ✅ landed: api-worker=aaaa111',
+      });
+      fs.appendFileSync(boardPath, line2, 'utf8');
+      const s2 = watcher.readSwarmState(convUuid);
+      assert.equal(s2.latestSeq, 2);
+      assert.equal(s2.deltaEntries.length, 2);
+      assert.deepEqual(
+        s2.provenance.landed.map((l) => ({ sha: l.sha, task: l.task, wave: l.wave })),
+        [{ sha: 'aaaa111', task: 'api-worker', wave: 'wave-1' }],
+      );
+
+      // (b) Append newline + genuinely torn trailing line, then complete it on the next append.
+      const line3Part1 = '\n{"seq":3,"agent":"api-worker","time":"t3","text":"landed: api-worker=bbbb222 — ';
+      const line3Part2 = 'complete → 🎉"}\n';
+      fs.appendFileSync(boardPath, line3Part1, 'utf8');
+      const s3Torn = watcher.readSwarmState(convUuid);
+      assert.equal(s3Torn.latestSeq, 2);
+      assert.equal(s3Torn.provenance.landed.length, 1);
+
+      fs.appendFileSync(boardPath, line3Part2, 'utf8');
+      const s3Done = watcher.readSwarmState(convUuid);
+      assert.equal(s3Done.latestSeq, 3);
+      assert.deepEqual(
+        s3Done.provenance.landed.map((l) => ({ sha: l.sha, task: l.task, wave: l.wave })),
+        [
+          { sha: 'aaaa111', task: 'api-worker', wave: 'wave-1' },
+          { sha: 'bbbb222', task: 'api-worker', wave: 'wave-1' },
+        ],
+      );
+
+      // (d) Update plan.json wave mapping while board.jsonl is unchanged.
+      fs.writeFileSync(
+        planPath,
+        JSON.stringify({
+          goal: { title: 'Tail Test', line: 'l' },
+          tasks: { 'api-worker': 'API' },
+          threads: [{ id: 'wave-9', title: 'Wave 9', goal: 'g9', tasks: ['api-worker'] }],
+        }),
+        'utf8',
+      );
+      const laterPlan = new Date(Date.now() + 5000);
+      fs.utimesSync(planPath, laterPlan, laterPlan);
+      const sWave = watcher.readSwarmState(convUuid);
+      assert.equal(sWave.latestSeq, 3);
+      assert.deepEqual(
+        sWave.provenance.landed.map((l) => l.wave),
+        ['wave-9', 'wave-9'],
+      );
+
+      // (c1) Truncate board.jsonl -> full re-read.
+      const truncated = JSON.stringify({ seq: 10, agent: 'api-worker', time: 't10', text: 'landed: api-worker=cccc333' }) + '\n';
+      fs.writeFileSync(boardPath, truncated, 'utf8');
+      const laterTrunc = new Date(Date.now() + 10000);
+      fs.utimesSync(boardPath, laterTrunc, laterTrunc);
+      const sTrunc = watcher.readSwarmState(convUuid);
+      assert.equal(sTrunc.latestSeq, 10);
+      assert.deepEqual(
+        sTrunc.provenance.landed.map((l) => l.sha),
+        ['cccc333'],
+      );
+
+      // (c2) Same-size in-place rewrite -> full re-read.
+      const rewritten = JSON.stringify({ seq: 11, agent: 'api-worker', time: 't11', text: 'landed: api-worker=dddd444' }) + '\n';
+      assert.equal(Buffer.byteLength(rewritten, 'utf8'), Buffer.byteLength(truncated, 'utf8'));
+      fs.writeFileSync(boardPath, rewritten, 'utf8');
+      const laterRewrite = new Date(Date.now() + 15000);
+      fs.utimesSync(boardPath, laterRewrite, laterRewrite);
+      const sRewrite = watcher.readSwarmState(convUuid);
+      assert.equal(sRewrite.latestSeq, 11);
+      assert.deepEqual(
+        sRewrite.provenance.landed.map((l) => l.sha),
+        ['dddd444'],
+      );
+    });
+
+    it('omits deltaEntries when includeEntries is false while preserving summary, provenance, and latestSeq', () => {
+      setupSwarm(appDataDir, convUuid, {
+        'swarm.json': { version: 1, backend: 'local', swarm_id: 's-no-entries', created_at: '2026-12-23T17:00:00Z' },
+        'plan.json': {
+          goal: { title: 'No Entries', line: 'l' },
+          tasks: { w1: 't1' },
+          threads: [{ id: 'wave-1', title: 'Wave 1', goal: 'g1', tasks: ['w1'] }],
+        },
+        'members.json': {
+          title: 'Lean Swarm',
+          members: { w1: { role: 'worker', phase: 'RUNNING' } },
+        },
+        'board.jsonl':
+          JSON.stringify({ seq: 5, agent: 'w1', time: 't5', text: 'landed: w1=1234567' }) + '\n',
+      });
+
+      const watcher = createSwarmWatcher({ appDataDir });
+      const lean = watcher.readSwarmState(convUuid, { includeEntries: false });
+      assert.equal(lean.active, true);
+      assert.notEqual(lean.signature, 'none');
+      assert.deepEqual(lean.deltaEntries, []);
+      assert.equal(lean.latestSeq, 5);
+      assert.equal(lean.summary.title, 'Lean Swarm');
+      assert.equal(lean.provenance.landed.length, 1);
+      assert.equal(lean.provenance.landed[0].sha, '1234567');
+    });
+
+    it('caches listPlanArtifacts by brain directory stat and invalidates on file create/delete', () => {
+      const convDir = path.join(appDataDir, 'brain', convUuid);
+      fs.mkdirSync(convDir, { recursive: true });
+      const watcher = createSwarmWatcher({ appDataDir });
+
+      assert.deepEqual(watcher.listPlanArtifacts(convUuid), {
+        implementationPlan: false,
+        designSpec: false,
+        walkthrough: false,
+      });
+
+      const planPath = path.join(convDir, 'implementation_plan.md');
+      fs.writeFileSync(planPath, '# Plan\n', 'utf8');
+      assert.deepEqual(watcher.listPlanArtifacts(convUuid), {
+        implementationPlan: true,
+        designSpec: false,
+        walkthrough: false,
+      });
+
+      fs.unlinkSync(planPath);
+      assert.deepEqual(watcher.listPlanArtifacts(convUuid), {
+        implementationPlan: false,
+        designSpec: false,
+        walkthrough: false,
+      });
+    });
+
+    it('stays bounded across 40 distinct conversations and preserves === reference equality on cache hits', () => {
+      const watcher = createSwarmWatcher({ appDataDir });
+      const ids = [];
+      for (let i = 0; i < 40; i += 1) {
+        const suffix = String(i).padStart(12, '0');
+        const id = `aaaaaaaa-bbbb-cccc-dddd-${suffix}`;
+        ids.push(id);
+        setupSwarm(appDataDir, id, {
+          'swarm.json': { version: 1, backend: 'local', swarm_id: `s-${i}`, created_at: '2026-12-23T17:00:00Z' },
+          'plan.json': { goal: { title: `Swarm ${i}`, line: 'l' }, tasks: {}, threads: [] },
+          'members.json': { title: `Swarm ${i}`, members: {} },
+          'board.jsonl': JSON.stringify({ seq: 1, agent: 'coordinator', time: 't1', text: `msg ${i}` }) + '\n',
+        });
+        watcher.readSwarmState(id);
+        watcher.listPlanArtifacts(id);
+      }
+
+      const lastId = ids[ids.length - 1];
+      const hit1 = watcher.readSwarmState(lastId);
+      const hit2 = watcher.readSwarmState(lastId);
+      assert.equal(hit1.snapshot, hit2.snapshot);
+      assert.equal(hit1.summary, hit2.summary);
+      assert.equal(hit1.provenance, hit2.provenance);
+    });
   });
 });

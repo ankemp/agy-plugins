@@ -715,4 +715,174 @@ describe('state.mjs', () => {
       (err) => err && err.code === 'EINVAL',
     );
   });
+
+  it('stamps status=awaiting_reply only on matching (repoHash, branchSlug, roundId) open-rounds entry and persists unbornHead', () => {
+    const repoB = path.join(tmpRoot, 'repo-b-await');
+    fs.mkdirSync(repoB, { recursive: true });
+
+    const { round: roundA } = store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: null,
+      unbornHead: false,
+    });
+    assert.equal(roundA.roundId, 'round-1');
+    const openA = store.getOpenRoundForConversation(convId);
+    assert.equal(openA.unbornHead, false);
+
+    // Repo B overwrites open-rounds[convId] with its own round-1.
+    const convA = '22222222-3333-4444-5555-666666666666';
+    const { round: roundA2 } = store.createReviewRound(targetRepo, 'other-branch', {
+      conversationId: convA,
+      mode: 'quick-fix',
+      preReviewSha: 'aaa1111',
+    });
+    assert.equal(roundA2.roundId, 'round-1');
+
+    store.createReviewRound(repoB, 'main', {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: 'bbb1111',
+    });
+
+    // Repo A (branch) ingests awaiting_reply for round-1; Repo B's round-1 entry for convId must NOT be mutated.
+    const { repoHash, branchSlug } = normalizeRepoKey(targetRepo, branch);
+    fs.writeFileSync(
+      path.join(dataDir, 'reviews', repoHash, branchSlug, 'round-1-result.json'),
+      JSON.stringify({
+        roundId: 'round-1',
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: null,
+        postReviewSha: null,
+        reportedShas: [],
+        outcome: 'awaiting_reply',
+        recordedAt: '2026-12-23T12:00:00.000Z',
+      }),
+    );
+    store.ingestPendingRoundResults(targetRepo, branch);
+    assert.equal(store.getOpenRoundForConversation(convId).repoRoot, repoB);
+    assert.equal(store.getOpenRoundForConversation(convId).status, undefined);
+
+    // Repo A (other-branch) ingests awaiting_reply for its own matching (repoHash, branchSlug, roundId).
+    const keyA2 = normalizeRepoKey(targetRepo, 'other-branch');
+    fs.writeFileSync(
+      path.join(dataDir, 'reviews', keyA2.repoHash, keyA2.branchSlug, 'round-1-result.json'),
+      JSON.stringify({
+        roundId: 'round-1',
+        conversationId: convA,
+        repoRoot: targetRepo,
+        branch: 'other-branch',
+        preReviewSha: 'aaa1111',
+        postReviewSha: 'aaa1111',
+        reportedShas: [],
+        outcome: 'awaiting_reply',
+        recordedAt: '2026-12-23T12:01:00.000Z',
+      }),
+    );
+    store.ingestPendingRoundResults(targetRepo, 'other-branch');
+    assert.equal(store.getOpenRoundForConversation(convA).status, 'awaiting_reply');
+  });
+
+  it('prunes open-rounds.json entries older than 14 days when writing open rounds', () => {
+    const staleConvId = '99999999-8888-7777-6666-555555555555';
+    const openRoundsPath = path.join(dataDir, 'open-rounds.json');
+    fs.mkdirSync(dataDir, { recursive: true });
+    const fifteenDaysAgo = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+    const oneDayAgo = new Date(Date.now() - 1 * 24 * 60 * 60 * 1000).toISOString();
+    const recentConvId = '88888888-7777-6666-5555-444444444444';
+
+    fs.writeFileSync(
+      openRoundsPath,
+      JSON.stringify(
+        {
+          [staleConvId]: {
+            roundId: 'round-1',
+            index: 1,
+            repoRoot: targetRepo,
+            branch: 'old-branch',
+            repoHash: 'oldhash',
+            branchSlug: 'old-branch',
+            preReviewSha: '1111111',
+            resultPath: path.join(dataDir, 'reviews', 'oldhash', 'old-branch', 'round-1-result.json'),
+            createdAt: fifteenDaysAgo,
+          },
+          [recentConvId]: {
+            roundId: 'round-1',
+            index: 1,
+            repoRoot: targetRepo,
+            branch: 'recent-branch',
+            repoHash: 'rechash',
+            branchSlug: 'recent-branch',
+            preReviewSha: '2222222',
+            resultPath: path.join(dataDir, 'reviews', 'rechash', 'recent-branch', 'round-1-result.json'),
+            createdAt: oneDayAgo,
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: '3333333',
+    });
+
+    assert.equal(store.getOpenRoundForConversation(staleConvId), null);
+    assert.ok(store.getOpenRoundForConversation(recentConvId));
+    assert.ok(store.getOpenRoundForConversation(convId));
+  });
+
+  it('invalidates stat-keyed cache on external edits and isolates caller mutations via structuredClone', () => {
+    store.saveBaseRefOverride(targetRepo, branch, 'origin/main');
+    const first = store.loadBranchState(targetRepo, branch);
+    assert.equal(first.baseRefOverride, 'origin/main');
+
+    // Mutating returned object must NOT affect cached state.
+    first.baseRefOverride = 'mutated-by-caller';
+    first.comments.push({ id: 'injected' });
+    const second = store.loadBranchState(targetRepo, branch);
+    assert.equal(second.baseRefOverride, 'origin/main');
+    assert.equal(second.comments.length, 0);
+
+    // Direct external write to branch-state.json must invalidate cache immediately.
+    const { repoHash, branchSlug } = normalizeRepoKey(targetRepo, branch);
+    const statePath = path.join(dataDir, 'state', repoHash, branchSlug, 'branch-state.json');
+    const onDisk = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    onDisk.baseRefOverride = 'origin/develop';
+    fs.writeFileSync(statePath, JSON.stringify(onDisk, null, 2));
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(statePath, future, future);
+
+    const third = store.loadBranchState(targetRepo, branch);
+    assert.equal(third.baseRefOverride, 'origin/develop');
+
+    // Direct external round-N-result.json creation must invalidate reviewsDir cache immediately.
+    const { round } = store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: 'aaa1111',
+    });
+    assert.equal(store.loadBranchState(targetRepo, branch).rounds[0].status, 'open');
+
+    const resultPath = path.join(dataDir, 'reviews', repoHash, branchSlug, `${round.roundId}-result.json`);
+    fs.writeFileSync(
+      resultPath,
+      JSON.stringify({
+        roundId: round.roundId,
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: 'aaa1111',
+        postReviewSha: 'bbb2222',
+        reportedShas: ['bbb2222'],
+        recordedAt: '2026-12-23T12:00:00.000Z',
+      }),
+    );
+    const afterResult = store.loadBranchState(targetRepo, branch);
+    assert.equal(afterResult.rounds[0].status, 'completed');
+  });
 });

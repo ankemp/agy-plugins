@@ -5,6 +5,60 @@ import { normalizeRepoKey } from './env.mjs';
 
 const RESULT_FILE_RE = /^round-(\d+)-result\.json$/;
 const OPEN_MODES = new Set(['quick-fix', 'plan']);
+const MAX_STATE_CACHE = 64;
+const OPEN_ROUND_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+function lruSet(map, key, value, maxSize) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
+  map.set(key, value);
+}
+
+function fileStatKey(filePath) {
+  try {
+    const stat = fs.statSync(filePath, { bigint: true });
+    return stat.isFile() ? `${stat.mtimeNs}:${stat.size}:${stat.ino}` : null;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return 'missing';
+    }
+    return null;
+  }
+}
+
+function dirStatKey(dirPath) {
+  try {
+    const stat = fs.statSync(dirPath, { bigint: true });
+    return stat.isDirectory() ? `${stat.mtimeNs}:${stat.ino}` : null;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return 'missing';
+    }
+    return null;
+  }
+}
+
+function pruneStaleOpenRounds(openRounds, nowMs = Date.now()) {
+  const cutoff = nowMs - OPEN_ROUND_MAX_AGE_MS;
+  const pruned = {};
+  for (const [convId, entry] of Object.entries(openRounds)) {
+    if (!entry || typeof entry !== 'object') {
+      continue;
+    }
+    const createdMs = typeof entry.createdAt === 'string' ? Date.parse(entry.createdAt) : Number.NaN;
+    if (Number.isFinite(createdMs) && createdMs < cutoff) {
+      continue;
+    }
+    pruned[convId] = entry;
+  }
+  return pruned;
+}
 
 function atomicWriteFile(dest, content) {
   const dir = path.dirname(dest);
@@ -39,12 +93,8 @@ function readJsonOrNull(filePath) {
 }
 
 function statSignature(filePath) {
-  try {
-    const stat = fs.statSync(filePath);
-    return stat.isFile() ? `${stat.mtimeMs}:${stat.size}` : 'none';
-  } catch {
-    return 'none';
-  }
+  const key = fileStatKey(filePath);
+  return key && key !== 'missing' ? key : 'none';
 }
 
 function normalizeSha(sha) {
@@ -234,6 +284,22 @@ export function renderRoundMarkdown({ round, repoRoot, branch, comments = [], ge
  */
 export function createStateStore(dataDir) {
   const openRoundsPath = path.join(dataDir, 'open-rounds.json');
+  const branchStateCache = new Map();
+  const reviewsDirCache = new Map();
+  let openRoundsCache = null;
+
+  function invalidateWrite(dest) {
+    if (dest === openRoundsPath) {
+      openRoundsCache = null;
+    }
+    branchStateCache.delete(dest);
+    reviewsDirCache.delete(path.dirname(dest));
+  }
+
+  function writeJsonCached(dest, value) {
+    atomicWriteJson(dest, value);
+    invalidateWrite(dest);
+  }
 
   function getBranchPaths(repoRoot, branch) {
     const { repoHash, branchSlug } = normalizeRepoKey(repoRoot, branch);
@@ -249,36 +315,79 @@ export function createStateStore(dataDir) {
   }
 
   function readOpenRounds() {
-    const parsed = readJsonOrNull(openRoundsPath);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const statKey = fileStatKey(openRoundsPath);
+    if (statKey === 'missing' || !statKey) {
+      openRoundsCache = null;
       return {};
     }
-    return { ...parsed };
+    if (openRoundsCache && openRoundsCache.statKey === statKey) {
+      return structuredClone(openRoundsCache.value);
+    }
+    const parsed = readJsonOrNull(openRoundsPath);
+    const value = !parsed || typeof parsed !== 'object' || Array.isArray(parsed) ? {} : { ...parsed };
+    openRoundsCache = { statKey, value };
+    return structuredClone(value);
   }
 
   function writeOpenRounds(openRounds) {
-    atomicWriteJson(openRoundsPath, openRounds);
+    const pruned = pruneStaleOpenRounds(openRounds);
+    writeJsonCached(openRoundsPath, pruned);
   }
 
   function readBranchStateRaw(repoRoot, branch) {
     const paths = getBranchPaths(repoRoot, branch);
+    const statKey = fileStatKey(paths.statePath);
+    if (statKey === 'missing') {
+      branchStateCache.delete(paths.statePath);
+      return {
+        paths,
+        state: defaultBranchState(repoRoot, branch),
+      };
+    }
+    if (statKey) {
+      const cached = branchStateCache.get(paths.statePath);
+      if (cached && cached.statKey === statKey) {
+        lruSet(branchStateCache, paths.statePath, cached, MAX_STATE_CACHE);
+        return {
+          paths,
+          state: structuredClone(cached.value),
+        };
+      }
+    }
+    const normalized = normalizeBranchState(readJsonOrNull(paths.statePath), repoRoot, branch);
+    if (statKey) {
+      lruSet(branchStateCache, paths.statePath, { statKey, value: normalized }, MAX_STATE_CACHE);
+    }
     return {
       paths,
-      state: normalizeBranchState(readJsonOrNull(paths.statePath), repoRoot, branch),
+      state: structuredClone(normalized),
     };
   }
 
   function listPendingResultFiles(reviewsDir) {
+    const statKey = dirStatKey(reviewsDir);
+    if (statKey === 'missing') {
+      reviewsDirCache.delete(reviewsDir);
+      return [];
+    }
+    if (statKey) {
+      const cached = reviewsDirCache.get(reviewsDir);
+      if (cached && cached.statKey === statKey) {
+        lruSet(reviewsDirCache, reviewsDir, cached, MAX_STATE_CACHE);
+        return structuredClone(cached.value);
+      }
+    }
     let entries;
     try {
       entries = fs.readdirSync(reviewsDir, { withFileTypes: true });
     } catch (err) {
       if (err && err.code === 'ENOENT') {
+        reviewsDirCache.delete(reviewsDir);
         return [];
       }
       throw err;
     }
-    return entries
+    const list = entries
       .filter((entry) => entry.isFile() && RESULT_FILE_RE.test(entry.name))
       .map((entry) => {
         const match = RESULT_FILE_RE.exec(entry.name);
@@ -289,6 +398,46 @@ export function createStateStore(dataDir) {
         };
       })
       .sort((a, b) => a.index - b.index || compareStrings(a.name, b.name));
+    if (statKey) {
+      lruSet(reviewsDirCache, reviewsDir, { statKey, value: list }, MAX_STATE_CACHE);
+    }
+    return structuredClone(list);
+  }
+
+  function markMatchingOpenRoundAwaitingReply(openRounds, { conversationId, repoHash, branchSlug, roundId }) {
+    let changed = false;
+
+    if (typeof conversationId === 'string' && conversationId.length > 0) {
+      const entry = openRounds[conversationId];
+      if (
+        entry &&
+        entry.repoHash === repoHash &&
+        entry.branchSlug === branchSlug &&
+        entry.roundId === roundId
+      ) {
+        if (entry.status !== 'awaiting_reply') {
+          entry.status = 'awaiting_reply';
+          changed = true;
+        }
+        return changed;
+      }
+    }
+
+    for (const entry of Object.values(openRounds)) {
+      if (
+        entry &&
+        entry.repoHash === repoHash &&
+        entry.branchSlug === branchSlug &&
+        entry.roundId === roundId
+      ) {
+        if (entry.status !== 'awaiting_reply') {
+          entry.status = 'awaiting_reply';
+          changed = true;
+        }
+      }
+    }
+
+    return changed;
   }
 
   function removeMatchingOpenRounds(openRounds, { conversationId, repoHash, branchSlug, roundId }) {
@@ -373,6 +522,16 @@ export function createStateStore(dataDir) {
           round.status = 'awaiting_reply';
           stateChanged = true;
         }
+        if (
+          markMatchingOpenRoundAwaitingReply(openRounds, {
+            conversationId: typeof result.conversationId === 'string' ? result.conversationId : null,
+            repoHash: paths.repoHash,
+            branchSlug: paths.branchSlug,
+            roundId: round.roundId,
+          })
+        ) {
+          openRoundsChanged = true;
+        }
         filesToRemove.push(file.fullPath);
         continue;
       }
@@ -426,7 +585,7 @@ export function createStateStore(dataDir) {
     }
 
     if (stateChanged) {
-      atomicWriteJson(paths.statePath, state);
+      writeJsonCached(paths.statePath, state);
     }
     if (openRoundsChanged) {
       writeOpenRounds(openRounds);
@@ -434,6 +593,7 @@ export function createStateStore(dataDir) {
     for (const filePath of filesToRemove) {
       try {
         fs.unlinkSync(filePath);
+        reviewsDirCache.delete(path.dirname(filePath));
       } catch (err) {
         if (!err || err.code !== 'ENOENT') {
           throw err;
@@ -475,7 +635,7 @@ export function createStateStore(dataDir) {
       const normalized =
         typeof baseRef === 'string' && baseRef.trim().length > 0 ? baseRef.trim() : null;
       state.baseRefOverride = normalized;
-      atomicWriteJson(paths.statePath, state);
+      writeJsonCached(paths.statePath, state);
       return state;
     });
   }
@@ -551,7 +711,7 @@ export function createStateStore(dataDir) {
       }
 
       if (changed) {
-        atomicWriteJson(paths.statePath, state);
+        writeJsonCached(paths.statePath, state);
       }
       return state;
     });
@@ -581,7 +741,7 @@ export function createStateStore(dataDir) {
         roundId: typeof input?.roundId === 'string' && input.roundId.length > 0 ? input.roundId : null,
       };
       state.comments.push(comment);
-      atomicWriteJson(paths.statePath, state);
+      writeJsonCached(paths.statePath, state);
       return comment;
     });
   }
@@ -598,7 +758,7 @@ export function createStateStore(dataDir) {
       if (typeof patch?.resolved === 'boolean') {
         comment.resolved = patch.resolved;
       }
-      atomicWriteJson(paths.statePath, state);
+      writeJsonCached(paths.statePath, state);
       return comment;
     });
   }
@@ -610,7 +770,7 @@ export function createStateStore(dataDir) {
         return false;
       }
       state.comments.splice(idx, 1);
-      atomicWriteJson(paths.statePath, state);
+      writeJsonCached(paths.statePath, state);
       return true;
     });
   }
@@ -625,7 +785,7 @@ export function createStateStore(dataDir) {
       } else {
         delete state.viewed[filePath];
       }
-      atomicWriteJson(paths.statePath, state);
+      writeJsonCached(paths.statePath, state);
       return state;
     });
   }
@@ -633,7 +793,7 @@ export function createStateStore(dataDir) {
   function createReviewRound(
     repoRoot,
     branch,
-    { conversationId = null, mode, preReviewSha = null, commentIds, generalNote = '', registerOpen },
+    { conversationId = null, mode, preReviewSha = null, unbornHead, commentIds, generalNote = '', registerOpen },
   ) {
     return withBranchState(repoRoot, branch, ({ paths, state }) => {
       const maxIndex = state.rounds.reduce((max, r) => (r.index > max ? r.index : max), 0);
@@ -690,7 +850,7 @@ export function createStateStore(dataDir) {
       atomicWriteFile(exportMdPath, markdown);
 
       state.rounds.push(round);
-      atomicWriteJson(paths.statePath, state);
+      writeJsonCached(paths.statePath, state);
 
       const shouldRegisterOpen =
         registerOpen !== undefined ? Boolean(registerOpen) : OPEN_MODES.has(mode);
@@ -704,6 +864,7 @@ export function createStateStore(dataDir) {
           repoHash: paths.repoHash,
           branchSlug: paths.branchSlug,
           preReviewSha: round.preReviewSha,
+          ...(typeof unbornHead === 'boolean' ? { unbornHead } : {}),
           resultPath,
           createdAt,
         };
@@ -725,6 +886,7 @@ export function createStateStore(dataDir) {
           const resultPath = path.join(paths.reviewsDir, `round-${round.index}-result.json`);
           try {
             fs.unlinkSync(resultPath);
+            reviewsDirCache.delete(path.dirname(resultPath));
           } catch (err) {
             if (!err || err.code !== 'ENOENT') {
               throw err;
@@ -741,7 +903,7 @@ export function createStateStore(dataDir) {
             comment.roundId = null;
           }
         }
-        atomicWriteJson(paths.statePath, state);
+        writeJsonCached(paths.statePath, state);
 
         const openRounds = readOpenRounds();
         const removed = removeMatchingOpenRounds(openRounds, {
@@ -845,7 +1007,7 @@ export function createStateStore(dataDir) {
         throw new Error(`Unsupported round action: ${String(action)}`);
       }
 
-      atomicWriteJson(paths.statePath, state);
+      writeJsonCached(paths.statePath, state);
       if (openRoundsToWrite) {
         writeOpenRounds(openRoundsToWrite);
       }
