@@ -2,6 +2,9 @@
   'use strict';
 
   const ACTIVE_POLL_MS = 1500;
+  const IDLE_POLL_STEP1_MS = 3000;
+  const IDLE_POLL_STEP2_MS = 6000;
+  const UNFOCUSED_POLL_MS = 10000;
   const EMPTY_POLL_MS = 3000;
   const HIDDEN_POLL_MS = 60000;
   const STALE_MS = 10000;
@@ -60,6 +63,10 @@
     resizeRaf: null,
     reRegisterBackoffMs: 0,
     nextReRegisterAt: 0,
+    unchangedStreak: 0,
+    errorStreak: 0,
+    windowFocused: true,
+    pollAbortController: null,
     wasHidden: false,
     opening: false,
   };
@@ -128,9 +135,24 @@
         resumePolling(true);
       }
     });
+
+    window.addEventListener('blur', () => {
+      state.windowFocused = false;
+      document.documentElement.classList.add('launcher-unfocused');
+      if (!state.pollFlight) {
+        scheduleNextPoll();
+      }
+    });
+
+    window.addEventListener('focus', () => {
+      state.windowFocused = true;
+      state.unchangedStreak = 0;
+      document.documentElement.classList.remove('launcher-unfocused');
+      resumePolling(true);
+    });
   }
 
-  async function apiPost(route, payload) {
+  async function apiPost(route, payload, opts = {}) {
     const hasSidecarFetch = typeof window.sidecar?.fetch === 'function';
     const fetchImpl = hasSidecarFetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
     const headers = { 'Content-Type': 'application/json' };
@@ -140,11 +162,13 @@
         headers['X-Sidecar-Token'] = token;
       }
     }
-    const res = await fetchImpl(route, {
+    const fetchOpts = {
       method: 'POST',
       headers,
       body: JSON.stringify(payload || {}),
-    });
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    };
+    const res = await fetchImpl(route, fetchOpts);
     const text = await res.text();
     let json = null;
     try {
@@ -330,8 +354,14 @@
 
   function currentPollDelay() {
     if (isPaneHidden()) return HIDDEN_POLL_MS;
-    if (state.activeRepoRoot) return ACTIVE_POLL_MS;
-    return EMPTY_POLL_MS;
+    if (state.errorStreak > 0) {
+      return Math.min(MAX_BACKOFF_MS, ACTIVE_POLL_MS * (2 ** state.errorStreak));
+    }
+    if (!state.windowFocused) return UNFOCUSED_POLL_MS;
+    if (!state.activeRepoRoot) return EMPTY_POLL_MS;
+    if (state.unchangedStreak >= 6) return IDLE_POLL_STEP2_MS;
+    if (state.unchangedStreak >= 3) return IDLE_POLL_STEP1_MS;
+    return ACTIVE_POLL_MS;
   }
 
   function stopPolling() {
@@ -437,6 +467,14 @@
       return;
     }
 
+    if (force && state.pollAbortController) {
+      state.pollAbortController.abort();
+      state.pollAbortController = null;
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.pollAbortController = controller;
+
     const flight = {};
     state.pollFlight = flight;
     state.pendingPoll = false;
@@ -444,29 +482,37 @@
     const hadLoaded = state.hasLoaded;
 
     try {
-      const data = await apiPost('/api/launcher/summary', {
-        conversationId: convId || null,
-        repoRoot: state.selectedRepoRoot || null,
-        etag: state.etag,
-      });
+      const data = await apiPost(
+        '/api/launcher/summary',
+        {
+          conversationId: convId || null,
+          repoRoot: state.selectedRepoRoot || null,
+          etag: state.etag,
+        },
+        controller ? { signal: controller.signal } : {},
+      );
       if (gen !== state.contextGen || state.pollFlight !== flight) return;
 
       state.lastOk = Date.now();
       state.hasLoaded = true;
       state.reRegisterBackoffMs = 0;
       state.nextReRegisterAt = 0;
+      state.errorStreak = 0;
       updateLiveIndicator(false);
       setError('');
 
       if (data && data.unchanged === true) {
+        state.unchangedStreak += 1;
         return;
       }
+      state.unchangedStreak = 0;
       state.etag = typeof data?.etag === 'string' ? data.etag : '';
       renderSummary(data);
       if (hadLoaded) {
         flashLive();
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       if (gen !== state.contextGen || state.pollFlight !== flight) return;
       if (err && err.status === 403 && state.workspaceUris.length > 0) {
         state.contextReady = false;
@@ -480,9 +526,14 @@
           void syncContext(state.workspaceUris, true);
           return;
         }
+      } else {
+        state.errorStreak += 1;
       }
       handlePollError(err);
     } finally {
+      if (state.pollAbortController === controller) {
+        state.pollAbortController = null;
+      }
       if (state.pollFlight === flight) {
         state.pollFlight = null;
         if (state.pendingPoll) {

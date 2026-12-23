@@ -252,6 +252,10 @@ button {
   animation: none;
 }
 
+html.launcher-unfocused .live-dot::after {
+  animation-play-state: paused;
+}
+
 /* Main column */
 .main {
   padding: 14px var(--inline) 28px;
