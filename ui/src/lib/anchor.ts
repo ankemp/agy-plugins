@@ -192,11 +192,18 @@ export function reanchorComments(
   comments: ReviewComment[],
   patch: string | null,
 ): ReanchorResult {
+  if (comments.length === 0) {
+    return { anchored: [], fileLevel: [], orphaned: [] };
+  }
+
   const anchored: AnchoredComment[] = [];
   const fileLevel: ReviewComment[] = [];
   const orphaned: ReviewComment[] = [];
 
-  const parsed = patch ? parsePatchLines(patch) : null;
+  const needsPatchParse =
+    Boolean(patch) &&
+    comments.some((comment) => comment.filePath !== '' && comment.lineNumber > 0);
+  const parsed = needsPatchParse && patch ? parsePatchLines(patch) : null;
   const sortedKeysCache: Partial<Record<CommentSide, number[]>> = {};
 
   const getSortedKeys = (side: CommentSide, sideMap: Map<number, string>): number[] => {

@@ -1,14 +1,18 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
+  type ReactNode,
 } from 'react';
+import { parsePatchFiles } from '@pierre/diffs';
 import {
-  PatchDiff,
+  FileDiff,
   type DiffLineAnnotation,
+  type FileDiffOptions,
   type SelectedLineRange,
 } from '@pierre/diffs/react';
 import {
@@ -36,10 +40,7 @@ import {
   shouldUseLazyLoading,
 } from '../lib/autoCollapse';
 import { getErrorMessage, statusBadgeKey } from '../lib/format';
-import {
-  DiffWorkerProvider,
-  buildBaseDiffOptions,
-} from '../lib/pierreConfig';
+import { buildBaseDiffOptions } from '../lib/pierreConfig';
 import { CommentItem } from './CommentItem';
 import { CommentThread } from './CommentThread';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
@@ -267,6 +268,71 @@ function CommentComposer({
   );
 }
 
+const EMPTY_COMMENTS: ReviewComment[] = [];
+
+function areCommentArraysShallowEqual(
+  prev: ReviewComment[],
+  next: ReviewComment[],
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      a.body !== b.body ||
+      a.resolved !== b.resolved ||
+      a.roundId !== b.roundId ||
+      a.lineNumber !== b.lineNumber ||
+      a.side !== b.side ||
+      a.quote !== b.quote
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface CachedFileDiffProps {
+  patch: string;
+  patchKey: string;
+  options: FileDiffOptions<MergedAnnotationPayload, undefined>;
+  lineAnnotations: DiffLineAnnotation<MergedAnnotationPayload>[];
+  selectedLines: SelectedLineRange | null;
+  renderAnnotation: (
+    annotation: DiffLineAnnotation<MergedAnnotationPayload>,
+  ) => ReactNode;
+}
+
+function CachedFileDiff({
+  patch,
+  patchKey,
+  options,
+  lineAnnotations,
+  selectedLines,
+  renderAnnotation,
+}: CachedFileDiffProps) {
+  const parsedDiff = useMemo(() => {
+    const parsed = parsePatchFiles(patch, { cacheKeyPrefix: patchKey });
+    if (parsed.length !== 1 || parsed[0].files.length !== 1) {
+      throw new Error(
+        'FileDiff: Provided patch must contain exactly 1 file diff',
+      );
+    }
+    return parsed[0].files[0];
+  }, [patch, patchKey]);
+
+  return (
+    <FileDiff<MergedAnnotationPayload>
+      fileDiff={parsedDiff}
+      options={options}
+      lineAnnotations={lineAnnotations}
+      selectedLines={selectedLines}
+      renderAnnotation={renderAnnotation}
+    />
+  );
+}
+
 interface FileDiffCardProps {
   baseSha: string | null;
   file: DiffFileSummary;
@@ -279,7 +345,7 @@ interface FileDiffCardProps {
   viewStyle: DiffViewStyle;
   theme: DiffTheme;
   fileComments: ReviewComment[];
-  onToggleExpand: () => void;
+  onToggleExpand: (selectionKey: string, nextExpanded: boolean) => void;
   onRequestPatch: (file: DiffFileSummary) => void;
   onToggleViewed: (file: DiffFileSummary, viewed: boolean) => void;
   onAddComment: (input: AddCommentInput) => Promise<void> | void;
@@ -290,7 +356,7 @@ interface FileDiffCardProps {
   onDeleteComment: (id: string) => Promise<void> | void;
 }
 
-function FileDiffCard({
+const FileDiffCard = memo(function FileDiffCard({
   baseSha,
   file,
   patchResponse,
@@ -541,7 +607,7 @@ function FileDiffCard({
             }
             onClick={() => {
               const nextExpanded = !isExpanded;
-              onToggleExpand();
+              onToggleExpand(selectionKey, nextExpanded);
               if (nextExpanded && !patchResponse && !isLoading) {
                 onRequestPatch(file);
               }
@@ -753,8 +819,9 @@ function FileDiffCard({
                 filePath={file.path}
                 rawPatch={patchResponse.patch}
               >
-                <PatchDiff<MergedAnnotationPayload>
+                <CachedFileDiff
                   patch={patchResponse.patch}
+                  patchKey={patchKey}
                   options={diffOptions}
                   lineAnnotations={lineAnnotations}
                   selectedLines={draft?.selectedRange ?? null}
@@ -767,7 +834,7 @@ function FileDiffCard({
       ) : null}
     </section>
   );
-}
+});
 
 export function DiffWorkspace({
   baseSha,
@@ -840,18 +907,33 @@ export function DiffWorkspace({
     return Array.from(map.entries());
   }, [missingFileComments]);
 
+  const stableCommentsByFileRef = useRef<Map<string, ReviewComment[]>>(
+    new Map(),
+  );
   const commentsByFile = useMemo(() => {
-    const map = new Map<string, ReviewComment[]>();
+    const grouped = new Map<string, ReviewComment[]>();
     for (const comment of comments) {
       if (!comment.filePath) continue;
-      let list = map.get(comment.filePath);
+      let list = grouped.get(comment.filePath);
       if (!list) {
         list = [];
-        map.set(comment.filePath, list);
+        grouped.set(comment.filePath, list);
       }
       list.push(comment);
     }
-    return map;
+
+    const prevMap = stableCommentsByFileRef.current;
+    const nextMap = new Map<string, ReviewComment[]>();
+    for (const [filePath, list] of grouped.entries()) {
+      const prev = prevMap.get(filePath);
+      if (prev && areCommentArraysShallowEqual(prev, list)) {
+        nextMap.set(filePath, prev);
+      } else {
+        nextMap.set(filePath, list);
+      }
+    }
+    stableCommentsByFileRef.current = nextMap;
+    return nextMap;
   }, [comments]);
 
   // Expand and scroll when activeFileKey changes (e.g. sidebar click / keyboard nav).
@@ -874,11 +956,12 @@ export function DiffWorkspace({
   }, [activeFileKey, files]);
 
   const toggleFileExpanded = useCallback(
-    (selectionKey: string, currentExpanded: boolean) => {
-      setExpandedOverrides((prev) => ({
-        ...prev,
-        [selectionKey]: !currentExpanded,
-      }));
+    (selectionKey: string, nextExpanded: boolean) => {
+      setExpandedOverrides((prev) =>
+        prev[selectionKey] === nextExpanded
+          ? prev
+          : { ...prev, [selectionKey]: nextExpanded },
+      );
     },
     [],
   );
@@ -887,8 +970,7 @@ export function DiffWorkspace({
   const showGeneralBody = generalExpanded || generalComposerOpen;
 
   return (
-    <DiffWorkerProvider>
-      <div className={styles.workspace}>
+    <div className={styles.workspace}>
         {/* General Review Comments Panel */}
         <section className={styles.panel} aria-label="General review comments">
           <div
@@ -1129,7 +1211,7 @@ export function DiffWorkspace({
               expandedOverrides[selectionKey] ?? defaultExpanded;
             const isViewed =
               viewedMap[file.path]?.shaOrHash === file.contentHash;
-            const fileComments = commentsByFile.get(file.path) ?? [];
+            const fileComments = commentsByFile.get(file.path) ?? EMPTY_COMMENTS;
 
             return (
               <FileDiffCard
@@ -1145,9 +1227,7 @@ export function DiffWorkspace({
                 viewStyle={viewStyle}
                 theme={theme}
                 fileComments={fileComments}
-                onToggleExpand={() =>
-                  toggleFileExpanded(selectionKey, isExpanded)
-                }
+                onToggleExpand={toggleFileExpanded}
                 onRequestPatch={onRequestPatch}
                 onToggleViewed={onToggleViewed}
                 onAddComment={onAddComment}
@@ -1157,7 +1237,6 @@ export function DiffWorkspace({
             );
           })
         )}
-      </div>
-    </DiffWorkerProvider>
+    </div>
   );
 }

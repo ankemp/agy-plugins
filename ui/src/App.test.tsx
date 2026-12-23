@@ -638,4 +638,333 @@ describe('App integration (Task 8)', () => {
     expect(clipboardWrite).toHaveBeenCalledWith(serverMarkdown);
     expect(container.textContent).toContain('0 selected');
   });
+
+  it('triggers only one initial /api/review/snapshot when ?repo= is omitted', async () => {
+    window.history.replaceState({}, '', '/?conversationId=c1');
+    let snapshotCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/review/snapshot') {
+        snapshotCalls += 1;
+        return jsonResponse(makeSnapshot());
+      }
+      if (url === '/api/review/file-diff') {
+        return jsonResponse({
+          path: 'src/a.ts',
+          worktreePath: null,
+          patch: makeSimplePatch('src/a.ts'),
+          isBinary: false,
+          truncated: false,
+        } satisfies FileDiffResponse);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(snapshotCalls).toBe(1);
+  });
+
+  it('caps eager file-diff concurrency at 4 and does not leak files 16-40 across polls', async () => {
+    const files = Array.from({ length: 25 }, (_, i) =>
+      makeFile({
+        path: `src/file-${i + 1}.ts`,
+        contentHash: `hash-${i + 1}`,
+      }),
+    );
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const requestedPaths: string[] = [];
+    const pendingDiffs: Array<{
+      path: string;
+      def: ReturnType<typeof deferred<Response>>;
+    }> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/snapshot') {
+          return jsonResponse(makeSnapshot({ files, etag: `etag-${requestedPaths.length}` }));
+        }
+        if (url === '/api/review/file-diff') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffRequest;
+          requestedPaths.push(body.filePath);
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          const def = deferred<Response>();
+          pendingDiffs.push({ path: body.filePath, def });
+          try {
+            return await def.promise;
+          } finally {
+            inFlight -= 1;
+          }
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(maxInFlight).toBeGreaterThan(0);
+
+    // Drain all queued/in-flight eager diffs in waves.
+    while (pendingDiffs.length > 0) {
+      const batch = pendingDiffs.splice(0, pendingDiffs.length);
+      await act(async () => {
+        for (const item of batch) {
+          item.def.resolve(
+            jsonResponse({
+              path: item.path,
+              worktreePath: null,
+              patch: makeSimplePatch(item.path),
+              isBinary: false,
+              truncated: false,
+            } satisfies FileDiffResponse),
+          );
+        }
+      });
+      await flushMicrotasks();
+    }
+
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(requestedPaths.length).toBeLessThanOrEqual(15);
+
+    // Advance across another snapshot poll: files 16-25 must NOT leak into eager loading.
+    await act(async () => {
+      vi.advanceTimersByTime(3100);
+    });
+    await flushMicrotasks();
+    while (pendingDiffs.length > 0) {
+      const batch = pendingDiffs.splice(0, pendingDiffs.length);
+      await act(async () => {
+        for (const item of batch) {
+          item.def.resolve(
+            jsonResponse({
+              path: item.path,
+              worktreePath: null,
+              patch: makeSimplePatch(item.path),
+              isBinary: false,
+              truncated: false,
+            } satisfies FileDiffResponse),
+          );
+        }
+      });
+      await flushMicrotasks();
+    }
+
+    expect(requestedPaths.length).toBeLessThanOrEqual(15);
+    expect(requestedPaths.some((p) => p === 'src/file-16.ts')).toBe(false);
+  });
+
+  it('prunes stale patchesByKey when contentHash changes and clears on repo switch', async () => {
+    let pollCount = 0;
+    const diffRequests: Array<{ repoRoot: string; filePath: string }> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/snapshot') {
+          const req = JSON.parse(String(init?.body ?? '{}')) as { repoRoot?: string };
+          pollCount += 1;
+          if (req.repoRoot === '/repo-b') {
+            return jsonResponse(
+              makeSnapshot({
+                etag: 'etag-b',
+                activeRepo: {
+                  name: 'repo-b',
+                  repoRoot: '/repo-b',
+                  branch: 'main',
+                  headSha: 'ddddddd444444444444444444444444444444444',
+                },
+                repos: [
+                  {
+                    name: 'repo',
+                    repoRoot: '/repo',
+                    branch: 'feat/test',
+                    headSha: 'aaaaaaa111111111111111111111111111111111',
+                  },
+                  {
+                    name: 'repo-b',
+                    repoRoot: '/repo-b',
+                    branch: 'main',
+                    headSha: 'ddddddd444444444444444444444444444444444',
+                  },
+                ],
+                files: [makeFile({ path: 'src/b.ts', contentHash: 'hash-b' })],
+              }),
+            );
+          }
+
+          return jsonResponse(
+            makeSnapshot({
+              etag: `etag-${pollCount}`,
+              repos: [
+                {
+                  name: 'repo',
+                  repoRoot: '/repo',
+                  branch: 'feat/test',
+                  headSha: 'aaaaaaa111111111111111111111111111111111',
+                },
+                {
+                  name: 'repo-b',
+                  repoRoot: '/repo-b',
+                  branch: 'main',
+                  headSha: 'ddddddd444444444444444444444444444444444',
+                },
+              ],
+              files: [
+                makeFile({
+                  path: 'src/a.ts',
+                  contentHash: pollCount >= 2 ? 'hash-a-v2' : 'hash-a-v1',
+                }),
+              ],
+            }),
+          );
+        }
+        if (url === '/api/review/file-diff') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffRequest;
+          diffRequests.push({ repoRoot: body.repoRoot, filePath: body.filePath });
+          return jsonResponse({
+            path: body.filePath,
+            worktreePath: null,
+            patch: makeSimplePatch(body.filePath),
+            isBinary: false,
+            truncated: false,
+          } satisfies FileDiffResponse);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+    expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(1);
+
+    // Poll #2 updates contentHash of src/a.ts -> v2; patch should re-fetch
+    await act(async () => {
+      vi.advanceTimersByTime(3100);
+    });
+    await flushMicrotasks();
+    expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(2);
+
+    // Switch to repo-b via repo selector -> clears old cache; switching back re-fetches src/a.ts
+    const repoSelect = container.querySelector<HTMLSelectElement>('select');
+    expect(repoSelect).not.toBeNull();
+    await act(async () => {
+      repoSelect!.value = '/repo-b';
+      repoSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(diffRequests.filter((d) => d.repoRoot === '/repo-b')).toHaveLength(1);
+
+    await act(async () => {
+      repoSelect!.value = '/repo';
+      repoSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(3);
+  });
+
+  it('steps up polling delay on consecutive unchanged polls and backs off exponentially on errors', async () => {
+    let snapshotCalls = 0;
+    let shouldFail = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/review/snapshot') {
+        snapshotCalls += 1;
+        if (shouldFail) {
+          return jsonResponse({ error: 'Server error' }, 500);
+        }
+        if (snapshotCalls === 1) {
+          return jsonResponse(makeSnapshot({ etag: 'etag-stable' }));
+        }
+        return jsonResponse({ unchanged: true, etag: 'etag-stable' });
+      }
+      if (url === '/api/review/file-diff') {
+        return jsonResponse({
+          path: 'src/a.ts',
+          worktreePath: null,
+          patch: makeSimplePatch('src/a.ts'),
+          isBinary: false,
+          truncated: false,
+        } satisfies FileDiffResponse);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+    expect(snapshotCalls).toBe(1);
+
+    // First 3 unchanged polls run at 3000ms cadence
+    for (const expectedCalls of [2, 3, 4]) {
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+      await flushMicrotasks();
+      expect(snapshotCalls).toBe(expectedCalls);
+    }
+
+    // Streak is now 3 -> next delay is 6000ms (must NOT fire at 3000ms)
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    await flushMicrotasks();
+    expect(snapshotCalls).toBe(4);
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    await flushMicrotasks();
+    expect(snapshotCalls).toBe(5);
+
+    // Trigger error backoff: 500 error -> next retry at 6000ms, then 12000ms
+    shouldFail = true;
+    await act(async () => {
+      vi.advanceTimersByTime(6000);
+    });
+    await flushMicrotasks();
+    expect(snapshotCalls).toBe(6);
+
+    // Error streak 1 -> 6000ms
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    await flushMicrotasks();
+    expect(snapshotCalls).toBe(6);
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    await flushMicrotasks();
+    expect(snapshotCalls).toBe(7);
+
+    // Error streak 2 -> 12000ms
+    await act(async () => {
+      vi.advanceTimersByTime(6000);
+    });
+    await flushMicrotasks();
+    expect(snapshotCalls).toBe(7);
+    await act(async () => {
+      vi.advanceTimersByTime(6000);
+    });
+    await flushMicrotasks();
+    expect(snapshotCalls).toBe(8);
+  });
 });

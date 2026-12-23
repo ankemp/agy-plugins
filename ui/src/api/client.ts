@@ -84,9 +84,14 @@ export function initAuthFromUrl(): {
   };
 }
 
+export interface ApiRequestOptions {
+  signal?: AbortSignal;
+}
+
 export async function apiPost<TReq, TRes>(
   path: string,
   body: TReq,
+  opts?: ApiRequestOptions,
 ): Promise<TRes> {
   const token = memoryToken ?? readStoredToken();
   const headers: Record<string, string> = {
@@ -100,6 +105,7 @@ export async function apiPost<TReq, TRes>(
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
   });
 
   const text = await res.text();
@@ -131,19 +137,23 @@ export async function apiPost<TReq, TRes>(
 
 export function fetchSnapshot(
   req: ReviewSnapshotRequest,
+  opts?: ApiRequestOptions,
 ): Promise<ReviewSnapshotResponse> {
   return apiPost<ReviewSnapshotRequest, ReviewSnapshotResponse>(
     '/api/review/snapshot',
     req,
+    opts,
   );
 }
 
 export function fetchFileDiff(
   req: FileDiffRequest,
+  opts?: ApiRequestOptions,
 ): Promise<FileDiffResponse> {
   return apiPost<FileDiffRequest, FileDiffResponse>(
     '/api/review/file-diff',
     req,
+    opts,
   );
 }
 

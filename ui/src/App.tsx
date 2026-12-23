@@ -48,10 +48,95 @@ import {
   shouldAutoCollapse,
   shouldUseLazyLoading,
 } from './lib/autoCollapse';
+import { DiffWorkerProvider } from './lib/pierreConfig';
 import { resolveScopedView } from './lib/scope';
 
 const POLL_INTERVAL_MS = 3000;
+const IDLE_POLL_STEP1_MS = 6000;
+const IDLE_POLL_STEP2_MS = 10000;
+const UNFOCUSED_POLL_MS = 12000;
+const MAX_ERROR_BACKOFF_MS = 30000;
 const STALE_THRESHOLD_MS = 10000;
+const MAX_CONCURRENT_DIFFS = 4;
+const MAX_PATCH_CACHE_ENTRIES = 50;
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function getAllSnapshotFiles(
+  res: ReviewSnapshotDataResponse,
+): DiffFileSummary[] {
+  return [
+    ...res.files,
+    ...res.worktrees.flatMap((wt) =>
+      wt.files.map((f) => ({
+        ...f,
+        worktreePath: f.worktreePath ?? wt.worktreePath,
+      })),
+    ),
+  ];
+}
+
+function prunePatchesByKey(
+  prev: Record<string, FileDiffResponse | undefined>,
+  res: ReviewSnapshotDataResponse,
+  selectedFileKey: string | null,
+): Record<string, FileDiffResponse | undefined> {
+  const prevKeys = Object.keys(prev);
+  if (prevKeys.length === 0) return prev;
+
+  const currentBaseSha = res.baseRefInfo.baseSha;
+  const allFiles = getAllSnapshotFiles(res);
+  const activeKeys = new Set<string>();
+  let selectedPatchKey: string | null = null;
+
+  for (const file of allFiles) {
+    const patchKey = getFilePatchKey(currentBaseSha, file);
+    activeKeys.add(patchKey);
+    if (selectedFileKey && getFileSelectionKey(file) === selectedFileKey) {
+      selectedPatchKey = patchKey;
+    }
+  }
+
+  const keptKeys = prevKeys.filter((k) => activeKeys.has(k));
+  const finalKeys =
+    keptKeys.length <= MAX_PATCH_CACHE_ENTRIES
+      ? keptKeys
+      : (() => {
+          const toKeep = new Set<string>();
+          if (selectedPatchKey && keptKeys.includes(selectedPatchKey)) {
+            toKeep.add(selectedPatchKey);
+          }
+          for (let i = keptKeys.length - 1; i >= 0; i -= 1) {
+            if (toKeep.size >= MAX_PATCH_CACHE_ENTRIES) break;
+            toKeep.add(keptKeys[i]);
+          }
+          return keptKeys.filter((k) => toKeep.has(k));
+        })();
+
+  if (finalKeys.length === prevKeys.length) {
+    return prev;
+  }
+
+  const next: Record<string, FileDiffResponse | undefined> = {};
+  for (const key of finalKeys) {
+    next[key] = prev[key];
+  }
+  return next;
+}
+
+interface QueuedDiffTask {
+  patchKey: string;
+  selectionKey: string;
+  file: DiffFileSummary;
+  repoRoot: string;
+  baseSha: string | null;
+  epoch: number;
+}
 
 function detectInitialTheme(): DiffTheme {
   if (
@@ -140,12 +225,43 @@ export function App() {
   const sinceSeqRef = useRef<number>(0);
   const lastOkRef = useRef<number>(0);
   const requestGenRef = useRef<number>(0);
+  const snapshotAbortRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const unchangedStreakRef = useRef<number>(0);
+  const errorStreakRef = useRef<number>(0);
+  const windowFocusedRef = useRef<boolean>(true);
+  const mountedRef = useRef<boolean>(true);
+
   const planReqGenRef = useRef<number>(0);
   const planInFlightNameRef = useRef<PlanArtifactName | null>(null);
   const inFlightPollRef = useRef<boolean>(false);
   const patchesByKeyRef = useRef<Record<string, FileDiffResponse | undefined>>({});
   const loadingKeysRef = useRef<Set<string>>(new Set());
   const snapshotRef = useRef<ReviewSnapshotDataResponse | null>(null);
+  const selectedFileKeyRef = useRef<string | null>(null);
+
+  const diffQueueRef = useRef<QueuedDiffTask[]>([]);
+  const diffActiveCountRef = useRef<number>(0);
+  const diffAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const diffEpochRef = useRef<number>(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      snapshotAbortRef.current?.abort();
+      snapshotAbortRef.current = null;
+      for (const controller of diffAbortControllersRef.current.values()) {
+        controller.abort();
+      }
+      diffAbortControllersRef.current.clear();
+      diffQueueRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     patchesByKeyRef.current = patchesByKey;
@@ -156,22 +272,79 @@ export function App() {
   }, [snapshot]);
 
   useEffect(() => {
+    selectedFileKeyRef.current = selectedFileKey;
+  }, [selectedFileKey]);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
   const querySignature = `${conversationId ?? ''}|${selectedRepoRoot ?? ''}|${compareRoundId ?? ''}|${compareRoundPoint}`;
   const prevQuerySigRef = useRef<string>(querySignature);
 
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const computePollDelay = useCallback((): number => {
+    if (errorStreakRef.current > 0) {
+      return Math.min(
+        MAX_ERROR_BACKOFF_MS,
+        POLL_INTERVAL_MS * 2 ** errorStreakRef.current,
+      );
+    }
+    if (!windowFocusedRef.current) {
+      return UNFOCUSED_POLL_MS;
+    }
+    if (unchangedStreakRef.current < 3) {
+      return POLL_INTERVAL_MS;
+    }
+    if (unchangedStreakRef.current < 6) {
+      return IDLE_POLL_STEP1_MS;
+    }
+    return IDLE_POLL_STEP2_MS;
+  }, []);
+
+  const cancelAllDiffRequests = useCallback(
+    (clearCache: boolean) => {
+      diffEpochRef.current += 1;
+      diffQueueRef.current = [];
+      for (const controller of diffAbortControllersRef.current.values()) {
+        controller.abort();
+      }
+      diffAbortControllersRef.current.clear();
+      loadingKeysRef.current.clear();
+      setLoadingKeys(new Set());
+      if (clearCache) {
+        patchesByKeyRef.current = {};
+        setPatchesByKey({});
+      }
+    },
+    [],
+  );
+
+  const scheduleNextPollRef = useRef<() => void>(() => {});
+
   const loadSnapshot = useCallback(
     async (opts?: { force?: boolean }) => {
-      if (authError) return;
+      if (authError || !mountedRef.current) return;
       if (opts?.force !== true && inFlightPollRef.current) return;
+
+      clearPollTimer();
 
       const gen = opts?.force ? requestGenRef.current + 1 : requestGenRef.current;
       if (opts?.force) {
         requestGenRef.current = gen;
         etagRef.current = undefined;
+        snapshotAbortRef.current?.abort();
       }
+
+      const controller =
+        typeof AbortController === 'function' ? new AbortController() : null;
+      snapshotAbortRef.current = controller;
 
       inFlightPollRef.current = true;
       if (!snapshotRef.current) {
@@ -179,37 +352,67 @@ export function App() {
       }
 
       try {
-        const res = await fetchSnapshot({
-          conversationId,
-          repoRoot: selectedRepoRoot,
-          compareRoundId,
-          compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
-          sinceSeq: sinceSeqRef.current > 0 ? sinceSeqRef.current : undefined,
-          etag: opts?.force ? undefined : etagRef.current,
-        });
+        const res = await fetchSnapshot(
+          {
+            conversationId,
+            repoRoot: selectedRepoRoot,
+            compareRoundId,
+            compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
+            sinceSeq: sinceSeqRef.current > 0 ? sinceSeqRef.current : undefined,
+            etag: opts?.force ? undefined : etagRef.current,
+          },
+          controller ? { signal: controller.signal } : undefined,
+        );
 
-        if (gen !== requestGenRef.current) return;
+        if (!mountedRef.current || gen !== requestGenRef.current) return;
+        if (controller && snapshotAbortRef.current !== controller) return;
 
         lastOkRef.current = Date.now();
         etagRef.current = res.etag;
+        errorStreakRef.current = 0;
         setLiveStatus('live');
 
         if (res.unchanged) {
+          unchangedStreakRef.current += 1;
           return;
         }
+
+        unchangedStreakRef.current = 0;
 
         if (res.latestSeq > sinceSeqRef.current) {
           sinceSeqRef.current = res.latestSeq;
         }
 
+        const prevRepoRoot = snapshotRef.current?.activeRepo?.repoRoot ?? null;
+        const nextRepoRoot = res.activeRepo?.repoRoot ?? null;
+        if (prevRepoRoot && nextRepoRoot && prevRepoRoot !== nextRepoRoot) {
+          cancelAllDiffRequests(true);
+        } else {
+          const pruned = prunePatchesByKey(
+            patchesByKeyRef.current,
+            res,
+            selectedFileKeyRef.current,
+          );
+          if (pruned !== patchesByKeyRef.current) {
+            patchesByKeyRef.current = pruned;
+            setPatchesByKey(pruned);
+          }
+        }
+
+        snapshotRef.current = res;
         setSnapshot(res);
         setInitialLoading(false);
 
         if (res.activeRepo && !selectedRepoRoot) {
+          prevQuerySigRef.current = `${conversationId ?? ''}|${res.activeRepo.repoRoot}|${compareRoundId ?? ''}|${compareRoundPoint}`;
           setSelectedRepoRoot(res.activeRepo.repoRoot);
         }
       } catch (err) {
-        if (gen !== requestGenRef.current) return;
+        if (isAbortError(err)) return;
+        if (!mountedRef.current || gen !== requestGenRef.current) return;
+        if (controller && snapshotAbortRef.current !== controller) return;
+
+        errorStreakRef.current += 1;
         setInitialLoading(false);
 
         if (err instanceof ApiError && err.status === 401) {
@@ -230,25 +433,35 @@ export function App() {
           );
         }
       } finally {
+        if (snapshotAbortRef.current === controller) {
+          snapshotAbortRef.current = null;
+        }
         if (gen === requestGenRef.current) {
           inFlightPollRef.current = false;
+          if (mountedRef.current && !authError && !document.hidden) {
+            scheduleNextPollRef.current();
+          }
         }
       }
     },
-    [authError, compareRoundId, compareRoundPoint, conversationId, selectedRepoRoot],
+    [
+      authError,
+      cancelAllDiffRequests,
+      clearPollTimer,
+      compareRoundId,
+      compareRoundPoint,
+      conversationId,
+      selectedRepoRoot,
+    ],
   );
 
-  // Trigger immediate fresh snapshot when query parameters change, and run 3s polling.
-  useEffect(() => {
-    if (authError) return;
-
-    const queryChanged = prevQuerySigRef.current !== querySignature;
-    prevQuerySigRef.current = querySignature;
-
-    void loadSnapshot({ force: queryChanged || !snapshotRef.current });
-
-    const intervalId = window.setInterval(() => {
-      if (document.hidden) return;
+  const scheduleNextPoll = useCallback(() => {
+    clearPollTimer();
+    if (!mountedRef.current || authError || document.hidden) return;
+    const delay = computePollDelay();
+    pollTimerRef.current = window.setTimeout(() => {
+      pollTimerRef.current = null;
+      if (!mountedRef.current || document.hidden) return;
       if (
         lastOkRef.current > 0 &&
         Date.now() - lastOkRef.current > STALE_THRESHOLD_MS
@@ -256,20 +469,70 @@ export function App() {
         setLiveStatus('stale');
       }
       void loadSnapshot();
-    }, POLL_INTERVAL_MS);
+    }, delay);
+  }, [authError, clearPollTimer, computePollDelay, loadSnapshot]);
+
+  useEffect(() => {
+    scheduleNextPollRef.current = scheduleNextPoll;
+  }, [scheduleNextPoll]);
+
+  // Trigger immediate fresh snapshot when query parameters change, and run adaptive polling.
+  useEffect(() => {
+    if (authError) return;
+
+    const queryChanged = prevQuerySigRef.current !== querySignature;
+    prevQuerySigRef.current = querySignature;
+
+    if (queryChanged || !snapshotRef.current) {
+      if (queryChanged) {
+        cancelAllDiffRequests(true);
+      }
+      unchangedStreakRef.current = 0;
+      void loadSnapshot({ force: true });
+    } else {
+      scheduleNextPoll();
+    }
 
     const onVisibilityChange = () => {
-      if (!document.hidden) {
+      if (document.hidden) {
+        clearPollTimer();
+      } else {
+        unchangedStreakRef.current = 0;
         void loadSnapshot();
       }
     };
+
+    const onWindowBlur = () => {
+      windowFocusedRef.current = false;
+      if (!inFlightPollRef.current) {
+        scheduleNextPoll();
+      }
+    };
+
+    const onWindowFocus = () => {
+      windowFocusedRef.current = true;
+      unchangedStreakRef.current = 0;
+      void loadSnapshot();
+    };
+
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('focus', onWindowFocus);
 
     return () => {
-      window.clearInterval(intervalId);
+      clearPollTimer();
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('focus', onWindowFocus);
     };
-  }, [authError, loadSnapshot, querySignature]);
+  }, [
+    authError,
+    cancelAllDiffRequests,
+    clearPollTimer,
+    loadSnapshot,
+    querySignature,
+    scheduleNextPoll,
+  ]);
 
   // Scoped files, contributing commits, and active worker brief for current pivot.
   const scopedView = useMemo(
@@ -301,6 +564,130 @@ export function App() {
   const baseSha = snapshot?.baseRefInfo.baseSha ?? null;
   const activeRepo = snapshot?.activeRepo ?? null;
 
+  const drainDiffQueue = useCallback(() => {
+    while (
+      diffActiveCountRef.current < MAX_CONCURRENT_DIFFS &&
+      diffQueueRef.current.length > 0
+    ) {
+      const activeSelectedKey = selectedFileKeyRef.current;
+      let nextIdx = 0;
+      if (activeSelectedKey) {
+        const prioritized = diffQueueRef.current.findIndex(
+          (item) => item.selectionKey === activeSelectedKey,
+        );
+        if (prioritized >= 0) {
+          nextIdx = prioritized;
+        }
+      }
+      const [task] = diffQueueRef.current.splice(nextIdx, 1);
+      if (!task || task.epoch !== diffEpochRef.current) {
+        loadingKeysRef.current.delete(task?.patchKey ?? '');
+        continue;
+      }
+
+      const controller =
+        typeof AbortController === 'function' ? new AbortController() : null;
+      if (controller) {
+        diffAbortControllersRef.current.set(task.patchKey, controller);
+      }
+
+      diffActiveCountRef.current += 1;
+
+      fetchFileDiff(
+        {
+          conversationId,
+          repoRoot: task.repoRoot,
+          filePath: task.file.path,
+          oldPath: task.file.status === 'R' ? task.file.oldPath : undefined,
+          status: task.file.status,
+          baseSha: task.baseSha,
+          headRef: 'HEAD',
+          includeUncommitted: true,
+          worktreePath: task.file.worktreePath ?? null,
+        },
+        controller ? { signal: controller.signal } : undefined,
+      )
+        .then((res) => {
+          if (!mountedRef.current || task.epoch !== diffEpochRef.current) {
+            return;
+          }
+          setPatchesByKey((prev) => {
+            const next: Record<string, FileDiffResponse | undefined> = {
+              ...prev,
+              [task.patchKey]: res,
+            };
+            const keys = Object.keys(next);
+            if (keys.length > MAX_PATCH_CACHE_ENTRIES) {
+              const currentSnap = snapshotRef.current;
+              const selectedKey = selectedFileKeyRef.current;
+              let selectedPatchKey: string | null = null;
+              if (currentSnap && selectedKey) {
+                for (const f of getAllSnapshotFiles(currentSnap)) {
+                  if (getFileSelectionKey(f) === selectedKey) {
+                    selectedPatchKey = getFilePatchKey(
+                      currentSnap.baseRefInfo.baseSha,
+                      f,
+                    );
+                    break;
+                  }
+                }
+              }
+              let removed = 0;
+              const toRemove = keys.length - MAX_PATCH_CACHE_ENTRIES;
+              for (const k of keys) {
+                if (removed >= toRemove) break;
+                if (k === task.patchKey || k === selectedPatchKey) continue;
+                delete next[k];
+                removed += 1;
+              }
+            }
+            patchesByKeyRef.current = next;
+            return next;
+          });
+        })
+        .catch((err) => {
+          if (isAbortError(err)) return;
+          if (!mountedRef.current || task.epoch !== diffEpochRef.current) {
+            return;
+          }
+          if (err instanceof ApiError && err.status === 401) {
+            setAuthError(
+              'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
+            );
+            return;
+          }
+          setActionError(
+            err instanceof Error
+              ? `Failed to load diff for ${task.file.path}: ${err.message}`
+              : `Failed to load diff for ${task.file.path}.`,
+          );
+        })
+        .finally(() => {
+          diffActiveCountRef.current -= 1;
+          if (
+            controller &&
+            diffAbortControllersRef.current.get(task.patchKey) === controller
+          ) {
+            diffAbortControllersRef.current.delete(task.patchKey);
+          }
+          if (task.epoch === diffEpochRef.current) {
+            loadingKeysRef.current.delete(task.patchKey);
+            if (mountedRef.current) {
+              setLoadingKeys((prev) => {
+                if (!prev.has(task.patchKey)) return prev;
+                const next = new Set(prev);
+                next.delete(task.patchKey);
+                return next;
+              });
+            }
+          }
+          if (mountedRef.current) {
+            drainDiffQueue();
+          }
+        });
+    }
+  }, [conversationId]);
+
   const requestPatch = useCallback(
     (file: DiffFileSummary) => {
       const currentSnapshot = snapshotRef.current;
@@ -324,62 +711,39 @@ export function App() {
         return next;
       });
 
-      fetchFileDiff({
-        conversationId,
+      const task: QueuedDiffTask = {
+        patchKey,
+        selectionKey: getFileSelectionKey(file),
+        file,
         repoRoot: repo.repoRoot,
-        filePath: file.path,
-        oldPath: file.status === 'R' ? file.oldPath : undefined,
         baseSha: currentBaseSha,
-        headRef: 'HEAD',
-        includeUncommitted: true,
-        worktreePath: file.worktreePath ?? null,
-      })
-        .then((res) => {
-          setPatchesByKey((prev) => ({ ...prev, [patchKey]: res }));
-        })
-        .catch((err) => {
-          if (err instanceof ApiError && err.status === 401) {
-            setAuthError(
-              'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
-            );
-            return;
-          }
-          setActionError(
-            err instanceof Error
-              ? `Failed to load diff for ${file.path}: ${err.message}`
-              : `Failed to load diff for ${file.path}.`,
-          );
-        })
-        .finally(() => {
-          loadingKeysRef.current.delete(patchKey);
-          setLoadingKeys((prev) => {
-            if (!prev.has(patchKey)) return prev;
-            const next = new Set(prev);
-            next.delete(patchKey);
-            return next;
-          });
-        });
+        epoch: diffEpochRef.current,
+      };
+
+      if (selectedFileKeyRef.current === task.selectionKey) {
+        diffQueueRef.current.unshift(task);
+      } else {
+        diffQueueRef.current.push(task);
+      }
+      drainDiffQueue();
     },
-    [conversationId],
+    [drainDiffQueue],
   );
 
-  // Eagerly fetch visible non-collapsed diffs when below the lazy-loading threshold.
+  // Eagerly fetch visible non-collapsed diffs strictly within the first MAX_EAGER_FILES.
   useEffect(() => {
     if (!snapshot?.activeRepo) return;
     const files = scopedView.files;
     if (files.length === 0) return;
 
     if (!shouldUseLazyLoading(files)) {
-      let requested = 0;
-      for (const file of files) {
-        if (requested >= MAX_EAGER_FILES) break;
+      for (const file of files.slice(0, MAX_EAGER_FILES)) {
         if (file.isBinary || shouldAutoCollapse(file).collapsed) continue;
         const patchKey = getFilePatchKey(baseSha, file);
         if (patchesByKeyRef.current[patchKey] || loadingKeysRef.current.has(patchKey)) {
           continue;
         }
         requestPatch(file);
-        requested += 1;
       }
     }
   }, [baseSha, requestPatch, scopedView.files, snapshot?.activeRepo]);
@@ -467,13 +831,17 @@ export function App() {
   ]);
 
   // Handlers
-  const handleSelectRepo = useCallback((repoRoot: string) => {
-    setSelectedRepoRoot(repoRoot);
-    setSelectedScope({ kind: 'all' });
-    setSelectedFileKey(null);
-    setCompareRoundId(null);
-    setPivot('all');
-  }, []);
+  const handleSelectRepo = useCallback(
+    (repoRoot: string) => {
+      cancelAllDiffRequests(true);
+      setSelectedRepoRoot(repoRoot);
+      setSelectedScope({ kind: 'all' });
+      setSelectedFileKey(null);
+      setCompareRoundId(null);
+      setPivot('all');
+    },
+    [cancelAllDiffRequests],
+  );
 
   const handleChangePivot = useCallback(
     (nextPivot: PivotMode) => {
@@ -718,20 +1086,73 @@ export function App() {
     [activeRepo, loadSnapshot],
   );
 
+  const handleToggleViewedCb = useCallback(
+    (file: DiffFileSummary, viewed: boolean) => {
+      void handleToggleViewed(file, viewed);
+    },
+    [handleToggleViewed],
+  );
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+  }, []);
+
+  const handleChangeBaseRefCb = useCallback(
+    (ref: string | null) => {
+      void handleChangeBaseRef(ref);
+    },
+    [handleChangeBaseRef],
+  );
+
+  const handleOpenPlan = useCallback(() => {
+    setPlanTargetAnchor(null);
+    setPlanOpen(true);
+  }, []);
+
+  const handleOpenCloseRound = useCallback(() => {
+    setModalMode('reclassify');
+    setModalOpen(true);
+  }, []);
+
+  const handleOpenSendReview = useCallback(() => {
+    setModalMode('send');
+    setModalOpen(true);
+  }, []);
+
   // Global keyboard shortcuts: ] / [ next/prev file, v toggle viewed, p toggle plan drawer.
+  const keydownStateRef = useRef({
+    handleToggleViewed,
+    modalOpen,
+    files: scopedView.files,
+    selectedFileKey,
+    snapshot,
+  });
+  keydownStateRef.current = {
+    handleToggleViewed,
+    modalOpen,
+    files: scopedView.files,
+    selectedFileKey,
+    snapshot,
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (modalOpen) return;
+      const {
+        handleToggleViewed: toggleViewed,
+        modalOpen: isModalOpen,
+        files,
+        selectedFileKey: activeKey,
+        snapshot: snap,
+      } = keydownStateRef.current;
+      if (isModalOpen) return;
       if (isEditableElement(e.target)) return;
-
-      const files = scopedView.files;
 
       if (e.key === ']') {
         if (files.length === 0) return;
         e.preventDefault();
-        const curIdx = selectedFileKey
-          ? files.findIndex((f) => getFileSelectionKey(f) === selectedFileKey)
+        const curIdx = activeKey
+          ? files.findIndex((f) => getFileSelectionKey(f) === activeKey)
           : -1;
         const nextIdx = curIdx < 0 ? 0 : Math.min(curIdx + 1, files.length - 1);
         setSelectedFileKey(getFileSelectionKey(files[nextIdx]));
@@ -741,8 +1162,8 @@ export function App() {
       if (e.key === '[') {
         if (files.length === 0) return;
         e.preventDefault();
-        const curIdx = selectedFileKey
-          ? files.findIndex((f) => getFileSelectionKey(f) === selectedFileKey)
+        const curIdx = activeKey
+          ? files.findIndex((f) => getFileSelectionKey(f) === activeKey)
           : files.length;
         const prevIdx =
           curIdx >= files.length ? files.length - 1 : Math.max(curIdx - 1, 0);
@@ -751,15 +1172,15 @@ export function App() {
       }
 
       if (e.key === 'v') {
-        if (!selectedFileKey || !snapshot) return;
+        if (!activeKey || !snap) return;
         const target = files.find(
-          (f) => getFileSelectionKey(f) === selectedFileKey,
+          (f) => getFileSelectionKey(f) === activeKey,
         );
         if (!target) return;
         e.preventDefault();
         const isCurrentlyViewed =
-          snapshot.viewed[target.path]?.shaOrHash === target.contentHash;
-        void handleToggleViewed(target, !isCurrentlyViewed);
+          snap.viewed[target.path]?.shaOrHash === target.contentHash;
+        void toggleViewed(target, !isCurrentlyViewed);
         return;
       }
 
@@ -772,7 +1193,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleViewed, modalOpen, scopedView.files, selectedFileKey, snapshot]);
+  }, []);
 
   const unresolvedCount = useMemo(
     () =>
@@ -842,148 +1263,138 @@ export function App() {
   const activeArtifactError = planErrorByName[activeArtifact] ?? null;
 
   return (
-    <div className="app-shell">
-      <TopBar
-        repos={snapshot.repos}
-        activeRepoRoot={snapshot.activeRepo.repoRoot}
-        onSelectRepo={handleSelectRepo}
-        branch={snapshot.activeRepo.branch}
-        baseRefInfo={snapshot.baseRefInfo}
-        onChangeBaseRef={(ref) => void handleChangeBaseRef(ref)}
-        pivot={pivot}
-        onChangePivot={handleChangePivot}
-        viewStyle={viewStyle}
-        onChangeViewStyle={setViewStyle}
-        theme={theme}
-        onToggleTheme={() =>
-          setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))
-        }
-        rounds={snapshot.rounds}
-        compareRoundId={compareRoundId}
-        compareRoundPoint={compareRoundPoint}
-        onSelectCompareRound={handleSelectCompareRound}
-        onChangeCompareRoundPoint={handleChangeCompareRoundPoint}
-        openRound={snapshot.openRound}
-        unresolvedCount={unresolvedCount}
-        onOpenPlan={() => {
-          setPlanTargetAnchor(null);
-          setPlanOpen(true);
-        }}
-        onOpenCloseRound={() => {
-          setModalMode('reclassify');
-          setModalOpen(true);
-        }}
-        onOpenSendReview={() => {
-          setModalMode('send');
-          setModalOpen(true);
-        }}
-        liveStatus={liveStatus}
-      />
-
-      <div className="app-body">
-        <ScopeSidebar
+    <DiffWorkerProvider>
+      <div className="app-shell">
+        <TopBar
+          repos={snapshot.repos}
+          activeRepoRoot={snapshot.activeRepo.repoRoot}
+          onSelectRepo={handleSelectRepo}
+          branch={snapshot.activeRepo.branch}
+          baseRefInfo={snapshot.baseRefInfo}
+          onChangeBaseRef={handleChangeBaseRefCb}
           pivot={pivot}
-          snapshot={snapshot}
-          selectedScope={selectedScope}
-          onSelectScope={handleSelectScope}
-          selectedFileKey={selectedFileKey}
-          onSelectFile={setSelectedFileKey}
-          onToggleViewed={(file, viewed) => void handleToggleViewed(file, viewed)}
-          onJumpToPlanSection={handleJumpToPlan}
+          onChangePivot={handleChangePivot}
+          viewStyle={viewStyle}
+          onChangeViewStyle={setViewStyle}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          rounds={snapshot.rounds}
+          compareRoundId={compareRoundId}
+          compareRoundPoint={compareRoundPoint}
+          onSelectCompareRound={handleSelectCompareRound}
+          onChangeCompareRoundPoint={handleChangeCompareRoundPoint}
+          openRound={snapshot.openRound}
+          unresolvedCount={unresolvedCount}
+          onOpenPlan={handleOpenPlan}
+          onOpenCloseRound={handleOpenCloseRound}
+          onOpenSendReview={handleOpenSendReview}
+          liveStatus={liveStatus}
         />
 
-        <main className="app-main">
-          {actionError ? (
-            <div className="banner-error" role="alert">
-              <span>{actionError}</span>
-              <button
-                type="button"
-                className="banner-dismiss"
-                aria-label="Dismiss error"
-                onClick={() => setActionError(null)}
-              >
-                ×
-              </button>
-            </div>
-          ) : null}
-
-          {actionNotice ? (
-            <div className="banner-notice" role="status">
-              <span>{actionNotice}</span>
-              <button
-                type="button"
-                className="banner-dismiss"
-                aria-label="Dismiss notice"
-                onClick={() => setActionNotice(null)}
-              >
-                ×
-              </button>
-            </div>
-          ) : null}
-
-          <DiffWorkspace
-            baseSha={baseSha}
-            files={scopedView.files}
-            allBranchFiles={allBranchFiles}
-            showMissingFileOrphans={snapshot.baseRefInfo.source !== 'round'}
-            patchesByKey={patchesByKey}
-            loadingKeys={loadingKeys}
-            onRequestPatch={requestPatch}
-            viewStyle={viewStyle}
-            theme={theme}
-            comments={snapshot.comments}
-            viewedMap={snapshot.viewed}
-            onToggleViewed={(file, viewed) =>
-              void handleToggleViewed(file, viewed)
-            }
-            onAddComment={handleAddComment}
-            onUpdateComment={handleUpdateComment}
-            onDeleteComment={handleDeleteComment}
-            activeFileKey={selectedFileKey}
-            activeBrief={scopedView.activeBrief}
-            contributingCommits={scopedView.contributingCommits}
-            onJumpToPlan={handleJumpToPlan}
+        <div className="app-body">
+          <ScopeSidebar
+            pivot={pivot}
+            snapshot={snapshot}
+            scopedView={scopedView}
+            selectedScope={selectedScope}
+            onSelectScope={handleSelectScope}
+            selectedFileKey={selectedFileKey}
+            onSelectFile={setSelectedFileKey}
+            onToggleViewed={handleToggleViewedCb}
+            onJumpToPlanSection={handleJumpToPlan}
           />
-        </main>
+
+          <main className="app-main">
+            {actionError ? (
+              <div className="banner-error" role="alert">
+                <span>{actionError}</span>
+                <button
+                  type="button"
+                  className="banner-dismiss"
+                  aria-label="Dismiss error"
+                  onClick={() => setActionError(null)}
+                >
+                  ×
+                </button>
+              </div>
+            ) : null}
+
+            {actionNotice ? (
+              <div className="banner-notice" role="status">
+                <span>{actionNotice}</span>
+                <button
+                  type="button"
+                  className="banner-dismiss"
+                  aria-label="Dismiss notice"
+                  onClick={() => setActionNotice(null)}
+                >
+                  ×
+                </button>
+              </div>
+            ) : null}
+
+            <DiffWorkspace
+              baseSha={baseSha}
+              files={scopedView.files}
+              allBranchFiles={allBranchFiles}
+              showMissingFileOrphans={snapshot.baseRefInfo.source !== 'round'}
+              patchesByKey={patchesByKey}
+              loadingKeys={loadingKeys}
+              onRequestPatch={requestPatch}
+              viewStyle={viewStyle}
+              theme={theme}
+              comments={snapshot.comments}
+              viewedMap={snapshot.viewed}
+              onToggleViewed={handleToggleViewedCb}
+              onAddComment={handleAddComment}
+              onUpdateComment={handleUpdateComment}
+              onDeleteComment={handleDeleteComment}
+              activeFileKey={selectedFileKey}
+              activeBrief={scopedView.activeBrief}
+              contributingCommits={scopedView.contributingCommits}
+              onJumpToPlan={handleJumpToPlan}
+            />
+          </main>
+        </div>
+
+        <PlanDrawer
+          open={planOpen}
+          onClose={() => setPlanOpen(false)}
+          artifacts={snapshot.artifacts}
+          activeArtifact={activeArtifact}
+          content={activeArtifactEntry?.content ?? ''}
+          loading={planLoading}
+          error={activeArtifactError}
+          onRetry={() => void loadPlanArtifact(activeArtifact, true)}
+          targetAnchor={planTargetAnchor}
+          swarm={snapshot.swarm}
+          onSelectArtifact={(name) => {
+            setPlanTargetAnchor(null);
+            planReqGenRef.current += 1;
+            planInFlightNameRef.current = null;
+            setActiveArtifact(name);
+          }}
+        />
+
+        <SendReviewModal
+          open={modalOpen && modalMode === 'send'}
+          onClose={() => setModalOpen(false)}
+          conversationId={conversationId}
+          comments={snapshot.comments}
+          openRound={snapshot.openRound}
+          onSubmitReview={handleSubmitReview}
+        />
+
+        <ReclassifyRoundModal
+          open={modalOpen && modalMode === 'reclassify'}
+          onClose={() => setModalOpen(false)}
+          openRound={snapshot.openRound}
+          rounds={snapshot.rounds}
+          commits={snapshot.commits}
+          onCloseOrReclassify={handleCloseOrReclassify}
+        />
       </div>
-
-      <PlanDrawer
-        open={planOpen}
-        onClose={() => setPlanOpen(false)}
-        artifacts={snapshot.artifacts}
-        activeArtifact={activeArtifact}
-        content={activeArtifactEntry?.content ?? ''}
-        loading={planLoading}
-        error={activeArtifactError}
-        onRetry={() => void loadPlanArtifact(activeArtifact, true)}
-        targetAnchor={planTargetAnchor}
-        swarm={snapshot.swarm}
-        onSelectArtifact={(name) => {
-          setPlanTargetAnchor(null);
-          planReqGenRef.current += 1;
-          planInFlightNameRef.current = null;
-          setActiveArtifact(name);
-        }}
-      />
-
-      <SendReviewModal
-        open={modalOpen && modalMode === 'send'}
-        onClose={() => setModalOpen(false)}
-        conversationId={conversationId}
-        comments={snapshot.comments}
-        openRound={snapshot.openRound}
-        onSubmitReview={handleSubmitReview}
-      />
-
-      <ReclassifyRoundModal
-        open={modalOpen && modalMode === 'reclassify'}
-        onClose={() => setModalOpen(false)}
-        openRound={snapshot.openRound}
-        rounds={snapshot.rounds}
-        commits={snapshot.commits}
-        onCloseOrReclassify={handleCloseOrReclassify}
-      />
-    </div>
+    </DiffWorkerProvider>
   );
 }
 

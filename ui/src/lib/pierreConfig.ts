@@ -98,21 +98,25 @@ export function buildBaseDiffOptions<
   };
 }
 
+const POOL_OPTIONS = {
+  workerFactory: () => new DiffsWorker(),
+  poolSize: 2,
+};
+
+const HIGHLIGHTER_OPTIONS = {
+  theme: DEFAULT_DIFF_THEMES,
+  preferredHighlighter: 'shiki-js' as const,
+  langs: [] as string[],
+};
+
 export interface DiffWorkerProviderProps {
   children: ReactNode;
 }
 
 export function DiffWorkerProvider({ children }: DiffWorkerProviderProps) {
   return createElement(WorkerPoolContextProvider, {
-    poolOptions: {
-      workerFactory: () => new DiffsWorker(),
-      poolSize: 2,
-    },
-    highlighterOptions: {
-      theme: DEFAULT_DIFF_THEMES,
-      preferredHighlighter: 'shiki-js',
-      langs: [...DEFAULT_DIFF_LANGS],
-    },
+    poolOptions: POOL_OPTIONS,
+    highlighterOptions: HIGHLIGHTER_OPTIONS,
     children,
   });
 }

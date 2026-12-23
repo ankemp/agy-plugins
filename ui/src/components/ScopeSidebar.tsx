@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import {
   getFileSelectionKey,
   type DiffFileSummary,
@@ -14,13 +14,14 @@ import {
   buildWaveGroups,
   buildWorkerGroups,
   isSameScope,
-  resolveScopedView,
+  type ScopedViewResult,
 } from '../lib/scope';
 import styles from './ScopeSidebar.module.css';
 
 export interface ScopeSidebarProps {
   pivot: PivotMode;
   snapshot: ReviewSnapshotDataResponse;
+  scopedView: ScopedViewResult;
   selectedScope: ScopeSelection;
   onSelectScope: (scope: ScopeSelection) => void;
   selectedFileKey: string | null;
@@ -148,9 +149,10 @@ function shortSha(sha: string | null): string {
   return sha ? sha.slice(0, 7) : 'none';
 }
 
-export function ScopeSidebar({
+export const ScopeSidebar = memo(function ScopeSidebar({
   pivot,
   snapshot,
+  scopedView,
   selectedScope,
   onSelectScope,
   selectedFileKey,
@@ -173,14 +175,24 @@ export function ScopeSidebar({
     return map;
   }, [snapshot.comments]);
 
-  const waveGroups = useMemo(() => buildWaveGroups(snapshot), [snapshot]);
-  const workerGroups = useMemo(() => buildWorkerGroups(snapshot), [snapshot]);
-  const provenanceGroups = useMemo(() => buildProvenanceGroups(snapshot), [snapshot]);
+  const waveGroups = useMemo(
+    () => (pivot === 'wave' ? buildWaveGroups(snapshot) : []),
+    [pivot, snapshot],
+  );
+  const workerGroups = useMemo(
+    () => (pivot === 'worker' ? buildWorkerGroups(snapshot) : []),
+    [pivot, snapshot],
+  );
+  const provenanceGroups = useMemo(
+    () => (pivot === 'provenance' ? buildProvenanceGroups(snapshot) : []),
+    [pivot, snapshot],
+  );
 
-  const visibleFiles = useMemo((): DiffFileSummary[] => {
-    const scoped = resolveScopedView(snapshot, pivot, selectedScope);
-    return scoped.isValid ? scoped.files : snapshot.files;
-  }, [pivot, selectedScope, snapshot]);
+  const visibleFiles = useMemo(
+    (): DiffFileSummary[] =>
+      scopedView.isValid ? scopedView.files : snapshot.files,
+    [scopedView.files, scopedView.isValid, snapshot.files],
+  );
 
   const tree = useMemo(() => buildDirectoryTree(visibleFiles), [visibleFiles]);
   const allFolderKeys = useMemo(() => collectFolderKeys(tree), [tree]);
@@ -649,4 +661,4 @@ export function ScopeSidebar({
       </div>
     </aside>
   );
-}
+});

@@ -197,6 +197,7 @@ export interface FileDiffRequest {
   repoRoot: string;
   filePath: string;
   oldPath?: string;
+  status?: DiffFileSummary['status'];
   baseSha?: string | null;
   headRef?: string;
   includeUncommitted?: boolean;

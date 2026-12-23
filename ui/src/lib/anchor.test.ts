@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { AnchoredComment, ReviewComment } from '../api/types';
 import {
   extractQuoteAndAnchor,
@@ -295,6 +295,41 @@ describe('reanchorComments', () => {
     expect(emptyRes.anchored).toEqual([]);
     expect(emptyRes.fileLevel).toEqual([fileLevel]);
     expect(emptyRes.orphaned).toEqual([line]);
+  });
+
+  it('short-circuits without parsing patch lines when there are no line-anchored comments', () => {
+    const hugePatch = [
+      'diff --git a/src/huge.ts b/src/huge.ts',
+      '--- a/src/huge.ts',
+      '+++ b/src/huge.ts',
+      '@@ -1,200 +1,200 @@',
+      ...Array.from({ length: 200 }, (_, i) => `+const line${i} = ${i};`),
+    ].join('\n');
+
+    const splitSpy = vi.spyOn(String.prototype, 'split');
+    const emptyCommentsRes = reanchorComments([], hugePatch);
+    expect(emptyCommentsRes).toEqual({
+      anchored: [],
+      fileLevel: [],
+      orphaned: [],
+    });
+    expect(splitSpy).not.toHaveBeenCalled();
+
+    const general = makeComment({ id: 'gen-only', filePath: '', lineNumber: 0 });
+    const fileLevel = makeComment({
+      id: 'fl-only',
+      filePath: 'src/huge.ts',
+      lineNumber: 0,
+    });
+    const fileOnlyRes = reanchorComments([general, fileLevel], hugePatch);
+    expect(fileOnlyRes).toEqual({
+      anchored: [],
+      fileLevel: [fileLevel],
+      orphaned: [],
+    });
+    expect(splitSpy).not.toHaveBeenCalled();
+
+    splitSpy.mockRestore();
   });
 });
 

@@ -2,12 +2,31 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  getFilePatchKey,
   getFileSelectionKey,
   type DiffFileSummary,
   type ReviewComment,
 } from '../api/types';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
 import { DiffWorkspace, normalizeSelectedLineRange } from './DiffWorkspace';
+
+const fileDiffRenderSpy = vi.fn();
+
+vi.mock('@pierre/diffs/react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@pierre/diffs/react')>();
+  return {
+    ...actual,
+    FileDiff: (props: { fileDiff: { cacheKey?: string; name?: string } }) => {
+      fileDiffRenderSpy(props);
+      return (
+        <div
+          data-testid="mock-file-diff"
+          data-cache-key={props.fileDiff?.cacheKey ?? ''}
+        />
+      );
+    },
+  };
+});
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -364,5 +383,96 @@ describe('DiffWorkspace', () => {
         '[aria-label="Orphaned Comments (Removed / Reverted Files)"]',
       ),
     ).toBeNull();
+  });
+
+  it('passes FileDiffMetadata with cacheKey derived from patchKey to <FileDiff> and catches multi-file patches', async () => {
+    fileDiffRenderSpy.mockClear();
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const goodFile = makeFile('src/good.ts');
+    const badFile = makeFile('src/bad.ts');
+    const goodPatchKey = getFilePatchKey('abc123', goodFile);
+    const badPatchKey = getFilePatchKey('abc123', badFile);
+
+    const goodPatch = [
+      'diff --git a/src/good.ts b/src/good.ts',
+      '--- a/src/good.ts',
+      '+++ b/src/good.ts',
+      '@@ -1 +1 @@',
+      '-const a = 0;',
+      '+const a = 1;',
+    ].join('\n');
+
+    const badMultiFilePatch = [
+      'diff --git a/src/bad.ts b/src/bad.ts',
+      'deleted file mode 120000',
+      '--- a/src/bad.ts',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-target',
+      'diff --git a/src/bad.ts b/src/bad.ts',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/src/bad.ts',
+      '@@ -0,0 +1 @@',
+      '+regular',
+    ].join('\n');
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="abc123"
+          files={[goodFile, badFile]}
+          patchesByKey={{
+            [goodPatchKey]: {
+              path: 'src/good.ts',
+              worktreePath: null,
+              patch: goodPatch,
+              isBinary: false,
+              truncated: false,
+            },
+            [badPatchKey]: {
+              path: 'src/bad.ts',
+              worktreePath: null,
+              patch: badMultiFilePatch,
+              isBinary: false,
+              truncated: false,
+            },
+          }}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+        />,
+      );
+    });
+
+    expect(fileDiffRenderSpy).toHaveBeenCalled();
+    const renderedProps = fileDiffRenderSpy.mock.calls[0][0] as {
+      fileDiff: { cacheKey?: string; name?: string };
+    };
+    expect(renderedProps.fileDiff.name).toBe('src/good.ts');
+    expect(renderedProps.fileDiff.cacheKey).toBeTruthy();
+    expect(renderedProps.fileDiff.cacheKey).toContain(goodPatchKey);
+
+    const renderedNames = fileDiffRenderSpy.mock.calls.map(
+      (call) => (call[0] as { fileDiff: { name?: string } }).fileDiff.name,
+    );
+    expect(renderedNames).not.toContain('src/bad.ts');
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain('exactly 1 file diff');
+    expect(consoleSpy).toHaveBeenCalled();
   });
 });

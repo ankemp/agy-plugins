@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   apiPost,
+  fetchFileDiff,
   fetchSnapshot,
   initAuthFromUrl,
   resetAuthTokenForTests,
@@ -161,5 +162,50 @@ describe('api client auth & transport', () => {
     await apiPost('/api/test', { ping: true });
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('strict-secret');
+  });
+
+  it('forwards AbortSignal in fetchSnapshot/fetchFileDiff and serializes optional status in fetchFileDiff', async () => {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'tok');
+    initAuthFromUrl();
+
+    const controller = new AbortController();
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchSnapshot(
+      { conversationId: 'conv-1', etag: 'e1' },
+      { signal: controller.signal },
+    );
+    await fetchFileDiff(
+      {
+        conversationId: 'conv-1',
+        repoRoot: '/repo',
+        filePath: 'src/new.ts',
+        status: 'U',
+      },
+      { signal: controller.signal },
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [snapUrl, snapInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(snapUrl).toBe('/api/review/snapshot');
+    expect(snapInit.signal).toBe(controller.signal);
+
+    const [diffUrl, diffInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(diffUrl).toBe('/api/review/file-diff');
+    expect(diffInit.signal).toBe(controller.signal);
+    expect(JSON.parse(String(diffInit.body))).toEqual({
+      conversationId: 'conv-1',
+      repoRoot: '/repo',
+      filePath: 'src/new.ts',
+      status: 'U',
+    });
   });
 });
