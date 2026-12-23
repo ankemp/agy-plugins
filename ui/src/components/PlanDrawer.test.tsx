@@ -1,0 +1,271 @@
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SwarmSnapshot } from '../api/types';
+import { PlanDrawer } from './PlanDrawer';
+
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+describe('PlanDrawer', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('sanitizes script tags and inline event handlers while preserving headings, checklists, and deterministic heading IDs', async () => {
+    const maliciousMarkdown = [
+      '# Implementation Plan',
+      '',
+      '<script>alert(1)</script>',
+      '',
+      '<img src="x" onerror="alert(1)" alt="bad">',
+      '',
+      '## Task 1: Setup Environment',
+      '',
+      '- [x] Completed step',
+      '- [ ] Pending step',
+      '',
+      '## Notes',
+      '## Notes',
+      '',
+      '[Safe Link](https://example.com) and [Evil](javascript:alert(1))',
+    ].join('\n');
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: true, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content={maliciousMarkdown}
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    // No executable scripts or inline event handlers survive sanitization.
+    expect(container.querySelectorAll('script')).toHaveLength(0);
+    const imgs = container.querySelectorAll('img');
+    for (const img of imgs) {
+      expect(img.hasAttribute('onerror')).toBe(false);
+    }
+    const evilLinks = Array.from(container.querySelectorAll('a')).filter((a) =>
+      (a.getAttribute('href') ?? '').toLowerCase().startsWith('javascript:'),
+    );
+    expect(evilLinks).toHaveLength(0);
+
+    // Headings keep deterministic, deduplicated IDs.
+    const h1 = container.querySelector('h1');
+    expect(h1?.textContent).toBe('Implementation Plan');
+    expect(h1?.id).toBe('implementation-plan');
+
+    const markdownRoot = h1?.parentElement;
+    expect(markdownRoot).not.toBeNull();
+    const h2s = Array.from(markdownRoot!.querySelectorAll('h2'));
+    expect(h2s.map((el) => el.id)).toEqual([
+      'task-1-setup-environment',
+      'notes',
+      'notes-1',
+    ]);
+
+    // Checklists are preserved.
+    const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(checkboxes).toHaveLength(2);
+    expect(checkboxes[0].checked).toBe(true);
+    expect(checkboxes[1].checked).toBe(false);
+
+    // Artifact tabs show only available artifacts.
+    const tabs = Array.from(container.querySelectorAll('[role="tab"]')).map((t) =>
+      t.textContent?.trim(),
+    );
+    expect(tabs).toEqual(['implementation_plan.md', 'design_spec.md']);
+  });
+
+  it('resolves targetAnchor via Task <N> extraction from swarm.tasks and scrolls matched heading into view', async () => {
+    const markdown = [
+      '# Plan',
+      '',
+      '## Task 1: Auth Foundation',
+      'Details for task 1.',
+      '',
+      '## Task 10: Browser UI Chrome',
+      'Details for task 10.',
+      '',
+      '## Verification',
+      'Run checks.',
+    ].join('\n');
+
+    const swarm: SwarmSnapshot = {
+      active: true,
+      title: 'Review Board',
+      goal: null,
+      tasks: {
+        'ui-chrome': 'Task 10: Browser UI Chrome — TopBar, ScopeSidebar, PlanDrawer',
+      },
+      threads: [],
+      members: {},
+      briefs: {},
+    };
+
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollSpy,
+    });
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content={markdown}
+          loading={false}
+          targetAnchor="ui-chrome"
+          swarm={swarm}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    const targetHeading = container.querySelector('#task-10-browser-ui-chrome');
+    expect(targetHeading).not.toBeNull();
+    expect(targetHeading?.getAttribute('data-anchor-match')).toBe('true');
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+    expect(scrollSpy.mock.instances[0]).toBe(targetHeading);
+  });
+
+  it('resolves targetAnchor via Task <N> from swarm.briefs and substring fallback when exact slug is absent', async () => {
+    const markdown = [
+      '# Plan',
+      '',
+      '## Task 4: State Store',
+      '',
+      '## Custom Verification Section',
+    ].join('\n');
+
+    const swarm: SwarmSnapshot = {
+      active: true,
+      title: 'Review Board',
+      goal: null,
+      tasks: {},
+      threads: [],
+      members: {},
+      briefs: {
+        'state-worker': {
+          seq: 5,
+          time: '2026-12-23T19:00:00Z',
+          text: 'You own Task 4: State Store in this repo.',
+        },
+      },
+    };
+
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollSpy,
+    });
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content={markdown}
+          loading={false}
+          targetAnchor="state-worker"
+          swarm={swarm}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    const task4 = container.querySelector('#task-4-state-store');
+    expect(task4?.getAttribute('data-anchor-match')).toBe('true');
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content={markdown}
+          loading={false}
+          targetAnchor="verification"
+          swarm={swarm}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    const verification = container.querySelector('#custom-verification-section');
+    expect(verification?.getAttribute('data-anchor-match')).toBe('true');
+    expect(task4?.getAttribute('data-anchor-match')).toBeNull();
+  });
+
+  it('calls onSelectArtifact when switching tabs and renders nothing when closed', async () => {
+    const onSelectArtifact = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open={false}
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: true, walkthrough: true }}
+          activeArtifact="implementation_plan.md"
+          content="# Hidden"
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={onSelectArtifact}
+        />,
+      );
+    });
+    expect(container.innerHTML).toBe('');
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: true, walkthrough: true }}
+          activeArtifact="implementation_plan.md"
+          content="# Visible"
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={onSelectArtifact}
+        />,
+      );
+    });
+
+    const specTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (btn) => btn.textContent?.trim() === 'design_spec.md',
+    );
+    expect(specTab).toBeDefined();
+    await act(async () => {
+      specTab!.click();
+    });
+    expect(onSelectArtifact).toHaveBeenCalledWith('design_spec.md');
+  });
+});
