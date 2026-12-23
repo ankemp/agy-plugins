@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,8 +11,99 @@ const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
 const DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024;
 const MAX_HASH_FILE_BYTES = 4 * 1024 * 1024;
 const BINARY_PROBE_BYTES = 8192;
+const MAX_CONCURRENT_GIT = 8;
+const MAX_SHA_CACHE_ENTRIES = 1024;
+const MAX_FILE_HASH_CACHE = 512;
+const DEFAULT_EMPTY_TREE_MAX_COMMITS = 500;
 const ZERO_OID_RE = /^0+$/;
 const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const TRACKED_STATUS_SET = new Set(['A', 'M', 'D', 'R', 'C']);
+const GIT_ENV = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+
+const shaCache = new Map();
+const fileHashCache = new Map();
+
+let activeGitSlots = 0;
+const gitWaitQueue = [];
+
+function makeAbortError(signal) {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+function acquireGitSlot(signal) {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal));
+  }
+  if (activeGitSlots < MAX_CONCURRENT_GIT) {
+    activeGitSlots += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, signal: signal ?? null, onAbort: null };
+    if (signal) {
+      waiter.onAbort = () => {
+        const idx = gitWaitQueue.indexOf(waiter);
+        if (idx !== -1) gitWaitQueue.splice(idx, 1);
+        reject(makeAbortError(signal));
+      };
+      signal.addEventListener('abort', waiter.onAbort, { once: true });
+    }
+    gitWaitQueue.push(waiter);
+  });
+}
+
+function releaseGitSlot() {
+  if (gitWaitQueue.length > 0) {
+    const next = gitWaitQueue.shift();
+    if (next.onAbort && next.signal) {
+      next.signal.removeEventListener('abort', next.onAbort);
+    }
+    next.resolve();
+    return;
+  }
+  activeGitSlots = Math.max(0, activeGitSlots - 1);
+}
+
+function lruGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function lruSet(map, key, value, maxSize) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        results[idx] = await fn(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
 
 function makeInvalidRefError(label, value) {
   const err = new Error(`Invalid ${label}: ${String(value)}`);
@@ -76,53 +167,97 @@ function isVanishedError(err, worktreePath) {
 }
 
 /**
- * Executes a `git` command asynchronously with explicit timeout and buffer limits.
+ * Executes a `git` command asynchronously with explicit timeout, buffer limits,
+ * concurrency cap (`MAX_CONCURRENT_GIT`), `GIT_OPTIONAL_LOCKS=0`, and optional `AbortSignal`.
  * Rejects with a structured Error including exit `code` and `stderr`.
  *
  * @param {string} cwd
  * @param {string[]} args
- * @param {{ timeoutMs?: number, maxBuffer?: number }} [opts]
+ * @param {{ timeoutMs?: number, maxBuffer?: number, signal?: AbortSignal }} [opts]
  * @returns {Promise<{ stdout: string, stderr: string }>}
  */
-export function runGit(cwd, args, opts = {}) {
+export async function runGit(cwd, args, opts = {}) {
   const timeout = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBuffer = opts.maxBuffer ?? DEFAULT_MAX_BUFFER;
+  const signal = opts.signal;
 
-  return new Promise((resolve, reject) => {
-    execFile(
-      'git',
-      args,
-      { cwd, timeout, maxBuffer, encoding: 'utf8' },
-      (err, stdout, stderr) => {
-        if (err) {
-          const stderrStr = typeof stderr === 'string' ? stderr : '';
-          const stdoutStr = typeof stdout === 'string' ? stdout : '';
-          const code = err.code ?? 'UNKNOWN';
-          const detail = stderrStr.trim() || err.message || 'git command failed';
-          const wrapped = new Error(`git ${args[0] ?? ''} failed (code ${code}): ${detail}`);
-          wrapped.code = err.code ?? null;
-          wrapped.signal = err.signal ?? null;
-          wrapped.killed = Boolean(err.killed);
-          wrapped.stdout = stdoutStr;
-          wrapped.stderr = stderrStr;
-          wrapped.args = args;
-          reject(wrapped);
-          return;
-        }
-        resolve({
-          stdout: typeof stdout === 'string' ? stdout : '',
-          stderr: typeof stderr === 'string' ? stderr : '',
-        });
-      },
-    );
-  });
+  await acquireGitSlot(signal);
+  try {
+    return await new Promise((resolve, reject) => {
+      execFile(
+        'git',
+        args,
+        { cwd, timeout, maxBuffer, encoding: 'utf8', env: GIT_ENV, signal },
+        (err, stdout, stderr) => {
+          if (err) {
+            if (signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+              reject(makeAbortError(signal));
+              return;
+            }
+            const stderrStr = typeof stderr === 'string' ? stderr : '';
+            const stdoutStr = typeof stdout === 'string' ? stdout : '';
+            const code = err.code ?? 'UNKNOWN';
+            const detail = stderrStr.trim() || err.message || 'git command failed';
+            const wrapped = new Error(`git ${args[0] ?? ''} failed (code ${code}): ${detail}`);
+            wrapped.code = err.code ?? null;
+            wrapped.signal = err.signal ?? null;
+            wrapped.killed = Boolean(err.killed);
+            wrapped.stdout = stdoutStr;
+            wrapped.stderr = stderrStr;
+            wrapped.args = args;
+            reject(wrapped);
+            return;
+          }
+          resolve({
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: typeof stderr === 'string' ? stderr : '',
+          });
+        },
+      );
+    });
+  } finally {
+    releaseGitSlot();
+  }
 }
 
-async function resolveCommitOrNull(repoRoot, ref) {
+/**
+ * Returns `true` only when `HEAD` is a symbolic ref pointing to a branch ref that
+ * does not exist yet (unborn repository). Returns `false` for normal repos, detached
+ * HEAD, missing directories, timeouts, or any non-`1` git failure.
+ *
+ * @param {string} repoRoot
+ * @param {{ signal?: AbortSignal }} [opts]
+ * @returns {Promise<boolean>}
+ */
+export async function isUnbornHead(repoRoot, opts = {}) {
+  if (typeof repoRoot !== 'string' || repoRoot.length === 0) return false;
+  let fullRef;
+  try {
+    const { stdout } = await runGit(repoRoot, ['symbolic-ref', '--quiet', 'HEAD'], {
+      signal: opts.signal,
+    });
+    fullRef = stdout.trim();
+  } catch {
+    return false;
+  }
+  if (!fullRef || fullRef.startsWith('-') || fullRef.includes('\0')) return false;
+  try {
+    await runGit(repoRoot, ['show-ref', '--verify', '--quiet', fullRef], {
+      signal: opts.signal,
+    });
+    return false;
+  } catch (err) {
+    return err?.code === 1;
+  }
+}
+
+async function resolveCommitOrNull(repoRoot, ref, opts = {}) {
   if (!ref || typeof ref !== 'string') return null;
   if (ref.startsWith('-') || ref.includes('\0')) return null;
   try {
-    const { stdout } = await runGit(repoRoot, ['rev-parse', '--verify', `${ref}^{commit}`]);
+    const { stdout } = await runGit(repoRoot, ['rev-parse', '--verify', `${ref}^{commit}`], {
+      signal: opts.signal,
+    });
     const sha = stdout.trim();
     return sha || null;
   } catch {
@@ -130,9 +265,11 @@ async function resolveCommitOrNull(repoRoot, ref) {
   }
 }
 
-async function getCurrentBranchName(repoRoot) {
+async function getCurrentBranchName(repoRoot, opts = {}) {
   try {
-    const { stdout } = await runGit(repoRoot, ['symbolic-ref', '--short', 'HEAD']);
+    const { stdout } = await runGit(repoRoot, ['symbolic-ref', '--short', 'HEAD'], {
+      signal: opts.signal,
+    });
     const name = stdout.trim();
     return name || null;
   } catch {
@@ -140,14 +277,13 @@ async function getCurrentBranchName(repoRoot) {
   }
 }
 
-async function listAvailableRefs(repoRoot) {
+async function listAvailableRefs(repoRoot, opts = {}) {
   try {
-    const { stdout } = await runGit(repoRoot, [
-      'for-each-ref',
-      '--format=%(refname:short)',
-      'refs/heads',
-      'refs/remotes',
-    ]);
+    const { stdout } = await runGit(
+      repoRoot,
+      ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'],
+      { signal: opts.signal },
+    );
     const refs = new Set();
     for (const line of stdout.split(/\r?\n/)) {
       const ref = line.trim();
@@ -161,45 +297,54 @@ async function listAvailableRefs(repoRoot) {
 }
 
 /**
- * Detects unique Git repository roots from workspace paths.
+ * Detects unique Git repository roots from workspace paths in parallel.
  * Deduplicates by `realpathSync(topLevel)`, skips non-git/missing dirs, and handles unborn `HEAD`.
  *
  * @param {string[]} workspacePaths
+ * @param {{ signal?: AbortSignal }} [opts]
  * @returns {Promise<Array<{ repoRoot: string, name: string, branch: string, headSha: string | null }>>}
  */
-export async function detectGitRoots(workspacePaths) {
+export async function detectGitRoots(workspacePaths, opts = {}) {
   if (!Array.isArray(workspacePaths)) return [];
+
+  const resolved = await Promise.all(
+    workspacePaths.map(async (wsPath) => {
+      if (typeof wsPath !== 'string' || wsPath.length === 0) return null;
+      try {
+        const res = await runGit(wsPath, ['rev-parse', '--show-toplevel'], {
+          signal: opts.signal,
+        });
+        const topLevel = res.stdout.trim();
+        if (!topLevel) return null;
+        return tryRealpath(topLevel) ?? path.resolve(topLevel);
+      } catch {
+        return null;
+      }
+    }),
+  );
+
   const seen = new Set();
-  const roots = [];
-
-  for (const wsPath of workspacePaths) {
-    if (typeof wsPath !== 'string' || wsPath.length === 0) continue;
-    let topLevel;
-    try {
-      const res = await runGit(wsPath, ['rev-parse', '--show-toplevel']);
-      topLevel = res.stdout.trim();
-    } catch {
-      continue;
-    }
-    if (!topLevel) continue;
-
-    const repoRoot = tryRealpath(topLevel) ?? path.resolve(topLevel);
-    if (seen.has(repoRoot)) continue;
+  const uniqueRoots = [];
+  for (const repoRoot of resolved) {
+    if (!repoRoot || seen.has(repoRoot)) continue;
     seen.add(repoRoot);
-
-    const currentBranch = await getCurrentBranchName(repoRoot);
-    const headSha = await resolveCommitOrNull(repoRoot, 'HEAD');
-    const branch = currentBranch || 'HEAD';
-
-    roots.push({
-      repoRoot,
-      name: path.basename(repoRoot),
-      branch,
-      headSha,
-    });
+    uniqueRoots.push(repoRoot);
   }
 
-  return roots;
+  return Promise.all(
+    uniqueRoots.map(async (repoRoot) => {
+      const [currentBranch, headSha] = await Promise.all([
+        getCurrentBranchName(repoRoot, opts),
+        resolveCommitOrNull(repoRoot, 'HEAD', opts),
+      ]);
+      return {
+        repoRoot,
+        name: path.basename(repoRoot),
+        branch: currentBranch || 'HEAD',
+        headSha,
+      };
+    }),
+  );
 }
 
 /**
@@ -212,11 +357,16 @@ export async function detectGitRoots(workspacePaths) {
  * Rejects refs starting with `-`.
  *
  * @param {string} repoRoot
- * @param {{ overrideBaseRef?: string, recordedBaseSha?: string }} [opts]
+ * @param {{ overrideBaseRef?: string, recordedBaseSha?: string, includeAvailableRefs?: boolean, headSha?: string | null, branch?: string | null, signal?: AbortSignal }} [opts]
  * @returns {Promise<{ baseRef: string, baseSha: string | null, source: 'override' | 'recorded' | 'merge-base' | 'empty-tree', availableRefs: string[] }>}
  */
 export async function resolveBaseRef(repoRoot, opts = {}) {
-  const { overrideBaseRef, recordedBaseSha } = opts ?? {};
+  const {
+    overrideBaseRef,
+    recordedBaseSha,
+    includeAvailableRefs = true,
+    signal,
+  } = opts ?? {};
 
   if (overrideBaseRef !== undefined && overrideBaseRef !== null && overrideBaseRef !== '') {
     assertSafeRef(overrideBaseRef, 'overrideBaseRef');
@@ -225,7 +375,9 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
     assertSafeRef(recordedBaseSha, 'recordedBaseSha');
   }
 
-  const availableRefs = await listAvailableRefs(repoRoot);
+  const availableRefs = includeAvailableRefs
+    ? await listAvailableRefs(repoRoot, { signal })
+    : [];
 
   // 1. User override
   if (overrideBaseRef) {
@@ -237,7 +389,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
         availableRefs,
       };
     }
-    const sha = await resolveCommitOrNull(repoRoot, overrideBaseRef);
+    const sha = await resolveCommitOrNull(repoRoot, overrideBaseRef, { signal });
     if (sha) {
       return {
         baseRef: overrideBaseRef,
@@ -258,7 +410,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
         availableRefs,
       };
     }
-    const sha = await resolveCommitOrNull(repoRoot, recordedBaseSha);
+    const sha = await resolveCommitOrNull(repoRoot, recordedBaseSha, { signal });
     if (sha) {
       return {
         baseRef: recordedBaseSha,
@@ -270,17 +422,23 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
   }
 
   // 3. merge-base HEAD <default> probing origin/HEAD, main, master
-  const headSha = await resolveCommitOrNull(repoRoot, 'HEAD');
+  const headSha =
+    opts.headSha !== undefined
+      ? opts.headSha
+      : await resolveCommitOrNull(repoRoot, 'HEAD', { signal });
   if (headSha) {
-    const currentBranch = await getCurrentBranchName(repoRoot);
+    const currentBranch =
+      opts.branch !== undefined
+        ? opts.branch
+        : await getCurrentBranchName(repoRoot, { signal });
     const candidates = [];
 
     try {
-      const { stdout } = await runGit(repoRoot, [
-        'symbolic-ref',
-        '--short',
-        'refs/remotes/origin/HEAD',
-      ]);
+      const { stdout } = await runGit(
+        repoRoot,
+        ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+        { signal },
+      );
       const originTarget = stdout.trim();
       if (originTarget && !originTarget.startsWith('-')) {
         candidates.push(originTarget);
@@ -297,10 +455,10 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
       if (seenCandidates.has(candidate)) continue;
       seenCandidates.add(candidate);
 
-      const candSha = await resolveCommitOrNull(repoRoot, candidate);
+      const candSha = await resolveCommitOrNull(repoRoot, candidate, { signal });
       if (!candSha) continue;
       try {
-        const { stdout } = await runGit(repoRoot, ['merge-base', 'HEAD', candidate]);
+        const { stdout } = await runGit(repoRoot, ['merge-base', 'HEAD', candidate], { signal });
         const mb = stdout.trim();
         if (mb) {
           return {
@@ -328,34 +486,51 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
 /**
  * Lists commits in strict chronological order (oldest-first via `--reverse`).
  * Returns `[]` cleanly for unborn `HEAD`. Walks all commits reachable from `headRef`
- * when `baseSha` is `null` or `EMPTY_TREE_SHA`.
+ * when `baseSha` is `null` or `EMPTY_TREE_SHA`, capping `EMPTY_TREE_SHA` history at `500`
+ * commits by default unless overridden by `opts.maxCommits`.
  *
  * @param {string} repoRoot
  * @param {string | null} baseSha
  * @param {string} [headRef]
+ * @param {{ headSha?: string | null, maxCommits?: number, signal?: AbortSignal }} [opts]
  * @returns {Promise<Array<{ sha: string, shortSha: string, subject: string, author: string, committedAt: string, files: string[] }>>}
  */
-export async function listCommits(repoRoot, baseSha, headRef = 'HEAD') {
+export async function listCommits(repoRoot, baseSha, headRef = 'HEAD', opts = {}) {
   assertSafeRef(headRef, 'headRef');
   if (baseSha !== null && baseSha !== undefined && baseSha !== '') {
     assertSafeRef(baseSha, 'baseSha');
   }
 
-  const headSha = await resolveCommitOrNull(repoRoot, headRef);
+  const headSha =
+    headRef === 'HEAD' && opts.headSha !== undefined
+      ? opts.headSha
+      : await resolveCommitOrNull(repoRoot, headRef, { signal: opts.signal });
   if (!headSha) return [];
 
   const revArgs =
     !baseSha || baseSha === EMPTY_TREE_SHA ? [headRef] : [`${baseSha}..${headRef}`];
+  const maxCommits =
+    typeof opts.maxCommits === 'number' && Number.isFinite(opts.maxCommits) && opts.maxCommits > 0
+      ? Math.floor(opts.maxCommits)
+      : baseSha === EMPTY_TREE_SHA
+        ? DEFAULT_EMPTY_TREE_MAX_COMMITS
+        : null;
+  const limitArgs = maxCommits !== null ? ['-n', String(maxCommits)] : [];
 
-  const { stdout } = await runGit(repoRoot, [
-    '-c',
-    'core.quotepath=false',
-    'log',
-    '--reverse',
-    '--format=%x1e%H%x1f%h%x1f%s%x1f%an%x1f%aI',
-    '--name-only',
-    ...revArgs,
-  ]);
+  const { stdout } = await runGit(
+    repoRoot,
+    [
+      '-c',
+      'core.quotepath=false',
+      'log',
+      '--reverse',
+      ...limitArgs,
+      '--format=%x1e%H%x1f%h%x1f%s%x1f%an%x1f%aI',
+      '--name-only',
+      ...revArgs,
+    ],
+    { signal: opts.signal },
+  );
 
   if (!stdout) return [];
 
@@ -386,79 +561,150 @@ export async function listCommits(repoRoot, baseSha, headRef = 'HEAD') {
   return commits;
 }
 
+async function batchCheckCommitShas(repoRoot, shas, opts = {}) {
+  const signal = opts.signal;
+  await acquireGitSlot(signal);
+  try {
+    return await new Promise((resolve, reject) => {
+      const child = spawn(
+        'git',
+        ['-C', repoRoot, 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
+        {
+          env: GIT_ENV,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          signal,
+        },
+      );
+
+      let stdout = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.kill();
+          resolve(new Map());
+        }
+      }, DEFAULT_TIMEOUT_MS);
+
+      const finish = (err, map) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(map);
+      };
+
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.resume();
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if git exits early
+      });
+      child.on('error', (err) => {
+        if (signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+          finish(makeAbortError(signal));
+          return;
+        }
+        finish(null, new Map());
+      });
+      child.on('close', () => {
+        if (signal?.aborted) {
+          finish(makeAbortError(signal));
+          return;
+        }
+        const resolved = new Map();
+        const lines = stdout.split(/\r?\n/);
+        for (let i = 0; i < shas.length; i += 1) {
+          const line = (lines[i] ?? '').trim();
+          const match = /^([0-9a-f]{40}) commit$/i.exec(line);
+          if (match) {
+            resolved.set(shas[i], match[1]);
+          }
+        }
+        finish(null, resolved);
+      });
+
+      const payload = shas.map((sha) => `${sha}^{commit}\n`).join('');
+      child.stdin.end(payload, 'utf8');
+    });
+  } finally {
+    releaseGitSlot();
+  }
+}
+
 /**
  * Deduplicates input SHAs (7-40 hex chars) and expands each resolvable SHA to its
- * canonical 40-char commit SHA via `git rev-parse --verify <sha>^{commit}`.
+ * canonical 40-char commit SHA in a single batched `git cat-file --batch-check` call
+ * backed by a bounded per-repo LRU cache.
  *
  * @param {string} repoRoot
  * @param {string[]} shas
+ * @param {{ signal?: AbortSignal }} [opts]
  * @returns {Promise<Map<string, string>>}
  */
-export async function resolveCommitShas(repoRoot, shas) {
+export async function resolveCommitShas(repoRoot, shas, opts = {}) {
   const result = new Map();
   if (!Array.isArray(shas) || shas.length === 0) return result;
 
-  const unique = new Set();
+  const uncached = [];
+  const seen = new Set();
   for (const raw of shas) {
     if (typeof raw !== 'string') continue;
     const trimmed = raw.trim();
-    if (!SHORT_OR_FULL_SHA_RE.test(trimmed)) continue;
-    unique.add(trimmed);
+    if (!SHORT_OR_FULL_SHA_RE.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    const cacheKey = `${repoRoot}\0${trimmed}`;
+    const cached = lruGet(shaCache, cacheKey);
+    if (cached !== undefined) {
+      result.set(trimmed, cached);
+    } else {
+      uncached.push(trimmed);
+    }
   }
 
-  await Promise.all(
-    [...unique].map(async (sha) => {
-      try {
-        const { stdout } = await runGit(repoRoot, ['rev-parse', '--verify', `${sha}^{commit}`]);
-        const canonical = stdout.trim();
-        if (canonical) {
-          result.set(sha, canonical);
-        }
-      } catch {
-        // Silently omit unresolvable SHAs
-      }
-    }),
-  );
+  if (uncached.length > 0) {
+    const resolved = await batchCheckCommitShas(repoRoot, uncached, opts);
+    for (const [sha, canonical] of resolved) {
+      lruSet(shaCache, `${repoRoot}\0${sha}`, canonical, MAX_SHA_CACHE_ENTRIES);
+      result.set(sha, canonical);
+    }
+  }
 
   return result;
 }
 
-function parseRawDiffZ(stdout) {
-  const entries = [];
-  if (!stdout) return entries;
-  const tokens = stdout.split('\0');
-  let i = 0;
-  while (i < tokens.length) {
-    const meta = tokens[i++];
-    if (!meta || !meta.startsWith(':')) continue;
-    const spaceParts = meta.slice(1).split(' ');
-    if (spaceParts.length < 5) continue;
-    const oldSha = spaceParts[2];
-    const newSha = spaceParts[3];
-    const rawStatus = spaceParts[4];
-    const status = normalizeStatusLetter(rawStatus);
+function parseCombinedDiffZ(stdout) {
+  const rawEntries = [];
+  const numstats = new Map();
+  if (!stdout) return { rawEntries, numstats };
 
-    const firstPath = tokens[i++] ?? '';
-    if (!firstPath) continue;
-    if (status === 'R' || status === 'C') {
-      const newPath = tokens[i++] ?? '';
-      if (!newPath) continue;
-      entries.push({ path: newPath, oldPath: firstPath, status, oldSha, newSha });
-    } else {
-      entries.push({ path: firstPath, status, oldSha, newSha });
-    }
-  }
-  return entries;
-}
-
-function parseNumstatZ(stdout) {
-  const stats = new Map();
-  if (!stdout) return stats;
   const tokens = stdout.split('\0');
   let i = 0;
   while (i < tokens.length) {
     const token = tokens[i++];
     if (!token) continue;
+    if (token.startsWith(':')) {
+      const spaceParts = token.slice(1).split(' ');
+      if (spaceParts.length < 5) continue;
+      const oldSha = spaceParts[2];
+      const newSha = spaceParts[3];
+      const rawStatus = spaceParts[4];
+      const status = normalizeStatusLetter(rawStatus);
+
+      const firstPath = tokens[i++] ?? '';
+      if (!firstPath) continue;
+      if (status === 'R' || status === 'C') {
+        const newPath = tokens[i++] ?? '';
+        if (!newPath) continue;
+        rawEntries.push({ path: newPath, oldPath: firstPath, status, oldSha, newSha });
+      } else {
+        rawEntries.push({ path: firstPath, status, oldSha, newSha });
+      }
+      continue;
+    }
+
     const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(token);
     if (!match) continue;
     const isBinary = match[1] === '-' || match[2] === '-';
@@ -471,15 +717,17 @@ function parseNumstatZ(stdout) {
       filePath = tokens[i++] ?? '';
     }
     if (filePath) {
-      stats.set(filePath, { additions, deletions, isBinary });
+      numstats.set(filePath, { additions, deletions, isBinary });
     }
   }
-  return stats;
+
+  return { rawEntries, numstats };
 }
 
 function parseStatusPorcelainZ(stdout) {
-  const dirty = new Set();
-  if (!stdout) return dirty;
+  const dirtyPaths = new Set();
+  const untrackedPaths = [];
+  if (!stdout) return { dirtyPaths, untrackedPaths };
   const tokens = stdout.split('\0');
   let i = 0;
   while (i < tokens.length) {
@@ -488,65 +736,122 @@ function parseStatusPorcelainZ(stdout) {
     const x = token[0];
     const y = token[1];
     const filePath = token.slice(3);
-    if (filePath) dirty.add(filePath);
-    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
-      const oldPath = tokens[i++];
-      if (oldPath) dirty.add(oldPath);
+    if (x === '?' && y === '?') {
+      if (filePath) untrackedPaths.push(filePath);
+    } else {
+      if (filePath) dirtyPaths.add(filePath);
+      if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+        const oldPath = tokens[i++];
+        if (oldPath) dirtyPaths.add(oldPath);
+      }
     }
   }
-  return dirty;
+  return { dirtyPaths, untrackedPaths };
 }
 
-function hashWorkingTreeFile(absPath, status, fallbackSeed = '') {
+async function hashWorkingTreeFileAsync(absPath, status, fallbackSeed = '', skipContentHash = false) {
   let lstat;
   try {
-    lstat = fs.lstatSync(absPath);
+    lstat = await fs.promises.lstat(absPath, { bigint: true });
   } catch {
     return sha256Prefix(`${status}:missing:${fallbackSeed}`);
   }
 
-  if (lstat.isSymbolicLink()) {
-    try {
-      const link = fs.readlinkSync(absPath);
-      return sha256Prefix(`${status}:symlink:${link}`);
-    } catch {
-      return sha256Prefix(`${status}:symlink-err:${fallbackSeed}`);
-    }
+  const statKey = `${lstat.mtimeNs}:${lstat.ctimeNs}:${lstat.size}:${lstat.ino}`;
+  if (skipContentHash) {
+    return sha256Prefix(`${status}:stat:${statKey}`);
   }
 
-  if (lstat.isFile()) {
-    if (lstat.size <= MAX_HASH_FILE_BYTES) {
+  const cacheKey = `${absPath}\0${status}\0${statKey}`;
+  const cached = lruGet(fileHashCache, cacheKey);
+  if (cached) return cached.contentHash;
+
+  let contentHash;
+  if (lstat.isSymbolicLink()) {
+    try {
+      const link = await fs.promises.readlink(absPath);
+      contentHash = sha256Prefix(`${status}:symlink:${link}`);
+    } catch {
+      contentHash = sha256Prefix(`${status}:symlink-err:${fallbackSeed}`);
+    }
+  } else if (lstat.isFile()) {
+    if (lstat.size <= BigInt(MAX_HASH_FILE_BYTES)) {
       try {
-        const buf = fs.readFileSync(absPath);
+        const buf = await fs.promises.readFile(absPath);
         const h = crypto.createHash('sha256');
         h.update(`${status}:file:`);
         h.update(buf);
-        return h.digest('hex').slice(0, 16);
+        contentHash = h.digest('hex').slice(0, 16);
       } catch {
-        return sha256Prefix(`${status}:read-err:${lstat.size}:${lstat.mtimeMs}`);
+        contentHash = sha256Prefix(`${status}:read-err:${lstat.size}:${lstat.mtimeNs}`);
       }
+    } else {
+      contentHash = sha256Prefix(`${status}:large:${lstat.size}:${lstat.mtimeNs}`);
     }
-    return sha256Prefix(`${status}:large:${lstat.size}:${lstat.mtimeMs}`);
+  } else {
+    contentHash = sha256Prefix(`${status}:other:${lstat.size}:${lstat.mtimeNs}`);
   }
 
-  return sha256Prefix(`${status}:other:${lstat.size}:${lstat.mtimeMs}`);
+  lruSet(fileHashCache, cacheKey, { contentHash }, MAX_FILE_HASH_CACHE);
+  return contentHash;
 }
 
-function inspectUntrackedFile(repoRoot, relPath) {
+async function inspectUntrackedFileAsync(repoRoot, relPath, skipContentHash = false) {
   const absPath = path.resolve(repoRoot, relPath);
   let additions = 0;
   let isBinary = false;
   let contentHash;
 
+  let lstat;
   try {
-    const lstat = fs.lstatSync(absPath);
+    lstat = await fs.promises.lstat(absPath, { bigint: true });
+  } catch {
+    return {
+      path: relPath,
+      status: 'U',
+      additions: 0,
+      deletions: 0,
+      isBinary: false,
+      contentHash: sha256Prefix(`U:missing:${relPath}`),
+      hasUncommitted: true,
+    };
+  }
+
+  const statKey = `${lstat.mtimeNs}:${lstat.ctimeNs}:${lstat.size}:${lstat.ino}`;
+  if (skipContentHash) {
+    return {
+      path: relPath,
+      status: 'U',
+      additions: 0,
+      deletions: 0,
+      isBinary: false,
+      contentHash: sha256Prefix(`U:stat:${statKey}`),
+      hasUncommitted: true,
+    };
+  }
+
+  const cacheKey = `${absPath}\0U\0${statKey}`;
+  const cached = lruGet(fileHashCache, cacheKey);
+  if (cached) {
+    return {
+      path: relPath,
+      status: 'U',
+      additions: cached.additions,
+      deletions: 0,
+      isBinary: cached.isBinary,
+      contentHash: cached.contentHash,
+      hasUncommitted: true,
+    };
+  }
+
+  try {
     if (lstat.isSymbolicLink()) {
-      const target = fs.readlinkSync(absPath);
+      const target = await fs.promises.readlink(absPath);
       additions = 1;
       contentHash = sha256Prefix(`U:symlink:${target}`);
     } else if (lstat.isFile()) {
-      if (lstat.size <= MAX_HASH_FILE_BYTES) {
-        const buf = fs.readFileSync(absPath);
+      if (lstat.size <= BigInt(MAX_HASH_FILE_BYTES)) {
+        const buf = await fs.promises.readFile(absPath);
         const probe = buf.subarray(0, Math.min(buf.length, BINARY_PROBE_BYTES));
         isBinary = probe.includes(0);
         if (!isBinary && buf.length > 0) {
@@ -561,14 +866,16 @@ function inspectUntrackedFile(repoRoot, relPath) {
         h.update(buf);
         contentHash = h.digest('hex').slice(0, 16);
       } else {
-        contentHash = sha256Prefix(`U:large:${lstat.size}:${lstat.mtimeMs}`);
+        contentHash = sha256Prefix(`U:large:${lstat.size}:${lstat.mtimeNs}`);
       }
     } else {
-      contentHash = sha256Prefix(`U:other:${lstat.size}:${lstat.mtimeMs}`);
+      contentHash = sha256Prefix(`U:other:${lstat.size}:${lstat.mtimeNs}`);
     }
   } catch {
     contentHash = sha256Prefix(`U:missing:${relPath}`);
   }
+
+  lruSet(fileHashCache, cacheKey, { contentHash, additions, isBinary }, MAX_FILE_HASH_CACHE);
 
   return {
     path: relPath,
@@ -588,7 +895,7 @@ function inspectUntrackedFile(repoRoot, relPath) {
  * @param {string} repoRoot
  * @param {string | null} baseSha
  * @param {string} [headRef]
- * @param {{ includeUncommitted?: boolean }} [opts]
+ * @param {{ includeUncommitted?: boolean, headSha?: string | null, includeNumstat?: boolean, skipContentHash?: boolean, signal?: AbortSignal }} [opts]
  * @returns {Promise<{
  *   files: Array<{
  *     path: string,
@@ -611,7 +918,14 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
   }
 
   const includeUncommitted = Boolean(opts.includeUncommitted);
-  const headSha = await resolveCommitOrNull(repoRoot, headRef);
+  const includeNumstat = opts.includeNumstat !== false;
+  const skipContentHash = Boolean(opts.skipContentHash);
+  const signal = opts.signal;
+
+  const headSha =
+    headRef === 'HEAD' && opts.headSha !== undefined
+      ? opts.headSha
+      : await resolveCommitOrNull(repoRoot, headRef, { signal });
   const diffBase = !baseSha || baseSha === EMPTY_TREE_SHA ? EMPTY_TREE_SHA : baseSha;
 
   if (!headSha && !includeUncommitted) {
@@ -619,45 +933,40 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
   }
 
   const diffTargets = !headSha || includeUncommitted ? [diffBase] : [diffBase, headRef];
-  const [rawRes, numstatRes, statusRes, untrackedRes] = await Promise.all([
-    runGit(repoRoot, ['-c', 'core.quotepath=false', 'diff', '-M', '-C', '--raw', '-z', ...diffTargets]),
-    runGit(repoRoot, ['-c', 'core.quotepath=false', 'diff', '-M', '-C', '--numstat', '-z', ...diffTargets]),
-    includeUncommitted && headSha
-      ? runGit(repoRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z'])
-      : Promise.resolve({ stdout: '' }),
+  const diffArgs = ['-c', 'core.quotepath=false', 'diff', '-M', '--raw'];
+  if (includeNumstat) diffArgs.push('--numstat');
+  diffArgs.push('-z', ...diffTargets);
+
+  const [diffRes, statusRes] = await Promise.all([
+    runGit(repoRoot, diffArgs, { signal }),
     includeUncommitted
-      ? runGit(repoRoot, ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'])
+      ? runGit(repoRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'], {
+          signal,
+        })
       : Promise.resolve({ stdout: '' }),
   ]);
 
-  const rawEntries = parseRawDiffZ(rawRes.stdout);
-  const numstats = parseNumstatZ(numstatRes.stdout);
-  const dirtyPaths = includeUncommitted && headSha ? parseStatusPorcelainZ(statusRes.stdout) : new Set();
+  const { rawEntries, numstats } = parseCombinedDiffZ(diffRes.stdout);
+  const { dirtyPaths, untrackedPaths } = includeUncommitted
+    ? parseStatusPorcelainZ(statusRes.stdout)
+    : { dirtyPaths: new Set(), untrackedPaths: [] };
 
   const seenPaths = new Set();
+  const dirtyToHash = [];
   const files = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
 
   for (const entry of rawEntries) {
     seenPaths.add(entry.path);
-    const stat = numstats.get(entry.path) ?? { additions: 0, deletions: 0, isBinary: false };
+    const stat = includeNumstat
+      ? (numstats.get(entry.path) ?? { additions: 0, deletions: 0, isBinary: false })
+      : { additions: 0, deletions: 0, isBinary: false };
     const hasUncommitted =
       includeUncommitted &&
       (!headSha ||
         dirtyPaths.has(entry.path) ||
         (entry.oldPath ? dirtyPaths.has(entry.oldPath) : false));
-
-    let contentHash;
-    if (entry.status !== 'D' && (hasUncommitted || ZERO_OID_RE.test(entry.newSha))) {
-      contentHash = hashWorkingTreeFile(
-        path.resolve(repoRoot, entry.path),
-        entry.status,
-        `${entry.oldSha}:${entry.newSha}`,
-      );
-    } else {
-      contentHash = sha256Prefix(`${entry.status}:${entry.oldSha}:${entry.newSha}:${entry.oldPath ?? ''}`);
-    }
 
     const fileObj = {
       path: entry.path,
@@ -665,11 +974,19 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
       additions: stat.additions,
       deletions: stat.deletions,
       isBinary: stat.isBinary,
-      contentHash,
+      contentHash: '',
       hasUncommitted,
     };
     if (entry.oldPath) {
       fileObj.oldPath = entry.oldPath;
+    }
+
+    if (entry.status !== 'D' && (hasUncommitted || ZERO_OID_RE.test(entry.newSha))) {
+      dirtyToHash.push({ fileObj, entry });
+    } else {
+      fileObj.contentHash = sha256Prefix(
+        `${entry.status}:${entry.oldSha}:${entry.newSha}:${entry.oldPath ?? ''}`,
+      );
     }
 
     totalAdditions += stat.additions;
@@ -677,11 +994,30 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
     files.push(fileObj);
   }
 
-  if (includeUncommitted && untrackedRes.stdout) {
-    for (const relPath of untrackedRes.stdout.split('\0')) {
+  if (dirtyToHash.length > 0) {
+    await mapWithConcurrency(dirtyToHash, MAX_CONCURRENT_GIT, async ({ fileObj, entry }) => {
+      fileObj.contentHash = await hashWorkingTreeFileAsync(
+        path.resolve(repoRoot, entry.path),
+        entry.status,
+        `${entry.oldSha}:${entry.newSha}`,
+        skipContentHash,
+      );
+    });
+  }
+
+  if (includeUncommitted && untrackedPaths.length > 0) {
+    const newUntracked = [];
+    for (const relPath of untrackedPaths) {
       if (!relPath || seenPaths.has(relPath)) continue;
       seenPaths.add(relPath);
-      const untracked = inspectUntrackedFile(repoRoot, relPath);
+      newUntracked.push(relPath);
+    }
+    const untrackedFiles = await mapWithConcurrency(
+      newUntracked,
+      MAX_CONCURRENT_GIT,
+      (relPath) => inspectUntrackedFileAsync(repoRoot, relPath, skipContentHash),
+    );
+    for (const untracked of untrackedFiles) {
       totalAdditions += untracked.additions;
       files.push(untracked);
     }
@@ -691,7 +1027,8 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
 }
 
 function detectBinaryPatch(patchText) {
-  const lines = patchText.split(/\r?\n/);
+  const headerSlice = patchText.length > BINARY_PROBE_BYTES ? patchText.slice(0, BINARY_PROBE_BYTES) : patchText;
+  const lines = headerSlice.split(/\r?\n/);
   let inHunk = false;
   for (const line of lines) {
     if (line.startsWith('diff --git ')) {
@@ -713,24 +1050,21 @@ function detectBinaryPatch(patchText) {
 
 function normalizeNoIndexPatchHeader(patchText, relPath) {
   if (!patchText) return patchText;
-  const lines = patchText.split(/\r?\n/);
-  let inHeader = true;
+  const hunkIdx = patchText.indexOf('\n@@ ');
+  const headerPart = hunkIdx === -1 ? patchText : patchText.slice(0, hunkIdx);
+  const bodyPart = hunkIdx === -1 ? '' : patchText.slice(hunkIdx);
+
+  const lines = headerPart.split(/\r?\n/);
   const normalized = lines.map((line) => {
-    if (inHeader) {
-      if (line.startsWith('@@ ')) {
-        inHeader = false;
-        return line;
-      }
-      if (line.startsWith('diff --git ')) {
-        return `diff --git a/${relPath} b/${relPath}`;
-      }
-      if (line.startsWith('+++ b/') || line.startsWith('+++ ')) {
-        return `+++ b/${relPath}`;
-      }
+    if (line.startsWith('diff --git ')) {
+      return `diff --git a/${relPath} b/${relPath}`;
+    }
+    if (line.startsWith('+++ b/') || line.startsWith('+++ ')) {
+      return `+++ b/${relPath}`;
     }
     return line;
   });
-  return normalized.join('\n');
+  return `${normalized.join('\n')}${bodyPart}`;
 }
 
 /**
@@ -742,7 +1076,7 @@ function normalizeNoIndexPatchHeader(patchText, relPath) {
  * @param {string | null} baseSha
  * @param {string} headRef
  * @param {string} filePath
- * @param {{ includeUncommitted?: boolean, maxPatchBytes?: number, oldPath?: string }} [opts]
+ * @param {{ includeUncommitted?: boolean, maxPatchBytes?: number, oldPath?: string, status?: 'A'|'M'|'D'|'R'|'C'|'U', signal?: AbortSignal }} [opts]
  * @returns {Promise<{ path: string, patch: string, isBinary: boolean, truncated: boolean }>}
  */
 export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = {}) {
@@ -758,26 +1092,37 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
   const includeUncommitted = Boolean(opts.includeUncommitted);
   const maxPatchBytes = opts.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
   const maxBuffer = Math.max(DEFAULT_MAX_BUFFER, maxPatchBytes * 2);
+  const signal = opts.signal;
 
   let rawPatch = '';
   let bufferOverflowTruncated = false;
 
   if (includeUncommitted) {
     let isUntracked = false;
-    try {
-      const { stdout } = await runGit(repoRoot, [
-        '--literal-pathspecs',
-        '-c',
-        'core.quotepath=false',
-        'ls-files',
-        '--others',
-        '--exclude-standard',
-        '--',
-        filePath,
-      ]);
-      isUntracked = stdout.trim().length > 0;
-    } catch {
+    if (opts.status === 'U') {
+      isUntracked = true;
+    } else if (TRACKED_STATUS_SET.has(opts.status)) {
       isUntracked = false;
+    } else {
+      try {
+        const { stdout } = await runGit(
+          repoRoot,
+          [
+            '--literal-pathspecs',
+            '-c',
+            'core.quotepath=false',
+            'ls-files',
+            '--others',
+            '--exclude-standard',
+            '--',
+            filePath,
+          ],
+          { signal },
+        );
+        isUntracked = stdout.trim().length > 0;
+      } catch {
+        isUntracked = false;
+      }
     }
 
     if (isUntracked) {
@@ -786,7 +1131,7 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
         const res = await runGit(
           repoRoot,
           ['-c', 'core.quotepath=false', 'diff', '--no-index', '--', '/dev/null', absPath],
-          { maxBuffer },
+          { maxBuffer, signal },
         );
         rawPatch = res.stdout;
       } catch (err) {
@@ -811,7 +1156,7 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
     }
   }
 
-  const headSha = await resolveCommitOrNull(repoRoot, effectiveHeadRef);
+  const headSha = await resolveCommitOrNull(repoRoot, effectiveHeadRef, { signal });
   if (!headSha && !includeUncommitted) {
     return { path: filePath, patch: '', isBinary: false, truncated: false };
   }
@@ -823,11 +1168,11 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
       : [filePath];
   const args =
     !headSha || includeUncommitted
-      ? ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-M', '-C', diffBase, '--', ...pathspecs]
-      : ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-M', '-C', diffBase, effectiveHeadRef, '--', ...pathspecs];
+      ? ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-M', diffBase, '--', ...pathspecs]
+      : ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-M', diffBase, effectiveHeadRef, '--', ...pathspecs];
 
   try {
-    const res = await runGit(repoRoot, args, { maxBuffer });
+    const res = await runGit(repoRoot, args, { maxBuffer, signal });
     rawPatch = res.stdout;
   } catch (err) {
     if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
@@ -905,6 +1250,7 @@ export async function listVerifiedWorktrees(repoRoot) {
  * @param {string} worktreePath
  * @param {string | null} baseSha
  * @param {string} [workerName]
+ * @param {{ signal?: AbortSignal }} [opts]
  * @returns {Promise<{
  *   vanished: boolean,
  *   headSha: string | null,
@@ -923,7 +1269,7 @@ export async function listVerifiedWorktrees(repoRoot) {
  *   }>,
  * }>}
  */
-export async function getWorktreeChanges(worktreePath, baseSha, workerName) {
+export async function getWorktreeChanges(worktreePath, baseSha, workerName, opts = {}) {
   const vanishedResult = {
     vanished: true,
     headSha: null,
@@ -942,11 +1288,15 @@ export async function getWorktreeChanges(worktreePath, baseSha, workerName) {
 
   try {
     // Confirm the worktree is still valid before querying commits/diffs
-    await runGit(realWtPath, ['rev-parse', '--show-toplevel']);
-    const headSha = await resolveCommitOrNull(realWtPath, 'HEAD');
+    await runGit(realWtPath, ['rev-parse', '--show-toplevel'], { signal: opts.signal });
+    const headSha = await resolveCommitOrNull(realWtPath, 'HEAD', { signal: opts.signal });
     const [rawCommits, summary] = await Promise.all([
-      listCommits(realWtPath, baseSha, 'HEAD'),
-      getBranchDiffSummary(realWtPath, baseSha, 'HEAD', { includeUncommitted: true }),
+      listCommits(realWtPath, baseSha, 'HEAD', { headSha, signal: opts.signal }),
+      getBranchDiffSummary(realWtPath, baseSha, 'HEAD', {
+        includeUncommitted: true,
+        headSha,
+        signal: opts.signal,
+      }),
     ]);
 
     const commits = rawCommits.map((c) => ({ sha: c.sha, subject: c.subject }));

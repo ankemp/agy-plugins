@@ -9,6 +9,7 @@ import {
   EMPTY_TREE_SHA,
   assertSafeRef,
   runGit,
+  isUnbornHead,
   detectGitRoots,
   resolveBaseRef,
   listCommits,
@@ -648,6 +649,202 @@ describe('git.mjs', () => {
       assert.ok(entry, 'expected file with newline in summary');
       assert.equal(entry.additions, 2);
       assert.equal(entry.deletions, 0);
+    });
+  });
+
+  describe('Task 2 performance hardening', () => {
+    it('supports includeNumstat: false and skipContentHash: true without poisoning the hash cache', async () => {
+      const untrackedRel = 'fast-poll-untracked.txt';
+      const untrackedAbs = path.join(mainRepo, untrackedRel);
+      const keepAbs = path.join(mainRepo, 'keep.txt');
+      const origKeep = fs.readFileSync(keepAbs, 'utf8');
+
+      try {
+        fs.writeFileSync(untrackedAbs, 'alpha\nbeta\ngamma\n');
+        fs.writeFileSync(keepAbs, `${origKeep}dirty-line-1\n`);
+
+        const lean1 = await getBranchDiffSummary(mainRepo, mainBaseSha, 'HEAD', {
+          includeUncommitted: true,
+          includeNumstat: false,
+          skipContentHash: true,
+        });
+        const leanByPath1 = new Map(lean1.files.map((f) => [f.path, f]));
+        assert.equal(leanByPath1.get('added.txt').status, 'A');
+        assert.equal(leanByPath1.get('added.txt').additions, 0);
+        assert.equal(leanByPath1.get('added.txt').deletions, 0);
+        assert.equal(leanByPath1.get('new-name.txt').status, 'R');
+        assert.equal(leanByPath1.get('new-name.txt').oldPath, 'old-name.txt');
+        assert.equal(leanByPath1.get('keep.txt').hasUncommitted, true);
+        assert.equal(leanByPath1.get(untrackedRel).status, 'U');
+        assert.equal(leanByPath1.get(untrackedRel).additions, 0);
+        assert.equal(lean1.totalAdditions, 0);
+        assert.equal(lean1.totalDeletions, 0);
+
+        // Mutate both dirty and untracked files and verify lean contentHash changes
+        fs.writeFileSync(untrackedAbs, 'alpha\nbeta\ngamma\ndelta-line\n');
+        fs.writeFileSync(keepAbs, `${origKeep}dirty-line-1-updated\n`);
+
+        const lean2 = await getBranchDiffSummary(mainRepo, mainBaseSha, 'HEAD', {
+          includeUncommitted: true,
+          includeNumstat: false,
+          skipContentHash: true,
+        });
+        const leanByPath2 = new Map(lean2.files.map((f) => [f.path, f]));
+        assert.notEqual(leanByPath1.get('keep.txt').contentHash, leanByPath2.get('keep.txt').contentHash);
+        assert.notEqual(
+          leanByPath1.get(untrackedRel).contentHash,
+          leanByPath2.get(untrackedRel).contentHash,
+        );
+
+        // Full call immediately afterward must NOT be poisoned by skipContentHash: true
+        const full = await getBranchDiffSummary(mainRepo, mainBaseSha, 'HEAD', {
+          includeUncommitted: true,
+          includeNumstat: true,
+          skipContentHash: false,
+        });
+        const fullByPath = new Map(full.files.map((f) => [f.path, f]));
+        assert.equal(fullByPath.get('added.txt').additions, 2);
+        assert.equal(fullByPath.get('image.bin').isBinary, true);
+        assert.equal(fullByPath.get(untrackedRel).additions, 4);
+        assert.equal(fullByPath.get(untrackedRel).isBinary, false);
+        assert.match(fullByPath.get(untrackedRel).contentHash, /^[0-9a-f]{16}$/);
+        assert.notEqual(
+          leanByPath2.get(untrackedRel).contentHash,
+          fullByPath.get(untrackedRel).contentHash,
+        );
+      } finally {
+        fs.writeFileSync(keepAbs, origKeep);
+        fs.rmSync(untrackedAbs, { force: true });
+      }
+    });
+
+    it('resolveBaseRef skips availableRefs when includeAvailableRefs is false and accepts headSha/branch', async () => {
+      const fullRes = await resolveBaseRef(mainRepo, {});
+      const leanRes = await resolveBaseRef(mainRepo, {
+        includeAvailableRefs: false,
+        headSha: featCommit3,
+        branch: 'feat/review',
+      });
+      assert.equal(leanRes.baseSha, fullRes.baseSha);
+      assert.equal(leanRes.baseRef, fullRes.baseRef);
+      assert.equal(leanRes.source, fullRes.source);
+      assert.deepEqual(leanRes.availableRefs, []);
+    });
+
+    it('resolveCommitShas batches short/full SHAs, omits non-commit objects, and caches repeat lookups', async () => {
+      const blobSha = gitSync(mainRepo, ['rev-parse', 'HEAD:added.txt']);
+      const treeSha = gitSync(mainRepo, ['rev-parse', 'HEAD^{tree}']);
+      const short1 = featCommit1.slice(0, 7);
+      const short2 = featCommit2.slice(0, 10);
+
+      const inputs = [
+        short1,
+        short2,
+        featCommit3,
+        blobSha,
+        treeSha,
+        'deadbeefdead',
+        'HEAD',
+        'not a sha',
+        `${short1}\n${short2}`,
+      ];
+
+      const first = await resolveCommitShas(mainRepo, inputs);
+      assert.equal(first.get(short1), featCommit1);
+      assert.equal(first.get(short2), featCommit2);
+      assert.equal(first.get(featCommit3), featCommit3);
+      assert.equal(first.has(blobSha), false);
+      assert.equal(first.has(treeSha), false);
+      assert.equal(first.has('deadbeefdead'), false);
+      assert.equal(first.has('HEAD'), false);
+      assert.equal(first.has('not a sha'), false);
+      assert.equal(first.size, 3);
+
+      // Repeat call (cache hit) returns identical results
+      const second = await resolveCommitShas(mainRepo, inputs);
+      assert.deepEqual([...second.entries()], [...first.entries()]);
+    });
+
+    it('isUnbornHead distinguishes unborn repos, normal repos, and non-git directories', async () => {
+      assert.equal(await isUnbornHead(unbornRepo), true);
+      assert.equal(await isUnbornHead(mainRepo), false);
+      assert.equal(await isUnbornHead(nonGitDir), false);
+      assert.equal(await isUnbornHead(path.join(tmpRoot, 'does-not-exist')), false);
+    });
+
+    it('runGit rejects promptly when passed an aborted AbortSignal', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        () => runGit(mainRepo, ['rev-parse', 'HEAD'], { signal: controller.signal }),
+        (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'),
+      );
+    });
+
+    it('listCommits caps EMPTY_TREE_SHA history with maxCommits and ignores opts.headSha when headRef !== HEAD', async () => {
+      const capped = await listCommits(singleBranchRepo, EMPTY_TREE_SHA, 'HEAD', {
+        maxCommits: 1,
+      });
+      assert.equal(capped.length, 1);
+      assert.equal(capped[0].sha, singleC2);
+
+      // Non-HEAD headRef must NOT substitute opts.headSha
+      const commits = await listCommits(mainRepo, mainBaseSha, featCommit1, {
+        headSha: featCommit3,
+      });
+      assert.deepEqual(
+        commits.map((c) => c.sha),
+        [featCommit1],
+      );
+
+      const summary = await getBranchDiffSummary(mainRepo, mainBaseSha, featCommit1, {
+        includeUncommitted: false,
+        headSha: featCommit3,
+      });
+      assert.deepEqual(
+        summary.files.map((f) => f.path),
+        ['added.txt'],
+      );
+    });
+
+    it('getFilePatch routes exact opts.status and truncates inside --no-index headers within maxPatchBytes', async () => {
+      const untrackedRel = 'status-routed-untracked.txt';
+      const untrackedAbs = path.join(mainRepo, untrackedRel);
+      try {
+        fs.writeFileSync(untrackedAbs, 'hello from untracked\nsecond line\n');
+
+        const untrackedPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', untrackedRel, {
+          includeUncommitted: true,
+          status: 'U',
+        });
+        assert.ok(untrackedPatch.patch.includes(`diff --git a/${untrackedRel} b/${untrackedRel}`));
+        assert.ok(untrackedPatch.patch.includes(`+++ b/${untrackedRel}`));
+        assert.ok(untrackedPatch.patch.includes('+hello from untracked'));
+
+        // Truncate inside the --no-index header
+        const tinyPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', untrackedRel, {
+          includeUncommitted: true,
+          status: 'U',
+          maxPatchBytes: 18,
+        });
+        assert.equal(tinyPatch.truncated, true);
+        assert.ok(Buffer.byteLength(tinyPatch.patch, 'utf8') <= 18);
+
+        // Explicit tracked status 'A' and 'M' return tracked diff patches
+        const addedPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', 'added.txt', {
+          includeUncommitted: true,
+          status: 'A',
+        });
+        assert.ok(addedPatch.patch.includes('+hello'));
+
+        const modPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', 'keep.txt', {
+          includeUncommitted: true,
+          status: 'M',
+        });
+        assert.ok(modPatch.patch.includes('+line2-edited'));
+      } finally {
+        fs.rmSync(untrackedAbs, { force: true });
+      }
     });
   });
 });
