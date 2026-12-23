@@ -11,6 +11,7 @@ import { createAgentClient } from './lib/agent.mjs';
 import { createReviewRouter } from './lib/router.mjs';
 
 const BIND_HOST = '127.0.0.1';
+const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function buildMockPreloadJs(uiToken = '') {
@@ -131,11 +132,36 @@ export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
     }
 
     if (method === 'POST' && router.postRoutes.has(pathname)) {
-      let body = '';
-      req.on('data', (chunk) => {
-        body += chunk;
+      const chunks = [];
+      let totalBytes = 0;
+      let aborted = false;
+
+      req.on('error', () => {
+        if (aborted) return;
+        aborted = true;
+        if (!res.headersSent) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Request stream error' }));
+        }
       });
+
+      req.on('data', (chunk) => {
+        if (aborted) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_REQUEST_BODY_BYTES) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Payload too large' }));
+          req.destroy();
+          return;
+        }
+        chunks.push(buf);
+      });
+
       req.on('end', async () => {
+        if (aborted) return;
+        const body = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
         let data = {};
         for (const [key, value] of url.searchParams.entries()) {
           if (key.toLowerCase() !== 'token') {
@@ -215,6 +241,7 @@ async function startMain() {
       uiToken,
       launcherDir,
       distDir,
+      dataDir,
     });
 
     for (const [route, handler] of router.staticRoutes.entries()) {
@@ -289,6 +316,7 @@ async function startMain() {
     uiToken,
     launcherDir,
     distDir,
+    dataDir,
   });
 
   const server = await createStandaloneServer({ router, uiToken, port });
@@ -298,7 +326,7 @@ async function startMain() {
 
 const isMainModule =
   typeof process.argv[1] === 'string' &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  import.meta.url === pathToFileURL(env.tryRealpath(process.argv[1]) ?? path.resolve(process.argv[1])).href;
 
 if (isMainModule) {
   startMain().catch((err) => {
