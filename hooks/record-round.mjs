@@ -7,6 +7,11 @@ import { fileURLToPath } from 'node:url';
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 const GIT_TIMEOUT_MS = 5_000;
 const STDIN_TIMEOUT_MS = 2_000;
+const MAX_STDIN_BYTES = 256 * 1024;
+const MAX_STDIN_TOTAL_MS = 2_000;
+const MAX_REV_LIST_COMMITS = 500;
+const REV_LIST_MAX_BUFFER = 512 * 1024;
+const GIT_ENV = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
 
 function readStdinUtf8() {
   if (process.stdin.isTTY) {
@@ -14,13 +19,19 @@ function readStdinUtf8() {
   }
   return new Promise((resolve, reject) => {
     const chunks = [];
+    let totalBytes = 0;
     let settled = false;
     let timer = null;
+    let totalTimer = null;
 
     const cleanup = () => {
       if (timer) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
       }
       process.stdin.removeListener('data', onData);
       process.stdin.removeListener('end', onEnd);
@@ -31,10 +42,7 @@ function readStdinUtf8() {
       if (settled) return;
       settled = true;
       cleanup();
-      process.stdin.pause();
-      if (typeof process.stdin.unref === 'function') {
-        process.stdin.unref();
-      }
+      process.stdin.destroy();
       resolve(Buffer.concat(chunks).toString('utf8'));
     };
 
@@ -44,6 +52,15 @@ function readStdinUtf8() {
     };
 
     const onData = (chunk) => {
+      totalBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+      if (totalBytes > MAX_STDIN_BYTES) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        process.stdin.destroy();
+        resolve('');
+        return;
+      }
       chunks.push(chunk);
       armTimer();
     };
@@ -65,6 +82,7 @@ function readStdinUtf8() {
     process.stdin.on('data', onData);
     process.stdin.on('end', onEnd);
     process.stdin.on('error', onError);
+    totalTimer = setTimeout(onTimeout, MAX_STDIN_TOTAL_MS);
     armTimer();
   });
 }
@@ -178,6 +196,10 @@ async function main() {
       }
     }
 
+    if (!fs.existsSync(openRound.repoRoot)) {
+      return;
+    }
+
     if (
       typeof openRound.branch === 'string' &&
       openRound.branch.length > 0 &&
@@ -191,6 +213,7 @@ async function main() {
           {
             encoding: 'utf8',
             timeout: GIT_TIMEOUT_MS,
+            env: GIT_ENV,
             stdio: ['ignore', 'pipe', 'pipe'],
           },
         ).trim();
@@ -211,6 +234,7 @@ async function main() {
       preReviewSha = rawPreSha;
       revRange = `${preReviewSha}..HEAD`;
     } else if (openRound.preReviewSha === null || openRound.preReviewSha === undefined || openRound.preReviewSha === '') {
+      if (openRound.unbornHead === false) return;
       revRange = 'HEAD';
     } else {
       return;
@@ -218,10 +242,20 @@ async function main() {
 
     const stdout = execFileSync(
       'git',
-      ['-C', openRound.repoRoot, 'rev-list', '--reverse', revRange],
+      [
+        '-C',
+        openRound.repoRoot,
+        'rev-list',
+        '--reverse',
+        '--max-count',
+        String(MAX_REV_LIST_COMMITS),
+        revRange,
+      ],
       {
         encoding: 'utf8',
         timeout: GIT_TIMEOUT_MS,
+        maxBuffer: REV_LIST_MAX_BUFFER,
+        env: GIT_ENV,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
@@ -232,6 +266,9 @@ async function main() {
       .filter((line) => SHA_RE.test(line));
 
     if (shas.length === 0) {
+      if (openRound.status === 'awaiting_reply') {
+        return;
+      }
       if (
         existingResult &&
         typeof existingResult === 'object' &&

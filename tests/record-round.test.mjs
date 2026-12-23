@@ -535,4 +535,166 @@ describe('hooks/record-round.mjs', () => {
     assert.deepEqual(JSON.parse(stdout), { decision: 'allow' });
     assert.ok(elapsedMs < 4500, `Expected prompt exit <4500ms, got ${elapsedMs}ms`);
   });
+
+  it('rejects oversized stdin (>256 KiB) promptly and fails open with allow', () => {
+    const preSha = initRepo(repoDir);
+    makeCommit(repoDir, 'a.txt', 'v2\n', 'fix after oversized payload');
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: preSha,
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    const oversizedPayload = JSON.stringify({
+      conversationId: convId,
+      artifactDirectoryPath: brainConvDir,
+      fullyIdle: true,
+      terminationReason: 'NO_TOOL_CALL',
+      error: '',
+      padding: 'x'.repeat(300 * 1024),
+    });
+
+    const start = Date.now();
+    const proc = runHook(oversizedPayload);
+    const elapsedMs = Date.now() - start;
+
+    assert.equal(proc.status, 0);
+    assert.deepEqual(JSON.parse(proc.stdout), { decision: 'allow' });
+    assert.ok(elapsedMs < 4500, `Expected prompt exit <4500ms, got ${elapsedMs}ms`);
+    assert.equal(fs.existsSync(resultPath), false);
+  });
+
+  it('bails out without writing result when preReviewSha is null and unbornHead is false', () => {
+    initRepo(repoDir);
+    makeCommit(repoDir, 'a.txt', 'v2\n', 'commit on existing repo');
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: null,
+        unbornHead: false,
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    const proc = runHook(
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+
+    assert.equal(proc.status, 0);
+    assert.deepEqual(JSON.parse(proc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(resultPath), false);
+  });
+
+  it('exits cleanly without spawning git when openRound.repoRoot does not exist', () => {
+    const fakeBinDir = path.join(tmpRoot, 'fake-bin');
+    const markerPath = path.join(tmpRoot, 'git-spawned');
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    const fakeGit = path.join(fakeBinDir, 'git');
+    fs.writeFileSync(fakeGit, `#!/bin/sh\necho spawned > "${markerPath}"\nexit 1\n`, {
+      mode: 0o755,
+    });
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: path.join(tmpRoot, 'missing-repo'),
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: 'abc1234',
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    const proc = runHook(
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+      { PATH: `${fakeBinDir}:${process.env.PATH ?? ''}` },
+    );
+
+    assert.equal(proc.status, 0);
+    assert.deepEqual(JSON.parse(proc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(resultPath), false);
+    assert.equal(fs.existsSync(markerPath), false);
+  });
+
+  it('skips rewriting awaiting_reply when status is awaiting_reply and 0 new commits exist, then records new commit', () => {
+    const preSha = initRepo(repoDir);
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: preSha,
+        status: 'awaiting_reply',
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    const idleProc = runHook(
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+
+    assert.equal(idleProc.status, 0);
+    assert.deepEqual(JSON.parse(idleProc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(resultPath), false);
+
+    const fixSha = makeCommit(repoDir, 'a.txt', 'v2\n', 'follow-up fix');
+    const commitProc = runHook(
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+
+    assert.equal(commitProc.status, 0);
+    assert.deepEqual(JSON.parse(commitProc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(resultPath), true);
+    const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+    assert.deepEqual(result.reportedShas, [fixSha]);
+    assert.equal(result.postReviewSha, fixSha);
+  });
 });
