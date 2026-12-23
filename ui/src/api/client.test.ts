@@ -1,0 +1,121 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  ApiError,
+  apiPost,
+  fetchSnapshot,
+  initAuthFromUrl,
+} from './client';
+
+const TOKEN_STORAGE_KEY = 'agy_review_token';
+
+describe('api client auth & transport', () => {
+  beforeEach(() => {
+    window.sessionStorage.clear();
+    window.history.replaceState({}, '', '/review/');
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('extracts token, conversationId, and repo from URL, stores token, and strips only token', async () => {
+    window.history.replaceState(
+      {},
+      '',
+      '/review/?token=secret&conversationId=abc&repo=%2Ftmp%2Frepo',
+    );
+    const replaceSpy = vi.spyOn(window.history, 'replaceState');
+
+    const result = initAuthFromUrl();
+
+    expect(result).toEqual({
+      conversationId: 'abc',
+      repoRoot: '/tmp/repo',
+      hasToken: true,
+    });
+    expect(window.sessionStorage.getItem(TOKEN_STORAGE_KEY)).toBe('secret');
+    expect(replaceSpy).toHaveBeenCalledTimes(1);
+
+    const remainingParams = new URLSearchParams(window.location.search);
+    expect(remainingParams.has('token')).toBe(false);
+    expect(remainingParams.get('conversationId')).toBe('abc');
+    expect(remainingParams.get('repo')).toBe('/tmp/repo');
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ unchanged: true, etag: 'e1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const snap = await fetchSnapshot({ conversationId: 'abc', etag: 'e1' });
+    expect(snap).toEqual({ unchanged: true, etag: 'e1' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/snapshot');
+    expect(init.method).toBe('POST');
+    const headers = new Headers(init.headers);
+    expect(headers.get('Content-Type')).toBe('application/json');
+    expect(headers.get('X-Sidecar-Token')).toBe('secret');
+  });
+
+  it('falls back to sessionStorage when reloading without ?token= in URL', async () => {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'persisted-tok');
+    window.history.replaceState({}, '', '/review/?conversationId=conv-1&repo=%2Frepo');
+    const replaceSpy = vi.spyOn(window.history, 'replaceState');
+
+    const result = initAuthFromUrl();
+
+    expect(result).toEqual({
+      conversationId: 'conv-1',
+      repoRoot: '/repo',
+      hasToken: true,
+    });
+    expect(replaceSpy).not.toHaveBeenCalled();
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await apiPost('/api/test', { hello: 'world' });
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('persisted-tok');
+  });
+
+  it('always uses POST and throws typed ApiError on 401, 403, and 500', async () => {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'tok');
+    initAuthFromUrl();
+
+    for (const status of [401, 403, 500]) {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: `boom-${status}` }), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      let caught: unknown;
+      try {
+        await apiPost('/api/review/snapshot', { etag: 'x' });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(ApiError);
+      expect((caught as ApiError).status).toBe(status);
+      expect((caught as ApiError).message).toBe(`boom-${status}`);
+
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(init.method).toBe('POST');
+    }
+  });
+});

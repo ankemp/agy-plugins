@@ -1,0 +1,113 @@
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --ui-bg: #f6f8fa;
+  --ui-surface: #ffffff;
+  --ui-surface-alt: #f0f2f5;
+  --ui-surface-elevated: #ffffff;
+  --ui-hover: rgba(15, 23, 42, 0.045);
+  --ui-press: rgba(15, 23, 42, 0.08);
+  --ui-fill: rgba(15, 23, 42, 0.055);
+  --ui-overlay: rgba(15, 23, 42, 0.38);
+
+  /* Text */
+  --ui-fg: #1f2328;
+  --ui-fg-2: #424a53;
+  --ui-fg-muted: #59636e;
+  --ui-fg-faint: #8c959f;
+
+  /* Borders */
+  --ui-border: #d1d9e0;
+  --ui-border-subtle: #e5e9ef;
+  --ui-border-strong: #b6c2cf;
+
+  /* Brand & semantic */
+  --ui-primary: #0969da;
+  --ui-primary-hover: #0550ae;
+  --ui-primary-fg: #ffffff;
+  --ui-primary-soft: rgba(9, 105, 218, 0.1);
+  --ui-ring: rgba(9, 105, 218, 0.45);
+
+  --ui-success: #1a7f37;
+  --ui-success-soft: rgba(26, 127, 55, 0.12);
+  --ui-danger: #cf222e;
+  --ui-danger-soft: rgba(207, 34, 46, 0.1);
+  --ui-warning: #9a6700;
+  --ui-warning-soft: rgba(154, 103, 0, 0.12);
+  --ui-purple: #8250df;
+  --ui-purple-soft: rgba(130, 80, 223, 0.12);
+
+  /* Typography */
+  --ui-font: "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --ui-mono: "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+
+  /* Spacing & radii */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+  --r-xl: 12px;
+
+  /* Chrome dimensions */
+  --topbar-h: 52px;
+  --sidebar-w: 300px;
+  --drawer-w: 600px;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 6px 18px rgba(15, 23, 42, 0.1);
+  --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.18);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ui-bg: #0d1117;
+  --ui-surface: #161b22;
+  --ui-surface-alt: #1c2128;
+  --ui-surface-elevated: #21262d;
+  --ui-hover: rgba(240, 246, 252, 0.06);
+  --ui-press: rgba(240, 246, 252, 0.1);
+  --ui-fill: rgba(240, 246, 252, 0.08);
+  --ui-overlay: rgba(1, 4, 9, 0.65);
+
+  --ui-fg: #e6edf3;
+  --ui-fg-2: #c9d1d9;
+  --ui-fg-muted: #8b949e;
+  --ui-fg-faint: #6e7681;
+
+  --ui-border: #30363d;
+  --ui-border-subtle: #21262d;
+  --ui-border-strong: #484f58;
+
+  --ui-primary: #2f81f7;
+  --ui-primary-hover: #58a6ff;
+  --ui-primary-fg: #ffffff;
+  --ui-primary-soft: rgba(47, 129, 247, 0.15);
+  --ui-ring: rgba(88, 166, 255, 0.55);
+
+  --ui-success: #3fb950;
+  --ui-success-soft: rgba(63, 185, 80, 0.16);
+  --ui-danger: #f85149;
+  --ui-danger-soft: rgba(248, 81, 73, 0.16);
+  --ui-warning: #d29922;
+  --ui-warning-soft: rgba(210, 153, 34, 0.16);
+  --ui-purple: #a371f7;
+  --ui-purple-soft: rgba(163, 113, 247, 0.16);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.6);
+}
