@@ -143,11 +143,46 @@ export function createAgentClient({
       ...(projectId ? { ANTIGRAVITY_PROJECT_ID: projectId } : {}),
     };
 
-    await execFileImpl(file, args, {
-      env: childEnv,
-      timeout: SEND_TIMEOUT_MS,
-      encoding: 'utf8',
-    });
+    let result;
+    try {
+      result = await execFileImpl(file, args, {
+        env: childEnv,
+        timeout: SEND_TIMEOUT_MS,
+        encoding: 'utf8',
+      });
+    } catch (err) {
+      const rawErrOut = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
+      if (rawErrOut.length > 0) {
+        try {
+          const parsed = JSON.parse(rawErrOut);
+          if (parsed && typeof parsed === 'object' && parsed.error) {
+            throw new Error(String(parsed.error));
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof SyntaxError) {
+            // Non-JSON stdout; fall through to sanitized error below.
+          } else {
+            throw parseErr;
+          }
+        }
+      }
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const sanitized = prompt.length > 0 ? rawMessage.replaceAll(prompt, '<prompt>') : rawMessage;
+      throw new Error(sanitized || 'send-message failed');
+    }
+
+    const rawOut = typeof result?.stdout === 'string' ? result.stdout.trim() : '';
+    if (rawOut.length > 0) {
+      let parsed;
+      try {
+        parsed = JSON.parse(rawOut);
+      } catch {
+        parsed = null;
+      }
+      if (parsed && typeof parsed === 'object' && parsed.error) {
+        throw new Error(String(parsed.error));
+      }
+    }
 
     return { ok: true, projectId };
   }

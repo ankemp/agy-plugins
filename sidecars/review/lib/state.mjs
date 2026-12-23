@@ -88,6 +88,12 @@ function createNotFoundError(message) {
   return err;
 }
 
+function createInvalidArgumentError(message) {
+  const err = new Error(message);
+  err.code = 'EINVAL';
+  return err;
+}
+
 function defaultBranchState(repoRoot, branch) {
   return {
     version: 1,
@@ -291,7 +297,12 @@ export function createStateStore(dataDir) {
 
     if (typeof conversationId === 'string' && conversationId.length > 0) {
       const entry = openRounds[conversationId];
-      if (entry && entry.roundId === roundId) {
+      if (
+        entry &&
+        entry.repoHash === repoHash &&
+        entry.branchSlug === branchSlug &&
+        entry.roundId === roundId
+      ) {
         delete openRounds[conversationId];
         changed = true;
         matchedConversationId = conversationId;
@@ -316,11 +327,11 @@ export function createStateStore(dataDir) {
     return { changed, matchedConversationId };
   }
 
-  function ingestPendingRoundResults(repoRoot, branch) {
+  function ingestPendingRoundResultsInternal(repoRoot, branch) {
     const { paths, state } = readBranchStateRaw(repoRoot, branch);
     const pendingFiles = listPendingResultFiles(paths.reviewsDir);
     if (pendingFiles.length === 0) {
-      return { ingestedCount: 0 };
+      return { paths, state, ingestedCount: 0 };
     }
 
     const openRounds = readOpenRounds();
@@ -350,7 +361,22 @@ export function createStateStore(dataDir) {
         continue;
       }
 
+      // Never overwrite terminal rounds (completed/exported/failed); unlink stale result files.
+      if (round.status !== 'open' && round.status !== 'awaiting_reply') {
+        filesToRemove.push(file.fullPath);
+        continue;
+      }
+
       const reportedShas = normalizeShaList(result.reportedShas);
+      if (result.outcome === 'awaiting_reply' || reportedShas.length === 0) {
+        if (round.status !== 'awaiting_reply') {
+          round.status = 'awaiting_reply';
+          stateChanged = true;
+        }
+        filesToRemove.push(file.fullPath);
+        continue;
+      }
+
       const postReviewSha =
         normalizeSha(result.postReviewSha) ??
         reportedShas.at(-1) ??
@@ -415,12 +441,23 @@ export function createStateStore(dataDir) {
       }
     }
 
-    return { ingestedCount: filesToRemove.length };
+    return { paths, state, ingestedCount: filesToRemove.length };
+  }
+
+  function ingestPendingRoundResults(repoRoot, branch) {
+    const { ingestedCount } = ingestPendingRoundResultsInternal(repoRoot, branch);
+    return { ingestedCount };
+  }
+
+  function withBranchState(repoRoot, branch, fn, { ingest = true } = {}) {
+    const ctx = ingest
+      ? ingestPendingRoundResultsInternal(repoRoot, branch)
+      : readBranchStateRaw(repoRoot, branch);
+    return fn(ctx);
   }
 
   function loadBranchState(repoRoot, branch) {
-    ingestPendingRoundResults(repoRoot, branch);
-    return readBranchStateRaw(repoRoot, branch).state;
+    return withBranchState(repoRoot, branch, ({ state }) => state);
   }
 
   function getStateSignature(repoRoot, branch) {
@@ -434,156 +471,163 @@ export function createStateStore(dataDir) {
   }
 
   function saveBaseRefOverride(repoRoot, branch, baseRef) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
-    const normalized =
-      typeof baseRef === 'string' && baseRef.trim().length > 0 ? baseRef.trim() : null;
-    state.baseRefOverride = normalized;
-    atomicWriteJson(paths.statePath, state);
-    return state;
+    return withBranchState(repoRoot, branch, ({ paths, state }) => {
+      const normalized =
+        typeof baseRef === 'string' && baseRef.trim().length > 0 ? baseRef.trim() : null;
+      state.baseRefOverride = normalized;
+      atomicWriteJson(paths.statePath, state);
+      return state;
+    });
   }
 
   function mergeSwarmProvenance(repoRoot, branch, conversationId, parsed) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
-    let changed = false;
+    return withBranchState(repoRoot, branch, ({ paths, state }) => {
+      let changed = false;
 
-    const baseSha = normalizeSha(parsed?.baseSha);
-    if (baseSha && !state.recordedBaseSha) {
-      state.recordedBaseSha = baseSha;
-      changed = true;
-    }
-
-    const landed = Array.isArray(parsed?.landed) ? parsed.landed : [];
-    for (const item of landed) {
-      const sha = normalizeSha(item?.sha);
-      if (!sha) continue;
-
-      const existing = state.provenance[sha];
-      if (existing && existing.kind !== 'plan') {
-        continue;
+      const baseSha = normalizeSha(parsed?.baseSha);
+      if (baseSha && !state.recordedBaseSha) {
+        state.recordedBaseSha = baseSha;
+        changed = true;
       }
 
-      const task = typeof item.task === 'string' && item.task.length > 0 ? item.task : null;
-      const wave = typeof item.wave === 'string' && item.wave.length > 0 ? item.wave : null;
+      const landed = Array.isArray(parsed?.landed) ? parsed.landed : [];
+      const collapsed = new Map();
+      for (const item of landed) {
+        const sha = normalizeSha(item?.sha);
+        if (!sha) continue;
+        const prev = collapsed.get(sha);
+        const task = typeof item.task === 'string' && item.task.length > 0 ? item.task : null;
+        const wave = typeof item.wave === 'string' && item.wave.length > 0 ? item.wave : null;
+        const time = typeof item.time === 'string' && item.time.length > 0 ? item.time : null;
+        collapsed.set(sha, {
+          task: task ?? prev?.task ?? null,
+          wave: wave ?? prev?.wave ?? null,
+          time: time ?? prev?.time ?? null,
+        });
+      }
+
       const entryBaseSha = baseSha ?? state.recordedBaseSha ?? null;
       const convId = typeof conversationId === 'string' && conversationId.length > 0 ? conversationId : null;
 
-      if (existing) {
-        const nextTask = task ?? existing.task ?? null;
-        const nextWave = wave ?? existing.wave ?? null;
-        const nextBaseSha = existing.baseSha ?? entryBaseSha;
-        const nextConvId = existing.conversationId ?? convId;
-        if (
-          nextTask !== existing.task ||
-          nextWave !== existing.wave ||
-          nextBaseSha !== existing.baseSha ||
-          nextConvId !== existing.conversationId
-        ) {
-          state.provenance[sha] = {
-            ...existing,
-            conversationId: nextConvId,
-            task: nextTask,
-            wave: nextWave,
-            baseSha: nextBaseSha,
-          };
-          changed = true;
+      for (const [sha, item] of collapsed.entries()) {
+        const existing = state.provenance[sha];
+        if (existing && existing.kind !== 'plan') {
+          continue;
         }
-        continue;
+
+        if (existing) {
+          const nextTask = item.task ?? existing.task ?? null;
+          const nextWave = item.wave ?? existing.wave ?? null;
+          const nextBaseSha = existing.baseSha ?? entryBaseSha;
+          const nextConvId = existing.conversationId ?? convId;
+          if (
+            nextTask !== existing.task ||
+            nextWave !== existing.wave ||
+            nextBaseSha !== existing.baseSha ||
+            nextConvId !== existing.conversationId
+          ) {
+            state.provenance[sha] = {
+              ...existing,
+              conversationId: nextConvId,
+              task: nextTask,
+              wave: nextWave,
+              baseSha: nextBaseSha,
+            };
+            changed = true;
+          }
+          continue;
+        }
+
+        state.provenance[sha] = {
+          conversationId: convId,
+          task: item.task,
+          wave: item.wave,
+          kind: 'plan',
+          roundId: null,
+          baseSha: entryBaseSha,
+          recordedAt: item.time ?? new Date().toISOString(),
+        };
+        changed = true;
       }
 
-      state.provenance[sha] = {
-        conversationId: convId,
-        task,
-        wave,
-        kind: 'plan',
-        roundId: null,
-        baseSha: entryBaseSha,
-        recordedAt:
-          typeof item.time === 'string' && item.time.length > 0
-            ? item.time
-            : new Date().toISOString(),
-      };
-      changed = true;
-    }
-
-    if (changed) {
-      atomicWriteJson(paths.statePath, state);
-    }
-    return state;
+      if (changed) {
+        atomicWriteJson(paths.statePath, state);
+      }
+      return state;
+    });
   }
 
   function addComment(repoRoot, branch, input) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
-    const comment = {
-      id: typeof input?.id === 'string' && input.id.length > 0 ? input.id : `c-${crypto.randomUUID()}`,
-      filePath: typeof input?.filePath === 'string' ? input.filePath : '',
-      side: input?.side === 'deletions' ? 'deletions' : 'additions',
-      lineNumber: Number.isInteger(input?.lineNumber) ? input.lineNumber : 0,
-      ...(typeof input?.endLineNumber === 'number' && Number.isFinite(input.endLineNumber)
-        ? { endLineNumber: input.endLineNumber }
-        : {}),
-      quote: typeof input?.quote === 'string' ? input.quote : '',
-      anchor: {
-        before: Array.isArray(input?.anchor?.before) ? input.anchor.before : [],
-        after: Array.isArray(input?.anchor?.after) ? input.anchor.after : [],
-      },
-      body: typeof input?.body === 'string' ? input.body : '',
-      createdAt:
-        typeof input?.createdAt === 'string' && input.createdAt.length > 0
-          ? input.createdAt
-          : new Date().toISOString(),
-      resolved: Boolean(input?.resolved),
-      roundId: typeof input?.roundId === 'string' && input.roundId.length > 0 ? input.roundId : null,
-    };
-    state.comments.push(comment);
-    atomicWriteJson(paths.statePath, state);
-    return comment;
+    return withBranchState(repoRoot, branch, ({ paths, state }) => {
+      const comment = {
+        id: typeof input?.id === 'string' && input.id.length > 0 ? input.id : `c-${crypto.randomUUID()}`,
+        filePath: typeof input?.filePath === 'string' ? input.filePath : '',
+        side: input?.side === 'deletions' ? 'deletions' : 'additions',
+        lineNumber: Number.isInteger(input?.lineNumber) ? input.lineNumber : 0,
+        ...(typeof input?.endLineNumber === 'number' && Number.isFinite(input.endLineNumber)
+          ? { endLineNumber: input.endLineNumber }
+          : {}),
+        quote: typeof input?.quote === 'string' ? input.quote : '',
+        anchor: {
+          before: Array.isArray(input?.anchor?.before) ? input.anchor.before : [],
+          after: Array.isArray(input?.anchor?.after) ? input.anchor.after : [],
+        },
+        body: typeof input?.body === 'string' ? input.body : '',
+        createdAt:
+          typeof input?.createdAt === 'string' && input.createdAt.length > 0
+            ? input.createdAt
+            : new Date().toISOString(),
+        resolved: Boolean(input?.resolved),
+        roundId: typeof input?.roundId === 'string' && input.roundId.length > 0 ? input.roundId : null,
+      };
+      state.comments.push(comment);
+      atomicWriteJson(paths.statePath, state);
+      return comment;
+    });
   }
 
   function updateComment(repoRoot, branch, id, patch) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
-    const comment = state.comments.find((c) => c.id === id);
-    if (!comment) {
-      throw createNotFoundError(`Comment not found: ${id}`);
-    }
-    if (typeof patch?.body === 'string') {
-      comment.body = patch.body;
-    }
-    if (typeof patch?.resolved === 'boolean') {
-      comment.resolved = patch.resolved;
-    }
-    atomicWriteJson(paths.statePath, state);
-    return comment;
+    return withBranchState(repoRoot, branch, ({ paths, state }) => {
+      const comment = state.comments.find((c) => c.id === id);
+      if (!comment) {
+        throw createNotFoundError(`Comment not found: ${id}`);
+      }
+      if (typeof patch?.body === 'string') {
+        comment.body = patch.body;
+      }
+      if (typeof patch?.resolved === 'boolean') {
+        comment.resolved = patch.resolved;
+      }
+      atomicWriteJson(paths.statePath, state);
+      return comment;
+    });
   }
 
   function deleteComment(repoRoot, branch, id) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
-    const idx = state.comments.findIndex((c) => c.id === id);
-    if (idx === -1) {
-      return false;
-    }
-    state.comments.splice(idx, 1);
-    atomicWriteJson(paths.statePath, state);
-    return true;
+    return withBranchState(repoRoot, branch, ({ paths, state }) => {
+      const idx = state.comments.findIndex((c) => c.id === id);
+      if (idx === -1) {
+        return false;
+      }
+      state.comments.splice(idx, 1);
+      atomicWriteJson(paths.statePath, state);
+      return true;
+    });
   }
 
   function setFileViewed(repoRoot, branch, filePath, { shaOrHash, viewed }) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
-    if (viewed) {
-      state.viewed[filePath] = {
-        shaOrHash: String(shaOrHash ?? ''),
-        viewedAt: new Date().toISOString(),
-      };
-    } else {
-      delete state.viewed[filePath];
-    }
-    atomicWriteJson(paths.statePath, state);
-    return state;
+    return withBranchState(repoRoot, branch, ({ paths, state }) => {
+      if (viewed) {
+        state.viewed[filePath] = {
+          shaOrHash: String(shaOrHash ?? ''),
+          viewedAt: new Date().toISOString(),
+        };
+      } else {
+        delete state.viewed[filePath];
+      }
+      atomicWriteJson(paths.statePath, state);
+      return state;
+    });
   }
 
   function createReviewRound(
@@ -591,110 +635,129 @@ export function createStateStore(dataDir) {
     branch,
     { conversationId = null, mode, preReviewSha = null, commentIds, generalNote = '', registerOpen },
   ) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
+    return withBranchState(repoRoot, branch, ({ paths, state }) => {
+      const maxIndex = state.rounds.reduce((max, r) => (r.index > max ? r.index : max), 0);
+      const index = maxIndex + 1;
+      const roundId = `round-${index}`;
+      const createdAt = new Date().toISOString();
 
-    const maxIndex = state.rounds.reduce((max, r) => (r.index > max ? r.index : max), 0);
-    const index = maxIndex + 1;
-    const roundId = `round-${index}`;
-    const createdAt = new Date().toISOString();
+      let selectedComments;
+      if (Array.isArray(commentIds)) {
+        const idSet = new Set(commentIds);
+        selectedComments = state.comments.filter((c) => idSet.has(c.id));
+      } else {
+        selectedComments = state.comments.filter((c) => !c.resolved && c.roundId === null);
+      }
 
-    let selectedComments;
-    if (Array.isArray(commentIds)) {
-      const idSet = new Set(commentIds);
-      selectedComments = state.comments.filter((c) => idSet.has(c.id));
-    } else {
-      selectedComments = state.comments.filter((c) => !c.resolved && c.roundId === null);
-    }
+      for (const comment of selectedComments) {
+        comment.roundId = roundId;
+      }
 
-    for (const comment of selectedComments) {
-      comment.roundId = roundId;
-    }
+      const exportJsonPath = path.join(paths.reviewsDir, `${roundId}.json`);
+      const exportMdPath = path.join(paths.reviewsDir, `${roundId}.md`);
+      const resultPath = path.join(paths.reviewsDir, `${roundId}-result.json`);
+      const status = mode === 'copy' ? 'exported' : 'open';
 
-    const exportJsonPath = path.join(paths.reviewsDir, `${roundId}.json`);
-    const exportMdPath = path.join(paths.reviewsDir, `${roundId}.md`);
-    const resultPath = path.join(paths.reviewsDir, `${roundId}-result.json`);
-    const status = mode === 'copy' ? 'exported' : 'open';
-
-    const round = {
-      roundId,
-      index,
-      createdAt,
-      mode,
-      preReviewSha: normalizeSha(preReviewSha),
-      postReviewSha: null,
-      reportedShas: [],
-      status,
-      exportMdPath,
-      exportJsonPath,
-    };
-
-    const markdown = renderRoundMarkdown({
-      round,
-      repoRoot,
-      branch,
-      comments: selectedComments,
-      generalNote,
-    });
-
-    atomicWriteJson(exportJsonPath, {
-      round,
-      conversationId,
-      repoRoot,
-      branch,
-      generalNote: typeof generalNote === 'string' ? generalNote : '',
-      comments: selectedComments,
-    });
-    atomicWriteFile(exportMdPath, markdown);
-
-    state.rounds.push(round);
-    atomicWriteJson(paths.statePath, state);
-
-    const shouldRegisterOpen =
-      registerOpen !== undefined ? Boolean(registerOpen) : OPEN_MODES.has(mode);
-    if (shouldRegisterOpen && typeof conversationId === 'string' && conversationId.length > 0) {
-      const openRounds = readOpenRounds();
-      openRounds[conversationId] = {
+      const round = {
         roundId,
         index,
+        createdAt,
+        mode,
+        preReviewSha: normalizeSha(preReviewSha),
+        postReviewSha: null,
+        reportedShas: [],
+        status,
+        exportMdPath,
+        exportJsonPath,
+      };
+
+      const markdown = renderRoundMarkdown({
+        round,
         repoRoot,
         branch,
-        repoHash: paths.repoHash,
-        branchSlug: paths.branchSlug,
-        preReviewSha: round.preReviewSha,
-        resultPath,
-        createdAt,
-      };
-      writeOpenRounds(openRounds);
-    }
+        comments: selectedComments,
+        generalNote,
+      });
 
-    return { round, markdown };
+      atomicWriteJson(exportJsonPath, {
+        round,
+        conversationId,
+        repoRoot,
+        branch,
+        generalNote: typeof generalNote === 'string' ? generalNote : '',
+        comments: selectedComments,
+      });
+      atomicWriteFile(exportMdPath, markdown);
+
+      state.rounds.push(round);
+      atomicWriteJson(paths.statePath, state);
+
+      const shouldRegisterOpen =
+        registerOpen !== undefined ? Boolean(registerOpen) : OPEN_MODES.has(mode);
+      if (shouldRegisterOpen && typeof conversationId === 'string' && conversationId.length > 0) {
+        const openRounds = readOpenRounds();
+        openRounds[conversationId] = {
+          roundId,
+          index,
+          repoRoot,
+          branch,
+          repoHash: paths.repoHash,
+          branchSlug: paths.branchSlug,
+          preReviewSha: round.preReviewSha,
+          resultPath,
+          createdAt,
+        };
+        writeOpenRounds(openRounds);
+      }
+
+      return { round, markdown };
+    });
   }
 
   function markRoundFailed(repoRoot, branch, conversationId, roundId) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
+    return withBranchState(
+      repoRoot,
+      branch,
+      ({ paths, state }) => {
+        const round = state.rounds.find((r) => r.roundId === roundId);
+        if (round) {
+          round.status = 'failed';
+          const resultPath = path.join(paths.reviewsDir, `round-${round.index}-result.json`);
+          try {
+            fs.unlinkSync(resultPath);
+          } catch (err) {
+            if (!err || err.code !== 'ENOENT') {
+              throw err;
+            }
+          }
+        }
+        for (const [sha, entry] of Object.entries(state.provenance)) {
+          if (entry && entry.kind === 'review-followup' && entry.roundId === roundId) {
+            delete state.provenance[sha];
+          }
+        }
+        for (const comment of state.comments) {
+          if (comment.roundId === roundId) {
+            comment.roundId = null;
+          }
+        }
+        atomicWriteJson(paths.statePath, state);
 
-    const round = state.rounds.find((r) => r.roundId === roundId);
-    if (round) {
-      round.status = 'failed';
-    }
-    for (const comment of state.comments) {
-      if (comment.roundId === roundId) {
-        comment.roundId = null;
-      }
-    }
-    atomicWriteJson(paths.statePath, state);
+        const openRounds = readOpenRounds();
+        const removed = removeMatchingOpenRounds(openRounds, {
+          conversationId: typeof conversationId === 'string' ? conversationId : null,
+          repoHash: paths.repoHash,
+          branchSlug: paths.branchSlug,
+          roundId,
+        });
+        if (removed.changed) {
+          writeOpenRounds(openRounds);
+        }
 
-    if (typeof conversationId === 'string' && conversationId.length > 0) {
-      const openRounds = readOpenRounds();
-      if (openRounds[conversationId]?.roundId === roundId) {
-        delete openRounds[conversationId];
-        writeOpenRounds(openRounds);
-      }
-    }
-
-    return state;
+        return state;
+      },
+      { ingest: false },
+    );
   }
 
   function closeOrReclassifyRound(
@@ -703,88 +766,92 @@ export function createStateStore(dataDir) {
     roundId,
     { action, keepShas, reclassifyKind, postReviewSha },
   ) {
-    ingestPendingRoundResults(repoRoot, branch);
-    const { paths, state } = readBranchStateRaw(repoRoot, branch);
-    const round = state.rounds.find((r) => r.roundId === roundId);
-    if (!round) {
-      throw createNotFoundError(`Round not found: ${roundId}`);
-    }
-
-    const now = new Date().toISOString();
-    let openRoundsToWrite = null;
-
-    if (action === 'close') {
-      const openRounds = readOpenRounds();
-      const removed = removeMatchingOpenRounds(openRounds, {
-        conversationId: null,
-        repoHash: paths.repoHash,
-        branchSlug: paths.branchSlug,
-        roundId,
-      });
-      if (removed.changed) {
-        openRoundsToWrite = openRounds;
+    return withBranchState(repoRoot, branch, ({ paths, state }) => {
+      const round = state.rounds.find((r) => r.roundId === roundId);
+      if (!round) {
+        throw createNotFoundError(`Round not found: ${roundId}`);
       }
 
-      const finalShas = normalizeShaList(keepShas);
-      round.status = 'completed';
-      round.reportedShas = finalShas;
-      round.postReviewSha =
-        normalizeSha(postReviewSha) ??
-        finalShas.at(-1) ??
-        normalizeSha(round.preReviewSha) ??
-        null;
+      const now = new Date().toISOString();
+      let openRoundsToWrite = null;
 
-      for (const sha of finalShas) {
-        const existing = state.provenance[sha];
-        state.provenance[sha] = {
-          conversationId: removed.matchedConversationId ?? existing?.conversationId ?? null,
-          task: existing?.task ?? null,
-          wave: existing?.wave ?? null,
-          kind: 'review-followup',
-          roundId: round.roundId,
-          baseSha: normalizeSha(round.preReviewSha) ?? null,
-          recordedAt: now,
-        };
-      }
-    } else if (action === 'reclassify') {
-      const prevShas = normalizeShaList(round.reportedShas);
-      const finalShas = normalizeShaList(keepShas);
-      const keepSet = new Set(finalShas);
-      const removedShas = prevShas.filter((sha) => !keepSet.has(sha));
+      if (action === 'close') {
+        const openRounds = readOpenRounds();
+        const removed = removeMatchingOpenRounds(openRounds, {
+          conversationId: null,
+          repoHash: paths.repoHash,
+          branchSlug: paths.branchSlug,
+          roundId,
+        });
+        if (removed.changed) {
+          openRoundsToWrite = openRounds;
+        }
 
-      round.reportedShas = finalShas;
-      round.postReviewSha =
-        normalizeSha(postReviewSha) ??
-        finalShas.at(-1) ??
-        normalizeSha(round.preReviewSha) ??
-        null;
+        const finalShas = normalizeShaList(keepShas);
+        round.status = 'completed';
+        round.reportedShas = finalShas;
+        round.postReviewSha =
+          normalizeSha(postReviewSha) ??
+          finalShas.at(-1) ??
+          normalizeSha(round.preReviewSha) ??
+          null;
 
-      for (const sha of removedShas) {
-        if (reclassifyKind === 'one-off') {
-          delete state.provenance[sha];
-        } else if (reclassifyKind === 'plan') {
+        for (const sha of finalShas) {
           const existing = state.provenance[sha];
           state.provenance[sha] = {
-            conversationId: existing?.conversationId ?? null,
+            conversationId: removed.matchedConversationId ?? existing?.conversationId ?? null,
             task: existing?.task ?? null,
             wave: existing?.wave ?? null,
-            kind: 'plan',
-            roundId: null,
-            baseSha: existing?.baseSha ?? state.recordedBaseSha ?? null,
-            recordedAt: existing?.recordedAt ?? now,
+            kind: 'review-followup',
+            roundId: round.roundId,
+            baseSha: normalizeSha(round.preReviewSha) ?? null,
+            recordedAt: now,
           };
         }
+      } else if (action === 'reclassify') {
+        if (reclassifyKind !== 'one-off' && reclassifyKind !== 'plan') {
+          throw createInvalidArgumentError(`Invalid reclassifyKind: ${String(reclassifyKind)}`);
+        }
+
+        const prevShas = normalizeShaList(round.reportedShas);
+        const finalShas = normalizeShaList(keepShas);
+        const keepSet = new Set(finalShas);
+        const removedShas = prevShas.filter((sha) => !keepSet.has(sha));
+
+        round.reportedShas = finalShas;
+        round.postReviewSha =
+          normalizeSha(postReviewSha) ??
+          finalShas.at(-1) ??
+          normalizeSha(round.preReviewSha) ??
+          null;
+
+        for (const sha of removedShas) {
+          if (reclassifyKind === 'one-off') {
+            delete state.provenance[sha];
+          } else if (reclassifyKind === 'plan') {
+            const existing = state.provenance[sha];
+            state.provenance[sha] = {
+              conversationId: existing?.conversationId ?? null,
+              task: existing?.task ?? null,
+              wave: existing?.wave ?? null,
+              kind: 'plan',
+              roundId: null,
+              baseSha: existing?.baseSha ?? state.recordedBaseSha ?? null,
+              recordedAt: existing?.recordedAt ?? now,
+            };
+          }
+        }
+      } else {
+        throw new Error(`Unsupported round action: ${String(action)}`);
       }
-    } else {
-      throw new Error(`Unsupported round action: ${String(action)}`);
-    }
 
-    atomicWriteJson(paths.statePath, state);
-    if (openRoundsToWrite) {
-      writeOpenRounds(openRoundsToWrite);
-    }
+      atomicWriteJson(paths.statePath, state);
+      if (openRoundsToWrite) {
+        writeOpenRounds(openRoundsToWrite);
+      }
 
-    return { round, rounds: state.rounds };
+      return { round, rounds: state.rounds };
+    });
   }
 
   function getOpenRoundForConversation(conversationId) {

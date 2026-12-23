@@ -278,5 +278,61 @@ describe('agent.mjs', () => {
         /send-message failed/,
       );
     });
+
+    it('throws parsed.error when send-message exits 0 with JSON error payload', async () => {
+      const client = createAgentClient({
+        env: {},
+        execFileImpl: async (_file, args) => {
+          if (args[0] === 'get-conversation-metadata') {
+            return { stdout: JSON.stringify({ response: {} }), stderr: '' };
+          }
+          return { stdout: JSON.stringify({ error: 'conversation busy' }), stderr: '' };
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          client.sendReviewMessage('conv-busy', {
+            mode: 'quick-fix',
+            roundId: 'round-1',
+            roundMdPath: '/tmp/round-1.md',
+            commentCount: 1,
+            repoRoot: '/tmp/repo',
+            branch: 'main',
+          }),
+        /conversation busy/,
+      );
+    });
+
+    it('surfaces parsed.error from err.stdout on non-zero exit without echoing the full prompt', async () => {
+      const client = createAgentClient({
+        env: {},
+        execFileImpl: async (_file, args) => {
+          if (args[0] === 'get-conversation-metadata') {
+            return { stdout: JSON.stringify({ response: {} }), stderr: '' };
+          }
+          const err = new Error('Command failed: agentapi send-message conv-err Read the review feedback SECRET_PROMPT_TEXT');
+          err.stdout = JSON.stringify({ error: 'rate limit exceeded' });
+          throw err;
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          client.sendReviewMessage('conv-err', {
+            mode: 'quick-fix',
+            roundId: 'round-1',
+            roundMdPath: '/tmp/round-1.md',
+            commentCount: 1,
+            repoRoot: '/tmp/repo',
+            branch: 'main',
+          }),
+        (err) => {
+          assert.equal(err.message, 'rate limit exceeded');
+          assert.doesNotMatch(err.message, /SECRET_PROMPT_TEXT/);
+          return true;
+        },
+      );
+    });
   });
 });

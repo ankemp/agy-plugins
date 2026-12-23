@@ -415,4 +415,304 @@ describe('state.mjs', () => {
     assert.match(md, /## Line Comments[\s\S]*src\/z\.js:20-22 \(additions\)/);
     assert.match(md, /````\n```js\nconst a = 1;\n```\n````/);
   });
+
+  it('does not delete another repo open-rounds entry on round-1 collision in ingestPendingRoundResults or markRoundFailed', () => {
+    const repoB = path.join(tmpRoot, 'repo-b');
+    fs.mkdirSync(repoB, { recursive: true });
+
+    const { round: roundA } = store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: 'aaaa111',
+    });
+    assert.equal(roundA.roundId, 'round-1');
+
+    // Repo B overwrites open-rounds[convId] with its own round-1.
+    const { round: roundB } = store.createReviewRound(repoB, 'main', {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: 'bbbb111',
+    });
+    assert.equal(roundB.roundId, 'round-1');
+    const openBefore = store.getOpenRoundForConversation(convId);
+    assert.equal(openBefore.repoRoot, repoB);
+
+    // Repo A ingests a result for its own round-1.
+    const { repoHash, branchSlug } = normalizeRepoKey(targetRepo, branch);
+    const resultPathA = path.join(dataDir, 'reviews', repoHash, branchSlug, 'round-1-result.json');
+    fs.writeFileSync(
+      resultPathA,
+      JSON.stringify({
+        roundId: 'round-1',
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: 'aaaa111',
+        postReviewSha: 'aaaa222',
+        reportedShas: ['aaaa222'],
+        recordedAt: '2026-12-23T12:00:00.000Z',
+      }),
+    );
+
+    store.ingestPendingRoundResults(targetRepo, branch);
+    const openAfterIngest = store.getOpenRoundForConversation(convId);
+    assert.ok(openAfterIngest, 'Repo B open round should still exist after Repo A ingest');
+    assert.equal(openAfterIngest.repoRoot, repoB);
+
+    // Repo A markRoundFailed should also not delete Repo B open round.
+    store.markRoundFailed(targetRepo, branch, convId, 'round-1');
+    const openAfterFail = store.getOpenRoundForConversation(convId);
+    assert.ok(openAfterFail, 'Repo B open round should still exist after Repo A markRoundFailed');
+    assert.equal(openAfterFail.repoRoot, repoB);
+  });
+
+  it('markRoundFailed does not ingest a racing result file and cleans up matching result and provenance entries', () => {
+    const comment = store.addComment(targetRepo, branch, {
+      filePath: 'src/race.js',
+      side: 'additions',
+      lineNumber: 3,
+      quote: 'x()',
+      anchor: { before: [], after: [] },
+      body: 'Fix race.',
+    });
+    const { round } = store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: '1111000',
+    });
+    const openEntry = store.getOpenRoundForConversation(convId);
+    assert.ok(openEntry);
+
+    fs.writeFileSync(
+      openEntry.resultPath,
+      JSON.stringify({
+        roundId: round.roundId,
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: '1111000',
+        postReviewSha: '2222000',
+        reportedShas: ['2222000'],
+        recordedAt: '2026-12-23T12:00:00.000Z',
+      }),
+    );
+
+    const state = store.markRoundFailed(targetRepo, branch, convId, round.roundId);
+    assert.equal(fs.existsSync(openEntry.resultPath), false);
+    assert.equal(state.rounds.find((r) => r.roundId === round.roundId).status, 'failed');
+    assert.equal(state.provenance['2222000'], undefined);
+    assert.equal(state.comments.find((c) => c.id === comment.id).roundId, null);
+    assert.equal(store.getOpenRoundForConversation(convId), null);
+  });
+
+  it('supports awaiting_reply transition and subsequent completion in ingestPendingRoundResults', () => {
+    const { round } = store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: '1000abc',
+    });
+    const openEntry = store.getOpenRoundForConversation(convId);
+    assert.ok(openEntry);
+
+    // First Stop hook writes awaiting_reply with empty reportedShas.
+    fs.writeFileSync(
+      openEntry.resultPath,
+      JSON.stringify({
+        roundId: round.roundId,
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: '1000abc',
+        postReviewSha: '1000abc',
+        reportedShas: [],
+        outcome: 'awaiting_reply',
+        recordedAt: '2026-12-23T12:00:00.000Z',
+      }),
+    );
+
+    const firstIngest = store.ingestPendingRoundResults(targetRepo, branch);
+    assert.equal(firstIngest.ingestedCount, 1);
+    assert.equal(fs.existsSync(openEntry.resultPath), false);
+    assert.ok(store.getOpenRoundForConversation(convId), 'open-rounds entry must remain on awaiting_reply');
+
+    let state = store.loadBranchState(targetRepo, branch);
+    assert.equal(state.rounds.find((r) => r.roundId === round.roundId).status, 'awaiting_reply');
+
+    // Follow-up Stop hook writes landed commit SHAs.
+    fs.writeFileSync(
+      openEntry.resultPath,
+      JSON.stringify({
+        roundId: round.roundId,
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: '1000abc',
+        postReviewSha: '2000def',
+        reportedShas: ['2000def'],
+        recordedAt: '2026-12-23T12:05:00.000Z',
+      }),
+    );
+
+    const secondIngest = store.ingestPendingRoundResults(targetRepo, branch);
+    assert.equal(secondIngest.ingestedCount, 1);
+    assert.equal(fs.existsSync(openEntry.resultPath), false);
+    assert.equal(store.getOpenRoundForConversation(convId), null);
+
+    state = store.loadBranchState(targetRepo, branch);
+    const done = state.rounds.find((r) => r.roundId === round.roundId);
+    assert.equal(done.status, 'completed');
+    assert.deepEqual(done.reportedShas, ['2000def']);
+    assert.equal(done.postReviewSha, '2000def');
+    assert.equal(state.provenance['2000def'].kind, 'review-followup');
+  });
+
+  it('ignores late result files for already-completed or failed rounds while unlinking them', () => {
+    const { round } = store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: 'aaa0000',
+    });
+    const openEntry = store.getOpenRoundForConversation(convId);
+    assert.ok(openEntry);
+
+    // Complete via closeOrReclassifyRound.
+    store.closeOrReclassifyRound(targetRepo, branch, round.roundId, {
+      action: 'close',
+      keepShas: ['bbb0000'],
+    });
+
+    fs.writeFileSync(
+      openEntry.resultPath,
+      JSON.stringify({
+        roundId: round.roundId,
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: 'aaa0000',
+        postReviewSha: 'ccc0000',
+        reportedShas: ['ccc0000'],
+        recordedAt: '2026-12-23T12:10:00.000Z',
+      }),
+    );
+
+    store.ingestPendingRoundResults(targetRepo, branch);
+    assert.equal(fs.existsSync(openEntry.resultPath), false);
+
+    const state = store.loadBranchState(targetRepo, branch);
+    const completed = state.rounds.find((r) => r.roundId === round.roundId);
+    assert.equal(completed.status, 'completed');
+    assert.deepEqual(completed.reportedShas, ['bbb0000']);
+    assert.equal(state.provenance['ccc0000'], undefined);
+
+    // Also test failed round ignores late result file and unlinks it.
+    const { round: failedRound } = store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: 'ddd0000',
+    });
+    const failedOpen = store.getOpenRoundForConversation(convId);
+    store.markRoundFailed(targetRepo, branch, convId, failedRound.roundId);
+
+    fs.writeFileSync(
+      failedOpen.resultPath,
+      JSON.stringify({
+        roundId: failedRound.roundId,
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: 'ddd0000',
+        postReviewSha: 'eee0000',
+        reportedShas: ['eee0000'],
+        recordedAt: '2026-12-23T12:15:00.000Z',
+      }),
+    );
+
+    store.ingestPendingRoundResults(targetRepo, branch);
+    assert.equal(fs.existsSync(failedOpen.resultPath), false);
+
+    const stateAfter = store.loadBranchState(targetRepo, branch);
+    assert.equal(stateAfter.rounds.find((r) => r.roundId === failedRound.roundId).status, 'failed');
+    assert.equal(stateAfter.provenance['eee0000'], undefined);
+  });
+
+  it('deduplicates duplicate SHA entries in mergeSwarmProvenance before dirty-checking to avoid redundant writes', () => {
+    const payload = {
+      baseSha: 'abc1234',
+      landed: [
+        { sha: '9999999', task: 'worker-a', wave: 'wave-1', seq: 1, time: '2026-12-23 10:00:00' },
+        { sha: '9999999', task: 'worker-b', wave: 'wave-2', seq: 2, time: '2026-12-23 10:01:00' },
+      ],
+    };
+
+    const first = store.mergeSwarmProvenance(targetRepo, branch, convId, payload);
+    assert.equal(first.provenance['9999999'].task, 'worker-b');
+    assert.equal(first.provenance['9999999'].wave, 'wave-2');
+
+    const sigAfterFirst = store.getStateSignature(targetRepo, branch);
+    const { repoHash, branchSlug } = normalizeRepoKey(targetRepo, branch);
+    const statePath = path.join(dataDir, 'state', repoHash, branchSlug, 'branch-state.json');
+    const pastTime = new Date(Date.now() - 5000);
+    fs.utimesSync(statePath, pastTime, pastTime);
+    const mtimeBefore = fs.statSync(statePath).mtimeMs;
+    const sigBefore = store.getStateSignature(targetRepo, branch);
+    assert.notEqual(sigBefore, sigAfterFirst);
+
+    store.mergeSwarmProvenance(targetRepo, branch, convId, payload);
+    const mtimeAfter = fs.statSync(statePath).mtimeMs;
+    assert.equal(mtimeAfter, mtimeBefore, 'branch-state.json should not be rewritten on identical duplicate SHA merge');
+  });
+
+  it('closeOrReclassifyRound closes awaiting_reply rounds and rejects missing/invalid reclassifyKind with EINVAL', () => {
+    const { round } = store.createReviewRound(targetRepo, branch, {
+      conversationId: convId,
+      mode: 'quick-fix',
+      preReviewSha: '1000000',
+    });
+    const openEntry = store.getOpenRoundForConversation(convId);
+    fs.writeFileSync(
+      openEntry.resultPath,
+      JSON.stringify({
+        roundId: round.roundId,
+        conversationId: convId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: '1000000',
+        postReviewSha: '1000000',
+        reportedShas: [],
+        outcome: 'awaiting_reply',
+        recordedAt: '2026-12-23T12:00:00.000Z',
+      }),
+    );
+    store.ingestPendingRoundResults(targetRepo, branch);
+    assert.equal(
+      store.loadBranchState(targetRepo, branch).rounds.find((r) => r.roundId === round.roundId).status,
+      'awaiting_reply',
+    );
+
+    const closed = store.closeOrReclassifyRound(targetRepo, branch, round.roundId, {
+      action: 'close',
+      keepShas: ['2000000'],
+    });
+    assert.equal(closed.round.status, 'completed');
+    assert.equal(store.getOpenRoundForConversation(convId), null);
+
+    assert.throws(
+      () =>
+        store.closeOrReclassifyRound(targetRepo, branch, round.roundId, {
+          action: 'reclassify',
+          keepShas: [],
+        }),
+      (err) => err && err.code === 'EINVAL',
+    );
+
+    assert.throws(
+      () =>
+        store.closeOrReclassifyRound(targetRepo, branch, round.roundId, {
+          action: 'reclassify',
+          keepShas: [],
+          reclassifyKind: 'invalid-kind',
+        }),
+      (err) => err && err.code === 'EINVAL',
+    );
+  });
 });

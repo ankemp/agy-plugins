@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -149,7 +149,7 @@ describe('hooks/record-round.mjs', () => {
     assert.equal(fs.readFileSync(openRoundsPath, 'utf8'), rawOpenRounds);
   });
 
-  it('writes nothing when preReviewSha equals HEAD (awaiting_reply)', () => {
+  it('writes awaiting_reply with empty reportedShas when preReviewSha equals HEAD', () => {
     const preSha = initRepo(repoDir);
     const rawOpenRounds = writeOpenRounds({
       [convId]: {
@@ -177,7 +177,11 @@ describe('hooks/record-round.mjs', () => {
 
     assert.equal(proc.status, 0);
     assert.deepEqual(JSON.parse(proc.stdout), { decision: 'allow' });
-    assert.equal(fs.existsSync(resultPath), false);
+    assert.equal(fs.existsSync(resultPath), true);
+    const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+    assert.deepEqual(result.reportedShas, []);
+    assert.equal(result.postReviewSha, preSha);
+    assert.equal(result.outcome, 'awaiting_reply');
     assert.equal(fs.readFileSync(openRoundsPath, 'utf8'), rawOpenRounds);
   });
 
@@ -352,5 +356,183 @@ describe('hooks/record-round.mjs', () => {
     assert.equal(badRepoProc.status, 0);
     assert.deepEqual(JSON.parse(badRepoProc.stdout), { decision: 'allow' });
     assert.equal(fs.existsSync(resultPath), false);
+  });
+
+  it('does not clobber an existing round-1-result.json with non-empty reportedShas', () => {
+    const preSha = initRepo(repoDir);
+    const fixSha = makeCommit(repoDir, 'a.txt', 'v2\n', 'fix one');
+    makeCommit(repoDir, 'b.txt', 'later\n', 'unrelated later commit');
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: preSha,
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    fs.mkdirSync(path.dirname(resultPath), { recursive: true });
+    const existingPayload = JSON.stringify({
+      roundId: 'round-1',
+      conversationId: convId,
+      repoRoot: repoDir,
+      branch: 'main',
+      preReviewSha: preSha,
+      postReviewSha: fixSha,
+      reportedShas: [fixSha],
+      recordedAt: '2026-12-23T00:01:00.000Z',
+    });
+    fs.writeFileSync(resultPath, existingPayload, 'utf8');
+
+    const proc = runHook(
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+
+    assert.equal(proc.status, 0);
+    assert.deepEqual(JSON.parse(proc.stdout), { decision: 'allow' });
+    assert.equal(fs.readFileSync(resultPath, 'utf8'), existingPayload);
+  });
+
+  it('updates an existing awaiting_reply result file once new commits land', () => {
+    const preSha = initRepo(repoDir);
+    const fixSha = makeCommit(repoDir, 'a.txt', 'v2\n', 'fix after reply');
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: preSha,
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    fs.mkdirSync(path.dirname(resultPath), { recursive: true });
+    fs.writeFileSync(
+      resultPath,
+      JSON.stringify({
+        roundId: 'round-1',
+        conversationId: convId,
+        repoRoot: repoDir,
+        branch: 'main',
+        preReviewSha: preSha,
+        postReviewSha: preSha,
+        reportedShas: [],
+        outcome: 'awaiting_reply',
+        recordedAt: '2026-12-23T00:01:00.000Z',
+      }),
+      'utf8',
+    );
+
+    const proc = runHook(
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+
+    assert.equal(proc.status, 0);
+    assert.deepEqual(JSON.parse(proc.stdout), { decision: 'allow' });
+    const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+    assert.deepEqual(result.reportedShas, [fixSha]);
+    assert.equal(result.postReviewSha, fixSha);
+  });
+
+  it('writes nothing when the repo switched to a different branch or detached HEAD', () => {
+    const preSha = initRepo(repoDir);
+    git(repoDir, 'checkout', '-b', 'other-branch');
+    makeCommit(repoDir, 'a.txt', 'other\n', 'commit on other branch');
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: preSha,
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    let proc = runHook(
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+    assert.equal(proc.status, 0);
+    assert.deepEqual(JSON.parse(proc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(resultPath), false);
+
+    // Detached HEAD should also bail out when openRound.branch !== 'HEAD'.
+    git(repoDir, 'checkout', '--detach', 'HEAD');
+    proc = runHook(
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+    assert.equal(proc.status, 0);
+    assert.deepEqual(JSON.parse(proc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(resultPath), false);
+  });
+
+  it('exits promptly (~2s) emitting allow when stdin remains open without EOF', async () => {
+    const start = Date.now();
+    const { code, stdout } = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [HOOK_SCRIPT], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let out = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        out += chunk;
+      });
+      const killTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('Hook hung waiting for stdin EOF'));
+      }, 5000);
+      child.on('close', (exitCode) => {
+        clearTimeout(killTimer);
+        resolve({ code: exitCode, stdout: out });
+      });
+      child.on('error', (err) => {
+        clearTimeout(killTimer);
+        reject(err);
+      });
+      // Intentionally leave child.stdin open without calling end().
+    });
+    const elapsedMs = Date.now() - start;
+    assert.equal(code, 0);
+    assert.deepEqual(JSON.parse(stdout), { decision: 'allow' });
+    assert.ok(elapsedMs < 4500, `Expected prompt exit <4500ms, got ${elapsedMs}ms`);
   });
 });

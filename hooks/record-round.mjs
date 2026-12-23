@@ -6,13 +6,66 @@ import { fileURLToPath } from 'node:url';
 
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 const GIT_TIMEOUT_MS = 5_000;
+const STDIN_TIMEOUT_MS = 2_000;
 
 function readStdinUtf8() {
+  if (process.stdin.isTTY) {
+    return Promise.resolve('');
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
-    process.stdin.on('data', (chunk) => chunks.push(chunk));
-    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    process.stdin.on('error', reject);
+    let settled = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      process.stdin.removeListener('data', onData);
+      process.stdin.removeListener('end', onEnd);
+      process.stdin.removeListener('error', onError);
+    };
+
+    const onTimeout = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      process.stdin.pause();
+      if (typeof process.stdin.unref === 'function') {
+        process.stdin.unref();
+      }
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+
+    const armTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(onTimeout, STDIN_TIMEOUT_MS);
+    };
+
+    const onData = (chunk) => {
+      chunks.push(chunk);
+      armTimer();
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    process.stdin.on('data', onData);
+    process.stdin.on('end', onEnd);
+    process.stdin.on('error', onError);
+    armTimer();
   });
 }
 
@@ -108,6 +161,47 @@ async function main() {
       return;
     }
 
+    let existingResult = null;
+    if (fs.existsSync(openRound.resultPath)) {
+      try {
+        existingResult = JSON.parse(fs.readFileSync(openRound.resultPath, 'utf8'));
+      } catch {
+        existingResult = null;
+      }
+      if (
+        existingResult &&
+        typeof existingResult === 'object' &&
+        Array.isArray(existingResult.reportedShas) &&
+        existingResult.reportedShas.length > 0
+      ) {
+        return;
+      }
+    }
+
+    if (
+      typeof openRound.branch === 'string' &&
+      openRound.branch.length > 0 &&
+      openRound.branch !== 'HEAD'
+    ) {
+      let currentBranch;
+      try {
+        currentBranch = execFileSync(
+          'git',
+          ['-C', openRound.repoRoot, 'symbolic-ref', '--short', 'HEAD'],
+          {
+            encoding: 'utf8',
+            timeout: GIT_TIMEOUT_MS,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        ).trim();
+      } catch {
+        return;
+      }
+      if (currentBranch !== openRound.branch) {
+        return;
+      }
+    }
+
     const rawPreSha =
       typeof openRound.preReviewSha === 'string' ? openRound.preReviewSha.trim().toLowerCase() : '';
     let revRange;
@@ -137,7 +231,29 @@ async function main() {
       .map((line) => line.trim().toLowerCase())
       .filter((line) => SHA_RE.test(line));
 
-    if (shas.length === 0) return;
+    if (shas.length === 0) {
+      if (
+        existingResult &&
+        typeof existingResult === 'object' &&
+        Array.isArray(existingResult.reportedShas) &&
+        existingResult.reportedShas.length === 0
+      ) {
+        return;
+      }
+      const awaitingPayload = {
+        roundId: openRound.roundId,
+        conversationId: input.conversationId,
+        repoRoot: openRound.repoRoot,
+        branch: typeof openRound.branch === 'string' ? openRound.branch : null,
+        preReviewSha,
+        postReviewSha: preReviewSha,
+        reportedShas: [],
+        outcome: 'awaiting_reply',
+        recordedAt: new Date().toISOString(),
+      };
+      atomicWriteJson(openRound.resultPath, awaitingPayload);
+      return;
+    }
 
     const resultPayload = {
       roundId: openRound.roundId,
