@@ -1,0 +1,352 @@
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  CommitInfo,
+  ReviewComment,
+  ReviewRound,
+  SendReviewRoundResponse,
+} from '../api/types';
+import { ReclassifyRoundModal } from './ReclassifyRoundModal';
+import { SendReviewModal } from './SendReviewModal';
+
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeComment(overrides: Partial<ReviewComment> = {}): ReviewComment {
+  return {
+    id: overrides.id ?? 'c-1',
+    filePath: overrides.filePath ?? 'src/app.ts',
+    side: overrides.side ?? 'additions',
+    lineNumber: overrides.lineNumber ?? 10,
+    endLineNumber: overrides.endLineNumber,
+    quote: overrides.quote ?? 'const x = 1;',
+    anchor: overrides.anchor ?? { before: [], after: [] },
+    body: overrides.body ?? 'Please rename x',
+    createdAt: overrides.createdAt ?? '2026-12-23T20:00:00Z',
+    resolved: overrides.resolved ?? false,
+    roundId: overrides.roundId ?? null,
+  };
+}
+
+function makeRound(overrides: Partial<ReviewRound> = {}): ReviewRound {
+  return {
+    roundId: overrides.roundId ?? 'round-1',
+    index: overrides.index ?? 1,
+    createdAt: overrides.createdAt ?? '2026-12-23T20:00:00Z',
+    mode: overrides.mode ?? 'quick-fix',
+    preReviewSha: overrides.preReviewSha ?? 'aaaaaaa111111111111111111111111111111111',
+    postReviewSha: overrides.postReviewSha ?? null,
+    reportedShas: overrides.reportedShas ?? [],
+    status: overrides.status ?? 'open',
+    exportMdPath: overrides.exportMdPath ?? '/tmp/round-1.md',
+    exportJsonPath: overrides.exportJsonPath ?? '/tmp/round-1.json',
+  };
+}
+
+function makeCommit(sha: string, subject: string): CommitInfo {
+  return {
+    sha,
+    shortSha: sha.slice(0, 7),
+    subject,
+    author: 'Dev',
+    committedAt: '2026-12-23T20:05:00Z',
+    files: ['src/app.ts'],
+    provenance: {
+      kind: 'plan',
+      task: null,
+      wave: null,
+      roundId: null,
+    },
+  };
+}
+
+function setTextareaValue(el: HTMLTextAreaElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(
+    HTMLTextAreaElement.prototype,
+    'value',
+  )?.set;
+  setter?.call(el, value);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+describe('SendReviewModal & ReclassifyRoundModal', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let clipboardWrite: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    clipboardWrite = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: clipboardWrite },
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('preserves generalNote and custom comment selection when openRound changes while open', async () => {
+    const comments = [
+      makeComment({ id: 'c-1', body: 'First comment' }),
+      makeComment({ id: 'c-2', body: 'Second comment', lineNumber: 20 }),
+    ];
+    const openRound = makeRound({ roundId: 'round-1', status: 'open' });
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={comments}
+          openRound={openRound}
+          onSubmitReview={vi.fn()}
+        />,
+      );
+    });
+
+    const textarea = container.querySelector<HTMLTextAreaElement>('#general-review-note')!;
+    const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(checkboxes).toHaveLength(2);
+    expect(checkboxes[0].checked).toBe(true);
+    expect(checkboxes[1].checked).toBe(true);
+
+    await act(async () => {
+      setTextareaValue(textarea, 'Keep this draft note intact');
+      checkboxes[1].click();
+    });
+
+    expect(textarea.value).toBe('Keep this draft note intact');
+    expect(checkboxes[1].checked).toBe(false);
+
+    // Background poll completes the prior openRound while modal stays open.
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={comments}
+          openRound={null}
+          onSubmitReview={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.querySelector<HTMLTextAreaElement>('#general-review-note')!.value).toBe(
+      'Keep this draft note intact',
+    );
+    const updatedCheckboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(updatedCheckboxes[0].checked).toBe(true);
+    expect(updatedCheckboxes[1].checked).toBe(false);
+  });
+
+  it('Copy Markdown awaits onSubmitReview, copies canonical res.markdown, and prunes exported IDs', async () => {
+    const comments = [
+      makeComment({ id: 'c-1', body: 'Export me' }),
+      makeComment({ id: 'c-2', body: 'Keep me unselected', lineNumber: 25 }),
+    ];
+    const serverMarkdown = '# Review Round round-7\n\n- **Branch:** feat/copy\n- **Pre-review SHA:** deadbee';
+    const response: SendReviewRoundResponse = {
+      round: makeRound({ roundId: 'round-7', index: 7, mode: 'copy', status: 'exported' }),
+      markdown: serverMarkdown,
+      dispatched: false,
+    };
+    const onSubmitReview = vi.fn().mockResolvedValue(response);
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={comments}
+          openRound={null}
+          onSubmitReview={onSubmitReview}
+        />,
+      );
+    });
+
+    const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    await act(async () => {
+      checkboxes[1].click(); // uncheck c-2 so only c-1 is exported
+    });
+
+    const copyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Copy Markdown',
+    );
+    expect(copyBtn).toBeDefined();
+
+    await act(async () => {
+      copyBtn!.click();
+    });
+
+    expect(onSubmitReview).toHaveBeenCalledTimes(1);
+    expect(onSubmitReview).toHaveBeenCalledWith({
+      mode: 'copy',
+      commentIds: ['c-1'],
+      generalNote: '',
+    });
+    expect(clipboardWrite).toHaveBeenCalledTimes(1);
+    expect(clipboardWrite).toHaveBeenCalledWith(serverMarkdown);
+
+    // c-1 was pruned from selection so header shows 0 selected.
+    expect(container.textContent).toContain('(0 selected)');
+    expect(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[0].checked).toBe(
+      false,
+    );
+  });
+
+  it('guards against rapid double-click submissions with submittingRef', async () => {
+    let resolveSubmit!: (value: SendReviewRoundResponse | null) => void;
+    const onSubmitReview = vi.fn(
+      () =>
+        new Promise<SendReviewRoundResponse | null>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={onClose}
+          conversationId="conv-1"
+          comments={[makeComment({ id: 'c-1' })]}
+          openRound={null}
+          onSubmitReview={onSubmitReview}
+        />,
+      );
+    });
+
+    const sendBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Quick Fix (Send to Agent)',
+    );
+    expect(sendBtn).toBeDefined();
+
+    await act(async () => {
+      sendBtn!.click();
+      sendBtn!.click();
+    });
+
+    expect(onSubmitReview).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveSubmit(null);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('ReclassifyRoundModal handles awaiting_reply close flow, completed reclassify flow, and double-submit guard', async () => {
+    const preSha = '1111111111111111111111111111111111111111';
+    const fixSha = '2222222222222222222222222222222222222222';
+    const completedSha = '3333333333333333333333333333333333333333';
+
+    const awaitingRound = makeRound({
+      roundId: 'round-2',
+      index: 2,
+      status: 'awaiting_reply',
+      preReviewSha: preSha,
+    });
+    const completedRound = makeRound({
+      roundId: 'round-1',
+      index: 1,
+      status: 'completed',
+      preReviewSha: preSha,
+      postReviewSha: completedSha,
+      reportedShas: [completedSha],
+    });
+    const commits = [
+      makeCommit(preSha, 'Initial'),
+      makeCommit(fixSha, 'Followup fix'),
+      makeCommit(completedSha, 'Old round commit'),
+    ];
+
+    let resolveAction!: () => void;
+    const onCloseOrReclassify = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAction = resolve;
+        }),
+    );
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <ReclassifyRoundModal
+          open
+          onClose={onClose}
+          openRound={awaitingRound}
+          rounds={[completedRound, awaitingRound]}
+          commits={commits}
+          onCloseOrReclassify={onCloseOrReclassify}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Awaiting reply');
+    const closeBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Close Round',
+    );
+    expect(closeBtn).toBeDefined();
+
+    await act(async () => {
+      closeBtn!.click();
+      closeBtn!.click();
+    });
+
+    expect(onCloseOrReclassify).toHaveBeenCalledTimes(1);
+    expect(onCloseOrReclassify).toHaveBeenCalledWith({
+      roundId: 'round-2',
+      action: 'close',
+      keepShas: [fixSha, completedSha],
+      postReviewSha: completedSha,
+    });
+
+    await act(async () => {
+      resolveAction();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Switch to reclassify tab when only completed rounds exist.
+    const onReclassify = vi.fn().mockResolvedValue(undefined);
+    await act(async () => {
+      root.render(
+        <ReclassifyRoundModal
+          open
+          onClose={vi.fn()}
+          openRound={null}
+          rounds={[completedRound]}
+          commits={commits}
+          onCloseOrReclassify={onReclassify}
+        />,
+      );
+    });
+
+    const applyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Apply Reclassification',
+    );
+    expect(applyBtn).toBeDefined();
+    await act(async () => {
+      applyBtn!.click();
+    });
+
+    expect(onReclassify).toHaveBeenCalledTimes(1);
+    expect(onReclassify).toHaveBeenCalledWith({
+      roundId: 'round-1',
+      action: 'reclassify',
+      keepShas: [completedSha],
+      reclassifyKind: 'one-off',
+      postReviewSha: completedSha,
+    });
+  });
+});

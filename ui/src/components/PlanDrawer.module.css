@@ -104,6 +104,41 @@
   font-size: var(--text-sm);
 }
 
+.errorBox {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--r-md);
+  border: 1px solid var(--ui-danger);
+  background: var(--ui-danger-soft);
+  color: var(--ui-danger);
+  text-align: center;
+  font-size: var(--text-sm);
+}
+
+.errorText {
+  word-break: break-word;
+}
+
+.retryBtn {
+  height: 30px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--r-md);
+  background: var(--ui-surface);
+  color: var(--ui-fg);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.retryBtn:hover {
+  background: var(--ui-hover);
+  border-color: var(--ui-border-strong);
+}
+
 .markdown {
   font-size: var(--text-sm);
   line-height: 1.6;

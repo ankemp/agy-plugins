@@ -268,4 +268,87 @@ describe('PlanDrawer', () => {
     });
     expect(onSelectArtifact).toHaveBeenCalledWith('design_spec.md');
   });
+
+  it('adds target="_blank" and rel="noopener noreferrer" to external https?:// links while stripping javascript:/data: links', async () => {
+    const markdown = [
+      '[External HTTPS](https://example.com/docs)',
+      '[External HTTP](http://example.org/page)',
+      '[Anchor](#section)',
+      '[JS Evil](javascript:alert(1))',
+      '[Data Evil](data:text/html,<script>alert(1)</script>)',
+    ].join('\n\n');
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content={markdown}
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    const links = Array.from(container.querySelectorAll('a'));
+    const byText = new Map(links.map((a) => [a.textContent, a]));
+
+    const httpsLink = byText.get('External HTTPS');
+    expect(httpsLink?.getAttribute('href')).toBe('https://example.com/docs');
+    expect(httpsLink?.getAttribute('target')).toBe('_blank');
+    expect(httpsLink?.getAttribute('rel')).toBe('noopener noreferrer');
+
+    const httpLink = byText.get('External HTTP');
+    expect(httpLink?.getAttribute('href')).toBe('http://example.org/page');
+    expect(httpLink?.getAttribute('target')).toBe('_blank');
+    expect(httpLink?.getAttribute('rel')).toBe('noopener noreferrer');
+
+    const anchorLink = byText.get('Anchor');
+    expect(anchorLink?.getAttribute('href')).toBe('#section');
+    expect(anchorLink?.getAttribute('target')).toBeNull();
+
+    const unsafeLinks = links.filter((a) => {
+      const href = (a.getAttribute('href') ?? '').toLowerCase();
+      return href.startsWith('javascript:') || href.startsWith('data:');
+    });
+    expect(unsafeLinks).toHaveLength(0);
+  });
+
+  it('displays error callout and retry button instead of empty message when error prop is set', async () => {
+    const onRetry = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content=""
+          loading={false}
+          error="Failed to load plan"
+          onRetry={onRetry}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Failed to load plan');
+    expect(container.textContent).not.toContain('implementation_plan.md is empty.');
+
+    const retryBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim().toLowerCase() === 'retry',
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
 });

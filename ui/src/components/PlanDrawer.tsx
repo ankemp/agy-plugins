@@ -15,6 +15,8 @@ export interface PlanDrawerProps {
   activeArtifact: PlanArtifactName;
   content: string;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   targetAnchor: string | null;
   swarm: SwarmSnapshot | null;
   onSelectArtifact: (name: PlanArtifactName) => void;
@@ -78,7 +80,24 @@ function renderSanitizedMarkdown(markdown: string): string {
   });
 
   const rawHtml = instance.parse(markdown, { async: false });
-  return DOMPurify.sanitize(rawHtml);
+  const hook = (node: Element) => {
+    if (node.tagName === 'A') {
+      const href = node.getAttribute('href') ?? '';
+      if (/^https?:\/\//i.test(href)) {
+        node.setAttribute('target', '_blank');
+        node.setAttribute('rel', 'noopener noreferrer');
+      } else {
+        node.removeAttribute('target');
+        node.removeAttribute('rel');
+      }
+    }
+  };
+  DOMPurify.addHook('afterSanitizeAttributes', hook);
+  try {
+    return DOMPurify.sanitize(rawHtml, { ADD_ATTR: ['target', 'rel'] });
+  } finally {
+    DOMPurify.removeHook('afterSanitizeAttributes', hook);
+  }
 }
 
 export function resolvePlanAnchorHeading(
@@ -134,6 +153,8 @@ export function PlanDrawer({
   activeArtifact,
   content,
   loading,
+  error = null,
+  onRetry,
   targetAnchor,
   swarm,
   onSelectArtifact,
@@ -231,6 +252,19 @@ export function PlanDrawer({
         <div className={styles.body}>
           {loading ? (
             <div className={styles.statusMessage}>Loading {activeArtifact}…</div>
+          ) : error ? (
+            <div className={styles.errorBox} role="alert">
+              <div className={styles.errorText}>{error}</div>
+              {onRetry ? (
+                <button
+                  type="button"
+                  className={styles.retryBtn}
+                  onClick={onRetry}
+                >
+                  Retry
+                </button>
+              ) : null}
+            </div>
           ) : availableArtifacts.length === 0 ? (
             <div className={styles.statusMessage}>
               No plan artifacts found for this conversation.

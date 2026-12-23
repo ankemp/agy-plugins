@@ -7,6 +7,7 @@ import type {
   ReviewRound,
   RoundPoint,
 } from '../api/types';
+import { formatRoundStatus } from '../lib/format';
 import styles from './TopBar.module.css';
 
 export interface TopBarProps {
@@ -198,7 +199,7 @@ export function TopBar({
               <option value="">Select round…</option>
               {rounds.map((r) => (
                 <option key={r.roundId} value={r.roundId}>
-                  {r.roundId} ({r.status})
+                  {r.roundId} ({formatRoundStatus(r.status)})
                 </option>
               ))}
             </select>
@@ -275,7 +276,13 @@ export function TopBar({
             onClick={onOpenCloseRound}
           >
             {openRound ? <span className={styles.openDot} aria-hidden="true" /> : null}
-            <span>{openRound ? 'Close Round' : 'Reclassify Round'}</span>
+            <span>
+              {openRound
+                ? openRound.status === 'awaiting_reply'
+                  ? 'Close Round (Awaiting Reply)'
+                  : 'Close Round'
+                : 'Reclassify Round'}
+            </span>
           </button>
         ) : null}
 
