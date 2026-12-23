@@ -1,9 +1,12 @@
 (() => {
   'use strict';
 
-  const POLL_MS = 2500;
+  const ACTIVE_POLL_MS = 1500;
+  const EMPTY_POLL_MS = 3000;
+  const HIDDEN_POLL_MS = 60000;
   const STALE_MS = 10000;
   const FLASH_MS = 600;
+  const MAX_BACKOFF_MS = 30000;
 
   const params = new URLSearchParams(window.location.search);
   const currentConv = () => window.sidecar?.conversationId || params.get('conversationId') || '';
@@ -45,13 +48,18 @@
     selectedRepoRoot: '',
     activeRepoRoot: '',
     etag: '',
+    lastConvId: '',
     lastOk: Date.now(),
     hasLoaded: false,
-    inFlight: false,
+    pollFlight: null,
+    pendingPoll: false,
     contextReady: false,
     contextGen: 0,
     pollTimer: null,
     flashTimer: null,
+    resizeRaf: null,
+    reRegisterBackoffMs: 0,
+    nextReRegisterAt: 0,
     wasHidden: false,
     opening: false,
   };
@@ -74,37 +82,47 @@
     }
   }
 
+  function isPaneHidden() {
+    return document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
+  }
+
   function initObservers() {
     syncScheme();
     new MutationObserver(() => {
       syncScheme();
     }).observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
 
-    if (typeof ResizeObserver === 'function') {
-      if (el.header && el.app) {
-        const updateHeaderHeight = () => {
-          el.app.style.setProperty('--header-h', `${el.header.offsetHeight}px`);
-        };
-        updateHeaderHeight();
-        new ResizeObserver(updateHeaderHeight).observe(el.header);
-      }
-
-      new ResizeObserver(() => {
-        const hidden = isPaneHidden();
-        if (!hidden && state.wasHidden) {
-          state.wasHidden = false;
-          resumePolling(true);
-        } else if (hidden) {
-          state.wasHidden = true;
-          stopPolling();
-        }
-      }).observe(document.documentElement);
+    if (typeof ResizeObserver === 'function' && el.header && el.app) {
+      const updateHeaderHeight = () => {
+        el.app.style.setProperty('--header-h', `${el.header.offsetHeight}px`);
+      };
+      updateHeaderHeight();
+      new ResizeObserver(updateHeaderHeight).observe(el.header);
     }
+
+    const onResize = () => {
+      const hidden = isPaneHidden();
+      if (!hidden && state.wasHidden) {
+        state.wasHidden = false;
+        resumePolling(true);
+      } else if (hidden && !state.wasHidden) {
+        state.wasHidden = true;
+        scheduleNextPoll();
+      }
+    };
+
+    window.addEventListener('resize', () => {
+      if (state.resizeRaf !== null) return;
+      state.resizeRaf = requestAnimationFrame(() => {
+        state.resizeRaf = null;
+        onResize();
+      });
+    });
 
     document.addEventListener('visibilitychange', () => {
       if (isPaneHidden()) {
         state.wasHidden = true;
-        stopPolling();
+        scheduleNextPoll();
       } else {
         state.wasHidden = false;
         resumePolling(true);
@@ -112,16 +130,19 @@
     });
   }
 
-  function isPaneHidden() {
-    const docEl = document.documentElement;
-    return document.hidden || docEl.clientWidth === 0 || docEl.clientHeight === 0;
-  }
-
   async function apiPost(route, payload) {
-    const fetchImpl = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const hasSidecarFetch = typeof window.sidecar?.fetch === 'function';
+    const fetchImpl = hasSidecarFetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const headers = { 'Content-Type': 'application/json' };
+    if (!hasSidecarFetch) {
+      const token = params.get('token');
+      if (token) {
+        headers['X-Sidecar-Token'] = token;
+      }
+    }
     const res = await fetchImpl(route, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload || {}),
     });
     const text = await res.text();
@@ -133,7 +154,9 @@
     }
     if (!res.ok) {
       const message = json && typeof json.error === 'string' ? json.error : `${route}: ${res.status}`;
-      throw new Error(message);
+      const err = new Error(message);
+      err.status = res.status;
+      throw err;
     }
     return json;
   }
@@ -191,7 +214,7 @@
     const multi = list.length > 1;
 
     if (multi) {
-      const prev = el.repoSelect.value || state.selectedRepoRoot || (activeRepo?.repoRoot ?? '');
+      const target = activeRepo?.repoRoot || state.selectedRepoRoot || list[0].repoRoot;
       while (el.repoSelect.firstChild) {
         el.repoSelect.removeChild(el.repoSelect.firstChild);
       }
@@ -202,8 +225,8 @@
         option.title = repo.repoRoot;
         el.repoSelect.appendChild(option);
       }
-      const hasPrev = list.some((r) => r.repoRoot === prev);
-      const nextVal = hasPrev ? prev : (activeRepo?.repoRoot || list[0].repoRoot);
+      const hasTarget = list.some((r) => r.repoRoot === target);
+      const nextVal = hasTarget ? target : list[0].repoRoot;
       el.repoSelect.value = nextVal;
       el.repoSelect.classList.toggle('set', nextVal !== '');
       el.repoSelect.title = nextVal;
@@ -215,6 +238,12 @@
       el.repoName.textContent = activeRepo?.name || '';
       el.repoName.title = activeRepo?.repoRoot || '';
     }
+  }
+
+  function formatRoundStatus(status) {
+    if (status === 'awaiting_reply') return 'Awaiting reply';
+    if (!status || status === 'open') return 'Open';
+    return status;
   }
 
   function renderSummary(data) {
@@ -282,9 +311,10 @@
 
     const openRound = data.openRound || null;
     if (openRound) {
+      const statusText = formatRoundStatus(openRound.status);
       const label = Number.isFinite(openRound.index)
-        ? `Round ${openRound.index} · ${openRound.status || 'open'}`
-        : `${openRound.roundId || 'Round'} · ${openRound.status || 'open'}`;
+        ? `Round ${openRound.index} · ${statusText}`
+        : `${openRound.roundId || 'Round'} · ${statusText}`;
       el.roundBadge.textContent = label;
       el.roundBadge.title = openRound.mode ? `${label} (${openRound.mode})` : label;
       el.roundBadge.classList.remove('hidden');
@@ -298,6 +328,32 @@
     el.badgesRow.classList.toggle('hidden', !badgeVisible);
   }
 
+  function currentPollDelay() {
+    if (isPaneHidden()) return HIDDEN_POLL_MS;
+    if (state.activeRepoRoot) return ACTIVE_POLL_MS;
+    return EMPTY_POLL_MS;
+  }
+
+  function stopPolling() {
+    if (state.pollTimer !== null) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function scheduleNextPoll() {
+    stopPolling();
+    state.pollTimer = setTimeout(() => {
+      state.pollTimer = null;
+      if (isPaneHidden()) {
+        state.wasHidden = true;
+        scheduleNextPoll();
+        return;
+      }
+      void pollSummary();
+    }, currentPollDelay());
+  }
+
   async function syncContext(workspaceUris, force = false) {
     const normalized = Array.isArray(workspaceUris)
       ? workspaceUris.filter((u) => typeof u === 'string' && u.length > 0)
@@ -308,13 +364,14 @@
     }
 
     const gen = ++state.contextGen;
+    const convId = currentConv();
     state.workspaceUris = normalized;
     state.workspaceKey = nextKey;
+    state.lastConvId = convId;
     state.selectedRepoRoot = '';
     state.activeRepoRoot = '';
     state.etag = '';
 
-    const convId = currentConv();
     try {
       const res = await apiPost('/api/context', {
         conversationId: convId || null,
@@ -322,15 +379,18 @@
       });
       if (gen !== state.contextGen) return;
       state.contextReady = true;
+      state.reRegisterBackoffMs = 0;
+      state.nextReRegisterAt = 0;
       setError('');
       if (Array.isArray(res?.repos) && res.repos.length > 0) {
         state.selectedRepoRoot = res.repos[0].repoRoot;
       }
-      await pollSummary();
+      await pollSummary({ force: true });
     } catch (err) {
       if (gen !== state.contextGen) return;
       state.contextReady = false;
       handlePollError(err);
+      scheduleNextPoll();
     }
   }
 
@@ -343,11 +403,44 @@
     }
   }
 
-  async function pollSummary() {
-    if (state.inFlight || isPaneHidden()) return;
-    state.inFlight = true;
-    const gen = state.contextGen;
+  async function pollSummary({ force = false } = {}) {
+    if (!force && isPaneHidden()) {
+      state.wasHidden = true;
+      scheduleNextPoll();
+      return;
+    }
+
     const convId = currentConv();
+    if (convId !== state.lastConvId) {
+      state.lastConvId = convId;
+      state.contextReady = false;
+      state.etag = '';
+      state.selectedRepoRoot = '';
+      state.activeRepoRoot = '';
+      if (state.workspaceUris.length > 0) {
+        void syncContext(state.workspaceUris, true);
+        return;
+      }
+    }
+
+    if (!state.contextReady && state.workspaceUris.length > 0) {
+      if (Date.now() >= state.nextReRegisterAt) {
+        void syncContext(state.workspaceUris, true);
+      } else {
+        scheduleNextPoll();
+      }
+      return;
+    }
+
+    if (state.pollFlight !== null && !force) {
+      state.pendingPoll = true;
+      return;
+    }
+
+    const flight = {};
+    state.pollFlight = flight;
+    state.pendingPoll = false;
+    const gen = state.contextGen;
     const hadLoaded = state.hasLoaded;
 
     try {
@@ -356,10 +449,12 @@
         repoRoot: state.selectedRepoRoot || null,
         etag: state.etag,
       });
-      if (gen !== state.contextGen) return;
+      if (gen !== state.contextGen || state.pollFlight !== flight) return;
 
       state.lastOk = Date.now();
       state.hasLoaded = true;
+      state.reRegisterBackoffMs = 0;
+      state.nextReRegisterAt = 0;
       updateLiveIndicator(false);
       setError('');
 
@@ -372,17 +467,31 @@
         flashLive();
       }
     } catch (err) {
-      if (gen !== state.contextGen) return;
+      if (gen !== state.contextGen || state.pollFlight !== flight) return;
+      if (err && err.status === 403 && state.workspaceUris.length > 0) {
+        state.contextReady = false;
+        if (Date.now() >= state.nextReRegisterAt) {
+          const nextBackoff =
+            state.reRegisterBackoffMs === 0
+              ? 1000
+              : Math.min(state.reRegisterBackoffMs * 2, MAX_BACKOFF_MS);
+          state.reRegisterBackoffMs = nextBackoff;
+          state.nextReRegisterAt = Date.now() + nextBackoff;
+          void syncContext(state.workspaceUris, true);
+          return;
+        }
+      }
       handlePollError(err);
     } finally {
-      state.inFlight = false;
-    }
-  }
-
-  function stopPolling() {
-    if (state.pollTimer !== null) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
+      if (state.pollFlight === flight) {
+        state.pollFlight = null;
+        if (state.pendingPoll) {
+          state.pendingPoll = false;
+          void pollSummary();
+        } else {
+          scheduleNextPoll();
+        }
+      }
     }
   }
 
@@ -390,19 +499,14 @@
     stopPolling();
     if (isPaneHidden()) {
       state.wasHidden = true;
+      scheduleNextPoll();
       return;
     }
     if (immediate) {
       void pollSummary();
+    } else {
+      scheduleNextPoll();
     }
-    state.pollTimer = setInterval(() => {
-      if (isPaneHidden()) {
-        state.wasHidden = true;
-        stopPolling();
-        return;
-      }
-      void pollSummary();
-    }, POLL_MS);
   }
 
   async function handleOpenReview() {
@@ -412,9 +516,18 @@
     el.openBtn.disabled = true;
     el.openBtnLabel.textContent = 'Opening…';
 
+    const useExternal = typeof window.sidecar?.ui?.openExternal === 'function';
+    let popup = null;
+    if (!useExternal) {
+      popup = window.open('', '_blank');
+      if (popup) {
+        popup.opener = null;
+      }
+    }
+
     try {
       const convId = currentConv();
-      const repoRoot = state.activeRepoRoot || state.selectedRepoRoot || null;
+      const repoRoot = state.selectedRepoRoot || state.activeRepoRoot || null;
       const res = await apiPost('/api/launcher/open-url', {
         conversationId: convId || null,
         repoRoot,
@@ -423,12 +536,17 @@
       if (!url) {
         throw new Error('Server did not return a review URL.');
       }
-      if (typeof window.sidecar?.ui?.openExternal === 'function') {
+      if (useExternal) {
         window.sidecar.ui.openExternal(url);
+      } else if (popup && !popup.closed) {
+        popup.location.href = url;
       } else {
-        window.open(url, '_blank', 'noopener,noreferrer');
+        setActionError(`Popup blocked. Open this URL manually: ${url}`);
       }
     } catch (err) {
+      if (popup && !popup.closed) {
+        popup.close();
+      }
       setActionError(err instanceof Error ? err.message : 'Failed to open review UI.');
     } finally {
       state.opening = false;
@@ -442,10 +560,12 @@
       const nextRepo = el.repoSelect.value;
       el.repoSelect.classList.toggle('set', nextRepo !== '');
       el.repoSelect.title = nextRepo;
+      state.contextGen += 1;
       state.selectedRepoRoot = nextRepo;
+      state.activeRepoRoot = '';
       state.etag = '';
       setActionError('');
-      void pollSummary();
+      void pollSummary({ force: true });
     });
 
     el.openBtn.addEventListener('click', () => {
@@ -454,6 +574,8 @@
 
     const retry = () => {
       state.etag = '';
+      state.reRegisterBackoffMs = 0;
+      state.nextReRegisterAt = 0;
       setError('');
       void syncContext(state.workspaceUris, true);
       resumePolling(false);
@@ -467,12 +589,6 @@
     initObservers();
     wireControls();
 
-    if (typeof window.sidecar?.onWorkspaceChange === 'function') {
-      window.sidecar.onWorkspaceChange((uris) => {
-        void syncContext(uris);
-      });
-    }
-
     let initialUris = [];
     if (typeof window.sidecar?.getWorkspaceUris === 'function') {
       try {
@@ -483,6 +599,13 @@
     }
 
     await syncContext(initialUris);
+
+    if (typeof window.sidecar?.onWorkspaceChange === 'function') {
+      window.sidecar.onWorkspaceChange((uris) => {
+        void syncContext(uris);
+      });
+    }
+
     resumePolling(false);
   }
 
