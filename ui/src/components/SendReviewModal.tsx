@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
-  CommitInfo,
   ReviewComment,
   ReviewRound,
   RoundMode,
@@ -11,7 +10,6 @@ import {
   formatCommentLocation,
   getErrorMessage,
 } from '../lib/format';
-import { ReclassifyRoundModal } from './ReclassifyRoundModal';
 import styles from './SendReviewModal.module.css';
 
 export interface SendReviewModalProps {
@@ -24,18 +22,7 @@ export interface SendReviewModalProps {
     mode: RoundMode;
     commentIds: string[];
     generalNote: string;
-  }) => Promise<SendReviewRoundResponse | void | null>;
-  // Temporary legacy bridge for App.tsx during Wave 2; removed in Task 8.
-  mode?: 'send' | 'reclassify';
-  rounds?: ReviewRound[];
-  commits?: CommitInfo[];
-  onCloseOrReclassify?: (payload: {
-    roundId: string;
-    action: 'close' | 'reclassify';
-    keepShas: string[];
-    reclassifyKind?: 'one-off' | 'plan';
-    postReviewSha?: string | null;
-  }) => Promise<void>;
+  }) => Promise<SendReviewRoundResponse | null>;
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -63,46 +50,13 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function SendReviewModal(props: SendReviewModalProps) {
-  if (props.mode === 'reclassify') {
-    return (
-      <ReclassifyRoundModal
-        open={props.open}
-        onClose={props.onClose}
-        openRound={props.openRound}
-        rounds={props.rounds ?? []}
-        commits={props.commits ?? []}
-        onCloseOrReclassify={props.onCloseOrReclassify ?? (async () => {})}
-      />
-    );
-  }
-
-  return (
-    <SendReviewDialog
-      open={props.open}
-      onClose={props.onClose}
-      conversationId={props.conversationId}
-      comments={props.comments}
-      onSubmitReview={props.onSubmitReview}
-    />
-  );
-}
-
-interface SendReviewDialogProps {
-  open: boolean;
-  onClose: () => void;
-  conversationId: string | null;
-  comments: ReviewComment[];
-  onSubmitReview: SendReviewModalProps['onSubmitReview'];
-}
-
-function SendReviewDialog({
+export function SendReviewModal({
   open,
   onClose,
   conversationId,
   comments,
   onSubmitReview,
-}: SendReviewDialogProps) {
+}: SendReviewModalProps) {
   const [selectedCommentIds, setSelectedCommentIds] = useState<Set<string>>(() => new Set());
   const [showOtherComments, setShowOtherComments] = useState(false);
   const [generalNote, setGeneralNote] = useState('');

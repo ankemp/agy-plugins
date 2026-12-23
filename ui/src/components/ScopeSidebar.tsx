@@ -1,42 +1,32 @@
 import { useMemo, useState } from 'react';
 import {
   getFileSelectionKey,
-  type CommitInfo,
   type DiffFileSummary,
   type PivotMode,
   type ReviewSnapshotDataResponse,
   type RoundPoint,
+  type ScopeSelection,
 } from '../api/types';
 import { shouldAutoCollapse } from '../lib/autoCollapse';
+import { formatRoundStatus, statusBadgeKey } from '../lib/format';
+import {
+  buildProvenanceGroups,
+  buildWaveGroups,
+  buildWorkerGroups,
+  isSameScope,
+  resolveScopedView,
+} from '../lib/scope';
 import styles from './ScopeSidebar.module.css';
 
 export interface ScopeSidebarProps {
   pivot: PivotMode;
   snapshot: ReviewSnapshotDataResponse;
-  selectedScopeId: string | null;
-  onSelectScope: (scopeId: string | null) => void;
+  selectedScope: ScopeSelection;
+  onSelectScope: (scope: ScopeSelection) => void;
   selectedFileKey: string | null;
   onSelectFile: (fileKey: string) => void;
   onToggleViewed: (file: DiffFileSummary, viewed: boolean) => void;
   onJumpToPlanSection: (rosterName: string) => void;
-}
-
-export function formatRoundScopeId(roundId: string, point: RoundPoint): string {
-  return `${roundId}:${point}`;
-}
-
-export function parseRoundScopeId(
-  scopeId: string | null,
-): { roundId: string; point: RoundPoint | null } | null {
-  if (!scopeId) return null;
-  const idx = scopeId.lastIndexOf(':');
-  if (idx > 0) {
-    const suffix = scopeId.slice(idx + 1);
-    if (suffix === 'post' || suffix === 'pre') {
-      return { roundId: scopeId.slice(0, idx), point: suffix };
-    }
-  }
-  return { roundId: scopeId, point: null };
 }
 
 interface TreeFolderNode {
@@ -158,40 +148,10 @@ function shortSha(sha: string | null): string {
   return sha ? sha.slice(0, 7) : 'none';
 }
 
-function statusClass(status: DiffFileSummary['status']): string {
-  switch (status) {
-    case 'A':
-      return styles.statusA;
-    case 'M':
-      return styles.statusM;
-    case 'D':
-      return styles.statusD;
-    case 'R':
-      return styles.statusR;
-    case 'C':
-      return styles.statusC;
-    default:
-      return styles.statusU;
-  }
-}
-
-function filterFilesByCommits(
-  allFiles: DiffFileSummary[],
-  commits: CommitInfo[],
-): DiffFileSummary[] {
-  const pathSet = new Set<string>();
-  for (const commit of commits) {
-    for (const filePath of commit.files) {
-      pathSet.add(filePath);
-    }
-  }
-  return allFiles.filter((file) => pathSet.has(file.path));
-}
-
 export function ScopeSidebar({
   pivot,
   snapshot,
-  selectedScopeId,
+  selectedScope,
   onSelectScope,
   selectedFileKey,
   onSelectFile,
@@ -213,162 +173,14 @@ export function ScopeSidebar({
     return map;
   }, [snapshot.comments]);
 
-  const waveGroups = useMemo(() => {
-    const map = new Map<
-      string,
-      { id: string; title: string; commits: CommitInfo[]; files: DiffFileSummary[] }
-    >();
-
-    for (const thread of snapshot.swarm?.threads ?? []) {
-      map.set(thread.id, {
-        id: thread.id,
-        title: thread.title || thread.id,
-        commits: [],
-        files: [],
-      });
-    }
-
-    for (const commit of snapshot.commits) {
-      const waveId = commit.provenance.wave;
-      if (!waveId) continue;
-      let group = map.get(waveId);
-      if (!group) {
-        group = { id: waveId, title: waveId, commits: [], files: [] };
-        map.set(waveId, group);
-      }
-      group.commits.push(commit);
-    }
-
-    for (const group of map.values()) {
-      group.files = filterFilesByCommits(snapshot.files, group.commits);
-    }
-
-    const unassignedCommits = snapshot.commits.filter((c) => !c.provenance.wave);
-    if (unassignedCommits.length > 0) {
-      map.set('__unassigned__', {
-        id: '__unassigned__',
-        title: 'Unassigned commits',
-        commits: unassignedCommits,
-        files: filterFilesByCommits(snapshot.files, unassignedCommits),
-      });
-    }
-
-    return Array.from(map.values());
-  }, [snapshot.commits, snapshot.files, snapshot.swarm]);
-
-  const workerGroups = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        rosterName: string;
-        commits: CommitInfo[];
-        worktreeFiles: DiffFileSummary[];
-        isLive: boolean;
-        wave: string | null;
-      }
-    >();
-
-    for (const commit of snapshot.commits) {
-      const task = commit.provenance.task;
-      if (!task) continue;
-      let group = map.get(task);
-      if (!group) {
-        group = {
-          rosterName: task,
-          commits: [],
-          worktreeFiles: [],
-          isLive: false,
-          wave: commit.provenance.wave,
-        };
-        map.set(task, group);
-      }
-      group.commits.push(commit);
-      if (!group.wave && commit.provenance.wave) {
-        group.wave = commit.provenance.wave;
-      }
-    }
-
-    for (const wt of snapshot.worktrees) {
-      let group = map.get(wt.workerName);
-      if (!group) {
-        group = {
-          rosterName: wt.workerName,
-          commits: [],
-          worktreeFiles: [],
-          isLive: true,
-          wave: wt.wave,
-        };
-        map.set(wt.workerName, group);
-      }
-      group.isLive = true;
-      group.worktreeFiles = wt.files;
-      if (!group.wave && wt.wave) {
-        group.wave = wt.wave;
-      }
-    }
-
-    return Array.from(map.values());
-  }, [snapshot.commits, snapshot.worktrees]);
-
-  const provenanceGroups = useMemo(() => {
-    const planCommits = snapshot.commits.filter((c) => c.provenance.kind === 'plan');
-    const followupCommits = snapshot.commits.filter(
-      (c) => c.provenance.kind === 'review-followup',
-    );
-    const oneOffCommits = snapshot.commits.filter((c) => c.provenance.kind === 'one-off');
-    const uncommittedFiles = snapshot.files.filter((f) => f.hasUncommitted);
-
-    return [
-      {
-        id: 'plan',
-        label: 'Plan',
-        commitCount: planCommits.length,
-        files: filterFilesByCommits(snapshot.files, planCommits),
-      },
-      {
-        id: 'review-followup',
-        label: 'Review Follow-up',
-        commitCount: followupCommits.length,
-        files: filterFilesByCommits(snapshot.files, followupCommits),
-      },
-      {
-        id: 'one-off',
-        label: 'One-off / Unplanned',
-        commitCount: oneOffCommits.length,
-        files: filterFilesByCommits(snapshot.files, oneOffCommits),
-      },
-      {
-        id: 'uncommitted',
-        label: 'Uncommitted',
-        commitCount: 0,
-        files: uncommittedFiles,
-      },
-    ];
-  }, [snapshot.commits, snapshot.files]);
+  const waveGroups = useMemo(() => buildWaveGroups(snapshot), [snapshot]);
+  const workerGroups = useMemo(() => buildWorkerGroups(snapshot), [snapshot]);
+  const provenanceGroups = useMemo(() => buildProvenanceGroups(snapshot), [snapshot]);
 
   const visibleFiles = useMemo((): DiffFileSummary[] => {
-    if (!selectedScopeId || pivot === 'all' || pivot === 'round') {
-      return snapshot.files;
-    }
-    if (pivot === 'wave') {
-      return waveGroups.find((g) => g.id === selectedScopeId)?.files ?? snapshot.files;
-    }
-    if (pivot === 'worker') {
-      const worker = workerGroups.find((g) => g.rosterName === selectedScopeId);
-      if (!worker) return snapshot.files;
-      if (worker.isLive && worker.worktreeFiles.length > 0 && worker.commits.length === 0) {
-        return worker.worktreeFiles;
-      }
-      const landed = filterFilesByCommits(snapshot.files, worker.commits);
-      return worker.worktreeFiles.length > 0 ? [...worker.worktreeFiles, ...landed] : landed;
-    }
-    if (pivot === 'provenance') {
-      return (
-        provenanceGroups.find((g) => g.id === selectedScopeId)?.files ?? snapshot.files
-      );
-    }
-    return snapshot.files;
-  }, [pivot, provenanceGroups, selectedScopeId, snapshot.files, waveGroups, workerGroups]);
+    const scoped = resolveScopedView(snapshot, pivot, selectedScope);
+    return scoped.isValid ? scoped.files : snapshot.files;
+  }, [pivot, selectedScope, snapshot]);
 
   const tree = useMemo(() => buildDirectoryTree(visibleFiles), [visibleFiles]);
   const allFolderKeys = useMemo(() => collectFolderKeys(tree), [tree]);
@@ -399,7 +211,7 @@ export function ScopeSidebar({
     });
   };
 
-  const parsedRoundScope = pivot === 'round' ? parseRoundScopeId(selectedScopeId) : null;
+  const activeRoundScope = selectedScope.kind === 'round' ? selectedScope : null;
 
   function renderTreeNodes(nodes: TreeNode[], depth: number) {
     return nodes.map((node) => {
@@ -462,7 +274,7 @@ export function ScopeSidebar({
             onClick={(e) => e.stopPropagation()}
             onChange={(e) => onToggleViewed(file, e.target.checked)}
           />
-          <span className={`${styles.statusBadge} ${statusClass(file.status)}`}>
+          <span className={`${styles.statusBadge} ${styles[statusBadgeKey(file.status)]}`}>
             {file.status}
           </span>
           <span className={styles.fileName}>{node.name}</span>
@@ -517,11 +329,11 @@ export function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Waves</span>
-              {selectedScopeId ? (
+              {selectedScope.kind !== 'all' ? (
                 <button
                   type="button"
                   className={styles.linkBtn}
-                  onClick={() => onSelectScope(null)}
+                  onClick={() => onSelectScope({ kind: 'all' })}
                 >
                   Show all
                 </button>
@@ -532,7 +344,8 @@ export function ScopeSidebar({
             ) : (
               <div className={styles.scopeList}>
                 {waveGroups.map((group) => {
-                  const active = selectedScopeId === group.id;
+                  const waveScope: ScopeSelection = { kind: 'wave', waveId: group.id };
+                  const active = isSameScope(selectedScope, waveScope);
                   return (
                     <div
                       key={group.id}
@@ -541,7 +354,7 @@ export function ScopeSidebar({
                       <button
                         type="button"
                         className={styles.scopeBtn}
-                        onClick={() => onSelectScope(active ? null : group.id)}
+                        onClick={() => onSelectScope(active ? { kind: 'all' } : waveScope)}
                       >
                         <div style={{ minWidth: 0 }}>
                           <div className={styles.scopeTitleRow}>
@@ -566,11 +379,11 @@ export function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Workers</span>
-              {selectedScopeId ? (
+              {selectedScope.kind !== 'all' ? (
                 <button
                   type="button"
                   className={styles.linkBtn}
-                  onClick={() => onSelectScope(null)}
+                  onClick={() => onSelectScope({ kind: 'all' })}
                 >
                   Show all
                 </button>
@@ -581,16 +394,14 @@ export function ScopeSidebar({
             ) : (
               <div className={styles.scopeList}>
                 {workerGroups.map((worker) => {
-                  const active = selectedScopeId === worker.rosterName;
+                  const workerScope: ScopeSelection = {
+                    kind: 'worker',
+                    workerName: worker.rosterName,
+                  };
+                  const active = isSameScope(selectedScope, workerScope);
                   const brief = snapshot.swarm?.briefs?.[worker.rosterName];
                   const briefExpanded = expandedBriefs.has(worker.rosterName);
-                  const fileCount =
-                    worker.isLive && worker.worktreeFiles.length > 0 && worker.commits.length === 0
-                      ? worker.worktreeFiles.length
-                      : new Set([
-                          ...worker.worktreeFiles.map((f) => f.path),
-                          ...filterFilesByCommits(snapshot.files, worker.commits).map((f) => f.path),
-                        ]).size;
+                  const fileCount = worker.files.length;
 
                   return (
                     <div
@@ -600,7 +411,7 @@ export function ScopeSidebar({
                       <button
                         type="button"
                         className={styles.scopeBtn}
-                        onClick={() => onSelectScope(active ? null : worker.rosterName)}
+                        onClick={() => onSelectScope(active ? { kind: 'all' } : workerScope)}
                       >
                         <div style={{ minWidth: 0 }}>
                           <div className={styles.scopeTitleRow}>
@@ -654,11 +465,11 @@ export function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Provenance</span>
-              {selectedScopeId ? (
+              {selectedScope.kind !== 'all' ? (
                 <button
                   type="button"
                   className={styles.linkBtn}
-                  onClick={() => onSelectScope(null)}
+                  onClick={() => onSelectScope({ kind: 'all' })}
                 >
                   Show all
                 </button>
@@ -666,7 +477,8 @@ export function ScopeSidebar({
             </div>
             <div className={styles.scopeList}>
               {provenanceGroups.map((group) => {
-                const active = selectedScopeId === group.id;
+                const provScope: ScopeSelection = { kind: 'provenance', bucket: group.id };
+                const active = isSameScope(selectedScope, provScope);
                 const badgeClass =
                   group.id === 'plan'
                     ? styles.pillPrimary
@@ -683,7 +495,7 @@ export function ScopeSidebar({
                     <button
                       type="button"
                       className={styles.scopeBtn}
-                      onClick={() => onSelectScope(active ? null : group.id)}
+                      onClick={() => onSelectScope(active ? { kind: 'all' } : provScope)}
                     >
                       <div style={{ minWidth: 0 }}>
                         <div className={styles.scopeTitleRow}>
@@ -708,11 +520,11 @@ export function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Review Rounds</span>
-              {selectedScopeId ? (
+              {selectedScope.kind !== 'all' ? (
                 <button
                   type="button"
                   className={styles.linkBtn}
-                  onClick={() => onSelectScope(null)}
+                  onClick={() => onSelectScope({ kind: 'all' })}
                 >
                   Clear
                 </button>
@@ -723,10 +535,10 @@ export function ScopeSidebar({
             ) : (
               <div className={styles.scopeList}>
                 {snapshot.rounds.map((round) => {
-                  const isActive = parsedRoundScope?.roundId === round.roundId;
+                  const isActive = activeRoundScope?.roundId === round.roundId;
                   const activePoint: RoundPoint =
-                    isActive && parsedRoundScope?.point
-                      ? parsedRoundScope.point
+                    isActive && activeRoundScope
+                      ? activeRoundScope.point
                       : round.postReviewSha
                         ? 'post'
                         : 'pre';
@@ -742,7 +554,9 @@ export function ScopeSidebar({
                         className={styles.scopeBtn}
                         onClick={() =>
                           onSelectScope(
-                            isActive ? null : formatRoundScopeId(round.roundId, defaultPoint),
+                            isActive
+                              ? { kind: 'all' }
+                              : { kind: 'round', roundId: round.roundId, point: defaultPoint },
                           )
                         }
                       >
@@ -751,7 +565,9 @@ export function ScopeSidebar({
                             <span className={`${styles.scopeTitle} ${styles.mono}`}>
                               {round.roundId}
                             </span>
-                            <span className={styles.pill}>{round.status}</span>
+                            <span className={styles.pill}>
+                              {formatRoundStatus(round.status)}
+                            </span>
                           </div>
                           <div className={styles.scopeSub}>
                             <span className={styles.mono}>
@@ -768,7 +584,13 @@ export function ScopeSidebar({
                             isActive && activePoint === 'post' ? styles.miniBtnActive : ''
                           }`}
                           disabled={!round.postReviewSha}
-                          onClick={() => onSelectScope(formatRoundScopeId(round.roundId, 'post'))}
+                          onClick={() =>
+                            onSelectScope({
+                              kind: 'round',
+                              roundId: round.roundId,
+                              point: 'post',
+                            })
+                          }
                         >
                           post
                         </button>
@@ -778,7 +600,13 @@ export function ScopeSidebar({
                             isActive && activePoint === 'pre' ? styles.miniBtnActive : ''
                           }`}
                           disabled={!round.preReviewSha}
-                          onClick={() => onSelectScope(formatRoundScopeId(round.roundId, 'pre'))}
+                          onClick={() =>
+                            onSelectScope({
+                              kind: 'round',
+                              roundId: round.roundId,
+                              point: 'pre',
+                            })
+                          }
                         >
                           pre
                         </button>
