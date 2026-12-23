@@ -1,0 +1,526 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  EMPTY_TREE_SHA,
+  runGit,
+  detectGitRoots,
+  resolveBaseRef,
+  listCommits,
+  resolveCommitShas,
+  getBranchDiffSummary,
+  getFilePatch,
+  listVerifiedWorktrees,
+  getWorktreeChanges,
+} from '../sidecars/review/lib/git.mjs';
+
+function gitSync(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function initRepo(dir, branch = 'main') {
+  fs.mkdirSync(dir, { recursive: true });
+  gitSync(dir, ['init', '-b', branch]);
+  gitSync(dir, ['config', 'user.name', 'Test User']);
+  gitSync(dir, ['config', 'user.email', 'test@example.com']);
+  gitSync(dir, ['config', 'commit.gpgsign', 'false']);
+}
+
+function commitFile(dir, relPath, content, message, dateIso) {
+  const full = path.join(dir, relPath);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content);
+  gitSync(dir, ['add', '--', relPath]);
+  const env = { ...process.env };
+  if (dateIso) {
+    env.GIT_AUTHOR_DATE = dateIso;
+    env.GIT_COMMITTER_DATE = dateIso;
+  }
+  execFileSync('git', ['commit', '-m', message], { cwd: dir, encoding: 'utf8', env });
+  return gitSync(dir, ['rev-parse', 'HEAD']);
+}
+
+describe('git.mjs', () => {
+  let tmpRoot;
+  let mainRepo;
+  let mainBaseSha;
+  let featCommit1;
+  let featCommit2;
+  let featCommit3;
+  let unbornRepo;
+  let singleBranchRepo;
+  let singleC1;
+  let singleC2;
+  let nonGitDir;
+  let wtPath;
+
+  before(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-review-git-test-'));
+
+    // 1. Main repo with main branch + feature branch covering A/M/R/D/binary
+    mainRepo = path.join(tmpRoot, 'main-repo');
+    initRepo(mainRepo, 'main');
+    mainBaseSha = commitFile(
+      mainRepo,
+      'keep.txt',
+      'line1\nline2\nline3\n',
+      'initial main commit',
+      '2026-01-01T10:00:00Z',
+    );
+    commitFile(
+      mainRepo,
+      'to-delete.txt',
+      'bye line 1\nbye line 2\n',
+      'add to-delete',
+      '2026-01-01T10:01:00Z',
+    );
+    commitFile(
+      mainRepo,
+      'old-name.txt',
+      'rename me\nline two\nline three\n',
+      'add old-name',
+      '2026-01-01T10:02:00Z',
+    );
+    mainBaseSha = gitSync(mainRepo, ['rev-parse', 'HEAD']);
+
+    gitSync(mainRepo, ['checkout', '-b', 'feat/review']);
+    featCommit1 = commitFile(
+      mainRepo,
+      'added.txt',
+      'hello\nworld\n',
+      'feat: add file',
+      '2026-01-01T11:00:00Z',
+    );
+
+    // Modify keep.txt and add binary file
+    fs.writeFileSync(path.join(mainRepo, 'keep.txt'), 'line1\nline2-edited\nline3\nline4\n');
+    const binBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff]);
+    fs.writeFileSync(path.join(mainRepo, 'image.bin'), binBuf);
+    gitSync(mainRepo, ['add', '--', 'keep.txt', 'image.bin']);
+    execFileSync('git', ['commit', '-m', 'feat: modify keep and add binary'], {
+      cwd: mainRepo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_DATE: '2026-01-01T11:01:00Z',
+        GIT_COMMITTER_DATE: '2026-01-01T11:01:00Z',
+      },
+    });
+    featCommit2 = gitSync(mainRepo, ['rev-parse', 'HEAD']);
+
+    // Rename old-name.txt -> new-name.txt and delete to-delete.txt
+    gitSync(mainRepo, ['mv', 'old-name.txt', 'new-name.txt']);
+    gitSync(mainRepo, ['rm', 'to-delete.txt']);
+    execFileSync('git', ['commit', '-m', 'feat: rename and delete'], {
+      cwd: mainRepo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_DATE: '2026-01-01T11:02:00Z',
+        GIT_COMMITTER_DATE: '2026-01-01T11:02:00Z',
+      },
+    });
+    featCommit3 = gitSync(mainRepo, ['rev-parse', 'HEAD']);
+
+    // 2. Unborn repo (no commits yet)
+    unbornRepo = path.join(tmpRoot, 'unborn-repo');
+    initRepo(unbornRepo, 'main');
+
+    // 3. Single-branch repo (only main, no remote)
+    singleBranchRepo = path.join(tmpRoot, 'single-branch-repo');
+    initRepo(singleBranchRepo, 'main');
+    singleC1 = commitFile(
+      singleBranchRepo,
+      'first.txt',
+      'alpha\nbeta\n',
+      'single: first',
+      '2026-01-02T10:00:00Z',
+    );
+    singleC2 = commitFile(
+      singleBranchRepo,
+      'second.txt',
+      'gamma\n',
+      'single: second',
+      '2026-01-02T10:01:00Z',
+    );
+
+    // 4. Non-git directory
+    nonGitDir = path.join(tmpRoot, 'not-a-repo');
+    fs.mkdirSync(nonGitDir, { recursive: true });
+
+    // 5. Worktree path
+    wtPath = path.join(tmpRoot, 'wt-worker-1');
+  });
+
+  after(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('exports the canonical EMPTY_TREE_SHA constant', () => {
+    assert.equal(EMPTY_TREE_SHA, '4b825dc642cb6eb9a060e54bf8d69288fbee4904');
+  });
+
+  describe('runGit', () => {
+    it('returns stdout and stderr on success', async () => {
+      const res = await runGit(mainRepo, ['rev-parse', '--abbrev-ref', 'HEAD']);
+      assert.equal(res.stdout.trim(), 'feat/review');
+      assert.equal(typeof res.stderr, 'string');
+    });
+
+    it('rejects with structured error containing exit code and stderr on failure', async () => {
+      await assert.rejects(
+        () => runGit(mainRepo, ['rev-parse', '--verify', 'does-not-exist-ref']),
+        (err) => {
+          assert.ok(err instanceof Error);
+          assert.ok(err.code !== undefined && err.code !== 0);
+          assert.equal(typeof err.stderr, 'string');
+          assert.ok(err.stderr.length > 0);
+          return true;
+        },
+      );
+    });
+  });
+
+  describe('detectGitRoots', () => {
+    it('deduplicates nested paths, skips non-git dirs, and handles unborn HEAD', async () => {
+      const nestedDir = path.join(mainRepo, 'nested-sub');
+      fs.mkdirSync(nestedDir, { recursive: true });
+
+      const roots = await detectGitRoots([
+        mainRepo,
+        nestedDir,
+        nonGitDir,
+        path.join(tmpRoot, 'missing-dir'),
+        unbornRepo,
+      ]);
+
+      assert.equal(roots.length, 2);
+      const realMain = fs.realpathSync(mainRepo);
+      const realUnborn = fs.realpathSync(unbornRepo);
+
+      const mainEntry = roots.find((r) => r.repoRoot === realMain);
+      assert.ok(mainEntry);
+      assert.equal(mainEntry.name, path.basename(realMain));
+      assert.equal(mainEntry.branch, 'feat/review');
+      assert.equal(mainEntry.headSha, featCommit3);
+
+      const unbornEntry = roots.find((r) => r.repoRoot === realUnborn);
+      assert.ok(unbornEntry);
+      assert.equal(unbornEntry.branch, 'main');
+      assert.equal(unbornEntry.headSha, null);
+    });
+  });
+
+  describe('resolveBaseRef', () => {
+    it('enforces strict priority: overrideBaseRef > recordedBaseSha > merge-base > empty-tree', async () => {
+      // 1. override wins over recorded and merge-base
+      const byOverride = await resolveBaseRef(mainRepo, {
+        overrideBaseRef: featCommit1,
+        recordedBaseSha: featCommit2,
+      });
+      assert.equal(byOverride.source, 'override');
+      assert.equal(byOverride.baseRef, featCommit1);
+      assert.equal(byOverride.baseSha, featCommit1);
+      assert.ok(Array.isArray(byOverride.availableRefs));
+      assert.ok(byOverride.availableRefs.includes('main'));
+
+      // 2. recorded wins over merge-base
+      const byRecorded = await resolveBaseRef(mainRepo, {
+        recordedBaseSha: featCommit1,
+      });
+      assert.equal(byRecorded.source, 'recorded');
+      assert.equal(byRecorded.baseRef, featCommit1);
+      assert.equal(byRecorded.baseSha, featCommit1);
+
+      // 3. merge-base with main when neither override nor recorded is provided
+      const byMergeBase = await resolveBaseRef(mainRepo, {});
+      assert.equal(byMergeBase.source, 'merge-base');
+      assert.equal(byMergeBase.baseRef, 'main');
+      assert.equal(byMergeBase.baseSha, mainBaseSha);
+
+      // 4. empty-tree fallback on single-branch repo (only main, no remote)
+      const bySingle = await resolveBaseRef(singleBranchRepo, {});
+      assert.equal(bySingle.source, 'empty-tree');
+      assert.equal(bySingle.baseSha, EMPTY_TREE_SHA);
+
+      // 5. empty-tree fallback on unborn repo
+      const byUnborn = await resolveBaseRef(unbornRepo, {});
+      assert.equal(byUnborn.source, 'empty-tree');
+      assert.equal(byUnborn.baseSha, EMPTY_TREE_SHA);
+    });
+
+    it('rejects refs starting with -', async () => {
+      await assert.rejects(() =>
+        resolveBaseRef(mainRepo, { overrideBaseRef: '--exec=whoami' }),
+      );
+      await assert.rejects(() =>
+        resolveBaseRef(mainRepo, { recordedBaseSha: '-n' }),
+      );
+    });
+  });
+
+  describe('listCommits', () => {
+    it('returns commits in strict oldest-first chronological order with touched files', async () => {
+      const commits = await listCommits(mainRepo, mainBaseSha, 'HEAD');
+      assert.deepEqual(
+        commits.map((c) => c.sha),
+        [featCommit1, featCommit2, featCommit3],
+      );
+      assert.equal(commits[0].shortSha, featCommit1.slice(0, 7));
+      assert.equal(commits[0].subject, 'feat: add file');
+      assert.equal(commits[0].author, 'Test User');
+      assert.ok(commits[0].committedAt.includes('2026-01-01'));
+      assert.deepEqual(commits[0].files, ['added.txt']);
+      assert.ok(commits[1].files.includes('keep.txt'));
+      assert.ok(commits[1].files.includes('image.bin'));
+    });
+
+    it('walks all commits when baseSha is EMPTY_TREE_SHA or null without failing', async () => {
+      const c1 = await listCommits(singleBranchRepo, EMPTY_TREE_SHA, 'HEAD');
+      assert.deepEqual(
+        c1.map((c) => c.sha),
+        [singleC1, singleC2],
+      );
+
+      const c2 = await listCommits(singleBranchRepo, null, 'HEAD');
+      assert.deepEqual(
+        c2.map((c) => c.sha),
+        [singleC1, singleC2],
+      );
+    });
+
+    it('returns [] cleanly on an unborn-HEAD repo', async () => {
+      const commits = await listCommits(unbornRepo, EMPTY_TREE_SHA, 'HEAD');
+      assert.deepEqual(commits, []);
+    });
+  });
+
+  describe('resolveCommitShas', () => {
+    it('expands 7-char SHAs to 40-char SHAs, deduplicates, omits unknown, and rejects flag-like inputs', async () => {
+      const short1 = featCommit1.slice(0, 7);
+      const short2 = featCommit2.slice(0, 9);
+      const resolved = await resolveCommitShas(mainRepo, [
+        short1,
+        short1,
+        short2,
+        'deadbeefdead',
+        '--help',
+        'not-hex!',
+        '',
+      ]);
+      assert.equal(resolved.get(short1), featCommit1);
+      assert.equal(resolved.get(short2), featCommit2);
+      assert.equal(resolved.has('deadbeefdead'), false);
+      assert.equal(resolved.has('--help'), false);
+      assert.equal(resolved.has('not-hex!'), false);
+      assert.equal(resolved.size, 2);
+    });
+  });
+
+  describe('getBranchDiffSummary & getFilePatch', () => {
+    it('summarizes added, modified, renamed, deleted, and binary files and returns patches', async () => {
+      const summary = await getBranchDiffSummary(mainRepo, mainBaseSha, 'HEAD', {
+        includeUncommitted: false,
+      });
+      const byPath = new Map(summary.files.map((f) => [f.path, f]));
+
+      assert.equal(byPath.get('added.txt').status, 'A');
+      assert.equal(byPath.get('added.txt').additions, 2);
+      assert.equal(byPath.get('added.txt').deletions, 0);
+      assert.equal(byPath.get('added.txt').isBinary, false);
+      assert.equal(byPath.get('added.txt').hasUncommitted, false);
+      assert.match(byPath.get('added.txt').contentHash, /^[0-9a-f]+$/);
+
+      assert.equal(byPath.get('keep.txt').status, 'M');
+      assert.equal(byPath.get('keep.txt').additions, 2);
+      assert.equal(byPath.get('keep.txt').deletions, 1);
+
+      assert.equal(byPath.get('new-name.txt').status, 'R');
+      assert.equal(byPath.get('new-name.txt').oldPath, 'old-name.txt');
+
+      assert.equal(byPath.get('to-delete.txt').status, 'D');
+      assert.equal(byPath.get('to-delete.txt').deletions, 2);
+
+      assert.equal(byPath.get('image.bin').status, 'A');
+      assert.equal(byPath.get('image.bin').isBinary, true);
+
+      assert.equal(summary.totalAdditions, 4);
+      assert.equal(summary.totalDeletions, 3);
+
+      const addedPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', 'added.txt');
+      assert.equal(addedPatch.isBinary, false);
+      assert.equal(addedPatch.truncated, false);
+      assert.ok(addedPatch.patch.includes('+hello'));
+
+      const modPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', 'keep.txt');
+      assert.ok(modPatch.patch.includes('-line2'));
+      assert.ok(modPatch.patch.includes('+line2-edited'));
+
+      const delPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', 'to-delete.txt');
+      assert.ok(delPatch.patch.includes('-bye line 1'));
+
+      const renPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', 'new-name.txt');
+      assert.ok(renPatch.patch.length > 0);
+
+      const binPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', 'image.bin');
+      assert.equal(binPatch.isBinary, true);
+    });
+
+    it('includes uncommitted & untracked files, updates contentHash on edit, and enforces maxPatchBytes', async () => {
+      const untrackedRel = 'untracked-note.txt';
+      const untrackedAbs = path.join(mainRepo, untrackedRel);
+      const keepAbs = path.join(mainRepo, 'keep.txt');
+      const origKeep = fs.readFileSync(keepAbs, 'utf8');
+
+      try {
+        fs.writeFileSync(untrackedAbs, 'untracked line 1\nuntracked line 2\n');
+        fs.writeFileSync(keepAbs, `${origKeep}extra working edit\n`);
+
+        const s1 = await getBranchDiffSummary(mainRepo, mainBaseSha, 'HEAD', {
+          includeUncommitted: true,
+        });
+        const fKeep1 = s1.files.find((f) => f.path === 'keep.txt');
+        const fUntracked1 = s1.files.find((f) => f.path === untrackedRel);
+
+        assert.ok(fKeep1);
+        assert.equal(fKeep1.hasUncommitted, true);
+        assert.ok(fUntracked1);
+        assert.equal(fUntracked1.hasUncommitted, true);
+        assert.equal(fUntracked1.additions, 2);
+
+        const untrackedPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', untrackedRel, {
+          includeUncommitted: true,
+        });
+        assert.equal(untrackedPatch.isBinary, false);
+        assert.ok(untrackedPatch.patch.includes('+untracked line 1'));
+
+        // Edit both files and verify contentHash changes
+        fs.writeFileSync(untrackedAbs, 'untracked line 1\nuntracked line 2 changed\n');
+        fs.writeFileSync(keepAbs, `${origKeep}different working edit\n`);
+
+        const s2 = await getBranchDiffSummary(mainRepo, mainBaseSha, 'HEAD', {
+          includeUncommitted: true,
+        });
+        const fKeep2 = s2.files.find((f) => f.path === 'keep.txt');
+        const fUntracked2 = s2.files.find((f) => f.path === untrackedRel);
+
+        assert.notEqual(fKeep1.contentHash, fKeep2.contentHash);
+        assert.notEqual(fUntracked1.contentHash, fUntracked2.contentHash);
+
+        // Enforce maxPatchBytes truncation
+        const bigPatch = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', 'keep.txt', {
+          includeUncommitted: true,
+          maxPatchBytes: 40,
+        });
+        assert.equal(bigPatch.truncated, true);
+        assert.ok(Buffer.byteLength(bigPatch.patch, 'utf8') <= 40);
+      } finally {
+        fs.writeFileSync(keepAbs, origKeep);
+        fs.rmSync(untrackedAbs, { force: true });
+      }
+    });
+
+    it('handles EMPTY_TREE_SHA on single-branch repos and unborn-HEAD repos cleanly', async () => {
+      const singleSummary = await getBranchDiffSummary(singleBranchRepo, EMPTY_TREE_SHA, 'HEAD');
+      assert.equal(singleSummary.files.length, 2);
+      const firstPatch = await getFilePatch(singleBranchRepo, EMPTY_TREE_SHA, 'HEAD', 'first.txt');
+      assert.ok(firstPatch.patch.includes('+alpha'));
+
+      // Unborn repo with no uncommitted files
+      const emptyUnborn = await getBranchDiffSummary(unbornRepo, EMPTY_TREE_SHA, 'HEAD', {
+        includeUncommitted: false,
+      });
+      assert.deepEqual(emptyUnborn.files, []);
+
+      // Unborn repo with staged + untracked files
+      const stagedAbs = path.join(unbornRepo, 'staged.txt');
+      const untrackedAbs = path.join(unbornRepo, 'draft.txt');
+      try {
+        fs.writeFileSync(stagedAbs, 'staged content\n');
+        gitSync(unbornRepo, ['add', '--', 'staged.txt']);
+        fs.writeFileSync(untrackedAbs, 'draft content\n');
+
+        const unbornSummary = await getBranchDiffSummary(unbornRepo, EMPTY_TREE_SHA, 'HEAD', {
+          includeUncommitted: true,
+        });
+        const byPath = new Map(unbornSummary.files.map((f) => [f.path, f]));
+        assert.ok(byPath.has('staged.txt'));
+        assert.ok(byPath.has('draft.txt'));
+        assert.equal(byPath.get('staged.txt').hasUncommitted, true);
+        assert.equal(byPath.get('draft.txt').hasUncommitted, true);
+
+        const stagedPatch = await getFilePatch(unbornRepo, EMPTY_TREE_SHA, 'HEAD', 'staged.txt', {
+          includeUncommitted: true,
+        });
+        assert.ok(stagedPatch.patch.includes('+staged content'));
+
+        const draftPatch = await getFilePatch(unbornRepo, EMPTY_TREE_SHA, 'HEAD', 'draft.txt', {
+          includeUncommitted: true,
+        });
+        assert.ok(draftPatch.patch.includes('+draft content'));
+      } finally {
+        execFileSync('git', ['rm', '--cached', '-f', '--', 'staged.txt'], { cwd: unbornRepo });
+        fs.rmSync(stagedAbs, { force: true });
+        fs.rmSync(untrackedAbs, { force: true });
+      }
+    });
+  });
+
+  describe('listVerifiedWorktrees & getWorktreeChanges', () => {
+    it('lists worktrees, inspects live changes with contentHash/worktreePath, and returns vanished:true after removal', async () => {
+      gitSync(mainRepo, ['worktree', 'add', '-b', 'worker/wt-1', wtPath, mainBaseSha]);
+      const realWt = fs.realpathSync(wtPath);
+
+      const worktrees = await listVerifiedWorktrees(mainRepo);
+      const wtEntry = worktrees.find((w) => w.path === realWt);
+      assert.ok(wtEntry);
+      assert.equal(wtEntry.head, mainBaseSha);
+      assert.equal(wtEntry.branch, 'worker/wt-1');
+      assert.equal(wtEntry.bare, false);
+
+      const wtC1 = commitFile(
+        wtPath,
+        'worker-a.txt',
+        'from worker commit\n',
+        'worker: commit 1',
+        '2026-01-03T10:00:00Z',
+      );
+      const wtC2 = commitFile(
+        wtPath,
+        'worker-b.txt',
+        'second worker commit\n',
+        'worker: commit 2',
+        '2026-01-03T10:01:00Z',
+      );
+      fs.writeFileSync(path.join(wtPath, 'worker-untracked.txt'), 'wip\n');
+
+      const changes = await getWorktreeChanges(wtPath, mainBaseSha, 'api-worker');
+      assert.equal(changes.vanished, false);
+      assert.equal(changes.headSha, wtC2);
+      assert.deepEqual(changes.commits, [
+        { sha: wtC1, subject: 'worker: commit 1' },
+        { sha: wtC2, subject: 'worker: commit 2' },
+      ]);
+      assert.equal(changes.files.length, 3);
+      for (const f of changes.files) {
+        assert.equal(f.worktreePath, realWt);
+        assert.equal(f.workerName, 'api-worker');
+        assert.match(f.contentHash, /^[0-9a-f]+$/);
+      }
+
+      // Remove worktree and confirm race-tolerant vanished response
+      gitSync(mainRepo, ['worktree', 'remove', '--force', wtPath]);
+      const afterRemove = await getWorktreeChanges(wtPath, mainBaseSha, 'api-worker');
+      assert.deepEqual(afterRemove, {
+        vanished: true,
+        headSha: null,
+        commits: [],
+        files: [],
+      });
+    });
+  });
+});
