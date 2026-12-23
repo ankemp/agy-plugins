@@ -4,12 +4,14 @@ import {
   apiPost,
   fetchSnapshot,
   initAuthFromUrl,
+  resetAuthTokenForTests,
 } from './client';
 
 const TOKEN_STORAGE_KEY = 'agy_review_token';
 
 describe('api client auth & transport', () => {
   beforeEach(() => {
+    resetAuthTokenForTests();
     window.sessionStorage.clear();
     window.history.replaceState({}, '', '/review/');
     vi.restoreAllMocks();
@@ -117,5 +119,47 @@ describe('api client auth & transport', () => {
       const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(init.method).toBe('POST');
     }
+  });
+
+  it('preserves memoryToken across StrictMode double-invocation when sessionStorage throws', async () => {
+    window.history.replaceState(
+      {},
+      '',
+      '/review/?token=strict-secret&conversationId=conv-s',
+    );
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('QuotaExceededError', 'SecurityError');
+    });
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('AccessDenied', 'SecurityError');
+    });
+
+    const first = initAuthFromUrl();
+    expect(first).toEqual({
+      conversationId: 'conv-s',
+      repoRoot: null,
+      hasToken: true,
+    });
+
+    // Second invocation simulates React <StrictMode> running initializer again
+    // after history.replaceState already stripped ?token= from the URL.
+    const second = initAuthFromUrl();
+    expect(second).toEqual({
+      conversationId: 'conv-s',
+      repoRoot: null,
+      hasToken: true,
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await apiPost('/api/test', { ping: true });
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('strict-secret');
   });
 });

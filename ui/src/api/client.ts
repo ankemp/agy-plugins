@@ -51,6 +51,10 @@ function writeStoredToken(token: string): void {
   }
 }
 
+export function resetAuthTokenForTests(): void {
+  memoryToken = null;
+}
+
 export function initAuthFromUrl(): {
   conversationId: string | null;
   repoRoot: string | null;
@@ -70,7 +74,7 @@ export function initAuthFromUrl(): {
     const cleanUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`;
     window.history.replaceState({}, '', cleanUrl);
   } else {
-    memoryToken = readStoredToken() || null;
+    memoryToken = readStoredToken() || memoryToken || null;
   }
 
   return {

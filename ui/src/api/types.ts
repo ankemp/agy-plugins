@@ -136,7 +136,7 @@ export interface ReviewRound {
   preReviewSha: string | null;
   postReviewSha: string | null;
   reportedShas: string[];
-  status: 'open' | 'completed' | 'exported' | 'failed';
+  status: 'open' | 'awaiting_reply' | 'completed' | 'exported' | 'failed';
   exportMdPath: string;
   exportJsonPath: string;
 }
@@ -196,6 +196,7 @@ export interface FileDiffRequest {
   conversationId?: string | null;
   repoRoot: string;
   filePath: string;
+  oldPath?: string;
   baseSha?: string | null;
   headRef?: string;
   includeUncommitted?: boolean;
@@ -312,6 +313,16 @@ export interface UpdateReviewRoundResponse {
   round: ReviewRound;
   rounds: ReviewRound[];
 }
+
+export type ScopeSelection =
+  | { kind: 'all' }
+  | { kind: 'wave'; waveId: string }
+  | { kind: 'worker'; workerName: string }
+  | {
+      kind: 'provenance';
+      bucket: 'plan' | 'review-followup' | 'one-off' | 'uncommitted';
+    }
+  | { kind: 'round'; roundId: string; point: RoundPoint };
 
 export function getFileSelectionKey(file: {
   worktreePath?: string;
