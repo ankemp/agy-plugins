@@ -63,7 +63,9 @@ function resolveRealTarget(targetPath, depth = 0) {
         } catch {
           throw makePathAccessError(`Unable to read symlink: ${targetPath}`);
         }
-        const resolvedLink = path.resolve(path.dirname(targetPath), linkTarget);
+        const parent = path.dirname(targetPath);
+        const realParent = parent === targetPath ? targetPath : resolveRealTarget(parent, depth);
+        const resolvedLink = path.resolve(realParent, linkTarget);
         return resolveRealTarget(resolvedLink, depth + 1);
       }
 
@@ -78,7 +80,7 @@ function resolveRealTarget(targetPath, depth = 0) {
   }
 }
 
-function tryRealpath(candidate) {
+export function tryRealpath(candidate) {
   if (typeof candidate !== 'string' || candidate.length === 0 || candidate.includes('\0')) {
     return null;
   }

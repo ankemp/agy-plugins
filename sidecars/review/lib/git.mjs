@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { tryRealpath } from './env.mjs';
 
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
@@ -19,20 +20,12 @@ function makeInvalidRefError(label, value) {
   return err;
 }
 
-function assertSafeRef(value, label = 'ref') {
+export function assertSafeRef(value, label = 'ref') {
   if (typeof value !== 'string' || value.length === 0) {
     throw makeInvalidRefError(label, value);
   }
   if (value.startsWith('-') || value.includes('\0') || /[\s\x01-\x1f\x7f]/.test(value)) {
     throw makeInvalidRefError(label, value);
-  }
-}
-
-function tryRealpath(candidate) {
-  try {
-    return fs.realpathSync(candidate);
-  } catch {
-    return null;
   }
 }
 
@@ -194,11 +187,9 @@ export async function detectGitRoots(workspacePaths) {
     if (seen.has(repoRoot)) continue;
     seen.add(repoRoot);
 
-    let branch = await getCurrentBranchName(repoRoot);
+    const currentBranch = await getCurrentBranchName(repoRoot);
     const headSha = await resolveCommitOrNull(repoRoot, 'HEAD');
-    if (!branch) {
-      branch = headSha ? headSha.slice(0, 7) : 'HEAD';
-    }
+    const branch = currentBranch || 'HEAD';
 
     roots.push({
       repoRoot,
@@ -468,7 +459,7 @@ function parseNumstatZ(stdout) {
   while (i < tokens.length) {
     const token = tokens[i++];
     if (!token) continue;
-    const match = /^(\d+|-)\t(\d+|-)\t(.*)$/.exec(token);
+    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(token);
     if (!match) continue;
     const isBinary = match[1] === '-' || match[2] === '-';
     const additions = isBinary ? 0 : Number.parseInt(match[1], 10);
@@ -723,15 +714,19 @@ function detectBinaryPatch(patchText) {
 function normalizeNoIndexPatchHeader(patchText, relPath) {
   if (!patchText) return patchText;
   const lines = patchText.split(/\r?\n/);
+  let inHeader = true;
   const normalized = lines.map((line) => {
-    if (line.startsWith('diff --git ')) {
-      return `diff --git a/${relPath} b/${relPath}`;
-    }
-    if (line.startsWith('+++ b/')) {
-      return `+++ b/${relPath}`;
-    }
-    if (line.startsWith('+++ ')) {
-      return `+++ b/${relPath}`;
+    if (inHeader) {
+      if (line.startsWith('@@ ')) {
+        inHeader = false;
+        return line;
+      }
+      if (line.startsWith('diff --git ')) {
+        return `diff --git a/${relPath} b/${relPath}`;
+      }
+      if (line.startsWith('+++ b/') || line.startsWith('+++ ')) {
+        return `+++ b/${relPath}`;
+      }
     }
     return line;
   });
@@ -771,6 +766,7 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
     let isUntracked = false;
     try {
       const { stdout } = await runGit(repoRoot, [
+        '--literal-pathspecs',
         '-c',
         'core.quotepath=false',
         'ls-files',
@@ -827,8 +823,8 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
       : [filePath];
   const args =
     !headSha || includeUncommitted
-      ? ['-c', 'core.quotepath=false', 'diff', '-M', '-C', diffBase, '--', ...pathspecs]
-      : ['-c', 'core.quotepath=false', 'diff', '-M', '-C', diffBase, effectiveHeadRef, '--', ...pathspecs];
+      ? ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-M', '-C', diffBase, '--', ...pathspecs]
+      : ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-M', '-C', diffBase, effectiveHeadRef, '--', ...pathspecs];
 
   try {
     const res = await runGit(repoRoot, args, { maxBuffer });

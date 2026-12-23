@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  tryRealpath,
   isValidConversationId,
   resolveAppDataDir,
   resolveDataDir,
@@ -65,10 +66,27 @@ describe('env.mjs', () => {
       path.join(outsideDir, 'does-not-exist.txt'),
       path.join(workspaceDir, 'broken-escape.txt'),
     );
+    // Dangling symlink inside a symlinked directory (relative target escapes via parent realpath)
+    const outsideSubDir = path.join(outsideDir, 'sub');
+    fs.mkdirSync(outsideSubDir, { recursive: true });
+    fs.symlinkSync(outsideSubDir, path.join(workspaceDir, 'linkdir'));
+    fs.symlinkSync('../secret-missing', path.join(outsideSubDir, 'broken'));
   });
 
   after(() => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  describe('tryRealpath', () => {
+    it('returns canonical path for existing paths and null for missing/invalid inputs', () => {
+      const target = path.join(workspaceDir, 'src', 'index.js');
+      assert.equal(tryRealpath(target), fs.realpathSync(target));
+      assert.equal(tryRealpath(path.join(workspaceDir, 'does-not-exist.js')), null);
+      assert.equal(tryRealpath(''), null);
+      assert.equal(tryRealpath(`${target}\0bad`), null);
+      assert.equal(tryRealpath(null), null);
+      assert.equal(tryRealpath(undefined), null);
+    });
   });
 
   describe('isValidConversationId', () => {
@@ -245,6 +263,7 @@ describe('env.mjs', () => {
         path.join(workspaceDir, 'escape-link.txt'),
         path.join(workspaceDir, 'escape-dir', 'new-secret.txt'),
         path.join(workspaceDir, 'broken-escape.txt'),
+        path.join(workspaceDir, 'linkdir', 'broken'),
         path.join(outsideDir, 'secret.txt'),
       ]) {
         assert.throws(

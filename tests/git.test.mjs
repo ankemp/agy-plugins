@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import {
   EMPTY_TREE_SHA,
+  assertSafeRef,
   runGit,
   detectGitRoots,
   resolveBaseRef,
@@ -164,6 +165,37 @@ describe('git.mjs', () => {
     assert.equal(EMPTY_TREE_SHA, '4b825dc642cb6eb9a060e54bf8d69288fbee4904');
   });
 
+  describe('assertSafeRef', () => {
+    it('rejects non-string, empty, leading -, NUL, whitespace, and control chars with INVALID_REF', () => {
+      for (const bad of [
+        null,
+        undefined,
+        123,
+        '',
+        '-n',
+        '--exec=whoami',
+        'main\0bad',
+        'main branch',
+        'main\t1',
+        'main\nHEAD',
+        'main\x7f',
+      ]) {
+        assert.throws(
+          () => assertSafeRef(bad, 'baseRef'),
+          (err) => err && err.code === 'INVALID_REF',
+          `expected INVALID_REF for ${JSON.stringify(bad)}`,
+        );
+      }
+    });
+
+    it('accepts valid git rev expressions', () => {
+      assert.doesNotThrow(() => assertSafeRef('origin/main'));
+      assert.doesNotThrow(() => assertSafeRef('HEAD~1'));
+      assert.doesNotThrow(() => assertSafeRef('main^'));
+      assert.doesNotThrow(() => assertSafeRef(featCommit1));
+    });
+  });
+
   describe('runGit', () => {
     it('returns stdout and stderr on success', async () => {
       const res = await runGit(mainRepo, ['rev-parse', '--abbrev-ref', 'HEAD']);
@@ -212,6 +244,22 @@ describe('git.mjs', () => {
       assert.ok(unbornEntry);
       assert.equal(unbornEntry.branch, 'main');
       assert.equal(unbornEntry.headSha, null);
+    });
+
+    it('returns stable branch "HEAD" when HEAD is detached, even across new commits', async () => {
+      const detachedRepo = path.join(tmpRoot, 'detached-repo');
+      initRepo(detachedRepo, 'main');
+      const c1 = commitFile(detachedRepo, 'a.txt', 'one\n', 'first');
+      gitSync(detachedRepo, ['checkout', '--detach', c1]);
+
+      const [r1] = await detectGitRoots([detachedRepo]);
+      assert.equal(r1.branch, 'HEAD');
+      assert.equal(r1.headSha, c1);
+
+      const c2 = commitFile(detachedRepo, 'b.txt', 'two\n', 'second');
+      const [r2] = await detectGitRoots([detachedRepo]);
+      assert.equal(r2.branch, 'HEAD');
+      assert.equal(r2.headSha, c2);
     });
   });
 
@@ -521,6 +569,85 @@ describe('git.mjs', () => {
         commits: [],
         files: [],
       });
+    });
+  });
+
+  describe('edge-case pathspecs, untracked headers, and newline filenames', () => {
+    it('preserves literal "++ count;" lines inside untracked no-index patch hunks', async () => {
+      const rel = 'counter.js';
+      const abs = path.join(mainRepo, rel);
+      try {
+        fs.writeFileSync(abs, 'let count = 0;\n++ count;\n');
+        const res = await getFilePatch(mainRepo, mainBaseSha, 'HEAD', rel, {
+          includeUncommitted: true,
+        });
+        assert.ok(res.patch.includes('+++ count;'), `expected "+++ count;" in:\n${res.patch}`);
+        const plusHeaderCount = res.patch
+          .split('\n')
+          .filter((l) => l === `+++ b/${rel}`).length;
+        assert.equal(plusHeaderCount, 1);
+      } finally {
+        fs.rmSync(abs, { force: true });
+      }
+    });
+
+    it('uses --literal-pathspecs for glob-like names, :foo.txt untracked files, and bracketed renames', async () => {
+      const specRepo = path.join(tmpRoot, 'pathspec-repo');
+      initRepo(specRepo, 'main');
+      const base = commitFile(specRepo, 'init.txt', 'base\n', 'init');
+      commitFile(specRepo, '[id].tsx', 'export const id = 1;\n', 'add [id].tsx');
+      commitFile(specRepo, 'i.tsx', 'export const i = 2;\n', 'add i.tsx');
+
+      const idPatch = await getFilePatch(specRepo, base, 'HEAD', '[id].tsx');
+      const diffHeaders = idPatch.patch
+        .split('\n')
+        .filter((l) => l.startsWith('diff --git '));
+      assert.equal(diffHeaders.length, 1);
+      assert.ok(diffHeaders[0].includes('[id].tsx'));
+
+      // Untracked pathspec-magic name :foo.txt
+      const colonRel = ':foo.txt';
+      fs.writeFileSync(path.join(specRepo, colonRel), 'colon content\n');
+      const colonPatch = await getFilePatch(specRepo, base, 'HEAD', colonRel, {
+        includeUncommitted: true,
+      });
+      assert.ok(colonPatch.patch.includes('+colon content'));
+
+      // Bracketed rename [old].tsx -> [new].tsx
+      const renameRepo = path.join(tmpRoot, 'rename-bracket-repo');
+      initRepo(renameRepo, 'main');
+      const renBase = commitFile(
+        renameRepo,
+        '[old].tsx',
+        'line 1\nline 2\nline 3\n',
+        'add [old].tsx',
+      );
+      gitSync(renameRepo, ['mv', '[old].tsx', '[new].tsx']);
+      execFileSync('git', ['commit', '-m', 'rename bracketed file'], {
+        cwd: renameRepo,
+        encoding: 'utf8',
+      });
+
+      const renPatch = await getFilePatch(renameRepo, renBase, 'HEAD', '[new].tsx', {
+        oldPath: '[old].tsx',
+      });
+      assert.ok(renPatch.patch.includes('rename from [old].tsx'));
+      assert.ok(renPatch.patch.includes('rename to [new].tsx'));
+    });
+
+    it('reports accurate numstat counts for committed filenames containing a literal newline', async () => {
+      const nlRepo = path.join(tmpRoot, 'newline-repo');
+      initRepo(nlRepo, 'main');
+      const base = commitFile(nlRepo, 'init.txt', 'base\n', 'init');
+      commitFile(nlRepo, 'a\nb.txt', 'line 1\nline 2\n', 'add newline filename');
+
+      const summary = await getBranchDiffSummary(nlRepo, base, 'HEAD', {
+        includeUncommitted: false,
+      });
+      const entry = summary.files.find((f) => f.path === 'a\nb.txt');
+      assert.ok(entry, 'expected file with newline in summary');
+      assert.equal(entry.additions, 2);
+      assert.equal(entry.deletions, 0);
     });
   });
 });
