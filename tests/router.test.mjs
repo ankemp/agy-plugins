@@ -1224,4 +1224,358 @@ describe('review router and standalone server', () => {
     assert.equal(router.staticRoutes.has('/review/secret.env'), false);
     assert.equal(router.staticRoutes.has('/review/huge.js'), false);
   });
+
+  test('11. concurrent summary calls coalesce and snapshot calls with distinct compareRoundId do not collide', async () => {
+    const tmpRepo = makeTempDir('agy-router-coal-repo-');
+    const tmpAppData = makeTempDir('agy-router-coal-appdata-');
+    const tmpData = makeTempDir('agy-router-coal-data-');
+    tmpRoots.push(tmpRepo, tmpAppData, tmpData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const repoShas = initFixtureRepo(realTmpRepo);
+    const coalConvId = '66666666-7777-8888-9999-aaaaaaaaaaaa';
+
+    let diffSummaryCalls = 0;
+    let listCommitsCalls = 0;
+    const wrappedGit = {
+      ...git,
+      async getBranchDiffSummary(...args) {
+        diffSummaryCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return git.getBranchDiffSummary(...args);
+      },
+      async listCommits(...args) {
+        listCommitsCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return git.listCommits(...args);
+      },
+    };
+
+    const localState = createStateStore(tmpData);
+    const round1 = localState.createReviewRound(realTmpRepo, 'feat/review', {
+      conversationId: null,
+      mode: 'copy',
+      preReviewSha: repoShas.baseSha,
+      generalNote: 'r1',
+      registerOpen: false,
+    }).round;
+    localState.closeOrReclassifyRound(realTmpRepo, 'feat/review', round1.roundId, {
+      action: 'close',
+      keepShas: [repoShas.planSha],
+      postReviewSha: repoShas.planSha,
+    });
+    const round2 = localState.createReviewRound(realTmpRepo, 'feat/review', {
+      conversationId: null,
+      mode: 'copy',
+      preReviewSha: repoShas.planSha,
+      generalNote: 'r2',
+      registerOpen: false,
+    }).round;
+    localState.closeOrReclassifyRound(realTmpRepo, 'feat/review', round2.roundId, {
+      action: 'close',
+      keepShas: [repoShas.oneOffSha],
+      postReviewSha: repoShas.oneOffSha,
+    });
+
+    const router = createReviewRouter({
+      env,
+      git: wrappedGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: localState,
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    await router.postRoutes.get('/api/context')({
+      conversationId: coalConvId,
+      workspaceUris: [`file://${realTmpRepo}`],
+    });
+
+    const summaryHandler = router.postRoutes.get('/api/launcher/summary');
+    const [sum1Resp, sum2Resp] = await Promise.all([
+      summaryHandler({ conversationId: coalConvId, repoRoot: realTmpRepo }),
+      summaryHandler({ conversationId: coalConvId, repoRoot: realTmpRepo }),
+    ]);
+    assert.equal(sum1Resp.status, 200);
+    assert.equal(sum2Resp.status, 200);
+    assert.equal(diffSummaryCalls, 1);
+
+    diffSummaryCalls = 0;
+    listCommitsCalls = 0;
+    const snapHandler = router.postRoutes.get('/api/review/snapshot');
+    const [snap1Resp, snap2Resp] = await Promise.all([
+      snapHandler({
+        conversationId: coalConvId,
+        repoRoot: realTmpRepo,
+        compareRoundId: round1.roundId,
+        compareRoundPoint: 'pre',
+      }),
+      snapHandler({
+        conversationId: coalConvId,
+        repoRoot: realTmpRepo,
+        compareRoundId: round2.roundId,
+        compareRoundPoint: 'pre',
+      }),
+    ]);
+    assert.equal(snap1Resp.status, 200);
+    assert.equal(snap2Resp.status, 200);
+    const snap1 = JSON.parse(snap1Resp.body);
+    const snap2 = JSON.parse(snap2Resp.body);
+    assert.equal(snap1.baseRefInfo.baseSha, repoShas.baseSha);
+    assert.equal(snap2.baseRefInfo.baseSha, repoShas.planSha);
+    assert.equal(diffSummaryCalls, 2);
+    assert.equal(listCommitsCalls, 2);
+  });
+
+  test('12. /api/launcher/summary uses lean git options and still invalidates ETag on dirty edits and branch switches', async () => {
+    const tmpRepo = makeTempDir('agy-router-lean-repo-');
+    const tmpAppData = makeTempDir('agy-router-lean-appdata-');
+    const tmpData = makeTempDir('agy-router-lean-data-');
+    tmpRoots.push(tmpRepo, tmpAppData, tmpData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+    const leanConvId = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+
+    const recordedResolveOpts = [];
+    const recordedDiffOpts = [];
+    const wrappedGit = {
+      ...git,
+      async resolveBaseRef(repoRoot, opts) {
+        recordedResolveOpts.push(opts);
+        return git.resolveBaseRef(repoRoot, opts);
+      },
+      async getBranchDiffSummary(repoRoot, baseSha, headRef, opts) {
+        recordedDiffOpts.push(opts);
+        return git.getBranchDiffSummary(repoRoot, baseSha, headRef, opts);
+      },
+    };
+
+    const router = createReviewRouter({
+      env,
+      git: wrappedGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    await router.postRoutes.get('/api/context')({
+      conversationId: leanConvId,
+      workspaceUris: [`file://${realTmpRepo}`],
+    });
+
+    const summaryHandler = router.postRoutes.get('/api/launcher/summary');
+    const sum1 = JSON.parse((await summaryHandler({ conversationId: leanConvId, repoRoot: realTmpRepo })).body);
+    assert.equal(sum1.unchanged, false);
+    assert.equal(recordedResolveOpts.at(-1)?.includeAvailableRefs, false);
+    assert.equal(recordedDiffOpts.at(-1)?.includeNumstat, false);
+    assert.equal(recordedDiffOpts.at(-1)?.skipContentHash, true);
+
+    fs.writeFileSync(path.join(realTmpRepo, 'dirty-lean.txt'), 'v1\n', 'utf8');
+    const sumDirty = JSON.parse((await summaryHandler({
+      conversationId: leanConvId,
+      repoRoot: realTmpRepo,
+      etag: sum1.etag,
+    })).body);
+    assert.equal(sumDirty.unchanged, false);
+    assert.notEqual(sumDirty.etag, sum1.etag);
+
+    runGitSync(realTmpRepo, ['checkout', '-b', 'feat/lean-switch']);
+    const sumBranch = JSON.parse((await summaryHandler({
+      conversationId: leanConvId,
+      repoRoot: realTmpRepo,
+      etag: sumDirty.etag,
+    })).body);
+    assert.equal(sumBranch.unchanged, false);
+    assert.notEqual(sumBranch.etag, sumDirty.etag);
+  });
+
+  test('13. repeated polls with unchanged swarm signature invoke git.resolveCommitShas at most once', async () => {
+    const tmpRepo = makeTempDir('agy-router-prov-repo-');
+    const tmpAppData = makeTempDir('agy-router-prov-appdata-');
+    const tmpData = makeTempDir('agy-router-prov-data-');
+    tmpRoots.push(tmpRepo, tmpAppData, tmpData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const repoShas = initFixtureRepo(realTmpRepo);
+    const provConvId = '88888888-9999-aaaa-bbbb-cccccccccccc';
+
+    const swarmDir = path.join(tmpAppData, 'brain', provConvId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'native', swarm_id: 's-prov' }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'board.jsonl'),
+      `${JSON.stringify({
+        seq: 1,
+        agent: 'coordinator',
+        time: '2026-01-01T00:00:01Z',
+        text: `gate: base=${repoShas.baseSha.slice(0, 7)} wave=wave-1 landed: w1=${repoShas.planSha.slice(0, 7)}`,
+      })}\n`,
+      'utf8',
+    );
+
+    let resolveShaCalls = 0;
+    const wrappedGit = {
+      ...git,
+      async resolveCommitShas(...args) {
+        resolveShaCalls += 1;
+        return git.resolveCommitShas(...args);
+      },
+    };
+
+    const router = createReviewRouter({
+      env,
+      git: wrappedGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    await router.postRoutes.get('/api/context')({
+      conversationId: provConvId,
+      workspaceUris: [`file://${realTmpRepo}`],
+    });
+
+    const summaryHandler = router.postRoutes.get('/api/launcher/summary');
+    const snapHandler = router.postRoutes.get('/api/review/snapshot');
+    await summaryHandler({ conversationId: provConvId, repoRoot: realTmpRepo });
+    await summaryHandler({ conversationId: provConvId, repoRoot: realTmpRepo });
+    await snapHandler({ conversationId: provConvId, repoRoot: realTmpRepo });
+    await snapHandler({ conversationId: provConvId, repoRoot: realTmpRepo });
+    assert.equal(resolveShaCalls, 1);
+  });
+
+  test('14. POST /api/review/rounds/send records accurate unbornHead in open-rounds.json', async () => {
+    const normalRepo = makeTempDir('agy-router-unborn-false-');
+    const unbornRepo = makeTempDir('agy-router-unborn-true-');
+    const tmpAppData = makeTempDir('agy-router-unborn-appdata-');
+    const tmpData = makeTempDir('agy-router-unborn-data-');
+    tmpRoots.push(normalRepo, unbornRepo, tmpAppData, tmpData);
+    const realNormalRepo = fs.realpathSync(normalRepo);
+    const realUnbornRepo = fs.realpathSync(unbornRepo);
+    initFixtureRepo(realNormalRepo);
+    runGitSync(realUnbornRepo, ['init', '-b', 'main']);
+
+    const normalConvId = '99999999-aaaa-bbbb-cccc-dddddddddddd';
+    const unbornConvId = 'aaaaaaaa-1111-2222-3333-444444444444';
+
+    const wrappedGit = {
+      ...git,
+      async detectGitRoots(paths, opts) {
+        const detected = await git.detectGitRoots(paths, opts);
+        return detected.map((r) => (r.repoRoot === realNormalRepo ? { ...r, headSha: null } : r));
+      },
+    };
+
+    const localState = createStateStore(tmpData);
+    const router = createReviewRouter({
+      env,
+      git: wrappedGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: localState,
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    await router.postRoutes.get('/api/context')({
+      conversationId: normalConvId,
+      workspaceUris: [`file://${realNormalRepo}`],
+    });
+    await router.postRoutes.get('/api/context')({
+      conversationId: unbornConvId,
+      workspaceUris: [`file://${realUnbornRepo}`],
+    });
+
+    const sendHandler = router.postRoutes.get('/api/review/rounds/send');
+    const respNormal = await sendHandler({
+      conversationId: normalConvId,
+      repoRoot: realNormalRepo,
+      branch: 'feat/review',
+      mode: 'quick-fix',
+    });
+    assert.equal(respNormal.status, 200);
+    assert.equal(localState.getOpenRoundForConversation(normalConvId)?.unbornHead, false);
+
+    const respUnborn = await sendHandler({
+      conversationId: unbornConvId,
+      repoRoot: realUnbornRepo,
+      branch: 'main',
+      mode: 'quick-fix',
+    });
+    assert.equal(respUnborn.status, 200);
+    assert.equal(localState.getOpenRoundForConversation(unbornConvId)?.unbornHead, true);
+  });
+
+  test('15. POST /api/review/file-diff forwards valid status and coerces invalid status to undefined', async () => {
+    const tmpRepo = makeTempDir('agy-router-status-repo-');
+    const tmpAppData = makeTempDir('agy-router-status-appdata-');
+    const tmpData = makeTempDir('agy-router-status-data-');
+    tmpRoots.push(tmpRepo, tmpAppData, tmpData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const repoShas = initFixtureRepo(realTmpRepo);
+    fs.writeFileSync(path.join(realTmpRepo, 'untracked-status.txt'), 'hello\n', 'utf8');
+    const statusConvId = 'bbbbbbbb-2222-3333-4444-555555555555';
+
+    const recordedPatchOpts = [];
+    const wrappedGit = {
+      ...git,
+      async getFilePatch(repoRoot, baseSha, headRef, filePath, opts) {
+        recordedPatchOpts.push(opts);
+        return git.getFilePatch(repoRoot, baseSha, headRef, filePath, opts);
+      },
+    };
+
+    const router = createReviewRouter({
+      env,
+      git: wrappedGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    await router.postRoutes.get('/api/context')({
+      conversationId: statusConvId,
+      workspaceUris: [`file://${realTmpRepo}`],
+    });
+
+    const diffHandler = router.postRoutes.get('/api/review/file-diff');
+    const resU = await diffHandler({
+      conversationId: statusConvId,
+      repoRoot: realTmpRepo,
+      filePath: 'untracked-status.txt',
+      baseSha: repoShas.baseSha,
+      status: 'U',
+    });
+    assert.equal(resU.status, 200);
+    assert.equal(recordedPatchOpts.at(-1)?.status, 'U');
+
+    const resM = await diffHandler({
+      conversationId: statusConvId,
+      repoRoot: realTmpRepo,
+      filePath: 'plan-file.txt',
+      baseSha: repoShas.baseSha,
+      status: 'M',
+    });
+    assert.equal(resM.status, 200);
+    assert.equal(recordedPatchOpts.at(-1)?.status, 'M');
+
+    const resBad = await diffHandler({
+      conversationId: statusConvId,
+      repoRoot: realTmpRepo,
+      filePath: 'untracked-status.txt',
+      baseSha: repoShas.baseSha,
+      status: 'INVALID',
+    });
+    assert.equal(resBad.status, 200);
+    assert.equal(recordedPatchOpts.at(-1)?.status, undefined);
+  });
 });
