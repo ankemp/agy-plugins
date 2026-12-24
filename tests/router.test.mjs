@@ -3268,4 +3268,174 @@ describe('image blob route, magic-byte sniffing, and LFS detection', () => {
     assert.equal(missing.status, 404);
     assert.equal(missing.json?.code, 'BLOB_MISSING');
   });
+
+  test('supports valid SVG with internal DTD subset and rejects unclosed DTD subset', async () => {
+    const validDtdSvg = Buffer.from(
+      '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [ <!ENTITY ns "http://www.w3.org/2000/svg"> ]><svg xmlns="&ns;"></svg>',
+      'utf8',
+    );
+    const unclosedDtdSvg = Buffer.from(
+      '<!DOCTYPE svg [ <!ENTITY ns "http://www.w3.org/2000/svg">',
+      'utf8',
+    );
+
+    assert.equal(sniffImageMime(validDtdSvg, 'dtd.svg'), 'image/svg+xml');
+    assert.equal(sniffImageMime(unclosedDtdSvg, 'bad-dtd.svg'), null);
+
+    fs.writeFileSync(path.join(realRepoDir, 'dtd.svg'), validDtdSvg);
+    fs.writeFileSync(path.join(realRepoDir, 'bad-dtd.svg'), unclosedDtdSvg);
+
+    const okRes = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      includeUncommitted: true,
+      filePath: 'dtd.svg',
+      side: 'new',
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('content-type'), 'image/svg+xml');
+    assert.equal(
+      okRes.headers.get('content-security-policy'),
+      "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    );
+    assert.deepEqual(okRes.buffer, validDtdSvg);
+
+    const badRes = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      includeUncommitted: true,
+      filePath: 'bad-dtd.svg',
+      side: 'new',
+    });
+    assert.equal(badRes.status, 415);
+    assert.equal(badRes.json?.code, 'UNSUPPORTED_IMAGE');
+  });
+
+  test('rejects cross-workspace relative traversal across registered repos with 403', async () => {
+    const parent = makeTempDir('agy-multi-ws-');
+    tmpRoots.push(parent);
+    const repoA = path.join(parent, 'repoA');
+    const repoB = path.join(parent, 'repoB');
+    fs.mkdirSync(repoA);
+    fs.mkdirSync(repoB);
+    runGitSync(repoA, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(repoA, 'a.txt'), 'alpha\n', 'utf8');
+    runGitSync(repoA, ['add', 'a.txt']);
+    runGitSync(repoA, ['commit', '-m', 'chore: init repoA']);
+    const repoABaseSha = runGitSync(repoA, ['rev-parse', 'HEAD']);
+
+    runGitSync(repoB, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(repoB, 'secret.png'), PNG_BYTES);
+    fs.writeFileSync(path.join(repoB, 'secret.txt'), 'beta secret\n', 'utf8');
+    runGitSync(repoB, ['add', '.']);
+    runGitSync(repoB, ['commit', '-m', 'chore: init repoB']);
+
+    const realRepoA = fs.realpathSync(repoA);
+    const realRepoB = fs.realpathSync(repoB);
+    const multiConvId = '33333333-4444-5555-6666-777777777777';
+
+    await postRaw('/api/context', {
+      conversationId: multiConvId,
+      workspaceUris: [`file://${realRepoA}`, `file://${realRepoB}`],
+    });
+
+    const blobTraversal = await postRaw('/api/review/file-blob', {
+      conversationId: multiConvId,
+      repoRoot: realRepoA,
+      baseSha: repoABaseSha,
+      includeUncommitted: true,
+      filePath: `../${path.basename(realRepoB)}/secret.png`,
+      side: 'new',
+    });
+    assert.equal(blobTraversal.status, 403);
+
+    const diffTraversal = await postRaw('/api/review/file-diff', {
+      conversationId: multiConvId,
+      repoRoot: realRepoA,
+      baseSha: repoABaseSha,
+      includeUncommitted: true,
+      filePath: `../${path.basename(realRepoB)}/secret.txt`,
+    });
+    assert.equal(diffTraversal.status, 403);
+  });
+
+  test('file-blob regressions: omitted status with oldPath, trailing-slash dir, nonexistent baseSha, historical dir replaced by file', async () => {
+    const regRepo = makeTempDir('agy-blob-reg-');
+    tmpRoots.push(regRepo);
+    const realRegRepo = fs.realpathSync(regRepo);
+
+    runGitSync(realRegRepo, ['init', '-b', 'main']);
+    fs.mkdirSync(path.join(realRegRepo, 'dir.png'));
+    fs.writeFileSync(path.join(realRegRepo, 'dir.png', 'inside.txt'), 'not an image\n', 'utf8');
+    fs.mkdirSync(path.join(realRegRepo, 'dir'));
+    fs.writeFileSync(path.join(realRegRepo, 'dir', 'old.png'), PNG_BYTES);
+    fs.writeFileSync(path.join(realRegRepo, 'orig.png'), PNG_BYTES);
+    runGitSync(realRegRepo, ['add', '-A']);
+    runGitSync(realRegRepo, ['commit', '-m', 'chore: base']);
+    const regBaseSha = runGitSync(realRegRepo, ['rev-parse', 'HEAD']);
+
+    // Replace dir/ with a regular file on disk and commit rename of orig.png
+    fs.rmSync(path.join(realRegRepo, 'dir'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(realRegRepo, 'dir'), 'now a regular file\n', 'utf8');
+    runGitSync(realRegRepo, ['mv', 'orig.png', 'moved.png']);
+    runGitSync(realRegRepo, ['add', '-A']);
+    runGitSync(realRegRepo, ['commit', '-m', 'feat: replace dir and rename']);
+    const regHeadSha = runGitSync(realRegRepo, ['rev-parse', 'HEAD']);
+
+    await postRaw('/api/context', {
+      conversationId: CONV_ID,
+      workspaceUris: [`file://${realRepoDir}`, `file://${realRegRepo}`],
+    });
+
+    // 1. side: 'old' with oldPath and omitted status reads oldPath cleanly (200)
+    const omittedStatusOld = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRegRepo,
+      baseSha: regBaseSha,
+      headRef: regHeadSha,
+      filePath: 'moved.png',
+      oldPath: 'orig.png',
+      side: 'old',
+    });
+    assert.equal(omittedStatusOld.status, 200);
+    assert.deepEqual(omittedStatusOld.buffer, PNG_BYTES);
+
+    // 2. trailing-slash committed dir dir.png/ returns 415 UNSUPPORTED_IMAGE
+    const trailingSlashDir = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRegRepo,
+      baseSha: regBaseSha,
+      headRef: regHeadSha,
+      filePath: 'dir.png/',
+      side: 'old',
+    });
+    assert.equal(trailingSlashDir.status, 415);
+    assert.equal(trailingSlashDir.json?.code, 'UNSUPPORTED_IMAGE');
+
+    // 3. nonexistent 40-char baseSha returns 404 BLOB_MISSING
+    const nonexistentSha = 'deadbeef'.repeat(5);
+    const badBase = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRegRepo,
+      baseSha: nonexistentSha,
+      filePath: 'orig.png',
+      side: 'old',
+    });
+    assert.equal(badBase.status, 404);
+    assert.equal(badBase.json?.code, 'BLOB_MISSING');
+
+    // 4. historical dir/old.png after dir is replaced by a regular file on disk returns 200 on side: 'old'
+    const historicalDir = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRegRepo,
+      baseSha: regBaseSha,
+      headRef: regHeadSha,
+      filePath: 'dir/old.png',
+      side: 'old',
+    });
+    assert.equal(historicalDir.status, 200);
+    assert.deepEqual(historicalDir.buffer, PNG_BYTES);
+  });
 });

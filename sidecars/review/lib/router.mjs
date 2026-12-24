@@ -104,9 +104,16 @@ function stripSvgPreamble(text) {
       continue;
     }
     if (/^<!DOCTYPE\b/i.test(s)) {
-      const end = s.indexOf('>');
-      if (end === -1) return '';
-      s = s.slice(end + 1);
+      const firstGt = s.indexOf('>');
+      if (firstGt === -1) return '';
+      const openBracket = s.indexOf('[');
+      if (openBracket !== -1 && openBracket < firstGt) {
+        const subsetEnd = s.indexOf(']>', openBracket + 1);
+        if (subsetEnd === -1) return '';
+        s = s.slice(subsetEnd + 2);
+        continue;
+      }
+      s = s.slice(firstGt + 1);
       continue;
     }
     break;
@@ -1348,7 +1355,7 @@ export function createReviewRouter({
       scope = 'worktree';
     }
 
-    const guard = makeGuard(conversationId, verifiedWorktreePath ? [verifiedWorktreePath] : []);
+    const guard = makeGuard(conversationId, verifiedWorktreePath ? [verifiedWorktreePath] : [], [realRepoRoot]);
     guard.assertAllowedPath(path.resolve(targetRoot, filePath), scope);
 
     let oldPath;
