@@ -2177,12 +2177,39 @@ describe('review router and standalone server', () => {
 
     const resolveCalls = [];
     let currentGate = null;
+    let detectWaiters = [];
+    let detectDone = 0;
+    const waitForDetects = (target) =>
+      detectDone >= target
+        ? Promise.resolve()
+        : new Promise((resolve) => detectWaiters.push({ target, resolve }));
+
+    let resolveWaiter = null;
+    const waitForNextResolveCall = () =>
+      new Promise((resolve) => { resolveWaiter = resolve; });
 
     const mockGit = {
       ...git,
+      async detectGitRoots(roots) {
+        const res = await git.detectGitRoots(roots);
+        detectDone += 1;
+        detectWaiters = detectWaiters.filter((w) => {
+          if (detectDone >= w.target) {
+            w.resolve();
+            return false;
+          }
+          return true;
+        });
+        return res;
+      },
       async resolveBaseRef(repoRoot, opts) {
         const call = { signal: opts?.signal, repoRoot };
         resolveCalls.push(call);
+        if (resolveWaiter) {
+          const r = resolveWaiter;
+          resolveWaiter = null;
+          r();
+        }
         if (currentGate) {
           await currentGate.promise;
         }
@@ -2210,13 +2237,16 @@ describe('review router and standalone server', () => {
 
     // Part A: Caller A aborts mid-flight; Caller B still resolves 200.
     currentGate = createDeferred();
+    detectDone = 0;
     const ctrlA = new AbortController();
     const ctrlB = new AbortController();
+    const pAResolve = waitForNextResolveCall();
     const pA = snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: ctrlA.signal });
     const pB = snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: ctrlB.signal });
 
-    // Wait for coalesced resolveBaseRef to be entered once.
-    await new Promise((r) => setTimeout(r, 30));
+    // Deterministically wait until both callers have passed detectGitRoots and coalesced.
+    await Promise.all([pAResolve, waitForDetects(2)]);
+    await new Promise((r) => setImmediate(r));
     assert.equal(resolveCalls.length, 1, 'concurrent callers must coalesce onto 1 resolveBaseRef');
 
     ctrlA.abort();
@@ -2233,11 +2263,14 @@ describe('review router and standalone server', () => {
 
     // Part B: When ALL callers abort, sharedController aborts and key is evicted so next caller gets fresh run.
     currentGate = createDeferred();
+    detectDone = 0;
     const ctrlC = new AbortController();
     const ctrlD = new AbortController();
+    const pCResolve = waitForNextResolveCall();
     const pC = snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: ctrlC.signal });
     const pD = snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: ctrlD.signal });
-    await new Promise((r) => setTimeout(r, 30));
+    await Promise.all([pCResolve, waitForDetects(2)]);
+    await new Promise((r) => setImmediate(r));
     assert.equal(resolveCalls.length, 2);
 
     const sharedSignalCD = resolveCalls[1].signal;
@@ -2567,6 +2600,8 @@ describe('review router and standalone server', () => {
 
     // Part B: Direct POST (useGitCache: false) must NOT coalesce onto cached SSE work (useGitCache: true).
     let callCount = 0;
+    let firstEnteredResolve;
+    const firstEntered = new Promise((res) => { firstEnteredResolve = res; });
     let firstGateResolve;
     const firstGate = new Promise((res) => { firstGateResolve = res; });
     const countGit = {
@@ -2574,6 +2609,7 @@ describe('review router and standalone server', () => {
       async resolveBaseRef(repoRoot, opts) {
         callCount += 1;
         if (callCount === 1) {
+          firstEnteredResolve();
           await firstGate;
         }
         return git.resolveBaseRef(repoRoot, opts);
@@ -2602,21 +2638,19 @@ describe('review router and standalone server', () => {
         body: JSON.stringify({ conversationId: eConvId, repoRoot: realTmpRepo }),
         signal: sseCtrl.signal,
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await firstEntered;
       assert.equal(callCount, 1);
 
-      const postPromise = postJson(
+      const postRes = await postJson(
         srv2Url,
         '/api/review/snapshot',
         { conversationId: eConvId, repoRoot: realTmpRepo },
         UI_TOKEN,
       );
-      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(postRes.status, 200);
       assert.equal(callCount, 2, 'direct POST (useGitCache: false) must not coalesce onto cached SSE work');
 
       firstGateResolve();
-      const postRes = await postPromise;
-      assert.equal(postRes.status, 200);
       const sseResp = await ssePromise;
       const sseReader = readSseEvents(sseResp);
       await sseReader.next();
