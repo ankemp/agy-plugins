@@ -6,6 +6,8 @@
   --ui-surface: #ffffff;
   --ui-surface-alt: #f0f2f5;
   --ui-surface-elevated: #ffffff;
+  --ui-checker-a: var(--ui-surface);
+  --ui-checker-b: var(--ui-surface-alt);
   --ui-hover: rgba(15, 23, 42, 0.045);
   --ui-press: rgba(15, 23, 42, 0.08);
   --ui-fill: rgba(15, 23, 42, 0.055);
@@ -78,6 +80,8 @@
   --ui-surface: #161b22;
   --ui-surface-alt: #1c2128;
   --ui-surface-elevated: #21262d;
+  --ui-checker-a: var(--ui-surface);
+  --ui-checker-b: var(--ui-surface-alt);
   --ui-hover: rgba(240, 246, 252, 0.06);
   --ui-press: rgba(240, 246, 252, 0.1);
   --ui-fill: rgba(240, 246, 252, 0.08);
