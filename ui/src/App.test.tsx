@@ -1451,3 +1451,320 @@ describe('App integration (SSE & batched diffs)', () => {
     expect(container.textContent).not.toContain('Loading diff');
   });
 });
+
+describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let createdUrls: string[];
+  let revokedUrls: string[];
+  let urlSeq: number;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    resetAuthTokenForTests();
+    window.sessionStorage.clear();
+    createdUrls = [];
+    revokedUrls = [];
+    urlSeq = 0;
+
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => {
+        urlSeq += 1;
+        const url = `blob:test-img-${urlSeq}`;
+        createdUrls.push(url);
+        return url;
+      }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((url: string) => {
+        revokedUrls.push(url);
+      }),
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+  }
+
+  function makeBlobResponse(mime = 'image/png', size = 16): Response {
+    const bytes = new Uint8Array(size);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': mime,
+        'X-Blob-Byte-Length': String(size),
+      },
+    });
+  }
+
+  it('eagerly fetches /api/review/file-blob for .png and .svg, passes oldPath/worktreePath, and fetches .svg patch only on Code toggle', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    const blobRequests: Array<Record<string, unknown>> = [];
+    const diffRequests: FileDiffsBatchRequest[] = [];
+
+    const pngFile = makeFile({ path: 'assets/logo.png', isBinary: true, additions: 0, deletions: 0 });
+    const renamedPng = makeFile({
+      path: 'assets/new-banner.png',
+      oldPath: 'assets/old-banner.png',
+      status: 'R',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+    });
+    const copiedPng = makeFile({
+      path: 'assets/copy.png',
+      oldPath: 'assets/orig.png',
+      status: 'C',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+    });
+    const wtPng = makeFile({
+      path: 'assets/wt.png',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+      worktreePath: '/wt/worker-1',
+      workerName: 'worker-1',
+    });
+    const svgFile = makeFile({ path: 'assets/icon.svg', isBinary: false, additions: 2, deletions: 1 });
+    const binFile = makeFile({ path: 'assets/data.bin', isBinary: true, additions: 0, deletions: 0 });
+    const tsFile = makeFile({ path: 'src/index.ts', isBinary: false, additions: 4, deletions: 1 });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              files: [pngFile, renamedPng, copiedPng, wtPng, svgFile, binFile, tsFile],
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-blob') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          blobRequests.push(body);
+          const isSvg = String(body.filePath ?? '').endsWith('.svg');
+          return makeBlobResponse(isSvg ? 'image/svg+xml' : 'image/png');
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          diffRequests.push(body);
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Blob fetches happened for .png, renamed .png, copied .png, wt .png, and .svg
+    expect(blobRequests.some((r) => r.filePath === 'assets/logo.png')).toBe(true);
+    expect(blobRequests.some((r) => r.filePath === 'assets/icon.svg')).toBe(true);
+    expect(
+      blobRequests.some(
+        (r) =>
+          r.filePath === 'assets/new-banner.png' &&
+          r.oldPath === 'assets/old-banner.png',
+      ),
+    ).toBe(true);
+    expect(
+      blobRequests.some(
+        (r) =>
+          r.filePath === 'assets/copy.png' && r.oldPath === 'assets/orig.png',
+      ),
+    ).toBe(true);
+    expect(
+      blobRequests.some(
+        (r) =>
+          r.filePath === 'assets/wt.png' && r.worktreePath === '/wt/worker-1',
+      ),
+    ).toBe(true);
+
+    // /api/review/file-diffs was NEVER called for .png or .svg initially
+    const requestedDiffPaths = diffRequests.flatMap((r) =>
+      r.files.map((f: FileDiffBatchItem) => f.filePath),
+    );
+    expect(requestedDiffPaths).toContain('src/index.ts');
+    expect(requestedDiffPaths).not.toContain('assets/logo.png');
+    expect(requestedDiffPaths).not.toContain('assets/icon.svg');
+
+    // Sidebar badges: img for raster, bin for non-image binary, +N/-N for svg and ts
+    const sidebar = container.querySelector('aside[aria-label="Review scope and file tree"]')!;
+    const sidebarRows = Array.from(sidebar.querySelectorAll('[role="button"]'));
+    const pngRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/logo.png'));
+    const binRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/data.bin'));
+    const svgRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/icon.svg'));
+    const tsRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('src/index.ts'));
+    expect(pngRow?.textContent).toContain('img');
+    expect(binRow?.textContent).toContain('bin');
+    expect(svgRow?.textContent).toContain('+2');
+    expect(svgRow?.textContent).toContain('-1');
+    expect(tsRow?.textContent).toContain('+4');
+    expect(tsRow?.textContent).toContain('-1');
+
+    // Clicking Code on icon.svg triggers /api/review/file-diffs for icon.svg
+    const svgCard = container.querySelector('section[aria-label="assets/icon.svg"]')!;
+    const codeBtn = Array.from(svgCard.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Code',
+    );
+    expect(codeBtn).toBeDefined();
+    await act(async () => {
+      codeBtn!.click();
+    });
+    await flushMicrotasks();
+
+    const updatedDiffPaths = diffRequests.flatMap((r) =>
+      r.files.map((f: FileDiffBatchItem) => f.filePath),
+    );
+    expect(updatedDiffPaths).toContain('assets/icon.svg');
+  });
+
+  it('revokes object URLs on snapshot contentHash change, repo switch, and unmount, and aborts in-flight image fetches', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let streamRef!: MockSseStream;
+    const abortedSignals: AbortSignal[] = [];
+    let holdSecondFetch = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamRef = createMockSseStream(init?.signal);
+          streamRef.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-1',
+              files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'h1' })],
+            }),
+          );
+          return streamRef.response;
+        }
+        if (url === '/api/review/file-blob') {
+          if (holdSecondFetch && init?.signal) {
+            abortedSignals.push(init.signal);
+            return new Promise<Response>(() => {});
+          }
+          return makeBlobResponse('image/png');
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(createdUrls.length).toBe(2);
+    const firstBatchUrls = [...createdUrls];
+
+    // Snapshot update with changed contentHash revokes old URLs
+    holdSecondFetch = true;
+    await act(async () => {
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-2',
+          files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'h2' })],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    for (const url of firstBatchUrls) {
+      expect(revokedUrls).toContain(url);
+    }
+
+    // Repo switch aborts in-flight image fetches
+    holdSecondFetch = false;
+    await act(async () => {
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-3',
+          activeRepo: {
+            name: 'repo2',
+            repoRoot: '/repo2',
+            branch: 'main',
+            headSha: 'ccccccc333333333333333333333333333333333',
+          },
+          files: [makeFile({ path: 'assets/b.png', isBinary: true, contentHash: 'h3' })],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(abortedSignals.some((s) => s.aborted)).toBe(true);
+    const repo2Urls = createdUrls.slice(2);
+    expect(repo2Urls.length).toBe(2);
+
+    // Unmount revokes remaining URLs
+    await act(async () => {
+      root.unmount();
+    });
+    for (const url of repo2Urls) {
+      expect(revokedUrls).toContain(url);
+    }
+    // Re-create root so afterEach unmount is safe
+    root = createRoot(container);
+  });
+
+  it('sets authError when /api/review/file-blob returns 401', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              files: [makeFile({ path: 'assets/logo.png', isBinary: true })],
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-blob') {
+          return jsonResponse({ error: { code: 'UNAUTHORIZED', message: 'Invalid token' } }, 401);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain('401');
+  });
+});

@@ -26,6 +26,7 @@ import {
   type DiffTheme,
   type DiffViewStyle,
   type FileDiffResponse,
+  type FileImageDiffState,
   type ReviewComment,
   type ViewedEntry,
 } from '../api/types';
@@ -43,10 +44,15 @@ import {
   type AutoCollapseReason,
 } from '../lib/autoCollapse';
 import { getErrorMessage, statusBadgeKey } from '../lib/format';
+import {
+  isPreviewableRasterFile,
+  isToggleableSvgFile,
+} from '../lib/imageFiles';
 import { buildBaseDiffOptions } from '../lib/pierreConfig';
 import { CommentItem } from './CommentItem';
 import { CommentThread } from './CommentThread';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
+import { ImageDiffViewer } from './ImageDiffViewer';
 import styles from './DiffWorkspace.module.css';
 
 export interface ActiveBriefInfo {
@@ -75,6 +81,10 @@ export interface DiffWorkspaceProps {
   loadingKeys: ReadonlySet<string>;
   onRequestPatch: (file: DiffFileSummary) => void;
   onRequestPatches?: (files: DiffFileSummary[]) => void;
+  imagesByKey?: Record<string, FileImageDiffState | undefined>;
+  imageLoadingKeys?: ReadonlySet<string>;
+  onRequestImage?: (file: DiffFileSummary, opts?: { force?: boolean }) => void;
+  onRequestImages?: (files: DiffFileSummary[]) => void;
   viewStyle: DiffViewStyle;
   theme: DiffTheme;
   comments: ReviewComment[];
@@ -273,6 +283,8 @@ function CommentComposer({
 }
 
 const EMPTY_COMMENTS: ReviewComment[] = [];
+const EMPTY_IMAGES_BY_KEY: Record<string, FileImageDiffState | undefined> = {};
+const EMPTY_LOADING_KEYS: ReadonlySet<string> = new Set();
 const VIRTUALIZER_CONFIG = {
   overscrollSize: 1000,
   intersectionObserverMargin: 2500,
@@ -390,6 +402,8 @@ interface FileDiffCardProps {
   collapseReason: AutoCollapseReason | undefined;
   patchResponse: FileDiffResponse | undefined;
   isLoading: boolean;
+  imageDiff?: FileImageDiffState;
+  isImageLoading?: boolean;
   isExpanded: boolean;
   isActive: boolean;
   isViewed: boolean;
@@ -399,7 +413,12 @@ interface FileDiffCardProps {
   fileComments: ReviewComment[];
   onToggleExpand: (selectionKey: string, nextExpanded: boolean) => void;
   onRequestPatch: (file: DiffFileSummary) => void;
-  registerObserveNode: (selectionKey: string, node: Element | null) => void;
+  onRequestImage?: (file: DiffFileSummary, opts?: { force?: boolean }) => void;
+  registerObserveNode: (
+    selectionKey: string,
+    node: HTMLElement | null,
+    kind?: 'patch' | 'image',
+  ) => void;
   onToggleViewed: (file: DiffFileSummary, viewed: boolean) => void;
   onAddComment: (input: AddCommentInput) => Promise<void> | void;
   onUpdateComment: (
@@ -419,6 +438,8 @@ function areFileDiffCardPropsEqual(
     prev.collapseReason === next.collapseReason &&
     prev.patchResponse === next.patchResponse &&
     prev.isLoading === next.isLoading &&
+    prev.imageDiff === next.imageDiff &&
+    prev.isImageLoading === next.isImageLoading &&
     prev.isExpanded === next.isExpanded &&
     prev.isActive === next.isActive &&
     prev.isViewed === next.isViewed &&
@@ -429,6 +450,7 @@ function areFileDiffCardPropsEqual(
       areCommentArraysShallowEqual(prev.fileComments, next.fileComments)) &&
     prev.onToggleExpand === next.onToggleExpand &&
     prev.onRequestPatch === next.onRequestPatch &&
+    prev.onRequestImage === next.onRequestImage &&
     prev.registerObserveNode === next.registerObserveNode &&
     prev.onToggleViewed === next.onToggleViewed &&
     prev.onAddComment === next.onAddComment &&
@@ -443,6 +465,8 @@ const FileDiffCard = memo(function FileDiffCard({
   collapseReason,
   patchResponse,
   isLoading,
+  imageDiff,
+  isImageLoading = false,
   isExpanded,
   isActive,
   isViewed,
@@ -452,6 +476,7 @@ const FileDiffCard = memo(function FileDiffCard({
   fileComments,
   onToggleExpand,
   onRequestPatch,
+  onRequestImage,
   registerObserveNode,
   onToggleViewed,
   onAddComment,
@@ -462,9 +487,21 @@ const FileDiffCard = memo(function FileDiffCard({
   const [fileComposerOpen, setFileComposerOpen] = useState(false);
   const [orphanedExpanded, setOrphanedExpanded] = useState(true);
   const [draft, setDraft] = useState<DraftLineComment | null>(null);
+  const [svgMode, setSvgMode] = useState<'preview' | 'code'>('preview');
 
   const selectionKey = getFileSelectionKey(file);
   const patchKey = getFilePatchKey(baseSha, file);
+  const isRaster = isPreviewableRasterFile(file);
+  const isToggleableSvg = isToggleableSvgFile(file);
+  const showImagePreview = isRaster || (isToggleableSvg && svgMode === 'preview');
+  const isNonImageBinary =
+    (file.isBinary || Boolean(patchResponse?.isBinary)) &&
+    !isRaster &&
+    !isToggleableSvg;
+
+  useEffect(() => {
+    setSvgMode('preview');
+  }, [file.path]);
 
   // Clear stale selection drafts whenever the underlying patch changes.
   useEffect(() => {
@@ -479,6 +516,7 @@ const FileDiffCard = memo(function FileDiffCard({
   // Don't falsely mark line comments as orphaned before the patch has loaded.
   const orphanedComments = patchResponse ? reanchored.orphaned : [];
   const pendingLineCommentCount = patchResponse ? 0 : reanchored.orphaned.length;
+  const totalLineCommentCount = fileComments.length - reanchored.fileLevel.length;
   const threadGroups = useMemo(
     () => groupAnnotationsByLine(reanchored.anchored),
     [reanchored.anchored],
@@ -487,13 +525,36 @@ const FileDiffCard = memo(function FileDiffCard({
   // Register expanded, unloaded cards with the workspace's shared IntersectionObserver.
   useEffect(() => {
     const el = cardRef.current;
-    if (!isExpanded || patchResponse || isLoading || !el) {
+    if (!isExpanded || isNonImageBinary || !el) {
       registerObserveNode(selectionKey, null);
       return;
     }
-    registerObserveNode(selectionKey, el);
+    if (showImagePreview) {
+      if (imageDiff || isImageLoading) {
+        registerObserveNode(selectionKey, null);
+        return;
+      }
+      registerObserveNode(selectionKey, el, 'image');
+      return () => registerObserveNode(selectionKey, null);
+    }
+    if (patchResponse || isLoading) {
+      registerObserveNode(selectionKey, null);
+      return;
+    }
+    registerObserveNode(selectionKey, el, 'patch');
     return () => registerObserveNode(selectionKey, null);
-  }, [isExpanded, isLoading, patchKey, patchResponse, registerObserveNode, selectionKey]);
+  }, [
+    imageDiff,
+    isExpanded,
+    isImageLoading,
+    isLoading,
+    isNonImageBinary,
+    patchKey,
+    patchResponse,
+    registerObserveNode,
+    selectionKey,
+    showImagePreview,
+  ]);
 
   const handleLineSelectionEnd = useCallback(
     (range: SelectedLineRange | null) => {
@@ -647,7 +708,6 @@ const FileDiffCard = memo(function FileDiffCard({
 
   const hasFileStrip = reanchored.fileLevel.length > 0 || fileComposerOpen;
   const hasOrphaned = orphanedComments.length > 0;
-  const isBinary = file.isBinary || Boolean(patchResponse?.isBinary);
 
   return (
     <section
@@ -675,8 +735,14 @@ const FileDiffCard = memo(function FileDiffCard({
             onClick={() => {
               const nextExpanded = !isExpanded;
               onToggleExpand(selectionKey, nextExpanded);
-              if (nextExpanded && !patchResponse && !isLoading) {
-                onRequestPatch(file);
+              if (nextExpanded) {
+                if (showImagePreview) {
+                  if (!imageDiff && !isImageLoading) {
+                    onRequestImage?.(file);
+                  }
+                } else if (!isNonImageBinary && !patchResponse && !isLoading) {
+                  onRequestPatch(file);
+                }
               }
             }}
           >
@@ -725,7 +791,44 @@ const FileDiffCard = memo(function FileDiffCard({
         </div>
 
         <div className={styles.fileHeaderRight}>
-          {isBinary ? (
+          {isToggleableSvg ? (
+            <div className={styles.segmented} role="group" aria-label="SVG view mode">
+              <button
+                type="button"
+                className={`${styles.segmentBtn} ${
+                  svgMode === 'preview' ? styles.segmentBtnActive : ''
+                }`}
+                aria-pressed={svgMode === 'preview'}
+                onClick={() => {
+                  setSvgMode('preview');
+                  if (!imageDiff && !isImageLoading) {
+                    onRequestImage?.(file);
+                  }
+                }}
+              >
+                Preview
+              </button>
+              <button
+                type="button"
+                className={`${styles.segmentBtn} ${
+                  svgMode === 'code' ? styles.segmentBtnActive : ''
+                }`}
+                aria-pressed={svgMode === 'code'}
+                onClick={() => {
+                  setSvgMode('code');
+                  if (!patchResponse && !isLoading) {
+                    onRequestPatch(file);
+                  }
+                }}
+              >
+                Code
+              </button>
+            </div>
+          ) : null}
+
+          {isRaster ? (
+            <span className={styles.pill}>image</span>
+          ) : isNonImageBinary ? (
             <span className={styles.pill}>binary</span>
           ) : (
             <span className={styles.statCounts}>
@@ -837,7 +940,27 @@ const FileDiffCard = memo(function FileDiffCard({
         </div>
       ) : null}
 
-      {!patchResponse && pendingLineCommentCount > 0 ? (
+      {isToggleableSvg && svgMode === 'preview' && totalLineCommentCount > 0 ? (
+        <div className={styles.diffNotice}>
+          <span>
+            {totalLineCommentCount} line{' '}
+            {totalLineCommentCount === 1 ? 'comment' : 'comments'} &mdash;
+            switch to Code to view inline.
+          </span>
+          <button
+            type="button"
+            className={styles.btn}
+            onClick={() => {
+              setSvgMode('code');
+              if (!patchResponse && !isLoading) {
+                onRequestPatch(file);
+              }
+            }}
+          >
+            View Code
+          </button>
+        </div>
+      ) : !patchResponse && pendingLineCommentCount > 0 ? (
         <div className={styles.diffNotice}>
           <span>
             {pendingLineCommentCount} line{' '}
@@ -849,7 +972,16 @@ const FileDiffCard = memo(function FileDiffCard({
 
       {isExpanded ? (
         <div className={styles.diffBody}>
-          {isBinary ? (
+          {showImagePreview ? (
+            <ImageDiffViewer
+              filePath={file.path}
+              status={file.status}
+              viewStyle={viewStyle}
+              imageDiff={imageDiff}
+              isLoading={isImageLoading}
+              onRetry={() => onRequestImage?.(file, { force: true })}
+            />
+          ) : isNonImageBinary ? (
             <div className={styles.diffNotice}>
               <span>Binary file &mdash; inline diff preview is unavailable.</span>
             </div>
@@ -914,6 +1046,10 @@ export function DiffWorkspace({
   loadingKeys,
   onRequestPatch,
   onRequestPatches,
+  imagesByKey = EMPTY_IMAGES_BY_KEY,
+  imageLoadingKeys = EMPTY_LOADING_KEYS,
+  onRequestImage,
+  onRequestImages,
   viewStyle,
   theme,
   comments,
@@ -957,19 +1093,27 @@ export function DiffWorkspace({
     setScrollRoot((prev) => (prev === nextRoot ? prev : nextRoot));
   }, []);
 
-  // Shared IntersectionObserver + 1-frame micro-batching for lazy patch loads.
+  // Shared IntersectionObserver + 1-frame micro-batching for lazy patch/image loads.
   const observerRef = useRef<IntersectionObserver | null>(null);
-  const observedNodesRef = useRef<Map<string, Element>>(new Map());
+  const observedNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const observedKindsRef = useRef<Map<string, 'patch' | 'image'>>(new Map());
   const filesByKeyRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const baseShaRef = useRef(baseSha);
   const prevBaseShaRef = useRef(baseSha);
   const patchesByKeyRef = useRef(patchesByKey);
   const loadingKeysRef = useRef(loadingKeys);
+  const imagesByKeyRef = useRef(imagesByKey);
+  const imageLoadingKeysRef = useRef(imageLoadingKeys);
   const onRequestPatchRef = useRef(onRequestPatch);
   const onRequestPatchesRef = useRef(onRequestPatches);
+  const onRequestImageRef = useRef(onRequestImage);
+  const onRequestImagesRef = useRef(onRequestImages);
   const autoRequestedRef = useRef<Set<string>>(new Set());
   const everHadPatchRef = useRef<Set<string>>(new Set());
-  const pendingBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
+  const autoRequestedImageRef = useRef<Set<string>>(new Set());
+  const everHadImageRef = useRef<Set<string>>(new Set());
+  const pendingPatchBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
+  const pendingImageBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const flushTimerRef = useRef<
     { kind: 'raf' | 'timeout'; id: number } | null
   >(null);
@@ -977,12 +1121,17 @@ export function DiffWorkspace({
   if (prevBaseShaRef.current !== baseSha) {
     prevBaseShaRef.current = baseSha;
     autoRequestedRef.current.clear();
+    autoRequestedImageRef.current.clear();
   }
   baseShaRef.current = baseSha;
   patchesByKeyRef.current = patchesByKey;
   loadingKeysRef.current = loadingKeys;
+  imagesByKeyRef.current = imagesByKey;
+  imageLoadingKeysRef.current = imageLoadingKeys;
   onRequestPatchRef.current = onRequestPatch;
   onRequestPatchesRef.current = onRequestPatches;
+  onRequestImageRef.current = onRequestImage;
+  onRequestImagesRef.current = onRequestImages;
 
   const filesByKey = useMemo(() => {
     const map = new Map<string, DiffFileSummary>();
@@ -993,7 +1142,7 @@ export function DiffWorkspace({
   }, [files]);
   filesByKeyRef.current = filesByKey;
 
-  // Clear autoRequested entries when a previously-loaded patch is evicted by LRU.
+  // Clear autoRequested entries when a previously-loaded patch or image is evicted by LRU.
   useEffect(() => {
     for (const file of files) {
       const patchKey = getFilePatchKey(baseSha, file);
@@ -1006,19 +1155,40 @@ export function DiffWorkspace({
         everHadPatchRef.current.delete(patchKey);
         autoRequestedRef.current.delete(patchKey);
       }
+      if (imagesByKey[patchKey]) {
+        everHadImageRef.current.add(patchKey);
+      } else if (
+        everHadImageRef.current.has(patchKey) &&
+        !imageLoadingKeys.has(patchKey)
+      ) {
+        everHadImageRef.current.delete(patchKey);
+        autoRequestedImageRef.current.delete(patchKey);
+      }
     }
-  }, [baseSha, files, loadingKeys, patchesByKey]);
+  }, [baseSha, files, imageLoadingKeys, imagesByKey, loadingKeys, patchesByKey]);
 
   const flushPendingBatch = useCallback(() => {
     flushTimerRef.current = null;
-    if (pendingBatchRef.current.size === 0) return;
-    const batch = Array.from(pendingBatchRef.current.values());
-    pendingBatchRef.current.clear();
-    if (onRequestPatchesRef.current) {
-      onRequestPatchesRef.current(batch);
-    } else {
-      for (const file of batch) {
-        onRequestPatchRef.current(file);
+    if (pendingPatchBatchRef.current.size > 0) {
+      const batch = Array.from(pendingPatchBatchRef.current.values());
+      pendingPatchBatchRef.current.clear();
+      if (onRequestPatchesRef.current) {
+        onRequestPatchesRef.current(batch);
+      } else {
+        for (const file of batch) {
+          onRequestPatchRef.current(file);
+        }
+      }
+    }
+    if (pendingImageBatchRef.current.size > 0) {
+      const imgBatch = Array.from(pendingImageBatchRef.current.values());
+      pendingImageBatchRef.current.clear();
+      if (onRequestImagesRef.current) {
+        onRequestImagesRef.current(imgBatch);
+      } else if (onRequestImageRef.current) {
+        for (const file of imgBatch) {
+          onRequestImageRef.current(file);
+        }
       }
     }
   }, []);
@@ -1047,6 +1217,31 @@ export function DiffWorkspace({
           const file = filesByKeyRef.current.get(selectionKey);
           if (!file) continue;
           const patchKey = getFilePatchKey(baseShaRef.current, file);
+          const kind = observedKindsRef.current.get(selectionKey) ?? 'patch';
+
+          if (kind === 'image') {
+            if (!entry.isIntersecting) {
+              if (
+                !imagesByKeyRef.current[patchKey] &&
+                !imageLoadingKeysRef.current.has(patchKey)
+              ) {
+                autoRequestedImageRef.current.delete(patchKey);
+              }
+              continue;
+            }
+            if (
+              imagesByKeyRef.current[patchKey] ||
+              imageLoadingKeysRef.current.has(patchKey) ||
+              autoRequestedImageRef.current.has(patchKey)
+            ) {
+              continue;
+            }
+            autoRequestedImageRef.current.add(patchKey);
+            pendingImageBatchRef.current.set(selectionKey, file);
+            added = true;
+            continue;
+          }
+
           if (!entry.isIntersecting) {
             if (
               !patchesByKeyRef.current[patchKey] &&
@@ -1064,7 +1259,7 @@ export function DiffWorkspace({
             continue;
           }
           autoRequestedRef.current.add(patchKey);
-          pendingBatchRef.current.set(selectionKey, file);
+          pendingPatchBatchRef.current.set(selectionKey, file);
           added = true;
         }
         if (added) {
@@ -1093,22 +1288,34 @@ export function DiffWorkspace({
         }
         flushTimerRef.current = null;
       }
-      pendingBatchRef.current.clear();
+      pendingPatchBatchRef.current.clear();
+      pendingImageBatchRef.current.clear();
     };
   }, [scheduleFlush, scrollRoot]);
 
   const registerObserveNode = useCallback(
-    (selectionKey: string, node: Element | null) => {
+    (
+      selectionKey: string,
+      node: HTMLElement | null,
+      kind: 'patch' | 'image' = 'patch',
+    ) => {
       const prev = observedNodesRef.current.get(selectionKey);
-      if (prev === node) return;
+      if (prev === node) {
+        if (node) {
+          observedKindsRef.current.set(selectionKey, kind);
+        }
+        return;
+      }
       if (prev && observerRef.current) {
         observerRef.current.unobserve(prev);
       }
       if (node) {
         observedNodesRef.current.set(selectionKey, node);
+        observedKindsRef.current.set(selectionKey, kind);
         observerRef.current?.observe(node);
       } else {
         observedNodesRef.current.delete(selectionKey);
+        observedKindsRef.current.delete(selectionKey);
       }
     },
     [],
@@ -1477,6 +1684,8 @@ export function DiffWorkspace({
                 collapseReason={collapseInfo?.reason}
                 patchResponse={patchesByKey[patchKey]}
                 isLoading={loadingKeys.has(patchKey)}
+                imageDiff={imagesByKey[patchKey]}
+                isImageLoading={imageLoadingKeys.has(patchKey)}
                 isExpanded={isExpanded}
                 isActive={activeFileKey === selectionKey}
                 isViewed={isViewed}
@@ -1486,6 +1695,7 @@ export function DiffWorkspace({
                 fileComments={fileComments}
                 onToggleExpand={toggleFileExpanded}
                 onRequestPatch={onRequestPatch}
+                onRequestImage={onRequestImage}
                 registerObserveNode={registerObserveNode}
                 onToggleViewed={onToggleViewed}
                 onAddComment={onAddComment}

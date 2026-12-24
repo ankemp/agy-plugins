@@ -9,6 +9,7 @@ import {
 } from '../api/types';
 import { formatAutoCollapseLabel, shouldAutoCollapse } from '../lib/autoCollapse';
 import { formatRoundStatus, statusBadgeKey } from '../lib/format';
+import { isPreviewableRasterFile } from '../lib/imageFiles';
 import {
   buildProvenanceGroups,
   buildWaveGroups,
@@ -306,7 +307,9 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                 {commentStats.unresolved > 0 ? commentStats.unresolved : commentStats.total}
               </span>
             ) : null}
-            {file.isBinary ? (
+            {isPreviewableRasterFile(file) ? (
+              <span>img</span>
+            ) : file.isBinary ? (
               <span>bin</span>
             ) : (
               <>

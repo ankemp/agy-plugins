@@ -5,6 +5,7 @@ import {
   getFilePatchKey,
   getFileSelectionKey,
   type DiffFileSummary,
+  type FileImageDiffState,
   type ReviewComment,
 } from '../api/types';
 import * as formatLib from '../lib/format';
@@ -948,5 +949,424 @@ describe('DiffWorkspace', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('DiffWorkspace image preview & SVG toggle', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let originalIO: typeof globalThis.IntersectionObserver;
+  let observerInstances: Array<{
+    callback: IntersectionObserverCallback;
+    options?: IntersectionObserverInit;
+    observed: Element[];
+    observe: ReturnType<typeof vi.fn>;
+    unobserve: ReturnType<typeof vi.fn>;
+    disconnect: ReturnType<typeof vi.fn>;
+  }>;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    fileDiffRenderSpy.mockClear();
+    parsePatchFilesSpy.mockClear();
+    observerInstances = [];
+    originalIO = globalThis.IntersectionObserver;
+
+    class MockIntersectionObserver {
+      callback: IntersectionObserverCallback;
+      options?: IntersectionObserverInit;
+      observed: Element[] = [];
+      observe = vi.fn((el: Element) => {
+        if (!this.observed.includes(el)) this.observed.push(el);
+      });
+      unobserve = vi.fn((el: Element) => {
+        this.observed = this.observed.filter((x) => x !== el);
+      });
+      disconnect = vi.fn(() => {
+        this.observed = [];
+      });
+      constructor(
+        callback: IntersectionObserverCallback,
+        options?: IntersectionObserverInit,
+      ) {
+        this.callback = callback;
+        this.options = options;
+        observerInstances.push(this);
+      }
+    }
+
+    globalThis.IntersectionObserver =
+      MockIntersectionObserver as unknown as typeof IntersectionObserver;
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    globalThis.IntersectionObserver = originalIO;
+    vi.restoreAllMocks();
+  });
+
+  function makeLoadedImageDiff(
+    oldUrl = 'blob:mock-old',
+    newUrl = 'blob:mock-new',
+  ): FileImageDiffState {
+    return {
+      old: {
+        status: 'ok',
+        objectUrl: oldUrl,
+        byteLength: 1024,
+        mimeType: 'image/png',
+      },
+      new: {
+        status: 'ok',
+        objectUrl: newUrl,
+        byteLength: 1536,
+        mimeType: 'image/png',
+      },
+    };
+  }
+
+  function makeBaseProps(overrides: Partial<Parameters<typeof DiffWorkspace>[0]> = {}) {
+    return {
+      baseSha: 'base123',
+      files: [],
+      patchesByKey: {},
+      loadingKeys: new Set<string>(),
+      onRequestPatch: vi.fn(),
+      onRequestPatches: vi.fn(),
+      imagesByKey: {},
+      imageLoadingKeys: new Set<string>(),
+      onRequestImage: vi.fn(),
+      onRequestImages: vi.fn(),
+      viewStyle: 'split' as const,
+      theme: 'light' as const,
+      comments: [],
+      viewedMap: {},
+      onToggleViewed: vi.fn(),
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+      activeFileKey: null,
+      activeBrief: null,
+      contributingCommits: [],
+      onJumpToPlan: vi.fn(),
+      ...overrides,
+    };
+  }
+
+  it('auto-expands modified raster image, shows image pill, observes as image, and renders ImageDiffViewer in split/unified modes', async () => {
+    vi.useFakeTimers();
+    try {
+      const pngFile = makeFile('assets/logo.png', { isBinary: true, additions: 0, deletions: 0 });
+      const binFile = makeFile('assets/archive.zip', { isBinary: true, additions: 0, deletions: 0 });
+      const pngKey = getFilePatchKey('base123', pngFile);
+      const onRequestPatches = vi.fn();
+      const onRequestImages = vi.fn();
+
+      const props = makeBaseProps({
+        files: [pngFile, binFile],
+        onRequestPatches,
+        onRequestImages,
+      });
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...props} />);
+      });
+
+      const pngCard = container.querySelector('section[aria-label="assets/logo.png"]');
+      const binCard = container.querySelector('section[aria-label="assets/archive.zip"]');
+      expect(pngCard).not.toBeNull();
+      expect(binCard).not.toBeNull();
+
+      // Modified raster image is auto-expanded with "image" pill
+      expect(pngCard!.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('true');
+      expect(pngCard!.textContent).toContain('image');
+      expect(pngCard!.textContent).not.toContain('binary');
+
+      // Non-image binary stays auto-collapsed as Binary
+      expect(binCard!.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+      expect(binCard!.textContent).toContain('Binary');
+
+      // IntersectionObserver observes only logo.png, never archive.zip
+      const cardObservers = observerInstances.filter(
+        (inst) => inst.options?.rootMargin === '300px 0px',
+      );
+      expect(cardObservers.length).toBe(1);
+      const loaderObserver = cardObservers[0];
+      const pngSelectionKey = getFileSelectionKey(pngFile);
+      const binSelectionKey = getFileSelectionKey(binFile);
+      const pngTarget = loaderObserver.observed.find(
+        (el) => el.getAttribute('data-file-key') === pngSelectionKey,
+      );
+      const binTarget = loaderObserver.observed.find(
+        (el) => el.getAttribute('data-file-key') === binSelectionKey,
+      );
+      expect(pngTarget).toBeDefined();
+      expect(binTarget).toBeUndefined();
+
+      // Intersecting logo.png triggers onRequestImages, NOT onRequestPatches
+      await act(async () => {
+        loaderObserver.callback(
+          [{ isIntersecting: true, target: pngTarget! } as IntersectionObserverEntry],
+          loaderObserver as unknown as IntersectionObserver,
+        );
+        vi.runAllTimers();
+      });
+      expect(onRequestImages).toHaveBeenCalledTimes(1);
+      expect(onRequestImages).toHaveBeenCalledWith([pngFile]);
+      expect(onRequestPatches).not.toHaveBeenCalled();
+
+      // Expanding archive.zip shows binary-unavailable notice and never registers observer
+      const binExpandBtn = binCard!.querySelector('button[aria-expanded]') as HTMLButtonElement;
+      await act(async () => {
+        binExpandBtn.click();
+      });
+      expect(binCard!.textContent).toContain('Binary file');
+      expect(
+        loaderObserver.observed.find(
+          (el) => el.getAttribute('data-file-key') === binSelectionKey,
+        ),
+      ).toBeUndefined();
+
+      // Loaded image renders ImageDiffViewer in Split side-by-side mode
+      const imageDiff = makeLoadedImageDiff();
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            {...props}
+            imagesByKey={{ [pngKey]: imageDiff }}
+            viewStyle="split"
+          />,
+        );
+      });
+      expect(pngCard!.querySelectorAll('img').length).toBe(2);
+      expect(pngCard!.querySelector('input[type="range"]')).toBeNull();
+
+      // Unified viewStyle renders reveal slider
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            {...props}
+            imagesByKey={{ [pngKey]: imageDiff }}
+            viewStyle="unified"
+          />,
+        );
+      });
+      expect(pngCard!.querySelector('input[type="range"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('auto-collapses deleted raster image and calls onRequestImage on expand', async () => {
+    const deletedPng = makeFile('assets/old.png', {
+      status: 'D',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+    });
+    const onRequestImage = vi.fn();
+    const onRequestPatch = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [deletedPng],
+            onRequestImage,
+            onRequestPatch,
+          })}
+        />,
+      );
+    });
+
+    const card = container.querySelector('section[aria-label="assets/old.png"]');
+    expect(card).not.toBeNull();
+    const expandBtn = card!.querySelector('button[aria-expanded]') as HTMLButtonElement;
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(card!.textContent).toContain('Deleted');
+
+    await act(async () => {
+      expandBtn.click();
+    });
+
+    expect(onRequestImage).toHaveBeenCalledTimes(1);
+    expect(onRequestImage).toHaveBeenCalledWith(deletedPng);
+    expect(onRequestPatch).not.toHaveBeenCalled();
+  });
+
+  it('defaults non-binary .svg to Preview mode with segmented toggle and switches to Code and back', async () => {
+    const svgFile = makeFile('assets/icon.svg', {
+      isBinary: false,
+      additions: 3,
+      deletions: 1,
+    });
+    const svgKey = getFilePatchKey('base123', svgFile);
+    const onRequestPatch = vi.fn();
+    const onRequestImage = vi.fn();
+    const imageDiff: FileImageDiffState = {
+      old: { status: 'ok', objectUrl: 'blob:svg-old', byteLength: 200, mimeType: 'image/svg+xml' },
+      new: { status: 'ok', objectUrl: 'blob:svg-new', byteLength: 250, mimeType: 'image/svg+xml' },
+    };
+    const svgPatch = [
+      'diff --git a/assets/icon.svg b/assets/icon.svg',
+      '--- a/assets/icon.svg',
+      '+++ b/assets/icon.svg',
+      '@@ -1 +1 @@',
+      '-<svg viewBox="0 0 10 10"></svg>',
+      '+<svg viewBox="0 0 20 20"></svg>',
+    ].join('\n');
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [svgFile],
+            imagesByKey: { [svgKey]: imageDiff },
+            onRequestPatch,
+            onRequestImage,
+          })}
+        />,
+      );
+    });
+
+    const card = container.querySelector('section[aria-label="assets/icon.svg"]')!;
+    expect(card.querySelectorAll('img').length).toBe(2);
+    expect(card.querySelector('[data-testid="mock-file-diff"]')).toBeNull();
+
+    const buttons = Array.from(card.querySelectorAll('button'));
+    const previewBtn = buttons.find((b) => b.textContent?.trim() === 'Preview');
+    const codeBtn = buttons.find((b) => b.textContent?.trim() === 'Code');
+    expect(previewBtn).toBeDefined();
+    expect(codeBtn).toBeDefined();
+    expect(previewBtn!.getAttribute('aria-pressed')).toBe('true');
+    expect(codeBtn!.getAttribute('aria-pressed')).toBe('false');
+
+    // Click Code -> calls onRequestPatch
+    await act(async () => {
+      codeBtn!.click();
+    });
+    expect(onRequestPatch).toHaveBeenCalledTimes(1);
+    expect(onRequestPatch).toHaveBeenCalledWith(svgFile);
+
+    // Render with patch loaded -> shows CachedFileDiff
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [svgFile],
+            imagesByKey: { [svgKey]: imageDiff },
+            patchesByKey: {
+              [svgKey]: {
+                path: 'assets/icon.svg',
+                worktreePath: null,
+                patch: svgPatch,
+                isBinary: false,
+                truncated: false,
+              },
+            },
+            onRequestPatch,
+            onRequestImage,
+          })}
+        />,
+      );
+    });
+    expect(card.querySelector('[data-testid="mock-file-diff"]')).not.toBeNull();
+    expect(card.querySelectorAll('img').length).toBe(0);
+
+    // Click Preview -> switches back to ImageDiffViewer
+    await act(async () => {
+      previewBtn!.click();
+    });
+    expect(card.querySelectorAll('img').length).toBe(2);
+    expect(card.querySelector('[data-testid="mock-file-diff"]')).toBeNull();
+  });
+
+  it('shows single unified line-comment banner on .svg in Preview mode with View Code button', async () => {
+    const svgFile = makeFile('assets/badge.svg', { isBinary: false });
+    const svgKey = getFilePatchKey('base123', svgFile);
+    const onRequestPatch = vi.fn();
+    const comments = [
+      makeComment('sc-1', 'assets/badge.svg', { lineNumber: 1 }),
+      makeComment('sc-2', 'assets/badge.svg', { lineNumber: 2 }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [svgFile],
+            imagesByKey: { [svgKey]: makeLoadedImageDiff('blob:b-old', 'blob:b-new') },
+            comments,
+            onRequestPatch,
+          })}
+        />,
+      );
+    });
+
+    const card = container.querySelector('section[aria-label="assets/badge.svg"]')!;
+    expect(card.textContent).toContain(
+      '2 line comments — switch to Code to view inline',
+    );
+    expect(card.textContent).not.toContain('load diff to anchor inline');
+
+    const viewCodeBtn = Array.from(card.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'View Code',
+    );
+    expect(viewCodeBtn).toBeDefined();
+
+    await act(async () => {
+      viewCodeBtn!.click();
+    });
+    expect(onRequestPatch).toHaveBeenCalledTimes(1);
+    expect(onRequestPatch).toHaveBeenCalledWith(svgFile);
+  });
+
+  it('keeps unrelated FileDiffCard memoized when another file imageDiff arrives', async () => {
+    const textFile = makeFile('src/code.ts');
+    const pngFile = makeFile('assets/pic.png', { isBinary: true, additions: 0, deletions: 0 });
+    const textKey = getFilePatchKey('base123', textFile);
+    const pngKey = getFilePatchKey('base123', pngFile);
+    const patch = [
+      'diff --git a/src/code.ts b/src/code.ts',
+      '--- a/src/code.ts',
+      '+++ b/src/code.ts',
+      '@@ -1 +1 @@',
+      '-const a = 1;',
+      '+const a = 2;',
+    ].join('\n');
+
+    const props = makeBaseProps({
+      files: [textFile, pngFile],
+      patchesByKey: {
+        [textKey]: {
+          path: 'src/code.ts',
+          worktreePath: null,
+          patch,
+          isBinary: false,
+          truncated: false,
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(<DiffWorkspace {...props} />);
+    });
+    const initialRenders = fileDiffRenderSpy.mock.calls.length;
+    expect(initialRenders).toBe(1);
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...props}
+          imagesByKey={{ [pngKey]: makeLoadedImageDiff() }}
+        />,
+      );
+    });
+    expect(fileDiffRenderSpy.mock.calls.length).toBe(initialRenders);
   });
 });

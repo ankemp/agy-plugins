@@ -14,10 +14,12 @@ import {
   addComment,
   deleteComment,
   fetchFileDiffs,
+  fetchFileImageDiff,
   fetchPlanArtifact,
   fetchSnapshot,
   initAuthFromUrl,
   openReviewStream,
+  revokeImageDiffUrls,
   sendReviewRound,
   setBaseRef,
   setFileViewed,
@@ -32,6 +34,7 @@ import {
   type DiffViewStyle,
   type FileDiffBatchItem,
   type FileDiffResponse,
+  type FileImageDiffState,
   type PivotMode,
   type PlanArtifactName,
   type ReviewSnapshotDataResponse,
@@ -51,6 +54,10 @@ import {
   shouldAutoCollapse,
   shouldUseLazyLoading,
 } from './lib/autoCollapse';
+import {
+  isPreviewableRasterFile,
+  isToggleableSvgFile,
+} from './lib/imageFiles';
 import { DiffWorkerProvider } from './lib/pierreConfig';
 import { resolveScopedView } from './lib/scope';
 
@@ -108,6 +115,8 @@ const MAX_CONCURRENT_DIFF_BATCHES = 2;
 const INITIAL_FAST_BATCH = 5;
 const MAX_BATCH_FILES = 10;
 const MAX_PATCH_CACHE_ENTRIES = 50;
+const MAX_IMAGE_CACHE_ENTRIES = 25;
+const MAX_CONCURRENT_IMAGE_LOADS = 4;
 
 function isAbortError(err: unknown): boolean {
   return (
@@ -178,6 +187,61 @@ function prunePatchesByKey(
   return next;
 }
 
+function pruneImagesByKey(
+  prev: Record<string, FileImageDiffState | undefined>,
+  res: ReviewSnapshotDataResponse,
+  selectedFileKey: string | null,
+): Record<string, FileImageDiffState | undefined> {
+  const prevKeys = Object.keys(prev);
+  if (prevKeys.length === 0) return prev;
+
+  const currentBaseSha = res.baseRefInfo.baseSha;
+  const allFiles = getAllSnapshotFiles(res);
+  const activeKeys = new Set<string>();
+  let selectedPatchKey: string | null = null;
+
+  for (const file of allFiles) {
+    const patchKey = getFilePatchKey(currentBaseSha, file);
+    activeKeys.add(patchKey);
+    if (selectedFileKey && getFileSelectionKey(file) === selectedFileKey) {
+      selectedPatchKey = patchKey;
+    }
+  }
+
+  const keptKeys = prevKeys.filter((k) => activeKeys.has(k));
+  const finalKeys =
+    keptKeys.length <= MAX_IMAGE_CACHE_ENTRIES
+      ? keptKeys
+      : (() => {
+          const toKeep = new Set<string>();
+          if (selectedPatchKey && keptKeys.includes(selectedPatchKey)) {
+            toKeep.add(selectedPatchKey);
+          }
+          for (let i = keptKeys.length - 1; i >= 0; i -= 1) {
+            if (toKeep.size >= MAX_IMAGE_CACHE_ENTRIES) break;
+            toKeep.add(keptKeys[i]);
+          }
+          return keptKeys.filter((k) => toKeep.has(k));
+        })();
+
+  if (finalKeys.length === prevKeys.length) {
+    return prev;
+  }
+
+  const finalSet = new Set(finalKeys);
+  for (const key of prevKeys) {
+    if (!finalSet.has(key)) {
+      revokeImageDiffUrls(prev[key]);
+    }
+  }
+
+  const next: Record<string, FileImageDiffState | undefined> = {};
+  for (const key of finalKeys) {
+    next[key] = prev[key];
+  }
+  return next;
+}
+
 interface QueuedDiffBatch {
   id: number;
   items: Array<{
@@ -185,6 +249,16 @@ interface QueuedDiffBatch {
     selectionKey: string;
     file: DiffFileSummary;
   }>;
+  repoRoot: string;
+  baseSha: string | null;
+  epoch: number;
+}
+
+interface QueuedImageLoad {
+  id: number;
+  patchKey: string;
+  selectionKey: string;
+  file: DiffFileSummary;
   repoRoot: string;
   baseSha: string | null;
   epoch: number;
@@ -267,6 +341,12 @@ export function App() {
     Record<string, FileDiffResponse | undefined>
   >({});
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set());
+  const [imagesByKey, setImagesByKey] = useState<
+    Record<string, FileImageDiffState | undefined>
+  >({});
+  const [imageLoadingKeys, setImageLoadingKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
 
   const [planOpen, setPlanOpen] = useState(false);
   const [activeArtifact, setActiveArtifact] = useState<PlanArtifactName>(
@@ -299,6 +379,10 @@ export function App() {
   const planInFlightNameRef = useRef<PlanArtifactName | null>(null);
   const patchesByKeyRef = useRef<Record<string, FileDiffResponse | undefined>>({});
   const loadingKeysRef = useRef<Set<string>>(new Set());
+  const imagesByKeyRef = useRef<Record<string, FileImageDiffState | undefined>>(
+    {},
+  );
+  const imageLoadingKeysRef = useRef<Set<string>>(new Set());
   const snapshotRef = useRef<ReviewSnapshotDataResponse | null>(null);
   const selectedFileKeyRef = useRef<string | null>(null);
   const selectedRepoRootRef = useRef<string | null>(selectedRepoRoot);
@@ -311,6 +395,13 @@ export function App() {
   );
   const diffBatchSeqRef = useRef<number>(0);
   const diffEpochRef = useRef<number>(0);
+
+  const imageQueueRef = useRef<QueuedImageLoad[]>([]);
+  const imageActiveCountRef = useRef<number>(0);
+  const imageAbortControllersRef = useRef<Map<number, AbortController>>(
+    new Map(),
+  );
+  const imageSeqRef = useRef<number>(0);
 
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -336,12 +427,25 @@ export function App() {
       }
       diffBatchAbortControllersRef.current.clear();
       diffBatchQueueRef.current = [];
+      for (const controller of imageAbortControllersRef.current.values()) {
+        controller.abort();
+      }
+      imageAbortControllersRef.current.clear();
+      imageQueueRef.current = [];
+      for (const key of Object.keys(imagesByKeyRef.current)) {
+        revokeImageDiffUrls(imagesByKeyRef.current[key]);
+      }
+      imagesByKeyRef.current = {};
     };
   }, []);
 
   useEffect(() => {
     patchesByKeyRef.current = patchesByKey;
   }, [patchesByKey]);
+
+  useEffect(() => {
+    imagesByKeyRef.current = imagesByKey;
+  }, [imagesByKey]);
 
   useEffect(() => {
     snapshotRef.current = snapshot;
@@ -375,9 +479,23 @@ export function App() {
     diffBatchAbortControllersRef.current.clear();
     loadingKeysRef.current.clear();
     setLoadingKeys(new Set());
+
+    imageQueueRef.current = [];
+    for (const controller of imageAbortControllersRef.current.values()) {
+      controller.abort();
+    }
+    imageAbortControllersRef.current.clear();
+    imageLoadingKeysRef.current.clear();
+    setImageLoadingKeys(new Set());
+
     if (clearCache) {
       patchesByKeyRef.current = {};
       setPatchesByKey({});
+      for (const key of Object.keys(imagesByKeyRef.current)) {
+        revokeImageDiffUrls(imagesByKeyRef.current[key]);
+      }
+      imagesByKeyRef.current = {};
+      setImagesByKey({});
     }
   }, []);
 
@@ -407,6 +525,15 @@ export function App() {
         if (pruned !== patchesByKeyRef.current) {
           patchesByKeyRef.current = pruned;
           setPatchesByKey(pruned);
+        }
+        const prunedImages = pruneImagesByKey(
+          imagesByKeyRef.current,
+          res,
+          selectedFileKeyRef.current,
+        );
+        if (prunedImages !== imagesByKeyRef.current) {
+          imagesByKeyRef.current = prunedImages;
+          setImagesByKey(prunedImages);
         }
       }
 
@@ -835,7 +962,7 @@ export function App() {
       const pendingItems: QueuedDiffBatch['items'] = [];
 
       for (const file of files) {
-        if (file.isBinary) continue;
+        if (file.isBinary || isPreviewableRasterFile(file)) continue;
         const patchKey = getFilePatchKey(currentBaseSha, file);
         if (
           seen.has(patchKey) ||
@@ -926,6 +1053,245 @@ export function App() {
     [requestPatches],
   );
 
+  const drainImageQueue = useCallback(() => {
+    while (
+      imageActiveCountRef.current < MAX_CONCURRENT_IMAGE_LOADS &&
+      imageQueueRef.current.length > 0
+    ) {
+      const activeSelectedKey = selectedFileKeyRef.current;
+      let nextIdx = 0;
+      if (activeSelectedKey) {
+        const prioritized = imageQueueRef.current.findIndex(
+          (item) => item.selectionKey === activeSelectedKey,
+        );
+        if (prioritized >= 0) {
+          nextIdx = prioritized;
+        }
+      }
+      const [item] = imageQueueRef.current.splice(nextIdx, 1);
+      if (!item || item.epoch !== diffEpochRef.current) {
+        if (item) {
+          imageLoadingKeysRef.current.delete(item.patchKey);
+        }
+        continue;
+      }
+
+      const controller =
+        typeof AbortController === 'function' ? new AbortController() : null;
+      if (controller) {
+        imageAbortControllersRef.current.set(item.id, controller);
+      }
+
+      imageActiveCountRef.current += 1;
+
+      fetchFileImageDiff(
+        {
+          repoRoot: item.repoRoot,
+          conversationId,
+          baseSha: item.baseSha,
+          headRef: 'HEAD',
+          includeUncommitted: true,
+          file: item.file,
+        },
+        controller ? { signal: controller.signal } : undefined,
+      )
+        .then((result) => {
+          if (!mountedRef.current || item.epoch !== diffEpochRef.current) {
+            revokeImageDiffUrls(result);
+            return;
+          }
+
+          setImagesByKey((prev) => {
+            const next: Record<string, FileImageDiffState | undefined> = {
+              ...prev,
+            };
+            if (next[item.patchKey]) {
+              revokeImageDiffUrls(next[item.patchKey]);
+              delete next[item.patchKey];
+            }
+            next[item.patchKey] = result;
+
+            const keys = Object.keys(next);
+            if (keys.length > MAX_IMAGE_CACHE_ENTRIES) {
+              const currentSnap = snapshotRef.current;
+              const selectedKey = selectedFileKeyRef.current;
+              let selectedPatchKey: string | null = null;
+              if (currentSnap && selectedKey) {
+                for (const f of getAllSnapshotFiles(currentSnap)) {
+                  if (getFileSelectionKey(f) === selectedKey) {
+                    selectedPatchKey = getFilePatchKey(
+                      currentSnap.baseRefInfo.baseSha,
+                      f,
+                    );
+                    break;
+                  }
+                }
+              }
+              const protectedKeys = new Set<string>([item.patchKey]);
+              if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
+
+              let removed = 0;
+              const toRemove = keys.length - MAX_IMAGE_CACHE_ENTRIES;
+              for (const k of keys) {
+                if (removed >= toRemove) break;
+                if (protectedKeys.has(k)) continue;
+                revokeImageDiffUrls(next[k]);
+                delete next[k];
+                removed += 1;
+              }
+            }
+
+            imagesByKeyRef.current = next;
+            return next;
+          });
+
+          imageLoadingKeysRef.current.delete(item.patchKey);
+          setImageLoadingKeys((prev) => {
+            if (!prev.has(item.patchKey)) return prev;
+            const next = new Set(prev);
+            next.delete(item.patchKey);
+            return next;
+          });
+        })
+        .catch((err) => {
+          if (isAbortError(err)) return;
+          if (!mountedRef.current || item.epoch !== diffEpochRef.current) {
+            return;
+          }
+          imageLoadingKeysRef.current.delete(item.patchKey);
+          setImageLoadingKeys((prev) => {
+            if (!prev.has(item.patchKey)) return prev;
+            const next = new Set(prev);
+            next.delete(item.patchKey);
+            return next;
+          });
+          if (err instanceof ApiError && err.status === 401) {
+            setAuthError(
+              'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
+            );
+            return;
+          }
+          setActionError(
+            err instanceof Error
+              ? `Failed to load image for ${item.file.path}: ${err.message}`
+              : `Failed to load image for ${item.file.path}.`,
+          );
+        })
+        .finally(() => {
+          imageActiveCountRef.current -= 1;
+          if (
+            controller &&
+            imageAbortControllersRef.current.get(item.id) === controller
+          ) {
+            imageAbortControllersRef.current.delete(item.id);
+          }
+          if (item.epoch === diffEpochRef.current) {
+            imageLoadingKeysRef.current.delete(item.patchKey);
+          }
+          if (mountedRef.current) {
+            drainImageQueue();
+          }
+        });
+    }
+  }, [conversationId]);
+
+  const requestImages = useCallback(
+    (
+      files: DiffFileSummary[],
+      opts?: { force?: boolean; prioritizeSelected?: boolean },
+    ) => {
+      const currentSnapshot = snapshotRef.current;
+      const repo = currentSnapshot?.activeRepo;
+      if (!repo || files.length === 0) return;
+
+      const currentBaseSha = currentSnapshot.baseRefInfo.baseSha;
+      const seen = new Set<string>();
+      const pendingItems: Array<{
+        patchKey: string;
+        selectionKey: string;
+        file: DiffFileSummary;
+      }> = [];
+
+      for (const file of files) {
+        if (!isPreviewableRasterFile(file) && !isToggleableSvgFile(file)) {
+          continue;
+        }
+        const patchKey = getFilePatchKey(currentBaseSha, file);
+        if (
+          seen.has(patchKey) ||
+          (!opts?.force && imagesByKeyRef.current[patchKey]) ||
+          imageLoadingKeysRef.current.has(patchKey)
+        ) {
+          continue;
+        }
+        seen.add(patchKey);
+        pendingItems.push({
+          patchKey,
+          selectionKey: getFileSelectionKey(file),
+          file,
+        });
+      }
+
+      if (pendingItems.length === 0) return;
+
+      if (opts?.prioritizeSelected && selectedFileKeyRef.current) {
+        const activeKey = selectedFileKeyRef.current;
+        const idx = pendingItems.findIndex((i) => i.selectionKey === activeKey);
+        if (idx > 0) {
+          const [picked] = pendingItems.splice(idx, 1);
+          pendingItems.unshift(picked);
+        }
+      }
+
+      for (const item of pendingItems) {
+        imageLoadingKeysRef.current.add(item.patchKey);
+      }
+      setImageLoadingKeys((prev) => {
+        const next = new Set(prev);
+        let changed = false;
+        for (const item of pendingItems) {
+          if (!next.has(item.patchKey)) {
+            next.add(item.patchKey);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+
+      const epoch = diffEpochRef.current;
+      for (const item of pendingItems) {
+        imageSeqRef.current += 1;
+        const queued: QueuedImageLoad = {
+          id: imageSeqRef.current,
+          patchKey: item.patchKey,
+          selectionKey: item.selectionKey,
+          file: item.file,
+          repoRoot: repo.repoRoot,
+          baseSha: currentBaseSha,
+          epoch,
+        };
+        if (
+          selectedFileKeyRef.current &&
+          item.selectionKey === selectedFileKeyRef.current
+        ) {
+          imageQueueRef.current.unshift(queued);
+        } else {
+          imageQueueRef.current.push(queued);
+        }
+      }
+
+      drainImageQueue();
+    },
+    [drainImageQueue],
+  );
+
+  const requestImage = useCallback(
+    (file: DiffFileSummary, opts?: { force?: boolean }) => {
+      requestImages([file], { force: opts?.force, prioritizeSelected: true });
+    },
+    [requestImages],
+  );
+
   // 2-stage batched eager load for visible non-collapsed diffs within MAX_EAGER_FILES.
   useEffect(() => {
     if (!snapshot?.activeRepo) return;
@@ -937,7 +1303,11 @@ export function App() {
     const activeSelectedKey = selectedFileKeyRef.current;
     let selectedEligible: DiffFileSummary | null = null;
     for (const file of files) {
-      if (file.isBinary || shouldAutoCollapse(file).collapsed) continue;
+      const isImage =
+        isPreviewableRasterFile(file) || isToggleableSvgFile(file);
+      if ((file.isBinary && !isImage) || shouldAutoCollapse(file).collapsed) {
+        continue;
+      }
       if (activeSelectedKey && getFileSelectionKey(file) === activeSelectedKey) {
         selectedEligible = file;
       } else {
@@ -950,18 +1320,39 @@ export function App() {
     const eligible = ordered.slice(0, MAX_EAGER_FILES);
 
     if (eligible.length === 0) return;
-    requestPatches(eligible, { prioritizeSelected: true, twoStage: true });
-  }, [baseSha, requestPatches, scopedView.files, snapshot?.activeRepo]);
 
-  // Always ensure the explicitly selected file loads its patch.
+    const imageEligible: DiffFileSummary[] = [];
+    const patchEligible: DiffFileSummary[] = [];
+    for (const file of eligible) {
+      if (isPreviewableRasterFile(file) || isToggleableSvgFile(file)) {
+        imageEligible.push(file);
+      } else if (!file.isBinary) {
+        patchEligible.push(file);
+      }
+    }
+
+    if (imageEligible.length > 0) {
+      requestImages(imageEligible, { prioritizeSelected: true });
+    }
+    if (patchEligible.length > 0) {
+      requestPatches(patchEligible, { prioritizeSelected: true, twoStage: true });
+    }
+  }, [baseSha, requestImages, requestPatches, scopedView.files, snapshot?.activeRepo]);
+
+  // Always ensure the explicitly selected file loads its patch or image.
   useEffect(() => {
     if (!selectedFileKey || !snapshot?.activeRepo) return;
     const file = scopedView.files.find(
       (f) => getFileSelectionKey(f) === selectedFileKey,
     );
-    if (!file || file.isBinary) return;
+    if (!file) return;
+    if (isPreviewableRasterFile(file) || isToggleableSvgFile(file)) {
+      requestImage(file);
+      return;
+    }
+    if (file.isBinary) return;
     requestPatch(file);
-  }, [baseSha, requestPatch, scopedView.files, selectedFileKey, snapshot?.activeRepo]);
+  }, [baseSha, requestImage, requestPatch, scopedView.files, selectedFileKey, snapshot?.activeRepo]);
 
   // Plan artifact lazy loading.
   const loadPlanArtifact = useCallback(
@@ -1569,6 +1960,10 @@ export function App() {
               loadingKeys={loadingKeys}
               onRequestPatch={requestPatch}
               onRequestPatches={requestPatches}
+              imagesByKey={imagesByKey}
+              imageLoadingKeys={imageLoadingKeys}
+              onRequestImage={requestImage}
+              onRequestImages={requestImages}
               viewStyle={viewStyle}
               theme={theme}
               comments={snapshot.comments}
