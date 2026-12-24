@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+
+import { createChangeHub } from './watcher.mjs';
 
 const ALLOWED_PLAN_ARTIFACTS = new Set([
   'implementation_plan.md',
@@ -11,6 +14,10 @@ const ALLOWED_SEND_MODES = new Set(['quick-fix', 'plan', 'copy']);
 const ALLOWED_ROUND_ACTIONS = new Set(['close', 'reclassify']);
 const ALLOWED_RECLASSIFY_KINDS = new Set(['one-off', 'plan']);
 const MAX_STATIC_ASSET_BYTES = 10 * 1024 * 1024;
+const MIN_STATIC_GZIP_BYTES = 1024;
+const MAX_BATCH_FILE_DIFFS = 30;
+const MAX_GIT_LAYER_CACHE_ENTRIES = 32;
+const COMPRESSIBLE_MIME_RE = /^(?:text\/|application\/javascript|application\/json|image\/svg\+xml)/i;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -80,19 +87,41 @@ function isWithinDir(realTarget, realDir) {
   return realTarget === realDir || realTarget.startsWith(realDir + path.sep);
 }
 
-function makeStaticHandler(filePath, contentType, cacheControl) {
-  return () => {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > MAX_STATIC_ASSET_BYTES) {
-      throw new HttpError(413, 'Static asset exceeds size limit');
-    }
-    return {
+function isCompressibleMime(contentType) {
+  return typeof contentType === 'string' && COMPRESSIBLE_MIME_RE.test(contentType);
+}
+
+function readBoundedBuffer(filePath, maxBytes) {
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile() || stat.size > maxBytes) {
+    throw new HttpError(413, 'Static asset exceeds size limit');
+  }
+  const body = fs.readFileSync(filePath);
+  if (body.length > maxBytes) {
+    throw new HttpError(413, 'Static asset exceeds size limit');
+  }
+  return body;
+}
+
+function makeStaticHandler(filePath, contentType, cacheControl, preloadedBody = null, gzipBody = null) {
+  if (preloadedBody !== null) {
+    const desc = {
       status: 200,
       contentType,
       headers: { 'Cache-Control': cacheControl },
-      body: fs.readFileSync(filePath),
+      body: preloadedBody,
     };
-  };
+    if (gzipBody) {
+      desc.gzipBody = gzipBody;
+    }
+    return () => desc;
+  }
+  return () => ({
+    status: 200,
+    contentType,
+    headers: { 'Cache-Control': cacheControl },
+    body: readBoundedBuffer(filePath, MAX_STATIC_ASSET_BYTES),
+  });
 }
 
 function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
@@ -101,15 +130,15 @@ function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
   if (!realDistDir) return;
 
   const indexPath = path.join(realDistDir, 'index.html');
-  let indexStat;
+  let indexBody;
   try {
-    indexStat = fs.statSync(indexPath);
+    indexBody = readBoundedBuffer(indexPath, MAX_STATIC_ASSET_BYTES);
   } catch {
     return;
   }
-  if (!indexStat.isFile() || indexStat.size > MAX_STATIC_ASSET_BYTES) return;
-
-  const indexHandler = makeStaticHandler(indexPath, 'text/html; charset=utf-8', 'no-store');
+  const indexContentType = 'text/html; charset=utf-8';
+  const indexGzip = indexBody.length >= MIN_STATIC_GZIP_BYTES ? zlib.gzipSync(indexBody) : null;
+  const indexHandler = makeStaticHandler(indexPath, indexContentType, 'no-store', indexBody, indexGzip);
   staticRoutes.set('/review', indexHandler);
   staticRoutes.set('/review/', indexHandler);
 
@@ -145,13 +174,25 @@ function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
       const relPosix = path.relative(realDistDir, realFullPath).split(path.sep).join('/');
       if (relPosix === 'index.html') continue;
 
+      let body;
+      try {
+        body = readBoundedBuffer(realFullPath, MAX_STATIC_ASSET_BYTES);
+      } catch {
+        continue;
+      }
+
+      const contentType = getMimeType(realFullPath);
+      const gzipBody =
+        body.length >= MIN_STATIC_GZIP_BYTES && isCompressibleMime(contentType)
+          ? zlib.gzipSync(body)
+          : null;
       const isHashedAsset = relPosix.startsWith('assets/');
       const cacheControl = isHashedAsset
         ? 'public, max-age=31536000, immutable'
         : 'no-store';
       staticRoutes.set(
         `/review/${relPosix}`,
-        makeStaticHandler(realFullPath, getMimeType(realFullPath), cacheControl),
+        makeStaticHandler(realFullPath, contentType, cacheControl, body, gzipBody),
       );
     }
   }
@@ -227,12 +268,12 @@ function coalesceInFlight(map, key, fn) {
     if (map.get(key) === promise) {
       map.delete(key);
     }
-  });
+  }).catch(() => {});
   return promise;
 }
 
 /**
- * Creates framework-agnostic static and authenticated POST API route descriptors.
+ * Creates framework-agnostic static, authenticated POST API, and SSE stream route descriptors.
  *
  * @param {{
  *   env: typeof import('./env.mjs'),
@@ -245,6 +286,8 @@ function coalesceInFlight(map, key, fn) {
  *   launcherDir?: string,
  *   distDir?: string,
  *   dataDir?: string | null,
+ *   changeHub?: ReturnType<typeof import('./watcher.mjs').createChangeHub> | null,
+ *   sseKeepaliveMs?: number,
  * }} deps
  */
 export function createReviewRouter({
@@ -258,11 +301,17 @@ export function createReviewRouter({
   launcherDir,
   distDir,
   dataDir = null,
+  changeHub = null,
+  sseKeepaliveMs = 20_000,
 }) {
   const staticRoutes = new Map();
   const postRoutes = new Map();
+  const streamRoutes = new Map();
+  const ownsChangeHub = !changeHub;
+  const hub = changeHub ?? createChangeHub();
+  const activeStreamCleanups = new Set();
 
-  // Register static launcher files only if they exist.
+  // Register static launcher files only if they exist (disk-backed).
   if (launcherDir && typeof launcherDir === 'string') {
     const launcherEntries = [
       { route: '/', file: 'index.html', contentType: 'text/html; charset=utf-8' },
@@ -281,7 +330,7 @@ export function createReviewRouter({
     }
   }
 
-  // Register built /review assets only when distDir/index.html exists.
+  // Register built /review assets only when distDir/index.html exists (snapshotted + pre-gzipped).
   registerDistFiles(staticRoutes, distDir, env.tryRealpath);
 
   // Cache appDataDir once at router initialization.
@@ -289,6 +338,97 @@ export function createReviewRouter({
   const inFlight = new Map();
   const worktreeCache = new Map();
   const syncedProvenanceSig = new Map();
+  const baseRefCache = new Map();
+  const diffSummaryCache = new Map();
+  const repoEpoch = new Map();
+
+  function evictRepoGitCaches(repoRoot) {
+    const prefix = `${repoRoot}\0`;
+    for (const key of baseRefCache.keys()) {
+      if (key.startsWith(prefix)) baseRefCache.delete(key);
+    }
+    for (const key of diffSummaryCache.keys()) {
+      if (key.startsWith(prefix)) diffSummaryCache.delete(key);
+    }
+  }
+
+  const unsubInvalidation = hub.onRepoInvalidated((repoRoot) => {
+    repoEpoch.set(repoRoot, (repoEpoch.get(repoRoot) ?? 0) + 1);
+    evictRepoGitCaches(repoRoot);
+  });
+
+  function lruGet(map, key) {
+    if (!map.has(key)) return undefined;
+    const val = map.get(key);
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  async function resolveBaseRefCached(repoRoot, branch, headSha, opts, useGitCache) {
+    if (!useGitCache || !hub.hasActiveWatch(repoRoot)) {
+      return git.resolveBaseRef(repoRoot, opts);
+    }
+    const includeAvailableRefs = opts.includeAvailableRefs !== false;
+    const cacheKey = `${repoRoot}\0${branch}\0${headSha ?? ''}\0${opts.overrideBaseRef ?? ''}\0${opts.recordedBaseSha ?? ''}\0${includeAvailableRefs ? 1 : 0}`;
+    const cached = lruGet(baseRefCache, cacheKey);
+    if (cached !== undefined) return cached;
+
+    const epochBefore = repoEpoch.get(repoRoot) ?? 0;
+    const result = await git.resolveBaseRef(repoRoot, opts);
+    if ((repoEpoch.get(repoRoot) ?? 0) === epochBefore && hub.hasActiveWatch(repoRoot)) {
+      lruSet(baseRefCache, cacheKey, result, MAX_GIT_LAYER_CACHE_ENTRIES);
+    }
+    return result;
+  }
+
+  async function getBranchDiffSummaryCached(repoRoot, branch, headSha, baseSha, opts, useGitCache) {
+    if (!useGitCache || !hub.hasActiveWatch(repoRoot)) {
+      return git.getBranchDiffSummary(repoRoot, baseSha, 'HEAD', opts);
+    }
+    const includeNumstat = opts.includeNumstat !== false;
+    const skipContentHash = Boolean(opts.skipContentHash);
+    const cacheKey = `${repoRoot}\0${branch}\0${headSha ?? ''}\0${baseSha ?? ''}\0${includeNumstat ? 1 : 0}\0${skipContentHash ? 1 : 0}`;
+    const cached = lruGet(diffSummaryCache, cacheKey);
+    if (cached !== undefined) return cached;
+
+    if (!includeNumstat && skipContentHash) {
+      const fullKey = `${repoRoot}\0${branch}\0${headSha ?? ''}\0${baseSha ?? ''}\0${1}\0${0}`;
+      const fullCached = lruGet(diffSummaryCache, fullKey);
+      if (fullCached !== undefined) return fullCached;
+    }
+
+    const epochBefore = repoEpoch.get(repoRoot) ?? 0;
+    const result = await git.getBranchDiffSummary(repoRoot, baseSha, 'HEAD', opts);
+    if ((repoEpoch.get(repoRoot) ?? 0) === epochBefore && hub.hasActiveWatch(repoRoot)) {
+      lruSet(diffSummaryCache, cacheKey, result, MAX_GIT_LAYER_CACHE_ENTRIES);
+    }
+    return result;
+  }
+
+  function resolveReviewDir(activeRepo) {
+    if (!dataDir || !activeRepo?.repoRoot || !activeRepo?.branch) return null;
+    const { repoHash, branchSlug } = env.normalizeRepoKey(activeRepo.repoRoot, activeRepo.branch);
+    return path.join(dataDir, 'reviews', repoHash, branchSlug);
+  }
+
+  function resolveBrainDir(conversationId) {
+    if (!cachedAppDataDir || !conversationId) return null;
+    return path.join(cachedAppDataDir, 'brain', conversationId);
+  }
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  }
+
+  function writeSseEvent(res, event, data, id) {
+    if (res.writableEnded || res.destroyed) return;
+    let chunk = '';
+    if (event) chunk += `event: ${event}\n`;
+    if (id !== undefined && id !== null) chunk += `id: ${id}\n`;
+    chunk += `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
+    res.write(chunk);
+  }
 
   // Track workspace roots registered via POST /api/context.
   const workspacesByConv = new Map();
@@ -591,9 +731,9 @@ export function createReviewRouter({
   }
 
   function registerPost(route, handler) {
-    postRoutes.set(route, async (data = {}) => {
+    postRoutes.set(route, async (data = {}, reqCtx = {}) => {
       try {
-        const result = await handler(data && typeof data === 'object' ? data : {});
+        const result = await handler(data && typeof data === 'object' ? data : {}, reqCtx);
         return jsonResponse(200, result);
       } catch (err) {
         return errorToResponse(err);
@@ -601,40 +741,7 @@ export function createReviewRouter({
     });
   }
 
-  // 1. POST /api/context
-  registerPost('/api/context', async (data) => {
-    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
-    if (!Array.isArray(data.workspaceUris)) {
-      throw new HttpError(400, 'workspaceUris must be an array');
-    }
-
-    const resolvedPaths = [];
-    const seen = new Set();
-    for (const uri of data.workspaceUris) {
-      const fsPath = env.workspaceUriToPath(uri);
-      if (!fsPath) continue;
-      const real = env.tryRealpath(fsPath);
-      if (!real || seen.has(real)) continue;
-      seen.add(real);
-      resolvedPaths.push(real);
-    }
-
-    const repos = resolvedPaths.length > 0 ? await git.detectGitRoots(resolvedPaths) : [];
-    const allRoots = new Set(resolvedPaths);
-    for (const repo of repos) {
-      allRoots.add(repo.repoRoot);
-    }
-
-    const key = contextKeyOf(conversationId);
-    lruSet(workspacesByConv, key, { workspaceRoots: [...allRoots] }, MAX_CONVERSATION_CONTEXTS);
-    lastContextKey = key;
-    persistContext();
-
-    return { ok: true, conversationId, repos };
-  });
-
-  // 2. POST /api/launcher/summary
-  registerPost('/api/launcher/summary', async (data) => {
+  async function buildLauncherSummary(data, { signal, useGitCache = false } = {}) {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const { repos, activeRepo } = await resolveReposAndActive(conversationId, data.repoRoot);
     const swarmState = readSwarmSafe(conversationId, { includeEntries: false });
@@ -642,19 +749,24 @@ export function createReviewRouter({
     if (!activeRepo) {
       const openEntry = conversationId ? state.getOpenRoundForConversation(conversationId) : null;
       const etag = sha256Hex([null, [], swarmState.signature, 'no-repo', openEntry?.roundId ?? null]);
-      if (typeof data.etag === 'string' && data.etag === etag) {
-        return { unchanged: true, etag };
-      }
+      const unchanged = typeof data.etag === 'string' && data.etag === etag;
       return {
-        unchanged: false,
-        etag,
-        conversationId,
-        repos,
         activeRepo: null,
-        changedFileCount: 0,
-        unresolvedCommentCount: 0,
-        swarmSummary: swarmState.summary,
-        openRound: null,
+        etag,
+        unchanged,
+        payload: unchanged
+          ? { unchanged: true, etag }
+          : {
+              unchanged: false,
+              etag,
+              conversationId,
+              repos,
+              activeRepo: null,
+              changedFileCount: 0,
+              unresolvedCommentCount: 0,
+              swarmSummary: swarmState.summary,
+              openRound: null,
+            },
       };
     }
 
@@ -666,19 +778,34 @@ export function createReviewRouter({
     );
     const summaryKey = `summary:${activeRepo.repoRoot}\0${activeRepo.branch}\0${activeRepo.headSha ?? ''}\0${branchState.baseRefOverride ?? ''}\0${branchState.recordedBaseSha ?? ''}`;
     const { baseRefInfo, diffSummary } = await coalesceInFlight(inFlight, summaryKey, async () => {
-      const resolvedBase = await git.resolveBaseRef(activeRepo.repoRoot, {
-        overrideBaseRef: branchState.baseRefOverride ?? undefined,
-        recordedBaseSha: branchState.recordedBaseSha ?? undefined,
-        includeAvailableRefs: false,
-        headSha: activeRepo.headSha,
-        branch: activeRepo.branch,
-      });
-      const summary = await git.getBranchDiffSummary(activeRepo.repoRoot, resolvedBase.baseSha, 'HEAD', {
-        includeUncommitted: true,
-        headSha: activeRepo.headSha,
-        includeNumstat: false,
-        skipContentHash: true,
-      });
+      const resolvedBase = await resolveBaseRefCached(
+        activeRepo.repoRoot,
+        activeRepo.branch,
+        activeRepo.headSha,
+        {
+          overrideBaseRef: branchState.baseRefOverride ?? undefined,
+          recordedBaseSha: branchState.recordedBaseSha ?? undefined,
+          includeAvailableRefs: false,
+          headSha: activeRepo.headSha,
+          branch: activeRepo.branch,
+          signal,
+        },
+        useGitCache,
+      );
+      const summary = await getBranchDiffSummaryCached(
+        activeRepo.repoRoot,
+        activeRepo.branch,
+        activeRepo.headSha,
+        resolvedBase.baseSha,
+        {
+          includeUncommitted: true,
+          headSha: activeRepo.headSha,
+          includeNumstat: false,
+          skipContentHash: true,
+          signal,
+        },
+        useGitCache,
+      );
       return { baseRefInfo: resolvedBase, diffSummary: summary };
     });
     const openRound = resolveOpenReviewRound(
@@ -705,52 +832,45 @@ export function createReviewRouter({
       openRound?.status ?? null,
     ]);
 
-    if (typeof data.etag === 'string' && data.etag === etag) {
-      return { unchanged: true, etag };
-    }
-
+    const unchanged = typeof data.etag === 'string' && data.etag === etag;
     const unresolvedCommentCount = branchState.comments.filter((c) => !c.resolved).length;
     return {
-      unchanged: false,
-      etag,
-      conversationId,
-      repos,
       activeRepo,
-      changedFileCount: diffSummary.files.length,
-      unresolvedCommentCount,
-      swarmSummary: swarmState.summary,
-      openRound,
+      etag,
+      unchanged,
+      payload: unchanged
+        ? { unchanged: true, etag }
+        : {
+            unchanged: false,
+            etag,
+            conversationId,
+            repos,
+            activeRepo,
+            changedFileCount: diffSummary.files.length,
+            unresolvedCommentCount,
+            swarmSummary: swarmState.summary,
+            openRound,
+          },
     };
-  });
+  }
 
-  // 3. POST /api/launcher/open-url
-  registerPost('/api/launcher/open-url', async (data) => {
-    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
-    let repoParam = null;
-    if (typeof data.repoRoot === 'string' && data.repoRoot.trim().length > 0) {
-      repoParam = assertRegisteredRepo(data.repoRoot, conversationId);
+  function normalizeCompareRoundPoint(rawValue) {
+    if (rawValue === undefined || rawValue === null || rawValue === '') {
+      return undefined;
     }
+    if (rawValue === 'pre' || rawValue === 'post') {
+      return rawValue;
+    }
+    throw new HttpError(400, 'Invalid compareRoundPoint');
+  }
 
-    const port = getPort();
-    const url = new URL(`http://127.0.0.1:${port}/review`);
-    if (conversationId) url.searchParams.set('conversationId', conversationId);
-    if (repoParam) url.searchParams.set('repo', repoParam);
-    if (uiToken) url.searchParams.set('token', uiToken);
-
-    return { url: url.toString() };
-  });
-
-  // 4. POST /api/review/snapshot
-  registerPost('/api/review/snapshot', async (data) => {
+  async function buildReviewSnapshot(data, { signal, useGitCache = false } = {}) {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const compareRoundId =
       typeof data.compareRoundId === 'string' && data.compareRoundId.trim().length > 0
         ? data.compareRoundId.trim()
         : null;
-    const compareRoundPoint =
-      data.compareRoundPoint === 'pre' || data.compareRoundPoint === 'post'
-        ? data.compareRoundPoint
-        : undefined;
+    const compareRoundPoint = normalizeCompareRoundPoint(data.compareRoundPoint);
     const sinceSeq =
       typeof data.sinceSeq === 'number' && Number.isFinite(data.sinceSeq)
         ? data.sinceSeq
@@ -764,34 +884,40 @@ export function createReviewRouter({
 
     if (!activeRepo) {
       const etag = sha256Hex([null, null, compareRoundId ?? '', compareRoundPoint ?? '', [], [], swarmState.signature, 'no-repo']);
-      if (typeof data.etag === 'string' && data.etag === etag) {
-        return { unchanged: true, etag };
-      }
+      const unchanged = typeof data.etag === 'string' && data.etag === etag;
       return {
-        unchanged: false,
-        etag,
-        conversationId,
-        repos,
         activeRepo: null,
-        baseRefInfo: {
-          baseRef: git.EMPTY_TREE_SHA,
-          baseSha: git.EMPTY_TREE_SHA,
-          source: 'empty-tree',
-          availableRefs: [],
-        },
-        commits: [],
-        files: [],
-        totalAdditions: 0,
-        totalDeletions: 0,
-        worktrees: [],
-        swarm: swarmState.snapshot,
-        comments: [],
-        rounds: [],
-        openRound: null,
-        viewed: {},
-        artifacts,
-        latestSeq: swarmState.latestSeq,
-        deltaEntries: swarmState.deltaEntries,
+        etag,
+        unchanged,
+        worktreePaths: [],
+        payload: unchanged
+          ? { unchanged: true, etag }
+          : {
+              unchanged: false,
+              etag,
+              conversationId,
+              repos,
+              activeRepo: null,
+              baseRefInfo: {
+                baseRef: git.EMPTY_TREE_SHA,
+                baseSha: git.EMPTY_TREE_SHA,
+                source: 'empty-tree',
+                availableRefs: [],
+              },
+              commits: [],
+              files: [],
+              totalAdditions: 0,
+              totalDeletions: 0,
+              worktrees: [],
+              swarm: swarmState.snapshot,
+              comments: [],
+              rounds: [],
+              openRound: null,
+              viewed: {},
+              artifacts,
+              latestSeq: swarmState.latestSeq,
+              deltaEntries: swarmState.deltaEntries,
+            },
       };
     }
 
@@ -807,12 +933,19 @@ export function createReviewRouter({
       inFlight,
       snapshotKey,
       async () => {
-        const normalBaseRefInfo = await git.resolveBaseRef(activeRepo.repoRoot, {
-          overrideBaseRef: branchState.baseRefOverride ?? undefined,
-          recordedBaseSha: branchState.recordedBaseSha ?? undefined,
-          headSha: activeRepo.headSha,
-          branch: activeRepo.branch,
-        });
+        const normalBaseRefInfo = await resolveBaseRefCached(
+          activeRepo.repoRoot,
+          activeRepo.branch,
+          activeRepo.headSha,
+          {
+            overrideBaseRef: branchState.baseRefOverride ?? undefined,
+            recordedBaseSha: branchState.recordedBaseSha ?? undefined,
+            headSha: activeRepo.headSha,
+            branch: activeRepo.branch,
+            signal,
+          },
+          useGitCache,
+        );
 
         let resolvedBaseRefInfo = normalBaseRefInfo;
         if (compareRoundId) {
@@ -836,11 +969,20 @@ export function createReviewRouter({
         const [commits, summary, liveWorktrees] = await Promise.all([
           git.listCommits(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, 'HEAD', {
             headSha: activeRepo.headSha,
+            signal,
           }),
-          git.getBranchDiffSummary(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, 'HEAD', {
-            includeUncommitted: true,
-            headSha: activeRepo.headSha,
-          }),
+          getBranchDiffSummaryCached(
+            activeRepo.repoRoot,
+            activeRepo.branch,
+            activeRepo.headSha,
+            resolvedBaseRefInfo.baseSha,
+            {
+              includeUncommitted: true,
+              headSha: activeRepo.headSha,
+              signal,
+            },
+            useGitCache,
+          ),
           collectLiveWorktrees(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, swarmState),
         ]);
 
@@ -880,8 +1022,16 @@ export function createReviewRouter({
       artifacts,
     ]);
 
-    if (typeof data.etag === 'string' && data.etag === etag) {
-      return { unchanged: true, etag };
+    const worktreePaths = worktrees.map((w) => w.worktreePath).filter(Boolean);
+    const unchanged = typeof data.etag === 'string' && data.etag === etag;
+    if (unchanged) {
+      return {
+        activeRepo,
+        etag,
+        unchanged: true,
+        worktreePaths,
+        payload: { unchanged: true, etag },
+      };
     }
 
     const commits = rawCommits.map((c) => {
@@ -905,33 +1055,36 @@ export function createReviewRouter({
     });
 
     return {
-      unchanged: false,
-      etag,
-      conversationId,
-      repos,
       activeRepo,
-      baseRefInfo,
-      commits,
-      files: diffSummary.files,
-      totalAdditions: diffSummary.totalAdditions,
-      totalDeletions: diffSummary.totalDeletions,
-      worktrees,
-      swarm: swarmState.snapshot,
-      comments: branchState.comments,
-      rounds: branchState.rounds,
-      openRound,
-      viewed: branchState.viewed,
-      artifacts,
-      latestSeq: swarmState.latestSeq,
-      deltaEntries: swarmState.deltaEntries,
+      etag,
+      unchanged: false,
+      worktreePaths,
+      payload: {
+        unchanged: false,
+        etag,
+        conversationId,
+        repos,
+        activeRepo,
+        baseRefInfo,
+        commits,
+        files: diffSummary.files,
+        totalAdditions: diffSummary.totalAdditions,
+        totalDeletions: diffSummary.totalDeletions,
+        worktrees,
+        swarm: swarmState.snapshot,
+        comments: branchState.comments,
+        rounds: branchState.rounds,
+        openRound,
+        viewed: branchState.viewed,
+        artifacts,
+        latestSeq: swarmState.latestSeq,
+        deltaEntries: swarmState.deltaEntries,
+      },
     };
-  });
+  }
 
-  // 5. POST /api/review/file-diff
-  registerPost('/api/review/file-diff', async (data) => {
-    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
-    const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
-    const filePath = requireNonEmptyString(data.filePath, 'filePath');
+  async function resolveValidatedFileDiffItem(realRepoRoot, conversationId, item, sharedContext = {}) {
+    const filePath = requireNonEmptyString(item.filePath, 'filePath');
     if (path.isAbsolute(filePath)) {
       throw new HttpError(403, 'filePath must be relative to the repository root');
     }
@@ -940,8 +1093,8 @@ export function createReviewRouter({
     let verifiedWorktreePath = null;
     let scope = 'workspace';
 
-    if (typeof data.worktreePath === 'string' && data.worktreePath.trim().length > 0) {
-      const requestedWt = data.worktreePath.trim();
+    if (typeof item.worktreePath === 'string' && item.worktreePath.trim().length > 0) {
+      const requestedWt = item.worktreePath.trim();
       if (!path.isAbsolute(requestedWt)) {
         throw new HttpError(403, 'worktreePath must be absolute');
       }
@@ -949,13 +1102,19 @@ export function createReviewRouter({
       if (!realRequestedWt) {
         throw new HttpError(404, 'Worktree path does not exist');
       }
-      const swarmState = readSwarmSafe(conversationId);
-      const allowedShareWorktrees = getActiveShareWorktreePaths(swarmState);
-      if (!allowedShareWorktrees.has(realRequestedWt)) {
+      if (!sharedContext.allowedShareWorktrees) {
+        const swarmState = readSwarmSafe(conversationId);
+        sharedContext.allowedShareWorktrees = getActiveShareWorktreePaths(swarmState);
+      }
+      if (!sharedContext.allowedShareWorktrees.has(realRequestedWt)) {
         throw new HttpError(403, 'Worktree is not an active share member worktree');
       }
-      const verified = await listVerifiedWorktreesCached(realRepoRoot);
-      const matched = verified.find((wt) => !wt.bare && (env.tryRealpath(wt.path) ?? wt.path) === realRequestedWt);
+      if (!sharedContext.verifiedWorktrees) {
+        sharedContext.verifiedWorktrees = await listVerifiedWorktreesCached(realRepoRoot);
+      }
+      const matched = sharedContext.verifiedWorktrees.find(
+        (wt) => !wt.bare && (env.tryRealpath(wt.path) ?? wt.path) === realRequestedWt,
+      );
       if (!matched) {
         throw new HttpError(403, 'Worktree is not verified for repository');
       }
@@ -968,8 +1127,8 @@ export function createReviewRouter({
     guard.assertAllowedPath(path.resolve(targetRoot, filePath), scope);
 
     let oldPath;
-    if (data.oldPath !== undefined && data.oldPath !== null && data.oldPath !== '') {
-      const candidateOldPath = requireNonEmptyString(data.oldPath, 'oldPath');
+    if (item.oldPath !== undefined && item.oldPath !== null && item.oldPath !== '') {
+      const candidateOldPath = requireNonEmptyString(item.oldPath, 'oldPath');
       if (path.isAbsolute(candidateOldPath)) {
         throw new HttpError(403, 'oldPath must be relative to the repository root');
       }
@@ -977,27 +1136,188 @@ export function createReviewRouter({
       oldPath = candidateOldPath;
     }
 
+    const status =
+      typeof item.status === 'string' && ALLOWED_FILE_STATUSES.has(item.status)
+        ? item.status
+        : undefined;
+    const cacheKey =
+      typeof item.cacheKey === 'string' && item.cacheKey.length > 0 ? item.cacheKey : undefined;
+
+    return {
+      key: typeof item.key === 'string' && item.key.length > 0 ? item.key : filePath,
+      targetRoot,
+      verifiedWorktreePath,
+      filePath,
+      oldPath,
+      status,
+      cacheKey,
+    };
+  }
+
+  // 1. POST /api/context
+  registerPost('/api/context', async (data) => {
+    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
+    if (!Array.isArray(data.workspaceUris)) {
+      throw new HttpError(400, 'workspaceUris must be an array');
+    }
+
+    const resolvedPaths = [];
+    const seen = new Set();
+    for (const uri of data.workspaceUris) {
+      const fsPath = env.workspaceUriToPath(uri);
+      if (!fsPath) continue;
+      const real = env.tryRealpath(fsPath);
+      if (!real || seen.has(real)) continue;
+      seen.add(real);
+      resolvedPaths.push(real);
+    }
+
+    const repos = resolvedPaths.length > 0 ? await git.detectGitRoots(resolvedPaths) : [];
+    const allRoots = new Set(resolvedPaths);
+    for (const repo of repos) {
+      allRoots.add(repo.repoRoot);
+    }
+
+    const key = contextKeyOf(conversationId);
+    lruSet(workspacesByConv, key, { workspaceRoots: [...allRoots] }, MAX_CONVERSATION_CONTEXTS);
+    lastContextKey = key;
+    persistContext();
+    hub.notifyMutation({ scope: 'context', conversationId });
+
+    return { ok: true, conversationId, repos };
+  });
+
+  // 2. POST /api/launcher/summary (bypasses gitLayerCache to preserve direct freshness)
+  registerPost('/api/launcher/summary', async (data, reqCtx) => {
+    const { payload } = await buildLauncherSummary(data, { signal: reqCtx.signal, useGitCache: false });
+    return payload;
+  });
+
+  // 3. POST /api/launcher/open-url
+  registerPost('/api/launcher/open-url', async (data) => {
+    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
+    let repoParam = null;
+    if (typeof data.repoRoot === 'string' && data.repoRoot.trim().length > 0) {
+      repoParam = assertRegisteredRepo(data.repoRoot, conversationId);
+    }
+
+    const port = getPort();
+    const url = new URL(`http://127.0.0.1:${port}/review`);
+    if (conversationId) url.searchParams.set('conversationId', conversationId);
+    if (repoParam) url.searchParams.set('repo', repoParam);
+    if (uiToken) url.searchParams.set('token', uiToken);
+
+    return { url: url.toString() };
+  });
+
+  // 4. POST /api/review/snapshot (bypasses gitLayerCache to preserve direct freshness)
+  registerPost('/api/review/snapshot', async (data, reqCtx) => {
+    const { payload } = await buildReviewSnapshot(data, { signal: reqCtx.signal, useGitCache: false });
+    return payload;
+  });
+
+  // 5. POST /api/review/file-diff
+  registerPost('/api/review/file-diff', async (data, reqCtx) => {
+    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
+    const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
+    const validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, data);
+
     const baseSha = typeof data.baseSha === 'string' && data.baseSha.trim().length > 0 ? data.baseSha.trim() : null;
     const headRef = typeof data.headRef === 'string' && data.headRef.trim().length > 0 ? data.headRef.trim() : 'HEAD';
     const includeUncommitted = data.includeUncommitted !== undefined ? Boolean(data.includeUncommitted) : true;
-    const status =
-      typeof data.status === 'string' && ALLOWED_FILE_STATUSES.has(data.status)
-        ? data.status
-        : undefined;
 
-    const patchRes = await git.getFilePatch(targetRoot, baseSha, headRef, filePath, {
+    const patchRes = await git.getFilePatch(validated.targetRoot, baseSha, headRef, validated.filePath, {
       includeUncommitted,
-      ...(oldPath !== undefined ? { oldPath } : {}),
-      ...(status !== undefined ? { status } : {}),
+      signal: reqCtx.signal,
+      ...(validated.oldPath !== undefined ? { oldPath: validated.oldPath } : {}),
+      ...(validated.status !== undefined ? { status: validated.status } : {}),
+      ...(validated.cacheKey !== undefined ? { cacheKey: validated.cacheKey } : {}),
     });
 
     return {
       path: patchRes.path,
-      worktreePath: verifiedWorktreePath,
+      worktreePath: validated.verifiedWorktreePath,
       patch: patchRes.patch,
       isBinary: patchRes.isBinary,
       truncated: patchRes.truncated,
     };
+  });
+
+  // 5b. POST /api/review/file-diffs (batched)
+  registerPost('/api/review/file-diffs', async (data, reqCtx) => {
+    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
+    const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
+    if (!Array.isArray(data.files)) {
+      throw new HttpError(400, 'files must be an array');
+    }
+    if (data.files.length > MAX_BATCH_FILE_DIFFS) {
+      throw new HttpError(400, `files batch exceeds maximum of ${MAX_BATCH_FILE_DIFFS}`);
+    }
+    if (data.files.length === 0) {
+      return { diffs: {} };
+    }
+
+    const baseSha = typeof data.baseSha === 'string' && data.baseSha.trim().length > 0 ? data.baseSha.trim() : null;
+    const headRef = typeof data.headRef === 'string' && data.headRef.trim().length > 0 ? data.headRef.trim() : 'HEAD';
+    const includeUncommitted = data.includeUncommitted !== undefined ? Boolean(data.includeUncommitted) : true;
+
+    const sharedContext = {};
+    const groups = new Map();
+    const worktreeByKey = new Map();
+
+    for (const rawItem of data.files) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        throw new HttpError(400, 'Each file entry must be an object');
+      }
+      const validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, rawItem, sharedContext);
+      worktreeByKey.set(validated.key, validated.verifiedWorktreePath);
+      const groupKey = `${validated.targetRoot}\0${baseSha ?? ''}\0${headRef}\0${includeUncommitted ? 1 : 0}`;
+      let group = groups.get(groupKey);
+      if (!group) {
+        group = {
+          targetRoot: validated.targetRoot,
+          baseSha,
+          headRef,
+          includeUncommitted,
+          items: [],
+        };
+        groups.set(groupKey, group);
+      }
+      group.items.push({
+        key: validated.key,
+        filePath: validated.filePath,
+        ...(validated.oldPath !== undefined ? { oldPath: validated.oldPath } : {}),
+        ...(validated.status !== undefined ? { status: validated.status } : {}),
+        ...(validated.cacheKey !== undefined ? { cacheKey: validated.cacheKey } : {}),
+      });
+    }
+
+    const diffs = {};
+    for (const group of groups.values()) {
+      const batchRes = await git.getFilePatchesBatch(
+        group.targetRoot,
+        group.baseSha,
+        group.headRef,
+        group.items,
+        {
+          includeUncommitted: group.includeUncommitted,
+          signal: reqCtx.signal,
+        },
+      );
+      for (const item of group.items) {
+        const entry = batchRes[item.key];
+        if (!entry) continue;
+        diffs[item.key] = {
+          path: entry.path,
+          worktreePath: worktreeByKey.get(item.key) ?? null,
+          patch: entry.patch,
+          isBinary: entry.isBinary,
+          truncated: entry.truncated,
+        };
+      }
+    }
+
+    return { diffs };
   });
 
   // 6. POST /api/review/plan-artifact
@@ -1032,6 +1352,7 @@ export function createReviewRouter({
     }
 
     const updated = state.saveBaseRefOverride(realRepoRoot, branch, baseRef);
+    hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
     return { ok: true, baseRefOverride: updated.baseRefOverride };
   });
 
@@ -1044,6 +1365,7 @@ export function createReviewRouter({
     const viewed = Boolean(data.viewed);
 
     const updated = state.setFileViewed(realRepoRoot, branch, filePath, { shaOrHash, viewed });
+    hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
     return { ok: true, viewed: updated.viewed };
   });
 
@@ -1070,6 +1392,7 @@ export function createReviewRouter({
       },
       body,
     });
+    hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
     return { comment };
   });
 
@@ -1089,6 +1412,7 @@ export function createReviewRouter({
     }
 
     const comment = state.updateComment(realRepoRoot, branch, id, patch);
+    hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
     return { comment };
   });
 
@@ -1102,11 +1426,12 @@ export function createReviewRouter({
     if (!deleted) {
       throw new HttpError(404, `Comment not found: ${id}`);
     }
+    hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
     return { ok: true };
   });
 
   // 12. POST /api/review/rounds/send
-  registerPost('/api/review/rounds/send', async (data) => {
+  registerPost('/api/review/rounds/send', async (data, reqCtx) => {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
     const branch = requireNonEmptyString(data.branch, 'branch');
@@ -1153,6 +1478,7 @@ export function createReviewRouter({
     });
 
     if (mode === 'copy') {
+      hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
       return { round, markdown, dispatched: false };
     }
 
@@ -1170,14 +1496,16 @@ export function createReviewRouter({
       });
     } catch (err) {
       state.markRoundFailed(realRepoRoot, branch, conversationId, round.roundId);
+      hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
       throw new HttpError(500, err?.message || 'Failed to send review message');
     }
 
+    hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
     return { round, markdown, dispatched: true };
   });
 
   // 13. POST /api/review/rounds/update
-  registerPost('/api/review/rounds/update', async (data) => {
+  registerPost('/api/review/rounds/update', async (data, reqCtx) => {
     const realRepoRoot = assertRegisteredRepo(data.repoRoot);
     const branch = requireNonEmptyString(data.branch, 'branch');
     const roundId = requireNonEmptyString(data.roundId, 'roundId');
@@ -1197,31 +1525,262 @@ export function createReviewRouter({
       let postReviewSha = data.postReviewSha;
 
       if ((existingRound.status === 'open' || existingRound.status === 'awaiting_reply') && keepShas === undefined) {
-        const commits = await git.listCommits(realRepoRoot, existingRound.preReviewSha, 'HEAD');
+        const commits = await git.listCommits(realRepoRoot, existingRound.preReviewSha, 'HEAD', {
+          signal: reqCtx.signal,
+        });
         keepShas = commits.map((c) => c.sha);
         if (postReviewSha === undefined) {
           postReviewSha = keepShas.at(-1) ?? existingRound.preReviewSha;
         }
       }
 
-      return state.closeOrReclassifyRound(realRepoRoot, branch, roundId, {
+      const result = state.closeOrReclassifyRound(realRepoRoot, branch, roundId, {
         action: 'close',
         keepShas,
         postReviewSha,
       });
+      hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
+      return result;
     }
 
     if (!ALLOWED_RECLASSIFY_KINDS.has(data.reclassifyKind)) {
       throw new HttpError(400, `Unsupported reclassifyKind: ${String(data.reclassifyKind)}`);
     }
 
-    return state.closeOrReclassifyRound(realRepoRoot, branch, roundId, {
+    const result = state.closeOrReclassifyRound(realRepoRoot, branch, roundId, {
       action: 'reclassify',
       keepShas: Array.isArray(data.keepShas) ? data.keepShas : [],
       reclassifyKind: data.reclassifyKind,
       postReviewSha: data.postReviewSha,
     });
+    hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
+    return result;
   });
 
-  return { staticRoutes, postRoutes };
+  function registerSseStream(route, { eventName, buildData, extractMeta }) {
+    streamRoutes.set(route, async (data = {}, ctx) => {
+      const { res, signal, startStream } = ctx;
+      const body = data && typeof data === 'object' ? data : {};
+      const conversationId = normalizeOptionalConversationId(env, body.conversationId);
+      let validatedRepoRoot = null;
+      if (body.repoRoot !== undefined && body.repoRoot !== null && body.repoRoot !== '') {
+        validatedRepoRoot = assertRegisteredRepo(body.repoRoot, conversationId);
+      }
+      if (eventName === 'snapshot') {
+        normalizeCompareRoundPoint(body.compareRoundPoint);
+      }
+
+      const lastEtag = typeof body.lastEtag === 'string' && body.lastEtag.length > 0 ? body.lastEtag : null;
+      let currentSinceSeq =
+        typeof body.sinceSeq === 'number' && Number.isFinite(body.sinceSeq)
+          ? body.sinceSeq
+          : undefined;
+
+      let streamReady = false;
+      let dirtyWhileHydrating = false;
+      let cleanedUp = false;
+      let headersSent = false;
+      let lastSentEtag = null;
+      let keepaliveTimer = null;
+      let inFlightController = null;
+      let sub = null;
+
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (keepaliveTimer) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = null;
+        }
+        if (sub) {
+          sub.unsubscribe();
+          sub = null;
+        }
+        if (inFlightController) {
+          inFlightController.abort();
+          inFlightController = null;
+        }
+        signal.removeEventListener('abort', cleanup);
+        activeStreamCleanups.delete(cleanup);
+        if (headersSent && !res.writableEnded) {
+          res.end();
+        }
+      };
+
+      const scheduleRecompute = () => {
+        if (cleanedUp || signal.aborted) return;
+        if (inFlightController) {
+          inFlightController.abort();
+        }
+        const ctrl = new AbortController();
+        inFlightController = ctrl;
+        const reqBody = {
+          ...body,
+          conversationId,
+          repoRoot: validatedRepoRoot ?? body.repoRoot,
+          ...(currentSinceSeq !== undefined ? { sinceSeq: currentSinceSeq } : {}),
+        };
+        delete reqBody.etag;
+
+        Promise.resolve()
+          .then(() => buildData(reqBody, { signal: ctrl.signal, useGitCache: true }))
+          .then((result) => {
+            if (cleanedUp || ctrl.signal.aborted) return;
+            const meta = extractMeta(result, conversationId);
+            if (sub) {
+              sub.updateTargets({
+                repoRoot: meta.repoRoot,
+                reviewDir: meta.reviewDir,
+                brainDir: meta.brainDir,
+                worktreePaths: meta.worktreePaths,
+              });
+            }
+            if (result.etag !== lastSentEtag) {
+              writeSseEvent(res, eventName, result.payload, hub.getRevision());
+              lastSentEtag = result.etag;
+              if (typeof result.payload?.latestSeq === 'number') {
+                currentSinceSeq = result.payload.latestSeq;
+              }
+            }
+          })
+          .catch((err) => {
+            if (cleanedUp || ctrl.signal.aborted || isAbortError(err)) return;
+            if (headersSent && !res.writableEnded) {
+              writeSseEvent(res, 'error', { error: err?.message || 'Stream error' });
+            }
+            cleanup();
+          })
+          .finally(() => {
+            if (inFlightController === ctrl) {
+              inFlightController = null;
+            }
+          });
+      };
+
+      activeStreamCleanups.add(cleanup);
+      signal.addEventListener('abort', cleanup, { once: true });
+
+      sub = hub.subscribe(
+        {
+          repoRoot: validatedRepoRoot,
+          conversationId,
+          dataDir,
+          reviewDir: null,
+          brainDir: resolveBrainDir(conversationId),
+          worktreePaths: [],
+        },
+        () => {
+          if (cleanedUp) return;
+          if (!streamReady) {
+            dirtyWhileHydrating = true;
+            return;
+          }
+          scheduleRecompute();
+        },
+      );
+
+      if (signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      let initialResult;
+      try {
+        const initBody = {
+          ...body,
+          conversationId,
+          repoRoot: validatedRepoRoot ?? body.repoRoot,
+          ...(currentSinceSeq !== undefined ? { sinceSeq: currentSinceSeq } : {}),
+        };
+        delete initBody.etag;
+        initialResult = await buildData(initBody, { signal, useGitCache: true });
+      } catch (err) {
+        cleanup();
+        throw err;
+      }
+
+      if (cleanedUp || signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      const initMeta = extractMeta(initialResult, conversationId);
+      sub.updateTargets({
+        repoRoot: initMeta.repoRoot,
+        reviewDir: initMeta.reviewDir,
+        brainDir: initMeta.brainDir,
+        worktreePaths: initMeta.worktreePaths,
+      });
+
+      startStream();
+      headersSent = true;
+
+      const rev = hub.getRevision();
+      if (lastEtag !== null && lastEtag === initialResult.etag) {
+        writeSseEvent(res, 'unchanged', { etag: initialResult.etag, rev }, rev);
+      } else {
+        writeSseEvent(res, eventName, initialResult.payload, rev);
+      }
+      lastSentEtag = initialResult.etag;
+      if (typeof initialResult.payload?.latestSeq === 'number') {
+        currentSinceSeq = initialResult.payload.latestSeq;
+      }
+
+      keepaliveTimer = setInterval(() => {
+        if (!cleanedUp && !res.writableEnded && !res.destroyed) {
+          res.write(': keepalive\n\n');
+        }
+      }, sseKeepaliveMs);
+      keepaliveTimer.unref?.();
+
+      streamReady = true;
+      if (dirtyWhileHydrating) {
+        dirtyWhileHydrating = false;
+        scheduleRecompute();
+      }
+    });
+  }
+
+  // SSE: POST /api/review/stream
+  registerSseStream('/api/review/stream', {
+    eventName: 'snapshot',
+    buildData: buildReviewSnapshot,
+    extractMeta: (result, conversationId) => ({
+      repoRoot: result.activeRepo?.repoRoot ?? null,
+      reviewDir: resolveReviewDir(result.activeRepo),
+      brainDir: resolveBrainDir(conversationId),
+      worktreePaths: result.worktreePaths ?? [],
+    }),
+  });
+
+  // SSE: POST /api/launcher/stream
+  registerSseStream('/api/launcher/stream', {
+    eventName: 'summary',
+    buildData: buildLauncherSummary,
+    extractMeta: (result, conversationId) => ({
+      repoRoot: result.activeRepo?.repoRoot ?? null,
+      reviewDir: resolveReviewDir(result.activeRepo),
+      brainDir: resolveBrainDir(conversationId),
+      worktreePaths: [],
+    }),
+  });
+
+  function close() {
+    for (const cleanup of [...activeStreamCleanups]) {
+      cleanup();
+    }
+    activeStreamCleanups.clear();
+    unsubInvalidation();
+    if (ownsChangeHub) {
+      hub.close();
+    }
+    baseRefCache.clear();
+    diffSummaryCache.clear();
+    repoEpoch.clear();
+    worktreeCache.clear();
+    syncedProvenanceSig.clear();
+    inFlight.clear();
+  }
+
+  return { staticRoutes, postRoutes, streamRoutes, close };
 }

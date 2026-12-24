@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -10,8 +11,10 @@ import * as env from '../sidecars/review/lib/env.mjs';
 import * as git from '../sidecars/review/lib/git.mjs';
 import { createSwarmWatcher } from '../sidecars/review/lib/swarm.mjs';
 import { createStateStore } from '../sidecars/review/lib/state.mjs';
+import { createChangeHub } from '../sidecars/review/lib/watcher.mjs';
 import { createReviewRouter, HttpError } from '../sidecars/review/lib/router.mjs';
-import { createStandaloneServer } from '../sidecars/review/main.mjs';
+import * as mainModule from '../sidecars/review/main.mjs';
+const { createStandaloneServer } = mainModule;
 
 function runGitSync(cwd, args) {
   return execFileSync('git', args, {
@@ -1577,5 +1580,579 @@ describe('review router and standalone server', () => {
     });
     assert.equal(resBad.status, 200);
     assert.equal(recordedPatchOpts.at(-1)?.status, undefined);
+  });
+
+  function readSseEvents(response) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const queue = [];
+
+    const parseBlocks = () => {
+      let sepIdx;
+      while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        if (!block.trim() || block.trim().startsWith(':')) continue;
+        let event = 'message';
+        let id = null;
+        const dataLines = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith(':')) continue;
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('id:')) id = line.slice(3).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        const rawData = dataLines.join('\n');
+        let data = rawData;
+        try {
+          data = JSON.parse(rawData);
+        } catch {
+          // leave raw string
+        }
+        queue.push({ event, id, data });
+      }
+    };
+
+    return {
+      async next(timeoutMs = 5000) {
+        if (queue.length > 0) return queue.shift();
+        const deadline = Date.now() + timeoutMs;
+        while (queue.length === 0) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            throw new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`);
+          }
+          const readPromise = reader.read();
+          let timer;
+          const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`)), remaining);
+          });
+          let chunk;
+          try {
+            chunk = await Promise.race([readPromise, timeoutPromise]);
+          } finally {
+            clearTimeout(timer);
+          }
+          if (chunk.done) return null;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          parseBlocks();
+        }
+        return queue.shift();
+      },
+      async close() {
+        await reader.cancel().catch(() => {});
+      },
+    };
+  }
+
+  test('16. startup dist snapshot serves original bytes after dist overwrite/delete and skips >10 MB & new files', () => {
+    const snapDist = makeTempDir('agy-router-snapdist-');
+    tmpRoots.push(snapDist);
+    fs.mkdirSync(path.join(snapDist, 'assets'), { recursive: true });
+    const origIndex = '<!doctype html><html><body>original index</body></html>';
+    const origJs = `export const payload = "${'a'.repeat(1500)}";\n`;
+    fs.writeFileSync(path.join(snapDist, 'index.html'), origIndex, 'utf8');
+    fs.writeFileSync(path.join(snapDist, 'assets', 'old.js'), origJs, 'utf8');
+    fs.writeFileSync(path.join(snapDist, 'assets', 'huge.js'), Buffer.alloc(10 * 1024 * 1024 + 1));
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      distDir: snapDist,
+    });
+
+    // Mutate dist on disk after router construction
+    fs.writeFileSync(path.join(snapDist, 'index.html'), '<!doctype html><html><body>OVERWRITTEN</body></html>', 'utf8');
+    fs.unlinkSync(path.join(snapDist, 'assets', 'old.js'));
+    fs.writeFileSync(path.join(snapDist, 'assets', 'new.js'), 'export const fresh = true;\n', 'utf8');
+
+    const reviewResp = router.staticRoutes.get('/review')();
+    assert.equal(reviewResp.status, 200);
+    assert.equal(reviewResp.headers['Cache-Control'], 'no-store');
+    assert.equal(reviewResp.body.toString('utf8'), origIndex);
+
+    const reviewSlashResp = router.staticRoutes.get('/review/')();
+    assert.equal(reviewSlashResp.status, 200);
+    assert.equal(reviewSlashResp.body.toString('utf8'), origIndex);
+
+    const oldAssetResp = router.staticRoutes.get('/review/assets/old.js')();
+    assert.equal(oldAssetResp.status, 200);
+    assert.equal(oldAssetResp.headers['Cache-Control'], 'public, max-age=31536000, immutable');
+    assert.equal(oldAssetResp.body.toString('utf8'), origJs);
+    assert.ok(Buffer.isBuffer(oldAssetResp.gzipBody), 'compressible asset >= 1KB should be pre-gzipped');
+    assert.equal(zlib.gunzipSync(oldAssetResp.gzipBody).toString('utf8'), origJs);
+
+    assert.equal(router.staticRoutes.has('/review/assets/new.js'), false);
+    assert.equal(router.staticRoutes.has('/review/assets/huge.js'), false);
+    router.close?.();
+  });
+
+  test('17. gzip negotiation serves pre-gzipped static assets and raw bytes when gzip is not accepted', async () => {
+    const gzDist = makeTempDir('agy-router-gzdist-');
+    tmpRoots.push(gzDist);
+    const bigJs = `export const data = "${'hello-world-'.repeat(200)}";\n`;
+    fs.mkdirSync(path.join(gzDist, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(gzDist, 'index.html'), '<!doctype html><html><body>gz</body></html>', 'utf8');
+    fs.writeFileSync(path.join(gzDist, 'assets', 'app.js'), bigJs, 'utf8');
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      distDir: gzDist,
+    });
+    const gzServer = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const gzPort = gzServer.address().port;
+    try {
+      const gzResp = await new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: gzPort,
+            path: '/review/assets/app.js',
+            method: 'GET',
+            headers: { 'Accept-Encoding': 'gzip' },
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(gzResp.status, 200);
+      assert.equal(gzResp.headers['content-encoding'], 'gzip');
+      assert.match(gzResp.headers.vary || '', /Accept-Encoding/i);
+      assert.equal(zlib.gunzipSync(gzResp.body).toString('utf8'), bigJs);
+
+      const rawResp = await new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: gzPort,
+            path: '/review/assets/app.js',
+            method: 'GET',
+            headers: { 'Accept-Encoding': 'identity' },
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(rawResp.status, 200);
+      assert.equal(rawResp.headers['content-encoding'], undefined);
+      assert.equal(rawResp.body.toString('utf8'), bigJs);
+    } finally {
+      await new Promise((resolve) => gzServer.close(() => resolve()));
+    }
+  });
+
+  test('18. POST /api/review/file-diffs batches tracked/untracked/renamed files and enforces guards', async () => {
+    const batchRepo = makeTempDir('agy-router-batch-repo-');
+    const batchOutside = makeTempDir('agy-router-batch-out-');
+    const batchAppData = makeTempDir('agy-router-batch-appdata-');
+    const batchData = makeTempDir('agy-router-batch-data-');
+    tmpRoots.push(batchRepo, batchOutside, batchAppData, batchData);
+    const realBatchRepo = fs.realpathSync(batchRepo);
+    const realBatchOut = fs.realpathSync(batchOutside);
+    const wtPath = path.join(realBatchOut, 'wt-branch');
+
+    runGitSync(realBatchRepo, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(realBatchRepo, 'mod.txt'), 'v1\n', 'utf8');
+    fs.writeFileSync(path.join(realBatchRepo, 'old.txt'), 'rename me\nline2\n', 'utf8');
+    runGitSync(realBatchRepo, ['add', '.']);
+    runGitSync(realBatchRepo, ['commit', '-m', 'init']);
+    const baseSha = runGitSync(realBatchRepo, ['rev-parse', 'HEAD']);
+
+    fs.writeFileSync(path.join(realBatchRepo, 'mod.txt'), 'v2\n', 'utf8');
+    runGitSync(realBatchRepo, ['mv', 'old.txt', 'new.txt']);
+    runGitSync(realBatchRepo, ['add', 'mod.txt']);
+    runGitSync(realBatchRepo, ['commit', '-m', 'changes']);
+    fs.writeFileSync(path.join(realBatchRepo, 'untracked.txt'), 'fresh file\n', 'utf8');
+    runGitSync(realBatchRepo, ['worktree', 'add', '-b', 'wt/nonshare', wtPath, 'HEAD']);
+
+    const batchConvId = 'cccccccc-1111-2222-3333-444444444444';
+    const swarmDir = path.join(batchAppData, 'brain', batchConvId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(path.join(swarmDir, 'swarm.json'), JSON.stringify({ version: 1, backend: 'native', swarm_id: 's-b' }));
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'B',
+        members: { 'b-worker': { role: 'worker', phase: 'WORKING', workspace_mode: 'branch', workspace: wtPath } },
+      }),
+    );
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir: batchAppData }),
+      state: createStateStore(batchData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: batchData,
+    });
+    const batchServer = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const batchUrl = `http://127.0.0.1:${batchServer.address().port}`;
+    try {
+      await postJson(batchUrl, '/api/context', { conversationId: batchConvId, workspaceUris: [`file://${realBatchRepo}`] }, UI_TOKEN);
+
+      const okRes = await postJson(
+        batchUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: batchConvId,
+          repoRoot: realBatchRepo,
+          baseSha,
+          files: [
+            { key: 'k-mod', filePath: 'mod.txt', status: 'M' },
+            { key: 'k-ren', filePath: 'new.txt', oldPath: 'old.txt', status: 'R' },
+            { key: 'k-unt', filePath: 'untracked.txt', status: 'U' },
+          ],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.json.diffs['k-mod'].worktreePath, null);
+      assert.match(okRes.json.diffs['k-mod'].patch, /\+v2/);
+      assert.equal(okRes.json.diffs['k-ren'].worktreePath, null);
+      assert.match(okRes.json.diffs['k-ren'].patch, /rename from old\.txt/);
+      assert.equal(okRes.json.diffs['k-unt'].worktreePath, null);
+      assert.match(okRes.json.diffs['k-unt'].patch, /\+fresh file/);
+
+      // Reject > 30 files with 400
+      const tooMany = await postJson(
+        batchUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: batchConvId,
+          repoRoot: realBatchRepo,
+          files: Array.from({ length: 31 }, (_, i) => ({ filePath: `f${i}.txt` })),
+        },
+        UI_TOKEN,
+      );
+      assert.equal(tooMany.status, 400);
+
+      // Reject path traversal with 403
+      const trav = await postJson(
+        batchUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: batchConvId,
+          repoRoot: realBatchRepo,
+          files: [{ filePath: '../../etc/passwd' }],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(trav.status, 403);
+
+      // Reject non-share worktree with 403
+      const badWt = await postJson(
+        batchUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: batchConvId,
+          repoRoot: realBatchRepo,
+          files: [{ filePath: 'mod.txt', worktreePath: wtPath }],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(badWt.status, 403);
+    } finally {
+      await new Promise((resolve) => batchServer.close(() => resolve()));
+    }
+  });
+
+  test('19. POST /api/review/stream and /api/launcher/stream enforce auth, hydrate, push live updates, and close cleanly', async () => {
+    const sseRepo = makeTempDir('agy-router-sse-repo-');
+    const sseAppData = makeTempDir('agy-router-sse-appdata-');
+    const sseData = makeTempDir('agy-router-sse-data-');
+    const sseOutside = makeTempDir('agy-router-sse-out-');
+    tmpRoots.push(sseRepo, sseAppData, sseData, sseOutside);
+    const realSseRepo = fs.realpathSync(sseRepo);
+    const sseShas = initFixtureRepo(realSseRepo);
+    const sseConvId = 'dddddddd-1111-2222-3333-444444444444';
+
+    const localState = createStateStore(sseData);
+    const round1 = localState.createReviewRound(realSseRepo, 'feat/review', {
+      conversationId: null,
+      mode: 'copy',
+      preReviewSha: sseShas.baseSha,
+      generalNote: 'r1',
+      registerOpen: false,
+    }).round;
+    localState.closeOrReclassifyRound(realSseRepo, 'feat/review', round1.roundId, {
+      action: 'close',
+      keepShas: [sseShas.planSha],
+      postReviewSha: sseShas.planSha,
+    });
+
+    const invalidationEvents = [];
+    const hub = createChangeHub({ debounceMs: 40, mutationDebounceMs: 10, idleGraceMs: 20 });
+    hub.onRepoInvalidated((root, reason) => {
+      invalidationEvents.push({ root, reason });
+    });
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir: sseAppData }),
+      state: localState,
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: sseData,
+      changeHub: hub,
+      sseKeepaliveMs: 5000,
+    });
+    const sseServer = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const sseUrl = `http://127.0.0.1:${sseServer.address().port}`;
+    try {
+      // 405 on GET
+      assert.equal((await fetch(`${sseUrl}/api/review/stream`)).status, 405);
+      assert.equal((await fetch(`${sseUrl}/api/launcher/stream`)).status, 405);
+
+      // 401 on unauthorized POST / PUT / non-GET static / unknown
+      assert.equal((await postJson(sseUrl, '/api/review/stream', {})).status, 401);
+      assert.equal((await postJson(sseUrl, '/api/launcher/stream', {})).status, 401);
+      assert.equal((await fetch(`${sseUrl}/api/review/stream`, { method: 'PUT' })).status, 401);
+      assert.equal((await fetch(`${sseUrl}/review`, { method: 'POST' })).status, 401);
+      assert.equal((await fetch(`${sseUrl}/unknown`, { method: 'POST' })).status, 401);
+
+      // 405 on authorized PUT
+      assert.equal(
+        (await fetch(`${sseUrl}/api/review/stream`, { method: 'PUT', headers: { 'X-Sidecar-Token': UI_TOKEN } })).status,
+        405,
+      );
+
+      await postJson(sseUrl, '/api/context', { conversationId: sseConvId, workspaceUris: [`file://${realSseRepo}`] }, UI_TOKEN);
+
+      // Pre-stream JSON 403 for unregistered repo
+      const unregRes = await postJson(
+        sseUrl,
+        '/api/launcher/stream',
+        { conversationId: sseConvId, repoRoot: sseOutside },
+        UI_TOKEN,
+      );
+      assert.equal(unregRes.status, 403);
+      assert.match(unregRes.headers.get('content-type') || '', /application\/json/);
+
+      // Pre-stream JSON 404 for unknown compareRoundId
+      const missingRoundRes = await postJson(
+        sseUrl,
+        '/api/review/stream',
+        { conversationId: sseConvId, repoRoot: realSseRepo, compareRoundId: 'round-999' },
+        UI_TOKEN,
+      );
+      assert.equal(missingRoundRes.status, 404);
+      assert.match(missingRoundRes.headers.get('content-type') || '', /application\/json/);
+
+      // Stream honors compareRoundPoint: 'pre' and 'post'
+      const preCtrl = new AbortController();
+      const preResp = await fetch(`${sseUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: sseConvId, repoRoot: realSseRepo, compareRoundId: round1.roundId, compareRoundPoint: 'pre' }),
+        signal: preCtrl.signal,
+      });
+      assert.equal(preResp.status, 200);
+      assert.match(preResp.headers.get('content-type') || '', /text\/event-stream/);
+      const preReader = readSseEvents(preResp);
+      const preEvt = await preReader.next();
+      assert.equal(preEvt.event, 'snapshot');
+      assert.equal(preEvt.data.baseRefInfo.baseSha, sseShas.baseSha);
+      preCtrl.abort();
+      await preReader.close();
+
+      // Open live review stream
+      const reviewCtrl = new AbortController();
+      const reviewResp = await fetch(`${sseUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: sseConvId, repoRoot: realSseRepo }),
+        signal: reviewCtrl.signal,
+      });
+      assert.equal(reviewResp.status, 200);
+      const reviewReader = readSseEvents(reviewResp);
+      const initialSnap = await reviewReader.next();
+      assert.equal(initialSnap.event, 'snapshot');
+      assert.equal(initialSnap.data.activeRepo.repoRoot, realSseRepo);
+
+      // Reconnecting with matching lastEtag returns event: unchanged
+      const launcherCtrl = new AbortController();
+      const launcherResp1 = await fetch(`${sseUrl}/api/launcher/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: sseConvId, repoRoot: realSseRepo }),
+        signal: launcherCtrl.signal,
+      });
+      const launcherReader1 = readSseEvents(launcherResp1);
+      const sumEvt1 = await launcherReader1.next();
+      assert.equal(sumEvt1.event, 'summary');
+      const launcherEtag = sumEvt1.data.etag;
+
+      const unchangedCtrl = new AbortController();
+      const unchangedResp = await fetch(`${sseUrl}/api/launcher/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: sseConvId, repoRoot: realSseRepo, lastEtag: launcherEtag }),
+        signal: unchangedCtrl.signal,
+      });
+      const unchangedReader = readSseEvents(unchangedResp);
+      const unchEvt = await unchangedReader.next();
+      assert.equal(unchEvt.event, 'unchanged');
+      assert.equal(unchEvt.data.etag, launcherEtag);
+      unchangedCtrl.abort();
+      await unchangedReader.close();
+
+      // Live comment mutation pushes snapshot without invalidating gitLayerCache
+      invalidationEvents.length = 0;
+      const commentAdd = await postJson(
+        sseUrl,
+        '/api/review/comments/add',
+        {
+          repoRoot: realSseRepo,
+          branch: 'feat/review',
+          filePath: 'plan-file.txt',
+          side: 'additions',
+          lineNumber: 1,
+          body: 'Live SSE comment',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(commentAdd.status, 200);
+      const commentEvt = await reviewReader.next();
+      assert.equal(commentEvt.event, 'snapshot');
+      assert.equal(commentEvt.data.comments.length, 1);
+      assert.equal(invalidationEvents.length, 0, 'state mutation must NOT invalidate gitLayerCache');
+
+      // Live tracked FS edit invalidates gitLayerCache and pushes updated snapshot
+      fs.writeFileSync(path.join(realSseRepo, 'sse-live.txt'), 'live change\n', 'utf8');
+      const fsEvt = await reviewReader.next();
+      assert.equal(fsEvt.event, 'snapshot');
+      assert.ok(fsEvt.data.files.some((f) => f.path === 'sse-live.txt'));
+      assert.ok(invalidationEvents.length >= 1, 'FS git edit must invalidate gitLayerCache');
+
+      // Clean shutdown via server.close() terminates open streams without hanging
+      await new Promise((resolve) => sseServer.close(() => resolve()));
+      await reviewReader.close();
+      await launcherReader1.close();
+      reviewCtrl.abort();
+      launcherCtrl.abort();
+    } finally {
+      hub.close();
+      if (sseServer.listening) {
+        await new Promise((resolve) => sseServer.close(() => resolve()));
+      }
+    }
+  });
+
+  test('20. attachRouterHttpHandler delegates authorized /_sidecar/* to fallback, rejects unauthorized, serves SSE & pre-gzipped static', async () => {
+    assert.equal(typeof mainModule.attachRouterHttpHandler, 'function');
+
+    const hostDist = makeTempDir('agy-router-hostdist-');
+    tmpRoots.push(hostDist);
+    const jsBody = `export const host = "${'z'.repeat(1500)}";\n`;
+    fs.mkdirSync(path.join(hostDist, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(hostDist, 'index.html'), '<!doctype html><html><body>host</body></html>', 'utf8');
+    fs.writeFileSync(path.join(hostDist, 'assets', 'host.js'), jsBody, 'utf8');
+
+    const hub = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state,
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      distDir: hostDist,
+      changeHub: hub,
+    });
+
+    let fallbackCalls = 0;
+    const mockServer = http.createServer((req, res) => {
+      fallbackCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url }));
+    });
+    const [sdkHandler] = mockServer.listeners('request');
+    mockServer.removeAllListeners('request');
+    mainModule.attachRouterHttpHandler(mockServer, { router, uiToken: UI_TOKEN, fallbackHandler: sdkHandler });
+
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const hostPort = mockServer.address().port;
+    const hostUrl = `http://127.0.0.1:${hostPort}`;
+    try {
+      // Unauthorized POST /_sidecar/ping -> 401 before reaching fallback
+      const unauthSidecar = await postJson(hostUrl, '/_sidecar/ping', { hello: 1 });
+      assert.equal(unauthSidecar.status, 401);
+      assert.equal(fallbackCalls, 0);
+
+      // Authorized POST /_sidecar/ping -> falls through to fallback handler
+      const authSidecar = await postJson(hostUrl, '/_sidecar/ping', { hello: 1 }, UI_TOKEN);
+      assert.equal(authSidecar.status, 200);
+      assert.equal(authSidecar.json.ok, true);
+      assert.equal(fallbackCalls, 1);
+
+      // SSE stream works through attachRouterHttpHandler
+      const ctrl = new AbortController();
+      const sseResp = await fetch(`${hostUrl}/api/launcher/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: CONV_ID }),
+        signal: ctrl.signal,
+      });
+      assert.equal(sseResp.status, 200);
+      assert.match(sseResp.headers.get('content-type') || '', /text\/event-stream/);
+      const reader = readSseEvents(sseResp);
+      const evt = await reader.next();
+      assert.equal(evt.event, 'summary');
+      ctrl.abort();
+      await reader.close();
+
+      // Pre-gzipped static asset served
+      const gzResp = await new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: hostPort,
+            path: '/review/assets/host.js',
+            method: 'GET',
+            headers: { 'Accept-Encoding': 'gzip' },
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(gzResp.status, 200);
+      assert.equal(gzResp.headers['content-encoding'], 'gzip');
+      assert.equal(zlib.gunzipSync(gzResp.body).toString('utf8'), jsBody);
+    } finally {
+      hub.close();
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
   });
 });

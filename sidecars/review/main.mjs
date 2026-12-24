@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 
 import * as env from './lib/env.mjs';
 import * as git from './lib/git.mjs';
@@ -12,6 +13,7 @@ import { createReviewRouter } from './lib/router.mjs';
 
 const BIND_HOST = '127.0.0.1';
 const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
+const MIN_JSON_GZIP_BYTES = 4096;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function buildMockPreloadJs(uiToken = '') {
@@ -56,74 +58,241 @@ function buildMockPreloadJs(uiToken = '') {
 
 function isTokenValid(req, url, uiToken) {
   if (!uiToken) return true;
-  const provided = req.headers['x-sidecar-token'] || url.searchParams.get('token') || '';
-  return provided === uiToken;
+  const rawProvided = req.headers['x-sidecar-token'] || url.searchParams.get('token') || '';
+  const provided = Array.isArray(rawProvided) ? rawProvided[0] || '' : String(rawProvided);
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(String(uiToken), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
-function sendDescriptor(res, desc) {
+function acceptsGzip(req) {
+  if (!req || !req.headers) return false;
+  const header = String(req.headers['accept-encoding'] || '');
+  return /\bgzip\b/i.test(header);
+}
+
+function sendDescriptor(res, desc, req) {
   const status = desc.status || 200;
   const headers = { 'Content-Type': desc.contentType, ...(desc.headers || {}) };
-  const body = Buffer.isBuffer(desc.body) ? desc.body : String(desc.body ?? '');
+  const canGzip = acceptsGzip(req);
+
+  if (canGzip && desc.gzipBody) {
+    headers['Content-Encoding'] = 'gzip';
+    headers.Vary = headers.Vary ? `${headers.Vary}, Accept-Encoding` : 'Accept-Encoding';
+    res.writeHead(status, headers);
+    res.end(desc.gzipBody);
+    return;
+  }
+
+  const rawBuf = Buffer.isBuffer(desc.body)
+    ? desc.body
+    : Buffer.from(String(desc.body ?? ''), 'utf8');
+  const isJson = typeof desc.contentType === 'string' && desc.contentType.includes('application/json');
+  if (canGzip && isJson && rawBuf.length >= MIN_JSON_GZIP_BYTES) {
+    const gz = zlib.gzipSync(rawBuf);
+    headers['Content-Encoding'] = 'gzip';
+    headers.Vary = headers.Vary ? `${headers.Vary}, Accept-Encoding` : 'Accept-Encoding';
+    res.writeHead(status, headers);
+    res.end(gz);
+    return;
+  }
+
   res.writeHead(status, headers);
-  res.end(body);
+  res.end(rawBuf);
+}
+
+function readJsonRequestBody(req, res, url, onReady) {
+  const chunks = [];
+  let totalBytes = 0;
+  let aborted = false;
+
+  req.on('error', () => {
+    if (aborted) return;
+    aborted = true;
+    if (!res.headersSent) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Request stream error' }));
+    }
+  });
+
+  req.on('data', (chunk) => {
+    if (aborted) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > MAX_REQUEST_BODY_BYTES) {
+      aborted = true;
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Payload too large' }));
+      req.destroy();
+      return;
+    }
+    chunks.push(buf);
+  });
+
+  req.on('end', () => {
+    if (aborted) return;
+    const body = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
+    const data = {};
+    for (const [key, value] of url.searchParams.entries()) {
+      if (key.toLowerCase() !== 'token') {
+        data[key] = value;
+      }
+    }
+    if (body.length > 0) {
+      try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed === 'object') {
+          Object.assign(data, parsed);
+        }
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+        return;
+      }
+    }
+    onReady(data);
+  });
 }
 
 /**
- * Starts a loopback-only HTTP server serving static assets, mock `/preload.js`,
- * and token-authenticated POST API routes from `router`.
+ * Attaches the review router's HTTP handler (static pre-gzipped assets,
+ * authenticated POST API routes, SSE stream routes with `res.on('close')`
+ * disconnect abort, and fallback delegation) to an `http.Server`.
  *
+ * Wraps `server.close` so `router.close?.()` runs before draining connections.
+ *
+ * @param {import('node:http').Server} server
  * @param {{
- *   router: { staticRoutes: Map<string, Function>, postRoutes: Map<string, Function> },
+ *   router: {
+ *     staticRoutes: Map<string, Function>,
+ *     postRoutes: Map<string, Function>,
+ *     streamRoutes?: Map<string, Function>,
+ *     close?: () => void,
+ *   },
  *   uiToken?: string,
- *   port?: number,
+ *   fallbackHandler?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void,
  * }} options
- * @returns {Promise<import('node:http').Server>}
  */
-export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
-  const mockPreloadJs = buildMockPreloadJs(uiToken);
+export function attachRouterHttpHandler(server, { router, uiToken = '', fallbackHandler }) {
+  const originalClose = typeof server.close === 'function' ? server.close.bind(server) : null;
+  if (originalClose) {
+    server.close = (cb) => {
+      try {
+        router.close?.();
+      } catch {
+        // Ignore teardown errors so server.close still proceeds.
+      }
+      return originalClose(cb);
+    };
+  }
 
-  const server = createServer((req, res) => {
-    const hostPort = server.address()?.port ?? port;
+  server.on('request', (req, res) => {
+    const hostPort = server.address?.()?.port ?? 0;
     const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
     const pathname = url.pathname;
     const method = (req.method || 'GET').toUpperCase();
 
-    if (method === 'GET' && pathname === '/preload.js') {
-      res.writeHead(200, {
-        'Content-Type': 'application/javascript; charset=utf-8',
-        'Cache-Control': 'no-store',
-      });
-      res.end(mockPreloadJs);
-      return;
-    }
+    const isStreamRoute = Boolean(router.streamRoutes?.has(pathname));
+    const isPostRoute = router.postRoutes.has(pathname);
 
-    if (router.postRoutes.has(pathname) && method !== 'POST') {
-      if (!isTokenValid(req, url, uiToken)) {
-        // GET on POST-only API paths must return 405 without leaking data.
-        if (method === 'GET') {
-          res.writeHead(405, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Method Not Allowed' }));
-          return;
-        }
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unauthorized' }));
-        return;
-      }
+    // 1. GET on POST-only or SSE stream routes returns 405 without leaking data.
+    if ((isStreamRoute || isPostRoute) && method === 'GET') {
       res.writeHead(405, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Method Not Allowed' }));
       return;
     }
 
+    // 2. Global non-GET auth guard (matches sidecar-bridge.md §2).
     if (method !== 'GET' && !isTokenValid(req, url, uiToken)) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'unauthorized' }));
       return;
     }
 
-    if (method === 'GET' && router.staticRoutes.has(pathname)) {
+    // 3. Authorized non-POST on POST/stream routes returns 405.
+    if ((isStreamRoute || isPostRoute) && method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+      return;
+    }
+
+    // 4. POST stream or JSON API routes.
+    if (isStreamRoute || isPostRoute) {
+      readJsonRequestBody(req, res, url, async (data) => {
+        const controller = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            controller.abort();
+          }
+        });
+
+        if (isStreamRoute) {
+          let streamStarted = false;
+          const startStream = () => {
+            if (streamStarted || res.headersSent) return;
+            streamStarted = true;
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+            });
+            res.flushHeaders();
+          };
+          try {
+            await router.streamRoutes.get(pathname)(data, {
+              req,
+              res,
+              signal: controller.signal,
+              startStream,
+            });
+          } catch (err) {
+            if (!res.headersSent) {
+              const status =
+                typeof err?.status === 'number'
+                  ? err.status
+                  : err?.code === 'EACCES_PATH'
+                    ? 403
+                    : err?.code === 'ENOENT'
+                      ? 404
+                      : 500;
+              res.writeHead(status, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
+            } else if (!res.writableEnded) {
+              res.end();
+            }
+          }
+          return;
+        }
+
+        try {
+          const result = await router.postRoutes.get(pathname)(data, { signal: controller.signal });
+          if (!res.writableEnded) {
+            sendDescriptor(res, result, req);
+          }
+        } catch (err) {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        }
+      });
+      return;
+    }
+
+    // 5. Static routes (GET only; authorized non-GET returns 405).
+    if (router.staticRoutes.has(pathname)) {
+      if (method !== 'GET') {
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+      }
       try {
         const desc = router.staticRoutes.get(pathname)();
-        sendDescriptor(res, desc);
+        sendDescriptor(res, desc, req);
       } catch (err) {
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end(err?.message || 'Internal server error');
@@ -131,74 +300,55 @@ export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
       return;
     }
 
-    if (method === 'POST' && router.postRoutes.has(pathname)) {
-      const chunks = [];
-      let totalBytes = 0;
-      let aborted = false;
-
-      req.on('error', () => {
-        if (aborted) return;
-        aborted = true;
-        if (!res.headersSent) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Request stream error' }));
-        }
-      });
-
-      req.on('data', (chunk) => {
-        if (aborted) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        totalBytes += buf.length;
-        if (totalBytes > MAX_REQUEST_BODY_BYTES) {
-          aborted = true;
-          res.writeHead(413, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Payload too large' }));
-          req.destroy();
-          return;
-        }
-        chunks.push(buf);
-      });
-
-      req.on('end', async () => {
-        if (aborted) return;
-        const body = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
-        let data = {};
-        for (const [key, value] of url.searchParams.entries()) {
-          if (key.toLowerCase() !== 'token') {
-            data[key] = value;
-          }
-        }
-        if (body.length > 0) {
-          try {
-            const parsed = JSON.parse(body);
-            if (parsed && typeof parsed === 'object') {
-              Object.assign(data, parsed);
-            }
-          } catch {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Invalid JSON body' }));
-            return;
-          }
-        }
-        try {
-          const result = await router.postRoutes.get(pathname)(data);
-          sendDescriptor(res, result);
-        } catch (err) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
-        }
-      });
-      return;
-    }
-
-    if (router.staticRoutes.has(pathname) && method !== 'GET') {
-      res.writeHead(405, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+    // 6. Delegate everything else (e.g. /preload.js, /_sidecar/*) to fallback.
+    if (typeof fallbackHandler === 'function') {
+      fallbackHandler(req, res);
       return;
     }
 
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
+  });
+}
+
+/**
+ * Starts a loopback-only HTTP server serving static assets, mock `/preload.js`,
+ * token-authenticated POST API routes, and SSE streams from `router`.
+ *
+ * @param {{
+ *   router: {
+ *     staticRoutes: Map<string, Function>,
+ *     postRoutes: Map<string, Function>,
+ *     streamRoutes?: Map<string, Function>,
+ *     close?: () => void,
+ *   },
+ *   uiToken?: string,
+ *   port?: number,
+ * }} options
+ * @returns {Promise<import('node:http').Server>}
+ */
+export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
+  const mockPreloadJs = buildMockPreloadJs(uiToken);
+  const server = createServer();
+
+  attachRouterHttpHandler(server, {
+    router,
+    uiToken,
+    fallbackHandler: (req, res) => {
+      const hostPort = server.address()?.port ?? port;
+      const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
+      const method = (req.method || 'GET').toUpperCase();
+      if (method === 'GET' && url.pathname === '/preload.js') {
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(mockPreloadJs);
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+    },
   });
 
   return new Promise((resolve, reject) => {
@@ -208,6 +358,26 @@ export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
       resolve(server);
     });
   });
+}
+
+function wireShutdownSignals(router, server) {
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      router.close?.();
+    } catch {
+      // ignore
+    }
+    if (server && typeof server.close === 'function') {
+      server.close(() => process.exit(0));
+    } else {
+      process.exit(0);
+    }
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 async function startMain() {
@@ -225,7 +395,7 @@ async function startMain() {
   );
 
   if (hasSidecarEnv) {
-    const { SidecarApp, Response } = await import('sidecar_sdk');
+    const { SidecarApp } = await import('sidecar_sdk');
     const app = new SidecarApp();
     const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
@@ -244,60 +414,19 @@ async function startMain() {
       dataDir,
     });
 
-    for (const [route, handler] of router.staticRoutes.entries()) {
-      const isHtml = route === '/' || route === '/review' || route === '/review/' || route.endsWith('.html');
-      if (isHtml) {
-        app.page(route, () => {
-          try {
-            const desc = handler();
-            return new Response(desc.body, {
-              status: desc.status,
-              contentType: desc.contentType,
-              headers: desc.headers,
-            });
-          } catch (err) {
-            return new Response(err?.message || 'Internal server error', {
-              status: 500,
-              contentType: 'text/plain; charset=utf-8',
-            });
-          }
-        });
-      } else {
-        app.api(
-          route,
-          () => {
-            const desc = handler();
-            return new Response(desc.body, {
-              status: desc.status,
-              contentType: desc.contentType,
-              headers: desc.headers,
-            });
-          },
-          'GET',
-        );
-      }
-    }
-
-    for (const [route, handler] of router.postRoutes.entries()) {
-      app.api(
-        route,
-        async (data) => {
-          const result = await handler(data);
-          return new Response(result.body, {
-            status: result.status,
-            contentType: result.contentType,
-            headers: result.headers,
-          });
-        },
-        'POST',
-      );
-    }
-
     const server = await app.run();
+    const [sdkHandler] = server.listeners('request');
+    server.removeAllListeners('request');
+    attachRouterHttpHandler(server, {
+      router,
+      uiToken,
+      fallbackHandler: sdkHandler,
+    });
     const actualPort = server?.address?.()?.port;
     if (typeof actualPort === 'number') {
       boundPort = actualPort;
     }
+    wireShutdownSignals(router, server);
     return;
   }
 
@@ -321,6 +450,7 @@ async function startMain() {
 
   const server = await createStandaloneServer({ router, uiToken, port });
   boundPort = server.address().port;
+  wireShutdownSignals(router, server);
   console.log(`[review-sidecar] standalone listening on http://${BIND_HOST}:${boundPort}`);
 }
 
