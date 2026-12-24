@@ -93,20 +93,20 @@ export function buildBaseDiffOptions<
     diffIndicators: 'bars',
     hunkSeparators: 'line-info',
     overflow: 'scroll',
-    preferredHighlighter: 'shiki-js',
+    preferredHighlighter: 'highlights',
     ...overrides,
   };
 }
 
 const POOL_OPTIONS = {
   workerFactory: () => new DiffsWorker(),
-  poolSize: 2,
+  poolSize: 1,
+  mainThreadMaxCharacters: 50_000,
 };
 
 const HIGHLIGHTER_OPTIONS = {
   theme: DEFAULT_DIFF_THEMES,
-  preferredHighlighter: 'shiki-js' as const,
-  langs: [] as string[],
+  preferredHighlighter: 'highlights' as const,
 };
 
 export interface DiffWorkerProviderProps {
