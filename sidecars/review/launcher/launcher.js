@@ -1,15 +1,11 @@
 (() => {
   'use strict';
 
-  const ACTIVE_POLL_MS = 1500;
-  const IDLE_POLL_STEP1_MS = 3000;
-  const IDLE_POLL_STEP2_MS = 6000;
-  const UNFOCUSED_POLL_MS = 10000;
-  const EMPTY_POLL_MS = 3000;
-  const HIDDEN_POLL_MS = 60000;
   const STALE_MS = 10000;
   const FLASH_MS = 600;
+  const BASE_RECONNECT_MS = 1000;
   const MAX_BACKOFF_MS = 30000;
+  const CONV_CHECK_MS = 1000;
 
   const params = new URLSearchParams(window.location.search);
   const currentConv = () => window.sidecar?.conversationId || params.get('conversationId') || '';
@@ -54,19 +50,17 @@
     lastConvId: '',
     lastOk: Date.now(),
     hasLoaded: false,
-    pollFlight: null,
-    pendingPoll: false,
     contextReady: false,
     contextGen: 0,
-    pollTimer: null,
+    reconnectTimer: null,
+    convCheckTimer: null,
     flashTimer: null,
     resizeRaf: null,
     reRegisterBackoffMs: 0,
     nextReRegisterAt: 0,
-    unchangedStreak: 0,
     errorStreak: 0,
     windowFocused: true,
-    pollAbortController: null,
+    streamAbortController: null,
     wasHidden: false,
     opening: false,
   };
@@ -110,11 +104,9 @@
     const onResize = () => {
       const hidden = isPaneHidden();
       if (!hidden && state.wasHidden) {
-        state.wasHidden = false;
-        resumePolling(true);
+        resumeFromVisible();
       } else if (hidden && !state.wasHidden) {
-        state.wasHidden = true;
-        scheduleNextPoll();
+        pauseForHidden();
       }
     };
 
@@ -128,33 +120,31 @@
 
     document.addEventListener('visibilitychange', () => {
       if (isPaneHidden()) {
-        state.wasHidden = true;
-        scheduleNextPoll();
+        pauseForHidden();
       } else {
-        state.wasHidden = false;
-        resumePolling(true);
+        resumeFromVisible();
       }
     });
 
     window.addEventListener('blur', () => {
       state.windowFocused = false;
       document.documentElement.classList.add('launcher-unfocused');
-      if (!state.pollFlight) {
-        scheduleNextPoll();
-      }
     });
 
     window.addEventListener('focus', () => {
       state.windowFocused = true;
-      state.unchangedStreak = 0;
       document.documentElement.classList.remove('launcher-unfocused');
-      resumePolling(true);
+      if (!isPaneHidden()) {
+        const switched = checkConversationSwitch();
+        if (!switched && !state.streamAbortController) {
+          void openSummaryStream();
+        }
+      }
     });
   }
 
-  async function apiPost(route, payload, opts = {}) {
+  function buildFetchHeaders() {
     const hasSidecarFetch = typeof window.sidecar?.fetch === 'function';
-    const fetchImpl = hasSidecarFetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
     const headers = { 'Content-Type': 'application/json' };
     if (!hasSidecarFetch) {
       const token = params.get('token');
@@ -162,6 +152,14 @@
         headers['X-Sidecar-Token'] = token;
       }
     }
+    return {
+      fetchImpl: hasSidecarFetch ? window.sidecar.fetch.bind(window.sidecar) : fetch,
+      headers,
+    };
+  }
+
+  async function apiPost(route, payload, opts = {}) {
+    const { fetchImpl, headers } = buildFetchHeaders();
     const fetchOpts = {
       method: 'POST',
       headers,
@@ -183,6 +181,77 @@
       throw err;
     }
     return json;
+  }
+
+  async function readSseStream(response, { onEvent, signal }) {
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      throw new Error('SSE stream body is unavailable');
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let trailingCr = false;
+
+    const dispatchBlock = (block) => {
+      if (!block) return;
+      const lines = block.split('\n');
+      let eventType = '';
+      const dataLines = [];
+      for (const line of lines) {
+        if (!line || line.startsWith(':')) continue;
+        const colonIdx = line.indexOf(':');
+        const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+        let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') {
+          eventType = value;
+        } else if (field === 'data') {
+          dataLines.push(value);
+        }
+      }
+      if (dataLines.length > 0) {
+        onEvent({ event: eventType || 'message', data: dataLines.join('\n') });
+      }
+    };
+
+    try {
+      while (true) {
+        if (signal?.aborted) break;
+        const { done, value } = await reader.read();
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
+        let chunk = decoder.decode(value, { stream: true });
+        if (trailingCr) {
+          chunk = '\r' + chunk;
+          trailingCr = false;
+        }
+        if (chunk.endsWith('\r')) {
+          trailingCr = true;
+          chunk = chunk.slice(0, -1);
+        }
+        buffer += chunk.replace(/\r\n/g, '\n');
+
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary !== -1) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          dispatchBlock(block);
+          if (signal?.aborted) break;
+          boundary = buffer.indexOf('\n\n');
+        }
+      }
+      if (!signal?.aborted && buffer.trim().length > 0) {
+        dispatchBlock(buffer.replace(/\r\n/g, '\n'));
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore cancel errors on aborted/closed streams
+      }
+    }
   }
 
   function showShell() {
@@ -218,7 +287,7 @@
     el.liveLabel.textContent = isStale ? 'Reconnecting' : 'Live';
     el.live.title = isStale
       ? 'Connection interrupted — retrying automatically'
-      : 'Live polling active';
+      : 'Live streaming active';
   }
 
   function flashLive() {
@@ -352,36 +421,96 @@
     el.badgesRow.classList.toggle('hidden', !badgeVisible);
   }
 
-  function currentPollDelay() {
-    if (isPaneHidden()) return HIDDEN_POLL_MS;
-    if (state.errorStreak > 0) {
-      return Math.min(MAX_BACKOFF_MS, ACTIVE_POLL_MS * (2 ** state.errorStreak));
-    }
-    if (!state.windowFocused) return UNFOCUSED_POLL_MS;
-    if (!state.activeRepoRoot) return EMPTY_POLL_MS;
-    if (state.unchangedStreak >= 6) return IDLE_POLL_STEP2_MS;
-    if (state.unchangedStreak >= 3) return IDLE_POLL_STEP1_MS;
-    return ACTIVE_POLL_MS;
-  }
-
-  function stopPolling() {
-    if (state.pollTimer !== null) {
-      clearTimeout(state.pollTimer);
-      state.pollTimer = null;
+  function clearReconnectTimer() {
+    if (state.reconnectTimer !== null) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
     }
   }
 
-  function scheduleNextPoll() {
-    stopPolling();
-    state.pollTimer = setTimeout(() => {
-      state.pollTimer = null;
+  function abortStream() {
+    if (state.streamAbortController) {
+      const ctrl = state.streamAbortController;
+      state.streamAbortController = null;
+      ctrl.abort();
+    }
+  }
+
+  function stopConvCheckTimer() {
+    if (state.convCheckTimer !== null) {
+      clearInterval(state.convCheckTimer);
+      state.convCheckTimer = null;
+    }
+  }
+
+  function startConvCheckTimer() {
+    if (state.convCheckTimer !== null || isPaneHidden()) return;
+    state.convCheckTimer = setInterval(() => {
       if (isPaneHidden()) {
-        state.wasHidden = true;
-        scheduleNextPoll();
+        pauseForHidden();
         return;
       }
-      void pollSummary();
-    }, currentPollDelay());
+      checkConversationSwitch();
+    }, CONV_CHECK_MS);
+  }
+
+  function pauseForHidden() {
+    state.wasHidden = true;
+    abortStream();
+    clearReconnectTimer();
+    stopConvCheckTimer();
+  }
+
+  function resumeFromVisible() {
+    state.wasHidden = false;
+    startConvCheckTimer();
+    const switched = checkConversationSwitch();
+    if (!switched && !state.streamAbortController) {
+      void openSummaryStream();
+    }
+  }
+
+  function scheduleReconnect(delayOverride = null) {
+    clearReconnectTimer();
+    if (isPaneHidden()) {
+      state.wasHidden = true;
+      stopConvCheckTimer();
+      return;
+    }
+    const delay =
+      delayOverride !== null
+        ? delayOverride
+        : Math.min(MAX_BACKOFF_MS, BASE_RECONNECT_MS * (2 ** Math.max(0, state.errorStreak - 1)));
+    state.reconnectTimer = setTimeout(() => {
+      state.reconnectTimer = null;
+      if (isPaneHidden()) {
+        pauseForHidden();
+        return;
+      }
+      void openSummaryStream();
+    }, delay);
+  }
+
+  function checkConversationSwitch() {
+    const convId = currentConv();
+    if (convId === state.lastConvId) {
+      return false;
+    }
+    state.lastConvId = convId;
+    state.contextReady = false;
+    state.etag = '';
+    state.selectedRepoRoot = '';
+    state.activeRepoRoot = '';
+    state.reRegisterBackoffMs = 0;
+    state.nextReRegisterAt = 0;
+    abortStream();
+    clearReconnectTimer();
+    if (state.workspaceUris.length > 0) {
+      void syncContext(state.workspaceUris, true);
+    } else {
+      void openSummaryStream({ forceReset: true });
+    }
+    return true;
   }
 
   async function syncContext(workspaceUris, force = false) {
@@ -393,6 +522,8 @@
       return;
     }
 
+    abortStream();
+    clearReconnectTimer();
     const gen = ++state.contextGen;
     const convId = currentConv();
     state.workspaceUris = normalized;
@@ -409,22 +540,26 @@
       });
       if (gen !== state.contextGen) return;
       state.contextReady = true;
-      state.reRegisterBackoffMs = 0;
-      state.nextReRegisterAt = 0;
       setError('');
       if (Array.isArray(res?.repos) && res.repos.length > 0) {
         state.selectedRepoRoot = res.repos[0].repoRoot;
       }
-      await pollSummary({ force: true });
+      if (!isPaneHidden()) {
+        startConvCheckTimer();
+        void openSummaryStream({ forceReset: true });
+      } else {
+        state.wasHidden = true;
+      }
     } catch (err) {
       if (gen !== state.contextGen) return;
       state.contextReady = false;
-      handlePollError(err);
-      scheduleNextPoll();
+      state.errorStreak += 1;
+      handleStreamError(err);
+      scheduleReconnect();
     }
   }
 
-  function handlePollError(err) {
+  function handleStreamError(err) {
     const isStale = Date.now() - state.lastOk > STALE_MS;
     updateLiveIndicator(isStale);
     if (!state.hasLoaded || isStale) {
@@ -433,130 +568,183 @@
     }
   }
 
-  async function pollSummary({ force = false } = {}) {
-    if (!force && isPaneHidden()) {
-      state.wasHidden = true;
-      scheduleNextPoll();
+  async function openSummaryStream({ forceReset = false } = {}) {
+    if (isPaneHidden()) {
+      pauseForHidden();
       return;
     }
 
-    const convId = currentConv();
-    if (convId !== state.lastConvId) {
-      state.lastConvId = convId;
-      state.contextReady = false;
-      state.etag = '';
-      state.selectedRepoRoot = '';
-      state.activeRepoRoot = '';
-      if (state.workspaceUris.length > 0) {
-        void syncContext(state.workspaceUris, true);
-        return;
-      }
+    if (checkConversationSwitch()) {
+      return;
     }
 
     if (!state.contextReady && state.workspaceUris.length > 0) {
       if (Date.now() >= state.nextReRegisterAt) {
         void syncContext(state.workspaceUris, true);
       } else {
-        scheduleNextPoll();
+        scheduleReconnect(Math.max(BASE_RECONNECT_MS, state.nextReRegisterAt - Date.now()));
       }
       return;
     }
 
-    if (state.pollFlight !== null && !force) {
-      state.pendingPoll = true;
-      return;
-    }
+    abortStream();
+    clearReconnectTimer();
 
-    if (force && state.pollAbortController) {
-      state.pollAbortController.abort();
-      state.pollAbortController = null;
+    if (forceReset) {
+      state.etag = '';
     }
 
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    state.pollAbortController = controller;
-
-    const flight = {};
-    state.pollFlight = flight;
-    state.pendingPoll = false;
+    state.streamAbortController = controller;
     const gen = state.contextGen;
-    const hadLoaded = state.hasLoaded;
+    const convId = currentConv();
+    let hadLoaded = state.hasLoaded;
+    let streamError = null;
+
+    const { fetchImpl, headers } = buildFetchHeaders();
+    const payload = {
+      conversationId: convId || null,
+      ...(state.selectedRepoRoot ? { repoRoot: state.selectedRepoRoot } : {}),
+      ...(!forceReset && state.etag ? { lastEtag: state.etag } : {}),
+    };
 
     try {
-      const data = await apiPost(
-        '/api/launcher/summary',
-        {
-          conversationId: convId || null,
-          repoRoot: state.selectedRepoRoot || null,
-          etag: state.etag,
-        },
-        controller ? { signal: controller.signal } : {},
-      );
-      if (gen !== state.contextGen || state.pollFlight !== flight) return;
+      const res = await fetchImpl('/api/launcher/stream', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
 
-      state.lastOk = Date.now();
-      state.hasLoaded = true;
-      state.reRegisterBackoffMs = 0;
-      state.nextReRegisterAt = 0;
-      state.errorStreak = 0;
-      updateLiveIndicator(false);
-      setError('');
-
-      if (data && data.unchanged === true) {
-        state.unchangedStreak += 1;
+      if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
         return;
       }
-      state.unchangedStreak = 0;
-      state.etag = typeof data?.etag === 'string' ? data.etag : '';
-      renderSummary(data);
-      if (hadLoaded) {
-        flashLive();
+
+      if (!res.ok) {
+        let message = `/api/launcher/stream: ${res.status}`;
+        try {
+          const text = await res.text();
+          const json = text ? JSON.parse(text) : null;
+          if (json && typeof json.error === 'string') {
+            message = json.error;
+          }
+        } catch {
+          // ignore body read/parse error
+        }
+        const err = new Error(message);
+        err.status = res.status;
+        throw err;
       }
+
+      await readSseStream(res, {
+        signal: controller?.signal,
+        onEvent: ({ event, data }) => {
+          if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
+            return;
+          }
+          if (checkConversationSwitch()) {
+            return;
+          }
+          let parsed = null;
+          try {
+            parsed = data ? JSON.parse(data) : null;
+          } catch {
+            parsed = null;
+          }
+
+          if (event === 'summary' && parsed) {
+            state.lastOk = Date.now();
+            state.hasLoaded = true;
+            state.errorStreak = 0;
+            state.reRegisterBackoffMs = 0;
+            state.nextReRegisterAt = 0;
+            state.etag = typeof parsed.etag === 'string' ? parsed.etag : '';
+            updateLiveIndicator(false);
+            setError('');
+            renderSummary(parsed);
+            if (hadLoaded) {
+              flashLive();
+            }
+            hadLoaded = true;
+          } else if (event === 'unchanged') {
+            state.lastOk = Date.now();
+            state.hasLoaded = true;
+            state.errorStreak = 0;
+            state.reRegisterBackoffMs = 0;
+            state.nextReRegisterAt = 0;
+            if (parsed && typeof parsed.etag === 'string') {
+              state.etag = parsed.etag;
+            }
+            updateLiveIndicator(false);
+            setError('');
+          } else if (event === 'error') {
+            streamError = new Error(
+              parsed && typeof parsed.error === 'string' ? parsed.error : 'Stream error',
+            );
+            if (controller) {
+              controller.abort();
+            }
+          }
+        },
+      });
+
+      if (streamError) {
+        if (gen !== state.contextGen || state.streamAbortController !== controller) {
+          return;
+        }
+        state.streamAbortController = null;
+        state.errorStreak += 1;
+        handleStreamError(streamError);
+        scheduleReconnect();
+        return;
+      }
+
+      if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
+        return;
+      }
+      // Server closed stream unexpectedly without error while visible.
+      state.streamAbortController = null;
+      state.errorStreak += 1;
+      scheduleReconnect();
     } catch (err) {
-      if (err && err.name === 'AbortError') return;
-      if (gen !== state.contextGen || state.pollFlight !== flight) return;
+      if (streamError) {
+        if (gen !== state.contextGen || state.streamAbortController !== controller) {
+          return;
+        }
+        state.streamAbortController = null;
+        state.errorStreak += 1;
+        handleStreamError(streamError);
+        scheduleReconnect();
+        return;
+      }
+      if ((err && err.name === 'AbortError') || controller?.signal.aborted) return;
+      if (gen !== state.contextGen || state.streamAbortController !== controller) return;
+
+      state.streamAbortController = null;
       if (err && err.status === 403 && state.workspaceUris.length > 0) {
         state.contextReady = false;
         if (Date.now() >= state.nextReRegisterAt) {
           const nextBackoff =
             state.reRegisterBackoffMs === 0
-              ? 1000
+              ? BASE_RECONNECT_MS
               : Math.min(state.reRegisterBackoffMs * 2, MAX_BACKOFF_MS);
           state.reRegisterBackoffMs = nextBackoff;
           state.nextReRegisterAt = Date.now() + nextBackoff;
           void syncContext(state.workspaceUris, true);
           return;
         }
-      } else {
-        state.errorStreak += 1;
+        handleStreamError(err);
+        scheduleReconnect(Math.max(BASE_RECONNECT_MS, state.nextReRegisterAt - Date.now()));
+        return;
       }
-      handlePollError(err);
-    } finally {
-      if (state.pollAbortController === controller) {
-        state.pollAbortController = null;
-      }
-      if (state.pollFlight === flight) {
-        state.pollFlight = null;
-        if (state.pendingPoll) {
-          state.pendingPoll = false;
-          void pollSummary();
-        } else {
-          scheduleNextPoll();
-        }
-      }
-    }
-  }
 
-  function resumePolling(immediate) {
-    stopPolling();
-    if (isPaneHidden()) {
-      state.wasHidden = true;
-      scheduleNextPoll();
-      return;
-    }
-    if (immediate) {
-      void pollSummary();
-    } else {
-      scheduleNextPoll();
+      state.errorStreak += 1;
+      handleStreamError(err);
+      scheduleReconnect();
+    } finally {
+      if (state.streamAbortController === controller) {
+        state.streamAbortController = null;
+      }
     }
   }
 
@@ -616,7 +804,7 @@
       state.activeRepoRoot = '';
       state.etag = '';
       setActionError('');
-      void pollSummary({ force: true });
+      void openSummaryStream({ forceReset: true });
     });
 
     el.openBtn.addEventListener('click', () => {
@@ -625,11 +813,11 @@
 
     const retry = () => {
       state.etag = '';
+      state.errorStreak = 0;
       state.reRegisterBackoffMs = 0;
       state.nextReRegisterAt = 0;
       setError('');
       void syncContext(state.workspaceUris, true);
-      resumePolling(false);
     };
 
     el.retryBtn.addEventListener('click', retry);
@@ -657,7 +845,11 @@
       });
     }
 
-    resumePolling(false);
+    if (!isPaneHidden()) {
+      startConvCheckTimer();
+    } else {
+      state.wasHidden = true;
+    }
   }
 
   void boot();

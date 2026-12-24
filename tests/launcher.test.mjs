@@ -107,14 +107,17 @@ describe('static AUX_PANE launcher', () => {
     assert.match(css, /\.live\.stale/);
   });
 
-  test('launcher.js uses safe DOM APIs, POST bridge endpoints, and 0x0-aware polling', async () => {
+  test('launcher.js uses safe DOM APIs, POST SSE stream endpoint, and 0x0-aware disconnect', async () => {
     const res = await fetch(`${baseUrl}/launcher.js`);
     assert.equal(res.status, 200);
     const js = await res.text();
 
     assert.doesNotMatch(js, /\.innerHTML\b/, 'launcher.js must not assign innerHTML');
     assert.match(js, /\/api\/context/);
-    assert.match(js, /\/api\/launcher\/summary/);
+    assert.match(js, /\/api\/launcher\/stream/);
+    assert.doesNotMatch(js, /\/api\/launcher\/summary/, 'launcher.js must not poll /api/launcher/summary');
+    assert.doesNotMatch(js, /\?token=/, 'launcher.js must not pass tokens in URL query params');
+    assert.match(js, /X-Sidecar-Token/);
     assert.match(js, /\/api\/launcher\/open-url/);
     assert.match(js, /openExternal/);
     assert.match(js, /syncScheme/);
@@ -220,8 +223,126 @@ function makeResponse(status, body) {
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: {
+      get(name) {
+        return name.toLowerCase() === 'content-type' ? 'application/json' : null;
+      },
+    },
     async text() {
       return text;
+    },
+  };
+}
+
+function createMockSseResponse(signal) {
+  const encoder = new TextEncoder();
+  const queue = [];
+  let waiter = null;
+  let closed = false;
+  let errored = null;
+  let aborted = false;
+
+  const wake = () => {
+    if (!waiter) return;
+    const w = waiter;
+    waiter = null;
+    if (queue.length > 0) {
+      w.resolve({ done: false, value: queue.shift() });
+    } else if (errored) {
+      w.reject(errored);
+    } else if (closed) {
+      w.resolve({ done: true, value: undefined });
+    } else {
+      waiter = w;
+    }
+  };
+
+  if (signal) {
+    const onAbort = () => {
+      aborted = true;
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      errored = err;
+      closed = true;
+      wake();
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  const pushRaw = (chunk) => {
+    if (closed) return;
+    queue.push(encoder.encode(chunk));
+    wake();
+  };
+
+  const pushEvent = (event, data, id) => {
+    const payload = typeof data === 'string' ? data : JSON.stringify(data);
+    const idLine = id !== undefined ? `id: ${id}\n` : '';
+    const dataLines = payload.split('\n').map((line) => `data: ${line}`).join('\n');
+    pushRaw(`${idLine}event: ${event}\n${dataLines}\n\n`);
+  };
+
+  const close = () => {
+    closed = true;
+    wake();
+  };
+
+  const fail = (err) => {
+    errored = err;
+    closed = true;
+    wake();
+  };
+
+  const response = {
+    ok: true,
+    status: 200,
+    headers: {
+      get(name) {
+        return name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null;
+      },
+    },
+    body: {
+      getReader() {
+        return {
+          read() {
+            if (queue.length > 0) {
+              return Promise.resolve({ done: false, value: queue.shift() });
+            }
+            if (errored) {
+              return Promise.reject(errored);
+            }
+            if (closed) {
+              return Promise.resolve({ done: true, value: undefined });
+            }
+            return new Promise((resolve, reject) => {
+              waiter = { resolve, reject };
+            });
+          },
+          cancel() {
+            closed = true;
+            wake();
+            return Promise.resolve();
+          },
+        };
+      },
+    },
+  };
+
+  return {
+    response,
+    pushRaw,
+    pushEvent,
+    close,
+    fail,
+    isAborted() {
+      return aborted;
+    },
+    isClosed() {
+      return closed;
     },
   };
 }
@@ -368,6 +489,9 @@ function createLauncherHarness({
     },
     console,
     AbortController,
+    TextDecoder,
+    TextEncoder,
+    ReadableStream,
   };
 
   return {
@@ -393,6 +517,22 @@ function createLauncherHarness({
       entry.fn();
       return entry.delay;
     },
+    fireTimeoutMatching(predicate) {
+      const entry = [...timers.values()].find((t) => t.type === 'timeout' && predicate(t));
+      if (!entry) return null;
+      timers.delete(entry.id);
+      entry.fn();
+      return entry.delay;
+    },
+    fireIntervals(delayFilter = null) {
+      const entries = [...timers.values()].filter(
+        (t) => t.type === 'interval' && (delayFilter === null || t.delay === delayFilter),
+      );
+      for (const entry of entries) {
+        entry.fn();
+      }
+      return entries.length;
+    },
     triggerWorkspaceChange(uris) {
       if (workspaceHandler) workspaceHandler(uris);
     },
@@ -403,7 +543,142 @@ function createLauncherHarness({
 }
 
 describe('launcher.js behavioral contract (node:vm)', () => {
-  test('repo-select switch while summary is in-flight drops stale response and open-btn sends selectedRepoRoot', async () => {
+  test('boot syncs /api/context then opens /api/launcher/stream with X-Sidecar-Token (fallback fetch) and hydrates on event: summary', async () => {
+    const calls = [];
+    let streamCtrl = null;
+    const h = createLauncherHarness({
+      search: '?conversationId=conv-1&token=secret-tok',
+      sidecarFetch: false,
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url, opts) => {
+      calls.push({ url, headers: opts.headers, body: JSON.parse(opts.body || '{}') });
+      if (url === '/api/context') {
+        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+      }
+      if (url === '/api/launcher/stream') {
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    h.start();
+    await flushMicrotasks();
+
+    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
+    assert.equal(calls[1].headers['X-Sidecar-Token'], 'secret-tok');
+    assert.equal(calls[1].body.conversationId, 'conv-1');
+    assert.equal(calls[1].body.repoRoot, '/ws/repo');
+    assert.equal(calls[1].body.lastEtag, undefined);
+
+    streamCtrl.pushEvent('summary', {
+      etag: 'e-boot-1',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 4,
+      unresolvedCommentCount: 2,
+    }, 1);
+    await flushMicrotasks();
+
+    assert.equal(h.elements.get('changed-count').textContent, '4');
+    assert.equal(h.elements.get('comment-count').textContent, '2');
+    assert.equal(h.elements.get('branch-pill').textContent, 'main');
+    assert.equal(h.elements.get('live-label').textContent, 'Live');
+  });
+
+  test('live pushed event: summary updates DOM and flashes live dot with zero extra HTTP requests', async () => {
+    let streamCalls = 0;
+    let streamCtrl = null;
+    const h = createLauncherHarness({
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url, opts) => {
+      if (url === '/api/context') {
+        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+      }
+      if (url === '/api/launcher/stream') {
+        streamCalls += 1;
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    h.start();
+    await flushMicrotasks();
+
+    streamCtrl.pushEvent('summary', {
+      etag: 'e-1',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 1,
+      unresolvedCommentCount: 0,
+    }, 1);
+    await flushMicrotasks();
+    assert.equal(h.elements.get('changed-count').textContent, '1');
+    assert.equal(h.elements.get('live').classList.contains('flash'), false);
+
+    // Push a keepalive comment + CRLF multi-line summary event split across chunks.
+    streamCtrl.pushRaw(': keepalive\r\n\r\n');
+    const secondPayload = JSON.stringify({
+      etag: 'e-2',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'feat/sse' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'feat/sse' },
+      changedFileCount: 7,
+      unresolvedCommentCount: 3,
+    });
+    streamCtrl.pushRaw('event: summary\r\n');
+    streamCtrl.pushRaw(`data: ${secondPayload.slice(0, 25)}`);
+    await flushMicrotasks();
+    streamCtrl.pushRaw(`${secondPayload.slice(25)}\r\n\r\n`);
+    await flushMicrotasks();
+
+    assert.equal(streamCalls, 1, 'live push must not open a second HTTP request');
+    assert.equal(h.elements.get('changed-count').textContent, '7');
+    assert.equal(h.elements.get('comment-count').textContent, '3');
+    assert.equal(h.elements.get('branch-pill').textContent, 'feat/sse');
+    assert.equal(h.elements.get('live').classList.contains('flash'), true);
+  });
+
+  test('event: unchanged preserves UI, updates lastOk, and clears stale error state', async () => {
+    let streamCtrl = null;
+    const h = createLauncherHarness({
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url, opts) => {
+      if (url === '/api/context') {
+        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+      }
+      if (url === '/api/launcher/stream') {
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    h.start();
+    await flushMicrotasks();
+
+    streamCtrl.pushEvent('summary', {
+      etag: 'e-1',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 5,
+      unresolvedCommentCount: 1,
+    }, 1);
+    await flushMicrotasks();
+
+    h.advanceNow(15_000);
+    streamCtrl.pushEvent('unchanged', { etag: 'e-1', rev: 2 }, 2);
+    await flushMicrotasks();
+
+    assert.equal(h.elements.get('changed-count').textContent, '5');
+    assert.equal(h.elements.get('live').classList.contains('stale'), false);
+    assert.equal(h.elements.get('error-banner').classList.contains('hidden'), true);
+  });
+
+  test('repo-select switch aborts previous stream, opens fresh stream, and open-btn sends selectedRepoRoot', async () => {
     const repoA = '/ws/repo-a';
     const repoB = '/ws/repo-b';
     const repos = [
@@ -411,9 +686,7 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       { repoRoot: repoB, name: 'repo-b', branch: 'feat' },
     ];
     const openCalls = [];
-    const deferredSummaryB = createDeferred();
-    let staleSummaryResolve = null;
-    let summaryCallCount = 0;
+    const streams = [];
 
     const h = createLauncherHarness({
       getWorkspaceUris: async () => ['file:///ws/repo-a', 'file:///ws/repo-b'],
@@ -423,25 +696,10 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       if (url === '/api/context') {
         return makeResponse(200, { repos });
       }
-      if (url === '/api/launcher/summary') {
-        summaryCallCount += 1;
-        if (summaryCallCount === 1) {
-          return makeResponse(200, {
-            etag: 'etag-a-1',
-            repos,
-            activeRepo: repos[0],
-            changedFileCount: 2,
-            unresolvedCommentCount: 1,
-          });
-        }
-        if (summaryCallCount === 2 && body.repoRoot === repoA) {
-          return new Promise((resolve) => {
-            staleSummaryResolve = resolve;
-          });
-        }
-        if (body.repoRoot === repoB) {
-          return deferredSummaryB.promise;
-        }
+      if (url === '/api/launcher/stream') {
+        const ctrl = createMockSseResponse(opts.signal);
+        streams.push({ body, signal: opts.signal, ctrl });
+        return ctrl.response;
       }
       if (url === '/api/launcher/open-url') {
         openCalls.push(body);
@@ -453,21 +711,29 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.start();
     await flushMicrotasks();
 
+    assert.equal(streams.length, 1);
+    streams[0].ctrl.pushEvent('summary', {
+      etag: 'etag-a-1',
+      repos,
+      activeRepo: repos[0],
+      changedFileCount: 2,
+      unresolvedCommentCount: 1,
+    });
+    await flushMicrotasks();
     assert.equal(h.elements.get('repo-select').value, repoA);
 
-    // Kick off an in-flight poll for repo-a.
-    const pollDelay = h.fireNextTimeout();
-    assert.equal(pollDelay, 1500, 'active repo should use 1500ms polling cadence');
-    await flushMicrotasks();
-    assert.equal(typeof staleSummaryResolve, 'function', 'expected in-flight summary request for repo-a');
-
-    // User switches to repo-b while repo-a request is still in-flight.
+    // User switches to repo-b while repo-a stream is open.
     const repoSelect = h.elements.get('repo-select');
     repoSelect.value = repoB;
     repoSelect.dispatchEvent({ type: 'change' });
     await flushMicrotasks();
 
-    // Immediately click Open Review before repo-b summary resolves.
+    assert.equal(streams[0].signal.aborted, true, 'previous stream must be aborted on repo switch');
+    assert.equal(streams.length, 2, 'must open a new stream for selected repo');
+    assert.equal(streams[1].body.repoRoot, repoB);
+    assert.equal(streams[1].body.lastEtag, undefined, 'repo switch must reset lastEtag');
+
+    // Immediately click Open Review before repo-b summary arrives.
     h.elements.get('open-btn').dispatchEvent({ type: 'click' });
     await flushMicrotasks();
     assert.equal(openCalls.length, 1);
@@ -477,29 +743,25 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     assert.equal(h.window.openCalls[0].popup.opener, null, 'must sever popup.opener immediately');
     assert.equal(h.window.openCalls[0].popup.location.href, 'http://127.0.0.1:4321/review?repo=b');
 
-    // Stale repo-a response arrives late and must be discarded.
-    staleSummaryResolve(
-      makeResponse(200, {
-        etag: 'etag-a-stale',
-        repos,
-        activeRepo: repos[0],
-        changedFileCount: 99,
-        unresolvedCommentCount: 99,
-      }),
-    );
+    // Stale event pushed on old repo-a stream must be ignored.
+    streams[0].ctrl.pushEvent('summary', {
+      etag: 'etag-a-stale',
+      repos,
+      activeRepo: repos[0],
+      changedFileCount: 99,
+      unresolvedCommentCount: 99,
+    });
     await flushMicrotasks();
-    assert.notEqual(h.elements.get('changed-count').textContent, '99', 'stale response must not overwrite UI');
+    assert.notEqual(h.elements.get('changed-count').textContent, '99', 'stale stream event must not overwrite UI');
 
-    // Now repo-b response arrives and renders cleanly.
-    deferredSummaryB.resolve(
-      makeResponse(200, {
-        etag: 'etag-b-1',
-        repos,
-        activeRepo: repos[1],
-        changedFileCount: 5,
-        unresolvedCommentCount: 0,
-      }),
-    );
+    // New repo-b event renders cleanly.
+    streams[1].ctrl.pushEvent('summary', {
+      etag: 'etag-b-1',
+      repos,
+      activeRepo: repos[1],
+      changedFileCount: 5,
+      unresolvedCommentCount: 0,
+    });
     await flushMicrotasks();
     assert.equal(h.elements.get('changed-count').textContent, '5');
     assert.equal(h.elements.get('branch-pill').textContent, 'feat');
@@ -523,13 +785,7 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       if (url === '/api/context') {
         return ctxDeferred.promise;
       }
-      return makeResponse(200, {
-        etag: 'e1',
-        repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-        activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-        changedFileCount: 1,
-        unresolvedCommentCount: 0,
-      });
+      return createMockSseResponse(opts.signal).response;
     });
 
     h.start();
@@ -546,51 +802,64 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     ctxDeferred.resolve(makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] }));
     await flushMicrotasks();
     assert.equal(subscribedBeforeCtxDone, false);
-    assert.equal(calls[1].url, '/api/launcher/summary');
+    assert.equal(calls[1].url, '/api/launcher/stream');
   });
 
-  test('HTTP 403 from summary auto-re-registers context and recovers', async () => {
+  test('HTTP 403 from stream triggers exponential context re-registration backoff and recovers', async () => {
     let contextCalls = 0;
-    let summaryCalls = 0;
+    let streamCalls = 0;
+    let streamCtrl = null;
     const h = createLauncherHarness({
       getWorkspaceUris: async () => ['file:///ws/repo'],
     });
-    h.setFetchHandler(async (url) => {
+    h.setFetchHandler(async (url, opts) => {
       if (url === '/api/context') {
         contextCalls += 1;
         return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
       }
-      if (url === '/api/launcher/summary') {
-        summaryCalls += 1;
-        if (summaryCalls === 2) {
+      if (url === '/api/launcher/stream') {
+        streamCalls += 1;
+        if (streamCalls === 1 || streamCalls === 2) {
           return makeResponse(403, { error: 'Workspace not registered' });
         }
-        return makeResponse(200, {
-          etag: `e-${summaryCalls}`,
-          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-          activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-          changedFileCount: 3,
-          unresolvedCommentCount: 0,
-        });
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
       }
       return makeResponse(404, {});
     });
 
     h.start();
     await flushMicrotasks();
-    assert.equal(contextCalls, 1);
-    assert.equal(summaryCalls, 1);
+    // 1st stream call returns 403 -> immediately re-registers context (backoff cooldown = 1000ms) -> 2nd stream call also returns 403 -> waits backoff
+    assert.equal(contextCalls, 2, 'first 403 must trigger immediate POST /api/context re-registration');
+    assert.equal(streamCalls, 2);
 
-    h.fireNextTimeout();
+    // Wait for reconnect timer (cooldown) to fire
+    const pendingBackoff = [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
+    assert.ok(pendingBackoff >= 1000, `expected >= 1000ms cooldown backoff, got ${pendingBackoff}`);
+    h.advanceNow(pendingBackoff);
+    h.fireTimeoutMatching((t) => t.delay !== 600);
     await flushMicrotasks();
-    assert.equal(contextCalls, 2, '403 from summary must trigger automatic POST /api/context re-registration');
-    assert.equal(summaryCalls, 3, 'successful re-registration must poll summary again and recover');
+
+    assert.equal(contextCalls, 3, 'after cooldown, next 403 retries context registration');
+    assert.equal(streamCalls, 3);
+
+    streamCtrl.pushEvent('summary', {
+      etag: 'e-recovered',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 3,
+      unresolvedCommentCount: 0,
+    });
+    await flushMicrotasks();
+
     assert.equal(h.elements.get('error-banner').classList.contains('hidden'), true);
     assert.equal(h.elements.get('changed-count').textContent, '3');
   });
 
-  test('conversationId change resets etag and re-syncs context without racing summary', async () => {
+  test('conversationId switch detected via visible-only convCheckTimer (1000ms) or focus with zero HTTP calls while unchanged', async () => {
     const calls = [];
+    const streams = [];
     const h = createLauncherHarness({
       search: '?conversationId=conv-1&token=tok-1',
       getWorkspaceUris: async () => ['file:///ws/repo'],
@@ -601,69 +870,89 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       if (url === '/api/context') {
         return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
       }
-      if (url === '/api/launcher/summary') {
-        return makeResponse(200, {
-          etag: `etag-${body.conversationId}`,
-          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-          activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-          changedFileCount: 1,
-          unresolvedCommentCount: 0,
-        });
+      if (url === '/api/launcher/stream') {
+        const ctrl = createMockSseResponse(opts.signal);
+        streams.push({ body, signal: opts.signal, ctrl });
+        return ctrl.response;
       }
       return makeResponse(404, {});
     });
 
     h.start();
     await flushMicrotasks();
-    assert.deepEqual(
-      calls.map((c) => c.url),
-      ['/api/context', '/api/launcher/summary'],
-      'boot must not double-sync context on first poll',
-    );
-    assert.equal(calls[1].body.etag, '');
+    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
 
-    calls.length = 0;
-    h.window.sidecar.conversationId = 'conv-2';
-    h.fireNextTimeout();
+    streams[0].ctrl.pushEvent('summary', {
+      etag: 'etag-conv-1',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 1,
+      unresolvedCommentCount: 0,
+    });
     await flushMicrotasks();
 
-    assert.deepEqual(
-      calls.map((c) => c.url),
-      ['/api/context', '/api/launcher/summary'],
-      'conversation switch must re-sync /api/context before polling /api/launcher/summary',
-    );
+    // Firing convCheckTimer while conversationId is unchanged makes zero HTTP calls.
+    calls.length = 0;
+    const convTimerCount = h.fireIntervals(1000);
+    assert.equal(convTimerCount, 1, 'expected 1000ms convCheckTimer while visible');
+    await flushMicrotasks();
+    assert.equal(calls.length, 0, 'unchanged conversationId must trigger zero HTTP calls');
+
+    // Switch conversationId -> detected by convCheckTimer.
+    h.window.sidecar.conversationId = 'conv-2';
+    h.fireIntervals(1000);
+    await flushMicrotasks();
+
+    assert.equal(streams[0].signal.aborted, true, 'previous stream must abort on conversation switch');
+    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
     assert.equal(calls[0].body.conversationId, 'conv-2');
     assert.equal(calls[1].body.conversationId, 'conv-2');
-    assert.equal(calls[1].body.etag, '', 'etag must be reset on conversation switch');
+    assert.equal(calls[1].body.lastEtag, undefined, 'lastEtag must reset on conversation switch');
+
+    // Switch conversationId -> detected immediately on focus.
+    calls.length = 0;
+    h.window.sidecar.conversationId = 'conv-3';
+    h.window.dispatchEvent({ type: 'focus' });
+    await flushMicrotasks();
+
+    assert.equal(streams[1].signal.aborted, true);
+    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
+    assert.equal(calls[0].body.conversationId, 'conv-3');
+    assert.equal(calls[1].body.conversationId, 'conv-3');
   });
 
-  test('height-only innerHeight collapse switches to 60000ms keepalive and resize restore immediately resumes', async () => {
-    let summaryCalls = 0;
+  test('hidden pane (innerHeight === 0 or document.hidden) aborts stream, pauses convCheckTimer, and resumes with lastEtag', async () => {
+    const streams = [];
     const h = createLauncherHarness({
       innerWidth: 360,
       innerHeight: 600,
       getWorkspaceUris: async () => ['file:///ws/repo'],
     });
-    h.setFetchHandler(async (url) => {
+    h.setFetchHandler(async (url, opts) => {
+      const body = JSON.parse(opts.body || '{}');
       if (url === '/api/context') {
         return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
       }
-      if (url === '/api/launcher/summary') {
-        summaryCalls += 1;
-        return makeResponse(200, {
-          etag: `e-${summaryCalls}`,
-          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-          activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-          changedFileCount: summaryCalls,
-          unresolvedCommentCount: 0,
-        });
+      if (url === '/api/launcher/stream') {
+        const ctrl = createMockSseResponse(opts.signal);
+        streams.push({ body, signal: opts.signal, ctrl });
+        return ctrl.response;
       }
       return makeResponse(404, {});
     });
 
     h.start();
     await flushMicrotasks();
-    assert.equal(summaryCalls, 1);
+    assert.equal(streams.length, 1);
+
+    streams[0].ctrl.pushEvent('summary', {
+      etag: 'e-persist-1',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 2,
+      unresolvedCommentCount: 0,
+    });
+    await flushMicrotasks();
 
     // Height-only collapse (width stays non-zero).
     h.window.innerHeight = 0;
@@ -671,292 +960,173 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.flushRaf();
     await flushMicrotasks();
 
-    const hiddenDelay = [...h.timers.values()].find((t) => t.type === 'timeout')?.delay;
-    assert.equal(hiddenDelay, 60000, 'hidden pane should use 60000ms keepalive cadence');
-    assert.equal(summaryCalls, 1, 'must not poll immediately when hidden');
+    assert.equal(streams[0].signal.aborted, true, 'hidden 0-height pane must abort SSE stream');
+    assert.equal(
+      [...h.timers.values()].filter((t) => t.type === 'interval' && t.delay === 1000).length,
+      0,
+      'convCheckTimer must be paused while hidden',
+    );
+    assert.equal(streams.length, 1, 'must not open new stream while hidden');
 
-    // Restore height via resize event.
-    h.window.innerHeight = 200;
+    // Restore height via resize event -> resumes stream with lastEtag.
+    h.window.innerHeight = 240;
     h.window.dispatchEvent({ type: 'resize' });
     h.flushRaf();
     await flushMicrotasks();
-    assert.equal(summaryCalls, 2, 'restoring height via resize must immediately resume polling');
+
+    assert.equal(streams.length, 2, 'restoring height via resize must reopen stream');
+    assert.equal(streams[1].body.lastEtag, 'e-persist-1', 'resumed stream must send lastEtag');
+    assert.equal(
+      [...h.timers.values()].filter((t) => t.type === 'interval' && t.delay === 1000).length,
+      1,
+      'convCheckTimer must resume when visible',
+    );
+
+    // Hide via document.hidden = true.
+    h.document.hidden = true;
+    h.document.dispatchEvent({ type: 'visibilitychange' });
+    await flushMicrotasks();
+    assert.equal(streams[1].signal.aborted, true, 'document.hidden must abort SSE stream');
+
+    // Unhide via document.hidden = false.
+    h.document.hidden = false;
+    h.document.dispatchEvent({ type: 'visibilitychange' });
+    await flushMicrotasks();
+    assert.equal(streams.length, 3);
+    assert.equal(streams[2].body.lastEtag, 'e-persist-1');
   });
 
-  test('renders "Awaiting reply" badge when openRound.status is awaiting_reply', async () => {
+  test('renders "Awaiting reply" badge when openRound.status is awaiting_reply over SSE', async () => {
+    let streamCtrl = null;
     const h = createLauncherHarness({
       getWorkspaceUris: async () => ['file:///ws/repo'],
     });
-    h.setFetchHandler(async (url) => {
+    h.setFetchHandler(async (url, opts) => {
       if (url === '/api/context') {
         return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
       }
-      if (url === '/api/launcher/summary') {
-        return makeResponse(200, {
-          etag: 'e-await',
-          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-          activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-          changedFileCount: 1,
-          unresolvedCommentCount: 2,
-          openRound: { roundId: 'round-3', index: 3, status: 'awaiting_reply', mode: 'send' },
-        });
+      if (url === '/api/launcher/stream') {
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
       }
       return makeResponse(404, {});
     });
 
     h.start();
+    await flushMicrotasks();
+    streamCtrl.pushEvent('summary', {
+      etag: 'e-await',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 1,
+      unresolvedCommentCount: 2,
+      openRound: { roundId: 'round-3', index: 3, status: 'awaiting_reply', mode: 'send' },
+    });
     await flushMicrotasks();
     assert.equal(h.elements.get('round-badge').textContent, 'Round 3 · Awaiting reply');
     assert.equal(h.elements.get('round-badge').classList.contains('hidden'), false);
   });
 
-  test('consecutive unchanged: true active-repo polls step up delay (1500 -> 3000 -> 6000) and reset on unchanged: false', async () => {
-    let summaryCalls = 0;
-    let returnUnchanged = true;
+  test('dropped stream and errors reconnect with exponential backoff [1000, 2000, 4000, 8000, 16000, 30000] and reset on summary', async () => {
+    const streams = [];
+    let shouldFailHttp = false;
     const h = createLauncherHarness({
       getWorkspaceUris: async () => ['file:///ws/repo'],
-    });
-    h.setFetchHandler(async (url) => {
-      if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
-      }
-      if (url === '/api/launcher/summary') {
-        summaryCalls += 1;
-        if (summaryCalls === 1) {
-          return makeResponse(200, {
-            etag: 'e-1',
-            repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-            activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-            changedFileCount: 1,
-            unresolvedCommentCount: 0,
-          });
-        }
-        if (returnUnchanged) {
-          return makeResponse(200, { unchanged: true });
-        }
-        return makeResponse(200, {
-          etag: `e-${summaryCalls}`,
-          unchanged: false,
-          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-          activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-          changedFileCount: 2,
-          unresolvedCommentCount: 0,
-        });
-      }
-      return makeResponse(404, {});
-    });
-
-    const nextDelay = () => [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
-
-    h.start();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 1500, 'initial active delay should be 1500ms');
-
-    // unchanged #1 -> 1500ms
-    h.fireNextTimeout();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 1500);
-
-    // unchanged #2 -> 1500ms
-    h.fireNextTimeout();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 1500);
-
-    // unchanged #3 -> 3000ms
-    h.fireNextTimeout();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 3000, '3 consecutive unchanged polls should step delay up to 3000ms');
-
-    // unchanged #4 -> 3000ms
-    h.fireNextTimeout();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 3000);
-
-    // unchanged #5 -> 3000ms
-    h.fireNextTimeout();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 3000);
-
-    // unchanged #6 -> 6000ms
-    h.fireNextTimeout();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 6000, '6 consecutive unchanged polls should step delay up to 6000ms');
-
-    // Next poll returns unchanged: false -> resets back to 1500ms
-    returnUnchanged = false;
-    h.fireNextTimeout();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 1500, 'unchanged: false must reset polling delay back to 1500ms');
-  });
-
-  test('non-403 errors apply exponential backoff (3000, 6000, 12000, 24000, 30000 cap)', async () => {
-    let summaryCalls = 0;
-    let shouldFail = false;
-    const h = createLauncherHarness({
-      getWorkspaceUris: async () => ['file:///ws/repo'],
-    });
-    h.setFetchHandler(async (url) => {
-      if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
-      }
-      if (url === '/api/launcher/summary') {
-        summaryCalls += 1;
-        if (shouldFail) {
-          return makeResponse(500, { error: 'Internal Server Error' });
-        }
-        return makeResponse(200, {
-          etag: `e-${summaryCalls}`,
-          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-          activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-          changedFileCount: 1,
-          unresolvedCommentCount: 0,
-        });
-      }
-      return makeResponse(404, {});
-    });
-
-    const nextDelay = () => [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
-
-    h.start();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 1500);
-
-    shouldFail = true;
-    const expectedDelays = [3000, 6000, 12000, 24000, 30000, 30000];
-    for (const expected of expectedDelays) {
-      h.fireNextTimeout();
-      await flushMicrotasks();
-      assert.equal(nextDelay(), expected, `expected exponential backoff delay ${expected}ms`);
-    }
-
-    // Recovery resets errorStreak back to 0 -> 1500ms
-    shouldFail = false;
-    h.fireNextTimeout();
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 1500, 'successful poll must reset error backoff to 1500ms');
-  });
-
-  test('window blur switches active cadence to 10000ms and focus triggers immediate refresh back to 1500ms', async () => {
-    let summaryCalls = 0;
-    const h = createLauncherHarness({
-      getWorkspaceUris: async () => ['file:///ws/repo'],
-    });
-    h.setFetchHandler(async (url) => {
-      if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
-      }
-      if (url === '/api/launcher/summary') {
-        summaryCalls += 1;
-        return makeResponse(200, {
-          etag: `e-${summaryCalls}`,
-          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-          activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-          changedFileCount: summaryCalls,
-          unresolvedCommentCount: 0,
-        });
-      }
-      return makeResponse(404, {});
-    });
-
-    const nextDelay = () => [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
-
-    h.start();
-    await flushMicrotasks();
-    assert.equal(summaryCalls, 1);
-    assert.equal(nextDelay(), 1500);
-
-    h.window.dispatchEvent({ type: 'blur' });
-    await flushMicrotasks();
-    assert.equal(nextDelay(), 10000, 'window blur must reschedule pending timer to 10000ms');
-    assert.equal(h.document.documentElement.classList.contains('launcher-unfocused'), true);
-
-    h.window.dispatchEvent({ type: 'focus' });
-    await flushMicrotasks();
-    assert.equal(summaryCalls, 2, 'window focus must trigger immediate refresh');
-    assert.equal(nextDelay(), 1500, 'window focus must reset cadence to 1500ms');
-    assert.equal(h.document.documentElement.classList.contains('launcher-unfocused'), false);
-  });
-
-  test('force: true poll aborts in-flight /api/launcher/summary fetch via AbortController', async () => {
-    const repoA = '/ws/repo-a';
-    const repoB = '/ws/repo-b';
-    const repos = [
-      { repoRoot: repoA, name: 'repo-a', branch: 'main' },
-      { repoRoot: repoB, name: 'repo-b', branch: 'feat' },
-    ];
-    let inFlightSignal = null;
-    let inFlightAbortEvents = 0;
-    let secondSignal = null;
-    let summaryCalls = 0;
-
-    const h = createLauncherHarness({
-      getWorkspaceUris: async () => ['file:///ws/repo-a', 'file:///ws/repo-b'],
     });
     h.setFetchHandler(async (url, opts) => {
       const body = JSON.parse(opts.body || '{}');
       if (url === '/api/context') {
-        return makeResponse(200, { repos });
+        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
       }
-      if (url === '/api/launcher/summary') {
-        summaryCalls += 1;
-        if (summaryCalls === 1) {
-          return makeResponse(200, {
-            etag: 'e-1',
-            repos,
-            activeRepo: repos[0],
-            changedFileCount: 1,
-            unresolvedCommentCount: 0,
-          });
+      if (url === '/api/launcher/stream') {
+        if (shouldFailHttp) {
+          return makeResponse(500, { error: 'Internal Server Error' });
         }
-        if (summaryCalls === 2) {
-          inFlightSignal = opts.signal;
-          if (inFlightSignal) {
-            inFlightSignal.addEventListener('abort', () => {
-              inFlightAbortEvents += 1;
-            });
-          }
-          return new Promise((_resolve, reject) => {
-            if (inFlightSignal) {
-              inFlightSignal.addEventListener('abort', () => {
-                const err = new Error('Aborted');
-                err.name = 'AbortError';
-                reject(err);
-              });
-            }
-          });
-        }
-        secondSignal = opts.signal;
-        return makeResponse(200, {
-          etag: 'e-b-1',
-          repos,
-          activeRepo: repos[1],
-          changedFileCount: 4,
-          unresolvedCommentCount: 0,
-        });
+        const ctrl = createMockSseResponse(opts.signal);
+        streams.push({ body, signal: opts.signal, ctrl });
+        return ctrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    const nextReconnectDelay = () => [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
+
+    h.start();
+    await flushMicrotasks();
+    streams[0].ctrl.pushEvent('summary', {
+      etag: 'e-ok-1',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 1,
+      unresolvedCommentCount: 0,
+    });
+    await flushMicrotasks();
+
+    // Close stream unexpectedly -> first backoff 1000ms.
+    shouldFailHttp = true;
+    streams[0].ctrl.close();
+    await flushMicrotasks();
+    assert.equal(nextReconnectDelay(), 1000);
+
+    const expectedDelays = [2000, 4000, 8000, 16000, 30000, 30000];
+    for (const expected of expectedDelays) {
+      h.fireTimeoutMatching((t) => t.delay !== 600);
+      await flushMicrotasks();
+      assert.equal(nextReconnectDelay(), expected, `expected reconnect backoff ${expected}ms`);
+    }
+
+    // Recovery sends lastEtag and resets backoff so a subsequent drop starts at 1000ms again.
+    shouldFailHttp = false;
+    h.fireTimeoutMatching((t) => t.delay !== 600);
+    await flushMicrotasks();
+    assert.equal(streams.length, 2);
+    assert.equal(streams[1].body.lastEtag, 'e-ok-1', 'reconnect must pass lastEtag');
+
+    streams[1].ctrl.pushEvent('summary', {
+      etag: 'e-ok-2',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 2,
+      unresolvedCommentCount: 0,
+    });
+    await flushMicrotasks();
+
+    // Drop again via event: error -> backoff must be reset to 1000ms.
+    streams[1].ctrl.pushEvent('error', { error: 'boom' });
+    await flushMicrotasks();
+    assert.equal(nextReconnectDelay(), 1000, 'backoff must reset to 1000ms after successful summary');
+  });
+
+  test('window blur/focus toggles .launcher-unfocused without tearing down active SSE stream', async () => {
+    const streams = [];
+    const h = createLauncherHarness({
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url, opts) => {
+      if (url === '/api/context') {
+        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+      }
+      if (url === '/api/launcher/stream') {
+        const ctrl = createMockSseResponse(opts.signal);
+        streams.push({ signal: opts.signal, ctrl });
+        return ctrl.response;
       }
       return makeResponse(404, {});
     });
 
     h.start();
     await flushMicrotasks();
+    assert.equal(streams.length, 1);
 
-    // Start in-flight summary poll for repo-a.
-    h.fireNextTimeout();
+    h.window.dispatchEvent({ type: 'blur' });
     await flushMicrotasks();
-    assert.ok(inFlightSignal, 'expected AbortSignal to be passed to fetch');
-    assert.equal(inFlightSignal.aborted, false);
+    assert.equal(h.document.documentElement.classList.contains('launcher-unfocused'), true);
+    assert.equal(streams[0].signal.aborted, false, 'blur must keep SSE stream open');
 
-    // Switching repo calls pollSummary({ force: true }) which must abort the in-flight fetch.
-    const repoSelect = h.elements.get('repo-select');
-    repoSelect.value = repoB;
-    repoSelect.dispatchEvent({ type: 'change' });
+    h.window.dispatchEvent({ type: 'focus' });
     await flushMicrotasks();
-
-    assert.equal(inFlightSignal.aborted, true, 'in-flight summary fetch must be aborted on force: true');
-    assert.equal(inFlightAbortEvents, 1);
-    assert.ok(secondSignal, 'forced poll must pass its own AbortSignal');
-    assert.equal(secondSignal.aborted, false);
-    assert.equal(h.elements.get('changed-count').textContent, '4');
-    assert.equal(h.elements.get('error-banner').classList.contains('hidden'), true);
+    assert.equal(h.document.documentElement.classList.contains('launcher-unfocused'), false);
+    assert.equal(streams.length, 1, 'focus with unchanged conversation must not reopen SSE stream');
+    assert.equal(streams[0].signal.aborted, false);
   });
 });
