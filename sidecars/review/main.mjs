@@ -219,13 +219,17 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
 
     // 4. POST stream or JSON API routes.
     if (isStreamRoute || isPostRoute) {
+      const controller = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          controller.abort();
+        }
+      });
+
       readJsonRequestBody(req, res, url, async (data) => {
-        const controller = new AbortController();
-        res.on('close', () => {
-          if (!res.writableEnded) {
-            controller.abort();
-          }
-        });
+        if (res.destroyed || res.closed) {
+          controller.abort();
+        }
 
         if (isStreamRoute) {
           let streamStarted = false;
@@ -252,11 +256,13 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
               const status =
                 typeof err?.status === 'number'
                   ? err.status
-                  : err?.code === 'EACCES_PATH'
-                    ? 403
-                    : err?.code === 'ENOENT'
-                      ? 404
-                      : 500;
+                  : err?.code === 'INVALID_REF' || err?.code === 'EINVAL'
+                    ? 400
+                    : err?.code === 'EACCES_PATH'
+                      ? 403
+                      : err?.code === 'ENOENT'
+                        ? 404
+                        : 500;
               res.writeHead(status, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
             } else if (!res.writableEnded) {

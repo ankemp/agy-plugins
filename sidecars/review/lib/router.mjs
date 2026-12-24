@@ -259,17 +259,79 @@ function lruSet(map, key, value, maxSize) {
   }
 }
 
-function coalesceInFlight(map, key, fn) {
-  const existing = map.get(key);
-  if (existing) return existing;
-  const promise = Promise.resolve().then(fn);
-  map.set(key, promise);
-  promise.finally(() => {
-    if (map.get(key) === promise) {
-      map.delete(key);
-    }
-  }).catch(() => {});
-  return promise;
+function createAbortError() {
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+function coalesceInFlight(map, key, fn, callerSignal) {
+  if (callerSignal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  let entry = map.get(key);
+  if (!entry) {
+    const sharedController = new AbortController();
+    const currentEntry = {
+      promise: null,
+      callers: 0,
+      sharedController,
+    };
+    const basePromise = Promise.resolve().then(() => fn(sharedController.signal));
+    currentEntry.promise = basePromise;
+    basePromise
+      .finally(() => {
+        if (map.get(key) === currentEntry) {
+          map.delete(key);
+        }
+      })
+      .catch(() => {});
+    entry = currentEntry;
+    map.set(key, entry);
+  }
+
+  entry.callers += 1;
+  if (!callerSignal) {
+    return entry.promise.finally(() => {
+      entry.callers = Math.max(0, entry.callers - 1);
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.callers = Math.max(0, entry.callers - 1);
+      if (entry.callers === 0) {
+        if (map.get(key) === entry) {
+          map.delete(key);
+        }
+        entry.sharedController.abort();
+      }
+      reject(createAbortError());
+    };
+
+    callerSignal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        callerSignal.removeEventListener('abort', onAbort);
+        entry.callers = Math.max(0, entry.callers - 1);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        callerSignal.removeEventListener('abort', onAbort);
+        entry.callers = Math.max(0, entry.callers - 1);
+        reject(err);
+      },
+    );
+  });
 }
 
 /**
@@ -392,12 +454,6 @@ export function createReviewRouter({
     const cached = lruGet(diffSummaryCache, cacheKey);
     if (cached !== undefined) return cached;
 
-    if (!includeNumstat && skipContentHash) {
-      const fullKey = `${repoRoot}\0${branch}\0${headSha ?? ''}\0${baseSha ?? ''}\0${1}\0${0}`;
-      const fullCached = lruGet(diffSummaryCache, fullKey);
-      if (fullCached !== undefined) return fullCached;
-    }
-
     const epochBefore = repoEpoch.get(repoRoot) ?? 0;
     const result = await git.getBranchDiffSummary(repoRoot, baseSha, 'HEAD', opts);
     if ((repoEpoch.get(repoRoot) ?? 0) === epochBefore && hub.hasActiveWatch(repoRoot)) {
@@ -422,12 +478,17 @@ export function createReviewRouter({
   }
 
   function writeSseEvent(res, event, data, id) {
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed) return false;
     let chunk = '';
     if (event) chunk += `event: ${event}\n`;
     if (id !== undefined && id !== null) chunk += `id: ${id}\n`;
     chunk += `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
-    res.write(chunk);
+    try {
+      res.write(chunk);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // Track workspace roots registered via POST /api/context.
@@ -675,59 +736,66 @@ export function createReviewRouter({
     return allowed;
   }
 
-  async function collectLiveWorktrees(repoRoot, baseSha, swarmState) {
+  async function collectLiveWorktrees(repoRoot, baseSha, swarmState, signal) {
     if (!swarmState?.active || !swarmState?.snapshot?.members) {
       return [];
     }
 
     const coalesceKey = `worktrees:${repoRoot}\0${baseSha ?? ''}\0${swarmState?.signature ?? ''}`;
-    return coalesceInFlight(inFlight, coalesceKey, async () => {
-      const verified = await listVerifiedWorktreesCached(repoRoot);
-      const realMainRoot = env.tryRealpath(repoRoot) ?? path.resolve(repoRoot);
-      const verifiedMap = new Map();
-      for (const wt of verified) {
-        if (wt.bare || !wt.path) continue;
-        const realWt = env.tryRealpath(wt.path) ?? path.resolve(wt.path);
-        if (realWt === realMainRoot) continue;
-        verifiedMap.set(realWt, { ...wt, path: realWt });
-      }
-      if (verifiedMap.size === 0) return [];
+    return coalesceInFlight(
+      inFlight,
+      coalesceKey,
+      async (sharedSignal) => {
+        const verified = await listVerifiedWorktreesCached(repoRoot);
+        const realMainRoot = env.tryRealpath(repoRoot) ?? path.resolve(repoRoot);
+        const verifiedMap = new Map();
+        for (const wt of verified) {
+          if (wt.bare || !wt.path) continue;
+          const realWt = env.tryRealpath(wt.path) ?? path.resolve(wt.path);
+          if (realWt === realMainRoot) continue;
+          verifiedMap.set(realWt, { ...wt, path: realWt });
+        }
+        if (verifiedMap.size === 0) return [];
 
-      const threads = swarmState.snapshot.threads;
-      const seenPaths = new Set();
-      const targets = [];
+        const threads = swarmState.snapshot.threads;
+        const seenPaths = new Set();
+        const targets = [];
 
-      for (const [memberName, member] of Object.entries(swarmState.snapshot.members)) {
-        if (!member || member.killed || member.phase === 'KILLED') continue;
-        if (member.workspace_mode !== 'share') continue;
-        if (typeof member.workspace !== 'string' || member.workspace.length === 0) continue;
+        for (const [memberName, member] of Object.entries(swarmState.snapshot.members)) {
+          if (!member || member.killed || member.phase === 'KILLED') continue;
+          if (member.workspace_mode !== 'share') continue;
+          if (typeof member.workspace !== 'string' || member.workspace.length === 0) continue;
 
-        const realMemberWt = env.tryRealpath(member.workspace);
-        if (!realMemberWt || seenPaths.has(realMemberWt)) continue;
-        const verifiedWt = verifiedMap.get(realMemberWt);
-        if (!verifiedWt) continue;
+          const realMemberWt = env.tryRealpath(member.workspace);
+          if (!realMemberWt || seenPaths.has(realMemberWt)) continue;
+          const verifiedWt = verifiedMap.get(realMemberWt);
+          if (!verifiedWt) continue;
 
-        seenPaths.add(realMemberWt);
-        targets.push({ memberName, verifiedWt });
-      }
+          seenPaths.add(realMemberWt);
+          targets.push({ memberName, verifiedWt });
+        }
 
-      const settled = await Promise.all(
-        targets.map(async ({ memberName, verifiedWt }) => {
-          const changes = await git.getWorktreeChanges(verifiedWt.path, baseSha, memberName);
-          if (changes.vanished) return null;
-          return {
-            workerName: memberName,
-            wave: findWaveForMember(threads, memberName),
-            worktreePath: verifiedWt.path,
-            headSha: changes.headSha,
-            commits: changes.commits,
-            files: changes.files,
-          };
-        }),
-      );
+        const settled = await Promise.all(
+          targets.map(async ({ memberName, verifiedWt }) => {
+            const changes = await git.getWorktreeChanges(verifiedWt.path, baseSha, memberName, {
+              signal: sharedSignal,
+            });
+            if (changes.vanished) return null;
+            return {
+              workerName: memberName,
+              wave: findWaveForMember(threads, memberName),
+              worktreePath: verifiedWt.path,
+              headSha: changes.headSha,
+              commits: changes.commits,
+              files: changes.files,
+            };
+          }),
+        );
 
-      return settled.filter(Boolean);
-    });
+        return settled.filter(Boolean);
+      },
+      signal,
+    );
   }
 
   function registerPost(route, handler) {
@@ -776,38 +844,43 @@ export function createReviewRouter({
       conversationId,
       swarmState,
     );
-    const summaryKey = `summary:${activeRepo.repoRoot}\0${activeRepo.branch}\0${activeRepo.headSha ?? ''}\0${branchState.baseRefOverride ?? ''}\0${branchState.recordedBaseSha ?? ''}`;
-    const { baseRefInfo, diffSummary } = await coalesceInFlight(inFlight, summaryKey, async () => {
-      const resolvedBase = await resolveBaseRefCached(
-        activeRepo.repoRoot,
-        activeRepo.branch,
-        activeRepo.headSha,
-        {
-          overrideBaseRef: branchState.baseRefOverride ?? undefined,
-          recordedBaseSha: branchState.recordedBaseSha ?? undefined,
-          includeAvailableRefs: false,
-          headSha: activeRepo.headSha,
-          branch: activeRepo.branch,
-          signal,
-        },
-        useGitCache,
-      );
-      const summary = await getBranchDiffSummaryCached(
-        activeRepo.repoRoot,
-        activeRepo.branch,
-        activeRepo.headSha,
-        resolvedBase.baseSha,
-        {
-          includeUncommitted: true,
-          headSha: activeRepo.headSha,
-          includeNumstat: false,
-          skipContentHash: true,
-          signal,
-        },
-        useGitCache,
-      );
-      return { baseRefInfo: resolvedBase, diffSummary: summary };
-    });
+    const summaryKey = `summary:${activeRepo.repoRoot}\0${activeRepo.branch}\0${activeRepo.headSha ?? ''}\0${branchState.baseRefOverride ?? ''}\0${branchState.recordedBaseSha ?? ''}\0${useGitCache ? '1' : '0'}`;
+    const { baseRefInfo, diffSummary } = await coalesceInFlight(
+      inFlight,
+      summaryKey,
+      async (sharedSignal) => {
+        const resolvedBase = await resolveBaseRefCached(
+          activeRepo.repoRoot,
+          activeRepo.branch,
+          activeRepo.headSha,
+          {
+            overrideBaseRef: branchState.baseRefOverride ?? undefined,
+            recordedBaseSha: branchState.recordedBaseSha ?? undefined,
+            includeAvailableRefs: false,
+            headSha: activeRepo.headSha,
+            branch: activeRepo.branch,
+            signal: sharedSignal,
+          },
+          useGitCache,
+        );
+        const summary = await getBranchDiffSummaryCached(
+          activeRepo.repoRoot,
+          activeRepo.branch,
+          activeRepo.headSha,
+          resolvedBase.baseSha,
+          {
+            includeUncommitted: true,
+            headSha: activeRepo.headSha,
+            includeNumstat: false,
+            skipContentHash: true,
+            signal: sharedSignal,
+          },
+          useGitCache,
+        );
+        return { baseRefInfo: resolvedBase, diffSummary: summary };
+      },
+      signal,
+    );
     const openRound = resolveOpenReviewRound(
       conversationId,
       activeRepo.repoRoot,
@@ -928,11 +1001,11 @@ export function createReviewRouter({
       swarmState,
     );
 
-    const snapshotKey = `snapshot:${activeRepo.repoRoot}\0${activeRepo.branch}\0${activeRepo.headSha ?? ''}\0${compareRoundId ?? ''}\0${compareRoundPoint ?? ''}\0${branchState.baseRefOverride ?? ''}\0${branchState.recordedBaseSha ?? ''}\0${swarmState.signature}`;
+    const snapshotKey = `snapshot:${activeRepo.repoRoot}\0${activeRepo.branch}\0${activeRepo.headSha ?? ''}\0${compareRoundId ?? ''}\0${compareRoundPoint ?? ''}\0${branchState.baseRefOverride ?? ''}\0${branchState.recordedBaseSha ?? ''}\0${swarmState.signature}\0${useGitCache ? '1' : '0'}`;
     const { baseRefInfo, rawCommits, diffSummary, worktrees } = await coalesceInFlight(
       inFlight,
       snapshotKey,
-      async () => {
+      async (sharedSignal) => {
         const normalBaseRefInfo = await resolveBaseRefCached(
           activeRepo.repoRoot,
           activeRepo.branch,
@@ -942,7 +1015,7 @@ export function createReviewRouter({
             recordedBaseSha: branchState.recordedBaseSha ?? undefined,
             headSha: activeRepo.headSha,
             branch: activeRepo.branch,
-            signal,
+            signal: sharedSignal,
           },
           useGitCache,
         );
@@ -969,7 +1042,7 @@ export function createReviewRouter({
         const [commits, summary, liveWorktrees] = await Promise.all([
           git.listCommits(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, 'HEAD', {
             headSha: activeRepo.headSha,
-            signal,
+            signal: sharedSignal,
           }),
           getBranchDiffSummaryCached(
             activeRepo.repoRoot,
@@ -979,11 +1052,11 @@ export function createReviewRouter({
             {
               includeUncommitted: true,
               headSha: activeRepo.headSha,
-              signal,
+              signal: sharedSignal,
             },
             useGitCache,
           ),
-          collectLiveWorktrees(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, swarmState),
+          collectLiveWorktrees(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, swarmState, sharedSignal),
         ]);
 
         return {
@@ -993,6 +1066,7 @@ export function createReviewRouter({
           worktrees: liveWorktrees,
         };
       },
+      signal,
     );
 
     const openRound = resolveOpenReviewRound(
@@ -1263,19 +1337,50 @@ export function createReviewRouter({
 
     const sharedContext = {};
     const groups = new Map();
-    const worktreeByKey = new Map();
+    const seenKeys = new Set();
+    const diffs = {};
 
     for (const rawItem of data.files) {
       if (!rawItem || typeof rawItem !== 'object') {
         throw new HttpError(400, 'Each file entry must be an object');
       }
-      const validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, rawItem, sharedContext);
-      worktreeByKey.set(validated.key, validated.verifiedWorktreePath);
+      let validated;
+      try {
+        validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, rawItem, sharedContext);
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 404) {
+          const fallbackFilePath =
+            typeof rawItem.filePath === 'string' ? rawItem.filePath.trim() : '';
+          const fallbackKey =
+            typeof rawItem.key === 'string' && rawItem.key.length > 0
+              ? rawItem.key
+              : fallbackFilePath;
+          if (seenKeys.has(fallbackKey)) {
+            throw new HttpError(400, `Duplicate file diff key: ${fallbackKey}`);
+          }
+          seenKeys.add(fallbackKey);
+          diffs[fallbackKey] = {
+            path: fallbackFilePath,
+            worktreePath: null,
+            patch: '',
+            isBinary: false,
+            truncated: false,
+          };
+          continue;
+        }
+        throw err;
+      }
+      if (seenKeys.has(validated.key)) {
+        throw new HttpError(400, `Duplicate file diff key: ${validated.key}`);
+      }
+      seenKeys.add(validated.key);
+
       const groupKey = `${validated.targetRoot}\0${baseSha ?? ''}\0${headRef}\0${includeUncommitted ? 1 : 0}`;
       let group = groups.get(groupKey);
       if (!group) {
         group = {
           targetRoot: validated.targetRoot,
+          verifiedWorktreePath: validated.verifiedWorktreePath,
           baseSha,
           headRef,
           includeUncommitted,
@@ -1292,7 +1397,6 @@ export function createReviewRouter({
       });
     }
 
-    const diffs = {};
     for (const group of groups.values()) {
       const batchRes = await git.getFilePatchesBatch(
         group.targetRoot,
@@ -1309,7 +1413,7 @@ export function createReviewRouter({
         if (!entry) continue;
         diffs[item.key] = {
           path: entry.path,
-          worktreePath: worktreeByKey.get(item.key) ?? null,
+          worktreePath: group.verifiedWorktreePath ?? null,
           patch: entry.patch,
           isBinary: entry.isBinary,
           truncated: entry.truncated,
@@ -1585,7 +1689,9 @@ export function createReviewRouter({
       let inFlightController = null;
       let sub = null;
 
-      const cleanup = () => {
+      const onSignalAbort = () => cleanup();
+
+      const cleanup = ({ shuttingDown = false } = {}) => {
         if (cleanedUp) return;
         cleanedUp = true;
         if (keepaliveTimer) {
@@ -1600,10 +1706,15 @@ export function createReviewRouter({
           inFlightController.abort();
           inFlightController = null;
         }
-        signal.removeEventListener('abort', cleanup);
+        signal.removeEventListener('abort', onSignalAbort);
         activeStreamCleanups.delete(cleanup);
-        if (headersSent && !res.writableEnded) {
-          res.end();
+        if (!res.writableEnded && !res.destroyed) {
+          if (shuttingDown && !headersSent && !res.headersSent) {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Server shutting down' }));
+          } else if (headersSent || res.headersSent) {
+            res.end();
+          }
         }
       };
 
@@ -1636,7 +1747,10 @@ export function createReviewRouter({
               });
             }
             if (result.etag !== lastSentEtag) {
-              writeSseEvent(res, eventName, result.payload, hub.getRevision());
+              if (!writeSseEvent(res, eventName, result.payload, hub.getRevision())) {
+                cleanup();
+                return;
+              }
               lastSentEtag = result.etag;
               if (typeof result.payload?.latestSeq === 'number') {
                 currentSinceSeq = result.payload.latestSeq;
@@ -1644,8 +1758,8 @@ export function createReviewRouter({
             }
           })
           .catch((err) => {
-            if (cleanedUp || ctrl.signal.aborted || isAbortError(err)) return;
-            if (headersSent && !res.writableEnded) {
+            if (cleanedUp || ctrl.signal.aborted) return;
+            if (headersSent && !res.writableEnded && !res.destroyed) {
               writeSseEvent(res, 'error', { error: err?.message || 'Stream error' });
             }
             cleanup();
@@ -1658,7 +1772,7 @@ export function createReviewRouter({
       };
 
       activeStreamCleanups.add(cleanup);
-      signal.addEventListener('abort', cleanup, { once: true });
+      signal.addEventListener('abort', onSignalAbort, { once: true });
 
       sub = hub.subscribe(
         {
@@ -1684,6 +1798,11 @@ export function createReviewRouter({
         return;
       }
 
+      const initCtrl = new AbortController();
+      inFlightController = initCtrl;
+      const onInitSignalAbort = () => initCtrl.abort();
+      signal.addEventListener('abort', onInitSignalAbort, { once: true });
+
       let initialResult;
       try {
         const initBody = {
@@ -1693,10 +1812,18 @@ export function createReviewRouter({
           ...(currentSinceSeq !== undefined ? { sinceSeq: currentSinceSeq } : {}),
         };
         delete initBody.etag;
-        initialResult = await buildData(initBody, { signal, useGitCache: true });
+        initialResult = await buildData(initBody, { signal: initCtrl.signal, useGitCache: true });
       } catch (err) {
+        if (cleanedUp) {
+          return;
+        }
         cleanup();
         throw err;
+      } finally {
+        signal.removeEventListener('abort', onInitSignalAbort);
+        if (inFlightController === initCtrl) {
+          inFlightController = null;
+        }
       }
 
       if (cleanedUp || signal.aborted) {
@@ -1716,10 +1843,13 @@ export function createReviewRouter({
       headersSent = true;
 
       const rev = hub.getRevision();
-      if (lastEtag !== null && lastEtag === initialResult.etag) {
-        writeSseEvent(res, 'unchanged', { etag: initialResult.etag, rev }, rev);
-      } else {
-        writeSseEvent(res, eventName, initialResult.payload, rev);
+      const wrote =
+        lastEtag !== null && lastEtag === initialResult.etag
+          ? writeSseEvent(res, 'unchanged', { etag: initialResult.etag, rev }, rev)
+          : writeSseEvent(res, eventName, initialResult.payload, rev);
+      if (!wrote) {
+        cleanup();
+        return;
       }
       lastSentEtag = initialResult.etag;
       if (typeof initialResult.payload?.latestSeq === 'number') {
@@ -1727,8 +1857,14 @@ export function createReviewRouter({
       }
 
       keepaliveTimer = setInterval(() => {
-        if (!cleanedUp && !res.writableEnded && !res.destroyed) {
+        if (cleanedUp || res.writableEnded || res.destroyed) {
+          cleanup();
+          return;
+        }
+        try {
           res.write(': keepalive\n\n');
+        } catch {
+          cleanup();
         }
       }, sseKeepaliveMs);
       keepaliveTimer.unref?.();
@@ -1767,7 +1903,7 @@ export function createReviewRouter({
 
   function close() {
     for (const cleanup of [...activeStreamCleanups]) {
-      cleanup();
+      cleanup({ shuttingDown: true });
     }
     activeStreamCleanups.clear();
     unsubInvalidation();

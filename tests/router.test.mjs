@@ -2155,4 +2155,583 @@ describe('review router and standalone server', () => {
       await new Promise((resolve) => mockServer.close(() => resolve()));
     }
   });
+
+  test('21. coalesceInFlight isolates caller aborts and threads shared signal into collectLiveWorktrees', { timeout: 10_000 }, async () => {
+    const tmpRepo = makeTempDir('agy-router-coalesce-repo-');
+    const tmpData = makeTempDir('agy-router-coalesce-data-');
+    const tmpAppData = makeTempDir('agy-router-coalesce-appdata-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const tmpShas = initFixtureRepo(realTmpRepo);
+    const cConvId = '11111111-aaaa-bbbb-cccc-222222222222';
+
+    const createDeferred = () => {
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const resolveCalls = [];
+    let currentGate = null;
+
+    const mockGit = {
+      ...git,
+      async resolveBaseRef(repoRoot, opts) {
+        const call = { signal: opts?.signal, repoRoot };
+        resolveCalls.push(call);
+        if (currentGate) {
+          await currentGate.promise;
+        }
+        return git.resolveBaseRef(repoRoot, opts);
+      },
+    };
+
+    const router = createReviewRouter({
+      env,
+      git: mockGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+
+    await router.postRoutes.get('/api/context')({
+      conversationId: cConvId,
+      workspaceUris: [`file://${realTmpRepo}`],
+    });
+
+    const snapHandler = router.postRoutes.get('/api/review/snapshot');
+
+    // Part A: Caller A aborts mid-flight; Caller B still resolves 200.
+    currentGate = createDeferred();
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const pA = snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: ctrlA.signal });
+    const pB = snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: ctrlB.signal });
+
+    // Wait for coalesced resolveBaseRef to be entered once.
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(resolveCalls.length, 1, 'concurrent callers must coalesce onto 1 resolveBaseRef');
+
+    ctrlA.abort();
+    const resA = await pA;
+    assert.notEqual(resA.status, 200, 'aborted Caller A should fail with AbortError');
+    assert.equal(resolveCalls[0].signal?.aborted, false, 'sharedSignal must NOT abort while Caller B is still active');
+
+    currentGate.resolve();
+    const resB = await pB;
+    assert.equal(resB.status, 200, 'Caller B must still resolve 200');
+    const bodyB = JSON.parse(resB.body);
+    assert.equal(bodyB.activeRepo.repoRoot, realTmpRepo);
+    assert.equal(bodyB.baseRefInfo.baseSha, tmpShas.baseSha);
+
+    // Part B: When ALL callers abort, sharedController aborts and key is evicted so next caller gets fresh run.
+    currentGate = createDeferred();
+    const ctrlC = new AbortController();
+    const ctrlD = new AbortController();
+    const pC = snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: ctrlC.signal });
+    const pD = snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: ctrlD.signal });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(resolveCalls.length, 2);
+
+    const sharedSignalCD = resolveCalls[1].signal;
+    ctrlC.abort();
+    ctrlD.abort();
+    await Promise.all([pC, pD]);
+    assert.equal(sharedSignalCD?.aborted, true, 'sharedSignal must abort when all callers abort');
+
+    // Immediately launch Caller E with no abort: must start fresh run with non-aborted signal.
+    currentGate = null;
+    const resE = await snapHandler({ conversationId: cConvId, repoRoot: realTmpRepo }, { signal: new AbortController().signal });
+    assert.equal(resolveCalls.length, 3, 'Caller E must NOT attach to aborted entry');
+    assert.equal(resolveCalls[2].signal?.aborted, false);
+    assert.equal(resE.status, 200);
+    router.close();
+  });
+
+  test('22. server.close() during SSE initial hydration returns 503 promptly without hijacking 404/403', { timeout: 10_000 }, async () => {
+    const tmpRepo = makeTempDir('agy-router-sse-shutdown-repo-');
+    const tmpData = makeTempDir('agy-router-sse-shutdown-data-');
+    const tmpAppData = makeTempDir('agy-router-sse-shutdown-appdata-');
+    const tmpOut = makeTempDir('agy-router-sse-shutdown-out-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData, tmpOut);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+    const sConvId = '22222222-aaaa-bbbb-cccc-333333333333';
+
+    let hydrationStarted;
+    const hydrationStartedPromise = new Promise((res) => { hydrationStarted = res; });
+
+    const slowGit = {
+      ...git,
+      async resolveBaseRef(_repoRoot, opts) {
+        hydrationStarted();
+        await new Promise((_resolve, reject) => {
+          const t = setTimeout(reject, 5000, new Error('timed out waiting for abort'));
+          t.unref?.();
+          opts?.signal?.addEventListener('abort', () => {
+            clearTimeout(t);
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            err.code = 'ABORT_ERR';
+            reject(err);
+          }, { once: true });
+        });
+      },
+    };
+
+    const hub = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router = createReviewRouter({
+      env,
+      git: slowGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(srvUrl, '/api/context', { conversationId: sConvId, workspaceUris: [`file://${realTmpRepo}`] }, UI_TOKEN);
+
+      const streamReqPromise = fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: sConvId, repoRoot: realTmpRepo }),
+      });
+
+      await hydrationStartedPromise;
+      const closeStart = Date.now();
+      await new Promise((resolve) => srv.close(() => resolve()));
+      const closeElapsed = Date.now() - closeStart;
+      assert.ok(closeElapsed < 2000, `server.close() took too long: ${closeElapsed}ms`);
+
+      const resp = await streamReqPromise;
+      assert.equal(resp.status, 503);
+      const body = await resp.json();
+      assert.match(body.error || '', /shutting down/i);
+    } finally {
+      hub.close();
+      if (srv.listening) {
+        await new Promise((resolve) => srv.close(() => resolve()));
+      }
+    }
+
+    // Verify normal pre-stream 404 and 403 are NOT hijacked by 503
+    const hub2 = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router2 = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub2,
+    });
+    const srv2 = await createStandaloneServer({ router: router2, uiToken: UI_TOKEN, port: 0 });
+    const srv2Url = `http://127.0.0.1:${srv2.address().port}`;
+    try {
+      await postJson(srv2Url, '/api/context', { conversationId: sConvId, workspaceUris: [`file://${realTmpRepo}`] }, UI_TOKEN);
+      const r404 = await postJson(srv2Url, '/api/review/stream', { conversationId: sConvId, repoRoot: realTmpRepo, compareRoundId: 'round-999' }, UI_TOKEN);
+      assert.equal(r404.status, 404);
+      const r403 = await postJson(srv2Url, '/api/review/stream', { conversationId: sConvId, repoRoot: tmpOut }, UI_TOKEN);
+      assert.equal(r403.status, 403);
+    } finally {
+      hub2.close();
+      await new Promise((resolve) => srv2.close(() => resolve()));
+    }
+  });
+
+  test('23. POST /api/review/file-diffs rejects duplicate keys (400) and isolates vanished share worktree (404)', { timeout: 10_000 }, async () => {
+    const tmpRepo = makeTempDir('agy-router-batch-iso-repo-');
+    const tmpData = makeTempDir('agy-router-batch-iso-data-');
+    const tmpAppData = makeTempDir('agy-router-batch-iso-appdata-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const bShas = initFixtureRepo(realTmpRepo);
+    const bConvId = '33333333-aaaa-bbbb-cccc-444444444444';
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(srvUrl, '/api/context', { conversationId: bConvId, workspaceUris: [`file://${realTmpRepo}`] }, UI_TOKEN);
+
+      // Duplicate key rejected with 400
+      const dupRes = await postJson(
+        srvUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: bConvId,
+          repoRoot: realTmpRepo,
+          baseSha: bShas.baseSha,
+          files: [
+            { key: 'same-key', filePath: 'plan-file.txt' },
+            { key: 'same-key', filePath: 'oneoff.txt' },
+          ],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(dupRes.status, 400);
+
+      // Mixed batch: 1 valid tracked file + 1 vanished share worktree (404)
+      const vanishedWt = path.join(os.tmpdir(), 'definitely-vanished-wt-agy-99999');
+      const mixedRes = await postJson(
+        srvUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: bConvId,
+          repoRoot: realTmpRepo,
+          baseSha: bShas.baseSha,
+          files: [
+            { key: 'valid', filePath: 'plan-file.txt' },
+            { key: 'vanished', filePath: 'wt-file.txt', worktreePath: vanishedWt },
+          ],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(mixedRes.status, 200);
+      assert.match(mixedRes.json.diffs.valid.patch, /\+from plan/);
+      assert.deepEqual(mixedRes.json.diffs.vanished, {
+        path: 'wt-file.txt',
+        worktreePath: null,
+        patch: '',
+        isBinary: false,
+        truncated: false,
+      });
+
+      // Path traversal still fails fast with 403
+      const travRes = await postJson(
+        srvUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: bConvId,
+          repoRoot: realTmpRepo,
+          baseSha: bShas.baseSha,
+          files: [
+            { key: 'valid', filePath: 'plan-file.txt' },
+            { key: 'bad', filePath: '../../etc/passwd' },
+          ],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(travRes.status, 403);
+    } finally {
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  test('24. pre-stream SSE INVALID_REF / EINVAL maps to HTTP 400', { timeout: 10_000 }, async () => {
+    const tmpRepo = makeTempDir('agy-router-sse-400-repo-');
+    const tmpData = makeTempDir('agy-router-sse-400-data-');
+    const tmpAppData = makeTempDir('agy-router-sse-400-appdata-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+    const rConvId = '44444444-aaaa-bbbb-cccc-555555555555';
+
+    let nextCode = 'INVALID_REF';
+    const badRefGit = {
+      ...git,
+      async resolveBaseRef() {
+        const err = new Error(`bad ref (${nextCode})`);
+        err.code = nextCode;
+        throw err;
+      },
+    };
+
+    const hub = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router = createReviewRouter({
+      env,
+      git: badRefGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(srvUrl, '/api/context', { conversationId: rConvId, workspaceUris: [`file://${realTmpRepo}`] }, UI_TOKEN);
+
+      nextCode = 'INVALID_REF';
+      const r1 = await postJson(srvUrl, '/api/review/stream', { conversationId: rConvId, repoRoot: realTmpRepo }, UI_TOKEN);
+      assert.equal(r1.status, 400);
+      assert.match(r1.headers.get('content-type') || '', /application\/json/);
+
+      nextCode = 'EINVAL';
+      const r2 = await postJson(srvUrl, '/api/review/stream', { conversationId: rConvId, repoRoot: realTmpRepo }, UI_TOKEN);
+      assert.equal(r2.status, 400);
+      assert.match(r2.headers.get('content-type') || '', /application\/json/);
+    } finally {
+      hub.close();
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  test('25. useGitCache separation in coalescing keys and deterministic launcher ETag across review snapshots', { timeout: 10_000 }, async () => {
+    const tmpRepo = makeTempDir('agy-router-cache-sep-repo-');
+    const tmpData = makeTempDir('agy-router-cache-sep-data-');
+    const tmpAppData = makeTempDir('agy-router-cache-sep-appdata-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+    const eConvId = '55555555-aaaa-bbbb-cccc-666666666666';
+
+    // Part A: Launcher ETag must remain identical before and after a full review snapshot runs.
+    const hub = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(srvUrl, '/api/context', { conversationId: eConvId, workspaceUris: [`file://${realTmpRepo}`] }, UI_TOKEN);
+
+      // Keep a review stream open so diffSummaryCache is active and populated with full hash mode (includeNumstat=true, skipContentHash=false).
+      const revCtrl = new AbortController();
+      const revResp = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: eConvId, repoRoot: realTmpRepo }),
+        signal: revCtrl.signal,
+      });
+      const revReader = readSseEvents(revResp);
+      await revReader.next();
+
+      // Open launcher stream (lean mode: includeNumstat=false, skipContentHash=true) while full entry is already in diffSummaryCache.
+      const lCtrl1 = new AbortController();
+      const lResp1 = await fetch(`${srvUrl}/api/launcher/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: eConvId, repoRoot: realTmpRepo }),
+        signal: lCtrl1.signal,
+      });
+      const lReader1 = readSseEvents(lResp1);
+      const lEvt1 = await lReader1.next();
+      assert.equal(lEvt1.event, 'summary');
+
+      // Compare against a fresh uncached direct POST /api/launcher/summary (always lean mode).
+      const directSum = await postJson(
+        srvUrl,
+        '/api/launcher/summary',
+        { conversationId: eConvId, repoRoot: realTmpRepo },
+        UI_TOKEN,
+      );
+      assert.equal(directSum.status, 200);
+      assert.equal(
+        lEvt1.data.etag,
+        directSum.json.etag,
+        'cached launcher SSE ETag must match lean direct launcher summary ETag even after full review snapshot',
+      );
+
+      lCtrl1.abort();
+      revCtrl.abort();
+      await lReader1.close();
+      await revReader.close();
+    } finally {
+      hub.close();
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+
+    // Part B: Direct POST (useGitCache: false) must NOT coalesce onto cached SSE work (useGitCache: true).
+    let callCount = 0;
+    let firstGateResolve;
+    const firstGate = new Promise((res) => { firstGateResolve = res; });
+    const countGit = {
+      ...git,
+      async resolveBaseRef(repoRoot, opts) {
+        callCount += 1;
+        if (callCount === 1) {
+          await firstGate;
+        }
+        return git.resolveBaseRef(repoRoot, opts);
+      },
+    };
+    const hub2 = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router2 = createReviewRouter({
+      env,
+      git: countGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub2,
+    });
+    const srv2 = await createStandaloneServer({ router: router2, uiToken: UI_TOKEN, port: 0 });
+    const srv2Url = `http://127.0.0.1:${srv2.address().port}`;
+    try {
+      await postJson(srv2Url, '/api/context', { conversationId: eConvId, workspaceUris: [`file://${realTmpRepo}`] }, UI_TOKEN);
+      const sseCtrl = new AbortController();
+      const ssePromise = fetch(`${srv2Url}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: eConvId, repoRoot: realTmpRepo }),
+        signal: sseCtrl.signal,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(callCount, 1);
+
+      const postPromise = postJson(
+        srv2Url,
+        '/api/review/snapshot',
+        { conversationId: eConvId, repoRoot: realTmpRepo },
+        UI_TOKEN,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(callCount, 2, 'direct POST (useGitCache: false) must not coalesce onto cached SSE work');
+
+      firstGateResolve();
+      const postRes = await postPromise;
+      assert.equal(postRes.status, 200);
+      const sseResp = await ssePromise;
+      const sseReader = readSseEvents(sseResp);
+      await sseReader.next();
+      sseCtrl.abort();
+      await sseReader.close();
+    } finally {
+      hub2.close();
+      await new Promise((resolve) => srv2.close(() => resolve()));
+    }
+  });
+
+  test('26. early disconnect before POST body end and broken SSE socket invoke cleanup with zero leaked subscribers', { timeout: 10_000 }, async () => {
+    const tmpRepo = makeTempDir('agy-router-leak-repo-');
+    const tmpData = makeTempDir('agy-router-leak-data-');
+    const tmpAppData = makeTempDir('agy-router-leak-appdata-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+    const lConvId = '66666666-aaaa-bbbb-cccc-777777777777';
+
+    // Part A: Broken SSE socket during keepalive invokes cleanup() leaving zero ChangeHub subscribers.
+    const hub = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub,
+      sseKeepaliveMs: 25,
+    });
+
+    await router.postRoutes.get('/api/context')({
+      conversationId: lConvId,
+      workspaceUris: [`file://${realTmpRepo}`],
+    });
+
+    const { EventEmitter } = await import('node:events');
+    const fakeRes = new EventEmitter();
+    fakeRes.writableEnded = false;
+    fakeRes.destroyed = false;
+    fakeRes.headersSent = false;
+    fakeRes.writeHead = () => { fakeRes.headersSent = true; };
+    fakeRes.flushHeaders = () => {};
+    let writeCount = 0;
+    fakeRes.write = () => {
+      writeCount += 1;
+      if (writeCount >= 2) {
+        throw new Error('EPIPE broken pipe');
+      }
+      return true;
+    };
+    fakeRes.end = () => { fakeRes.writableEnded = true; };
+
+    const streamCtrl = new AbortController();
+    await router.streamRoutes.get('/api/launcher/stream')(
+      { conversationId: lConvId, repoRoot: realTmpRepo },
+      {
+        req: {},
+        res: fakeRes,
+        signal: streamCtrl.signal,
+        startStream: () => { fakeRes.headersSent = true; },
+      },
+    );
+    assert.equal(hub.getStats().subscribers, 1);
+
+    // Wait for keepalive interval to hit the throwing fakeRes.write()
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(hub.getStats().subscribers, 0, 'throwing keepalive write must invoke cleanup() and unsubscribe');
+
+    // Part B: attachRouterHttpHandler wires abort listener before readJsonRequestBody.
+    let handlerSawAborted = null;
+    const mockRouter = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/check-abort',
+          async (_data, { signal }) => {
+            handlerSawAborted = signal.aborted;
+            return { status: 200, contentType: 'application/json', body: '{}' };
+          },
+        ],
+      ]),
+    };
+    const mockServer = http.createServer();
+    mainModule.attachRouterHttpHandler(mockServer, { router: mockRouter, uiToken: UI_TOKEN });
+
+    const reqEmitter = new EventEmitter();
+    reqEmitter.url = '/api/check-abort';
+    reqEmitter.method = 'POST';
+    reqEmitter.headers = { 'x-sidecar-token': UI_TOKEN };
+    reqEmitter.destroy = () => {};
+
+    const resEmitter = new EventEmitter();
+    resEmitter.writableEnded = false;
+    resEmitter.destroyed = false;
+    resEmitter.closed = false;
+    resEmitter.headersSent = false;
+    resEmitter.writeHead = () => { resEmitter.headersSent = true; };
+    resEmitter.end = () => { resEmitter.writableEnded = true; };
+
+    mockServer.emit('request', reqEmitter, resEmitter);
+    // Simulate client disconnect BEFORE body 'end' event arrives.
+    resEmitter.closed = true;
+    resEmitter.destroyed = true;
+    resEmitter.emit('close');
+    reqEmitter.emit('data', Buffer.from('{}'));
+    reqEmitter.emit('end');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(handlerSawAborted, true, 'abort controller must reflect disconnect that happened before body end');
+
+    router.close();
+    hub.close();
+  });
 });
