@@ -12,6 +12,7 @@ import {
   readFileBlob,
   assertSafeRef,
   runGit,
+  runGitBuffer,
   isUnbornHead,
   detectGitRoots,
   resolveBaseRef,
@@ -1395,6 +1396,60 @@ describe('git.mjs', () => {
         includeUncommitted: true,
       });
       assert.deepEqual(wtLink, { status: 'non_regular' });
+    });
+
+    it('falls back headRef to HEAD when includeUncommitted is false and headRef is empty or null', async () => {
+      for (const emptyRef of ['', null]) {
+        const res = await readFileBlob(blobRepo, blobBase, emptyRef, 'pic.png', {
+          side: 'new',
+          status: 'M',
+          includeUncommitted: false,
+        });
+        assert.equal(res.status, 'ok');
+        assert.ok(res.buffer.equals(newPng));
+      }
+    });
+
+    it('reads oldPath on side=old whenever oldPath is non-empty regardless of status', async () => {
+      for (const st of [undefined, 'M']) {
+        const opts = { side: 'old', oldPath: 'old-pic.png' };
+        if (st !== undefined) opts.status = st;
+        const res = await readFileBlob(blobRepo, blobBase, 'HEAD', 'new-pic.png', opts);
+        assert.equal(res.status, 'ok');
+        assert.ok(res.buffer.equals(oldPng));
+      }
+    });
+
+    it('returns non_regular for trailing-slash directory paths instead of reading a child', async () => {
+      const dirRepo = path.join(tmpRoot, 'dir-blob-repo');
+      initRepo(dirRepo, 'main');
+      const base = commitFile(dirRepo, 'assets/dir.png/child.txt', 'child content\n', 'add dir child');
+      const res = await readFileBlob(dirRepo, base, 'HEAD', 'assets/dir.png/', {
+        side: 'new',
+        includeUncommitted: false,
+      });
+      assert.deepEqual(res, { status: 'non_regular' });
+    });
+
+    it('returns missing for a nonexistent 40-char hex baseSha instead of throwing', async () => {
+      const missingSha = '0'.repeat(40);
+      const res = await readFileBlob(blobRepo, missingSha, 'HEAD', 'pic.png', {
+        side: 'old',
+        status: 'M',
+      });
+      assert.deepEqual(res, { status: 'missing' });
+    });
+
+    it('runGitBuffer rejects cleanly with AbortError when aborted synchronously after invocation', async () => {
+      const controller = new AbortController();
+      const promise = runGitBuffer(blobRepo, ['rev-parse', 'HEAD'], {
+        signal: controller.signal,
+      });
+      controller.abort();
+      await assert.rejects(
+        () => promise,
+        (err) => err && err.name === 'AbortError',
+      );
     });
   });
 });

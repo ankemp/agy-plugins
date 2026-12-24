@@ -1821,7 +1821,7 @@ export async function getWorktreeChanges(worktreePath, baseSha, workerName, opts
   }
 }
 
-async function runGitBuffer(cwd, args, opts = {}) {
+export async function runGitBuffer(cwd, args, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = opts.maxBytes ?? MAX_IMAGE_BLOB_BYTES;
   const signal = opts.signal;
@@ -1829,18 +1829,17 @@ async function runGitBuffer(cwd, args, opts = {}) {
 
   await acquireGitSlot(signal);
   try {
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
     return await new Promise((resolve, reject) => {
       let settled = false;
       let totalBytes = 0;
       let stderrBytes = 0;
+      let timer = null;
+      let onAbort = null;
       const chunks = [];
       const stderrChunks = [];
-
-      const child = spawn('git', args, {
-        cwd,
-        env: GIT_ENV,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
 
       const cleanup = () => {
         if (timer) clearTimeout(timer);
@@ -1856,7 +1855,22 @@ async function runGitBuffer(cwd, args, opts = {}) {
         reject(err);
       };
 
-      const onAbort = signal
+      const child = spawn('git', args, {
+        cwd,
+        env: GIT_ENV,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      child.on('error', (err) => {
+        if (signal?.aborted) {
+          fail(makeAbortError(signal));
+          return;
+        }
+        fail(err);
+      });
+      child.stdout.on('error', () => {});
+
+      onAbort = signal
         ? () => {
             child.kill('SIGKILL');
             fail(makeAbortError(signal));
@@ -1872,7 +1886,7 @@ async function runGitBuffer(cwd, args, opts = {}) {
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         child.kill('SIGKILL');
         const err = new Error(`git ${args[0] ?? ''} timed out after ${timeoutMs}ms`);
         err.code = 'ETIMEDOUT';
@@ -1901,14 +1915,6 @@ async function runGitBuffer(cwd, args, opts = {}) {
         const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
         stderrChunks.push(slice);
         stderrBytes += slice.length;
-      });
-
-      child.on('error', (err) => {
-        if (signal?.aborted) {
-          fail(makeAbortError(signal));
-          return;
-        }
-        fail(err);
       });
 
       child.on('close', (code, exitSignal) => {
@@ -1940,6 +1946,10 @@ async function readCommittedBlob(repoRoot, rev, relPath, maxBytes, signal) {
   }
   assertSafeRef(rev, 'rev');
 
+  if (relPath.endsWith('/') || relPath.endsWith('\\')) {
+    return { status: 'non_regular' };
+  }
+
   const resolvedRev = FULL_SHA_RE.test(rev)
     ? rev
     : await resolveCommitOrNull(repoRoot, rev, { signal });
@@ -1947,21 +1957,38 @@ async function readCommittedBlob(repoRoot, rev, relPath, maxBytes, signal) {
     return { status: 'missing' };
   }
 
-  const { stdout } = await runGit(
-    repoRoot,
-    ['--literal-pathspecs', 'ls-tree', '-l', '-z', resolvedRev, '--', relPath],
-    { signal },
-  );
+  let stdout;
+  try {
+    ({ stdout } = await runGit(
+      repoRoot,
+      ['--literal-pathspecs', 'ls-tree', '-l', '-z', resolvedRev, '--', relPath],
+      { signal },
+    ));
+  } catch (err) {
+    if (err?.code === 128 && /not a valid object name|not a tree object/i.test(err.stderr || err.message)) {
+      return { status: 'missing' };
+    }
+    throw err;
+  }
   if (!stdout) {
     return { status: 'missing' };
   }
 
-  const firstEntry = stdout.split('\0')[0];
-  if (!firstEntry) {
+  const entries = stdout.split('\0').filter(Boolean);
+  if (entries.length === 0) {
     return { status: 'missing' };
   }
+  if (entries.length !== 1) {
+    return { status: 'non_regular' };
+  }
+  const firstEntry = entries[0];
   const tabIdx = firstEntry.indexOf('\t');
   if (tabIdx === -1) {
+    return { status: 'non_regular' };
+  }
+  const entryPath = firstEntry.slice(tabIdx + 1);
+  const expectedPath = path.posix.normalize(relPath.replaceAll('\\', '/')).replace(/^\.\//, '');
+  if (entryPath !== expectedPath) {
     return { status: 'non_regular' };
   }
   const meta = firstEntry.slice(0, tabIdx);
@@ -2105,7 +2132,7 @@ export async function readFileBlob(repoRoot, baseSha, headRef, filePath, opts = 
     if (status === 'A' || status === 'U') {
       return { status: 'missing' };
     }
-    const targetPath = (status === 'R' || status === 'C') && oldPath ? oldPath : filePath;
+    const targetPath = oldPath || filePath;
     if (!targetPath) {
       return { status: 'missing' };
     }
@@ -2122,7 +2149,7 @@ export async function readFileBlob(repoRoot, baseSha, headRef, filePath, opts = 
     if (includeUncommitted) {
       return readWorkingTreeBlob(repoRoot, filePath, maxBytes);
     }
-    return readCommittedBlob(repoRoot, headRef, filePath, maxBytes, signal);
+    return readCommittedBlob(repoRoot, headRef || 'HEAD', filePath, maxBytes, signal);
   }
 
   throw new Error(`Invalid blob side: ${String(side)}`);

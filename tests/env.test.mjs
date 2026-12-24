@@ -272,5 +272,30 @@ describe('env.mjs', () => {
         );
       }
     });
+
+    it('handles ENOTDIR when a path traverses a regular file while still rejecting symlink escapes', () => {
+      const guard = createPathGuard({
+        workspaceRoots: [workspaceDir],
+        appDataDir,
+        conversationId: convUuid,
+        worktreeRoots: [worktreeDir],
+      });
+
+      const regularFile = path.join(workspaceDir, 'regular-not-dir');
+      fs.writeFileSync(regularFile, 'plain file\n');
+      try {
+        const expected = path.join(fs.realpathSync(workspaceDir), 'regular-not-dir', 'img.png');
+        assert.equal(
+          guard.assertAllowedPath(path.join(workspaceDir, 'regular-not-dir', 'img.png'), 'workspace'),
+          expected,
+        );
+        assert.throws(
+          () => guard.assertAllowedPath(path.join(workspaceDir, 'escape-dir', 'img.png'), 'workspace'),
+          (err) => err && err.code === 'EACCES_PATH',
+        );
+      } finally {
+        fs.rmSync(regularFile, { force: true });
+      }
+    });
   });
 });

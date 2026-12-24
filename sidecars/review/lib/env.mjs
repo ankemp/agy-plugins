@@ -46,12 +46,12 @@ function resolveRealTarget(targetPath, depth = 0) {
   try {
     return fs.realpathSync(targetPath);
   } catch (err) {
-    if (err && err.code === 'ENOENT') {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
       let lstat = null;
       try {
         lstat = fs.lstatSync(targetPath);
       } catch (lstatErr) {
-        if (!lstatErr || lstatErr.code !== 'ENOENT') {
+        if (!lstatErr || (lstatErr.code !== 'ENOENT' && lstatErr.code !== 'ENOTDIR')) {
           throw makePathAccessError(`Unable to inspect path: ${targetPath}`);
         }
       }
