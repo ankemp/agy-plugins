@@ -5,6 +5,7 @@ import path from 'node:path';
 import { tryRealpath } from './env.mjs';
 
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+export const MAX_IMAGE_BLOB_BYTES = 10 * 1024 * 1024;
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
@@ -160,7 +161,7 @@ function truncateUtf8(str, maxBytes) {
   return { text: full.subarray(0, end).toString('utf8'), truncated: true };
 }
 
-function isVanishedError(err, worktreePath) {
+export function isVanishedError(err, worktreePath) {
   if (!fs.existsSync(worktreePath)) return true;
   if (!err) return false;
   if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return true;
@@ -902,6 +903,15 @@ async function inspectUntrackedFileAsync(repoRoot, relPath, skipContentHash = fa
         h.update(buf);
         contentHash = h.digest('hex').slice(0, 16);
       } else {
+        let fh;
+        try {
+          fh = await fs.promises.open(absPath, 'r');
+          const probe = Buffer.allocUnsafe(BINARY_PROBE_BYTES);
+          const { bytesRead } = await fh.read(probe, 0, BINARY_PROBE_BYTES, 0);
+          isBinary = probe.subarray(0, bytesRead).includes(0);
+        } finally {
+          if (fh) await fh.close();
+        }
         contentHash = sha256Prefix(`U:large:${lstat.size}:${lstat.mtimeNs}`);
       }
     } else {
@@ -1809,4 +1819,311 @@ export async function getWorktreeChanges(worktreePath, baseSha, workerName, opts
     }
     throw err;
   }
+}
+
+async function runGitBuffer(cwd, args, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxBytes = opts.maxBytes ?? MAX_IMAGE_BLOB_BYTES;
+  const signal = opts.signal;
+  const MAX_STDERR_BYTES = 64 * 1024;
+
+  await acquireGitSlot(signal);
+  try {
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let totalBytes = 0;
+      let stderrBytes = 0;
+      const chunks = [];
+      const stderrChunks = [];
+
+      const child = spawn('git', args, {
+        cwd,
+        env: GIT_ENV,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const onAbort = signal
+        ? () => {
+            child.kill('SIGKILL');
+            fail(makeAbortError(signal));
+          }
+        : null;
+
+      if (signal) {
+        if (signal.aborted) {
+          child.kill('SIGKILL');
+          fail(makeAbortError(signal));
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        const err = new Error(`git ${args[0] ?? ''} timed out after ${timeoutMs}ms`);
+        err.code = 'ETIMEDOUT';
+        err.args = args;
+        fail(err);
+      }, timeoutMs);
+
+      child.stdout.on('data', (chunk) => {
+        if (settled) return;
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          child.stdout.destroy();
+          child.kill('SIGKILL');
+          const err = new Error(`git blob exceeded maxBytes (${maxBytes})`);
+          err.code = 'BLOB_TOO_LARGE';
+          err.args = args;
+          fail(err);
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      child.stderr.on('data', (chunk) => {
+        if (stderrBytes >= MAX_STDERR_BYTES) return;
+        const remaining = MAX_STDERR_BYTES - stderrBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        stderrChunks.push(slice);
+        stderrBytes += slice.length;
+      });
+
+      child.on('error', (err) => {
+        if (signal?.aborted) {
+          fail(makeAbortError(signal));
+          return;
+        }
+        fail(err);
+      });
+
+      child.on('close', (code, exitSignal) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (code !== 0) {
+          const stderrStr = Buffer.concat(stderrChunks).toString('utf8');
+          const detail = stderrStr.trim() || 'git command failed';
+          const wrapped = new Error(`git ${args[0] ?? ''} failed (code ${code ?? 'UNKNOWN'}): ${detail}`);
+          wrapped.code = code ?? null;
+          wrapped.signal = exitSignal ?? null;
+          wrapped.stderr = stderrStr;
+          wrapped.args = args;
+          reject(wrapped);
+          return;
+        }
+        resolve(Buffer.concat(chunks, totalBytes));
+      });
+    });
+  } finally {
+    releaseGitSlot();
+  }
+}
+
+async function readCommittedBlob(repoRoot, rev, relPath, maxBytes, signal) {
+  if (!rev || rev === EMPTY_TREE_SHA) {
+    return { status: 'missing' };
+  }
+  assertSafeRef(rev, 'rev');
+
+  const resolvedRev = FULL_SHA_RE.test(rev)
+    ? rev
+    : await resolveCommitOrNull(repoRoot, rev, { signal });
+  if (!resolvedRev) {
+    return { status: 'missing' };
+  }
+
+  const { stdout } = await runGit(
+    repoRoot,
+    ['--literal-pathspecs', 'ls-tree', '-l', '-z', resolvedRev, '--', relPath],
+    { signal },
+  );
+  if (!stdout) {
+    return { status: 'missing' };
+  }
+
+  const firstEntry = stdout.split('\0')[0];
+  if (!firstEntry) {
+    return { status: 'missing' };
+  }
+  const tabIdx = firstEntry.indexOf('\t');
+  if (tabIdx === -1) {
+    return { status: 'non_regular' };
+  }
+  const meta = firstEntry.slice(0, tabIdx);
+  const match = /^(\d{6}) (\S+) ([0-9a-fA-F]{40})[ ]+(\S+)$/.exec(meta);
+  if (!match) {
+    return { status: 'non_regular' };
+  }
+  const [, mode, type, blobSha, sizeStr] = match;
+  if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) {
+    return { status: 'non_regular' };
+  }
+  if (!FULL_SHA_RE.test(blobSha)) {
+    return { status: 'non_regular' };
+  }
+  const size = Number(sizeStr);
+  if (!Number.isFinite(size) || size < 0) {
+    return { status: 'non_regular' };
+  }
+  if (size > maxBytes) {
+    return { status: 'too_large', byteLength: size, maxBytes };
+  }
+
+  try {
+    const buffer = await runGitBuffer(repoRoot, ['cat-file', 'blob', blobSha], {
+      maxBytes,
+      signal,
+    });
+    return { status: 'ok', buffer, byteLength: buffer.length };
+  } catch (err) {
+    if (err?.code === 'BLOB_TOO_LARGE') {
+      return { status: 'too_large', byteLength: maxBytes + 1, maxBytes };
+    }
+    throw err;
+  }
+}
+
+async function readWorkingTreeBlob(repoRoot, relPath, maxBytes) {
+  const absPath = path.resolve(repoRoot, relPath);
+  let lstat;
+  try {
+    lstat = await fs.promises.lstat(absPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { status: 'missing' };
+    }
+    throw err;
+  }
+
+  if (!lstat.isFile()) {
+    return { status: 'non_regular' };
+  }
+  if (lstat.size > maxBytes) {
+    return { status: 'too_large', byteLength: lstat.size, maxBytes };
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fh;
+  try {
+    fh = await fs.promises.open(absPath, openFlags);
+  } catch (err) {
+    if (err?.code === 'ELOOP') {
+      return { status: 'non_regular' };
+    }
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { status: 'missing' };
+    }
+    throw err;
+  }
+
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      return { status: 'non_regular' };
+    }
+    if (st.size > maxBytes) {
+      return { status: 'too_large', byteLength: st.size, maxBytes };
+    }
+
+    const cap = maxBytes + 1;
+    const target = Buffer.allocUnsafe(Math.min(cap, Math.max(st.size + 1, 1)));
+    let totalRead = 0;
+    const chunks = [];
+    let buf = target;
+
+    while (totalRead < cap) {
+      const remaining = cap - totalRead;
+      if (buf.length < remaining && totalRead >= buf.length) {
+        buf = Buffer.allocUnsafe(Math.min(64 * 1024, remaining));
+      }
+      const space = Math.min(buf.length, remaining);
+      const { bytesRead } = await fh.read(buf, 0, space, null);
+      if (bytesRead === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      totalRead += bytesRead;
+    }
+
+    if (totalRead > maxBytes) {
+      return { status: 'too_large', byteLength: totalRead, maxBytes };
+    }
+    const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
+    return { status: 'ok', buffer, byteLength: buffer.length };
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Reads the raw binary contents of either the `'old'` (at `baseSha`) or `'new'`
+ * (at `headRef` or working tree when `includeUncommitted: true`) side of a file.
+ *
+ * @param {string} repoRoot
+ * @param {string | null} baseSha
+ * @param {string} headRef
+ * @param {string} filePath
+ * @param {{
+ *   side: 'old' | 'new',
+ *   oldPath?: string | null,
+ *   status?: string,
+ *   includeUncommitted?: boolean,
+ *   maxBytes?: number,
+ *   signal?: AbortSignal,
+ * }} [opts]
+ * @returns {Promise<
+ *   | { status: 'ok', buffer: Buffer, byteLength: number }
+ *   | { status: 'missing' }
+ *   | { status: 'too_large', byteLength: number, maxBytes: number }
+ *   | { status: 'non_regular' }
+ * >}
+ */
+export async function readFileBlob(repoRoot, baseSha, headRef, filePath, opts = {}) {
+  const {
+    side,
+    oldPath = null,
+    status,
+    includeUncommitted = false,
+    maxBytes = MAX_IMAGE_BLOB_BYTES,
+    signal,
+  } = opts ?? {};
+
+  if (side === 'old') {
+    if (status === 'A' || status === 'U') {
+      return { status: 'missing' };
+    }
+    const targetPath = (status === 'R' || status === 'C') && oldPath ? oldPath : filePath;
+    if (!targetPath) {
+      return { status: 'missing' };
+    }
+    return readCommittedBlob(repoRoot, baseSha, targetPath, maxBytes, signal);
+  }
+
+  if (side === 'new') {
+    if (status === 'D') {
+      return { status: 'missing' };
+    }
+    if (!filePath) {
+      return { status: 'missing' };
+    }
+    if (includeUncommitted) {
+      return readWorkingTreeBlob(repoRoot, filePath, maxBytes);
+    }
+    return readCommittedBlob(repoRoot, headRef, filePath, maxBytes, signal);
+  }
+
+  throw new Error(`Invalid blob side: ${String(side)}`);
 }

@@ -7,6 +7,9 @@ import path from 'node:path';
 
 import {
   EMPTY_TREE_SHA,
+  MAX_IMAGE_BLOB_BYTES,
+  isVanishedError,
+  readFileBlob,
   assertSafeRef,
   runGit,
   isUnbornHead,
@@ -1182,6 +1185,216 @@ describe('git.mjs', () => {
         commits.map((c) => c.sha),
         [c1],
       );
+    });
+  });
+
+  describe('large untracked binary probe', () => {
+    it('reports isBinary: true for an untracked binary file larger than 4 MB', async () => {
+      const largeRepo = path.join(tmpRoot, 'large-untracked-bin-repo');
+      initRepo(largeRepo, 'main');
+      const base = commitFile(largeRepo, 'init.txt', 'hello\n', 'init');
+      const rel = 'large-binary.png';
+      const abs = path.join(largeRepo, rel);
+      const size = 4 * 1024 * 1024 + 64;
+      const buf = Buffer.alloc(size, 0x41);
+      // Put PNG signature + NUL byte inside the header
+      buf[0] = 0x89;
+      buf[1] = 0x50;
+      buf[2] = 0x4e;
+      buf[3] = 0x47;
+      buf[4] = 0x00;
+      buf[5] = 0xff;
+      fs.writeFileSync(abs, buf);
+
+      const summary = await getBranchDiffSummary(largeRepo, base, 'HEAD', {
+        includeUncommitted: true,
+      });
+      const entry = summary.files.find((f) => f.path === rel);
+      assert.ok(entry, 'expected untracked file in diff summary');
+      assert.equal(entry.status, 'U');
+      assert.equal(entry.isBinary, true);
+    });
+  });
+
+  describe('isVanishedError & MAX_IMAGE_BLOB_BYTES', () => {
+    it('exports MAX_IMAGE_BLOB_BYTES as 10 MiB and isVanishedError as a function', () => {
+      assert.equal(MAX_IMAGE_BLOB_BYTES, 10 * 1024 * 1024);
+      assert.equal(typeof isVanishedError, 'function');
+      assert.equal(isVanishedError(null, path.join(tmpRoot, 'does-not-exist-xyz')), true);
+      assert.equal(isVanishedError({ code: 'ENOENT' }, mainRepo), true);
+      assert.equal(isVanishedError({ stderr: 'fatal: not a git repository' }, mainRepo), true);
+      assert.equal(isVanishedError({ code: 1, stderr: 'other error' }, mainRepo), false);
+    });
+  });
+
+  describe('readFileBlob', () => {
+    const oldPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0xff, 0xfe, 0x00, 0x10]);
+    const newPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0xfd, 0xfc, 0x00, 0x20, 0x30]);
+    const wtPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x03, 0xfb, 0xfa, 0x00, 0x40, 0x50, 0x60]);
+    let blobRepo;
+    let blobBase;
+    let blobHead;
+
+    before(() => {
+      blobRepo = path.join(tmpRoot, 'blob-repo');
+      initRepo(blobRepo, 'main');
+      // Base commit with binary png, file to delete, file to rename, and committed symlink
+      fs.writeFileSync(path.join(blobRepo, 'pic.png'), oldPng);
+      fs.writeFileSync(path.join(blobRepo, 'del.png'), oldPng);
+      fs.writeFileSync(path.join(blobRepo, 'old-pic.png'), oldPng);
+      fs.writeFileSync(path.join(blobRepo, '-icon test.png'), oldPng);
+      fs.symlinkSync('pic.png', path.join(blobRepo, 'link.png'));
+      gitSync(blobRepo, ['add', '--', 'pic.png', 'del.png', 'old-pic.png', '-icon test.png', 'link.png']);
+      execFileSync('git', ['commit', '-m', 'base'], { cwd: blobRepo, encoding: 'utf8' });
+      blobBase = gitSync(blobRepo, ['rev-parse', 'HEAD']);
+
+      // Head commit modifies pic.png, adds added.png, deletes del.png, renames old-pic.png -> new-pic.png
+      fs.writeFileSync(path.join(blobRepo, 'pic.png'), newPng);
+      fs.writeFileSync(path.join(blobRepo, 'added.png'), newPng);
+      gitSync(blobRepo, ['rm', '--', 'del.png']);
+      gitSync(blobRepo, ['mv', '--', 'old-pic.png', 'new-pic.png']);
+      fs.writeFileSync(path.join(blobRepo, '-icon test.png'), newPng);
+      gitSync(blobRepo, ['add', '--', 'pic.png', 'added.png', '-icon test.png']);
+      execFileSync('git', ['commit', '-m', 'head'], { cwd: blobRepo, encoding: 'utf8' });
+      blobHead = gitSync(blobRepo, ['rev-parse', 'HEAD']);
+
+      // Uncommitted working-tree modification and working-tree symlink
+      fs.writeFileSync(path.join(blobRepo, 'pic.png'), wtPng);
+      fs.symlinkSync('pic.png', path.join(blobRepo, 'wt-link.png'));
+    });
+
+    it('reads byte-identical Buffers for old (baseSha) and new (committed vs working tree)', async () => {
+      const oldRes = await readFileBlob(blobRepo, blobBase, 'HEAD', 'pic.png', {
+        side: 'old',
+        status: 'M',
+      });
+      assert.equal(oldRes.status, 'ok');
+      assert.equal(oldRes.byteLength, oldPng.length);
+      assert.ok(Buffer.isBuffer(oldRes.buffer));
+      assert.ok(oldRes.buffer.equals(oldPng));
+
+      const newCommitted = await readFileBlob(blobRepo, blobBase, blobHead, 'pic.png', {
+        side: 'new',
+        status: 'M',
+        includeUncommitted: false,
+      });
+      assert.equal(newCommitted.status, 'ok');
+      assert.equal(newCommitted.byteLength, newPng.length);
+      assert.ok(newCommitted.buffer.equals(newPng));
+
+      const newWt = await readFileBlob(blobRepo, blobBase, 'HEAD', 'pic.png', {
+        side: 'new',
+        status: 'M',
+        includeUncommitted: true,
+      });
+      assert.equal(newWt.status, 'ok');
+      assert.equal(newWt.byteLength, wtPng.length);
+      assert.ok(newWt.buffer.equals(wtPng));
+    });
+
+    it('handles status A/U/D/R/C, EMPTY_TREE_SHA, null baseSha, unborn HEAD, and tricky paths', async () => {
+      // A / U -> old missing
+      assert.deepEqual(
+        await readFileBlob(blobRepo, blobBase, 'HEAD', 'added.png', { side: 'old', status: 'A' }),
+        { status: 'missing' },
+      );
+      assert.deepEqual(
+        await readFileBlob(blobRepo, blobBase, 'HEAD', 'added.png', { side: 'old', status: 'U' }),
+        { status: 'missing' },
+      );
+
+      // D -> new missing
+      assert.deepEqual(
+        await readFileBlob(blobRepo, blobBase, 'HEAD', 'del.png', { side: 'new', status: 'D' }),
+        { status: 'missing' },
+      );
+
+      // R / C with oldPath -> old reads oldPath at baseSha
+      for (const st of ['R', 'C']) {
+        const renamedOld = await readFileBlob(blobRepo, blobBase, 'HEAD', 'new-pic.png', {
+          side: 'old',
+          oldPath: 'old-pic.png',
+          status: st,
+        });
+        assert.equal(renamedOld.status, 'ok');
+        assert.ok(renamedOld.buffer.equals(oldPng));
+      }
+
+      // EMPTY_TREE_SHA or null baseSha -> old missing
+      assert.deepEqual(
+        await readFileBlob(blobRepo, EMPTY_TREE_SHA, 'HEAD', 'pic.png', { side: 'old', status: 'M' }),
+        { status: 'missing' },
+      );
+      assert.deepEqual(
+        await readFileBlob(blobRepo, null, 'HEAD', 'pic.png', { side: 'old', status: 'M' }),
+        { status: 'missing' },
+      );
+
+      // Unborn HEAD with includeUncommitted: false -> new missing
+      assert.deepEqual(
+        await readFileBlob(unbornRepo, EMPTY_TREE_SHA, 'HEAD', 'anything.png', {
+          side: 'new',
+          status: 'A',
+          includeUncommitted: false,
+        }),
+        { status: 'missing' },
+      );
+
+      // Paths containing spaces and leading '-'
+      const dashOld = await readFileBlob(blobRepo, blobBase, 'HEAD', '-icon test.png', {
+        side: 'old',
+        status: 'M',
+      });
+      assert.equal(dashOld.status, 'ok');
+      assert.ok(dashOld.buffer.equals(oldPng));
+
+      const dashNew = await readFileBlob(blobRepo, blobBase, 'HEAD', '-icon test.png', {
+        side: 'new',
+        status: 'M',
+        includeUncommitted: false,
+      });
+      assert.equal(dashNew.status, 'ok');
+      assert.ok(dashNew.buffer.equals(newPng));
+    });
+
+    it('enforces maxBytes pre-read on both committed and working-tree files', async () => {
+      const committedTooLarge = await readFileBlob(blobRepo, blobBase, 'HEAD', 'pic.png', {
+        side: 'old',
+        status: 'M',
+        maxBytes: 4,
+      });
+      assert.deepEqual(committedTooLarge, {
+        status: 'too_large',
+        byteLength: oldPng.length,
+        maxBytes: 4,
+      });
+
+      const wtTooLarge = await readFileBlob(blobRepo, blobBase, 'HEAD', 'pic.png', {
+        side: 'new',
+        status: 'M',
+        includeUncommitted: true,
+        maxBytes: 4,
+      });
+      assert.deepEqual(wtTooLarge, {
+        status: 'too_large',
+        byteLength: wtPng.length,
+        maxBytes: 4,
+      });
+    });
+
+    it('rejects committed and working-tree symlinks with non_regular', async () => {
+      const committedLink = await readFileBlob(blobRepo, blobBase, 'HEAD', 'link.png', {
+        side: 'old',
+        status: 'M',
+      });
+      assert.deepEqual(committedLink, { status: 'non_regular' });
+
+      const wtLink = await readFileBlob(blobRepo, blobBase, 'HEAD', 'wt-link.png', {
+        side: 'new',
+        status: 'U',
+        includeUncommitted: true,
+      });
+      assert.deepEqual(wtLink, { status: 'non_regular' });
     });
   });
 });
