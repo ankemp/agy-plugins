@@ -28,7 +28,7 @@ function getLowercaseExtension(filePath: string): string {
   const lastSlash = normalized.lastIndexOf('/');
   const basename = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
   const lastDot = basename.lastIndexOf('.');
-  if (lastDot < 0) return '';
+  if (lastDot <= 0) return '';
   return basename.slice(lastDot).toLowerCase();
 }
 

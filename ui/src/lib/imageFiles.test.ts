@@ -43,6 +43,10 @@ describe('imageFiles path helpers', () => {
     'assets/logo.png.bak',
     'assets/icon.svgz',
     'README.md',
+    '.png',
+    'dir/.png',
+    '.svg',
+    'dir/.svg',
   ])('rejects non-image path %s', (path) => {
     expect(isRasterImagePath(path)).toBe(false);
     expect(isSvgPath(path)).toBe(false);

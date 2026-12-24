@@ -1767,4 +1767,240 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
 
     expect(container.textContent).toContain('401');
   });
+
+  it('cancels in-flight image fetches on baseSha change (same repoRoot) and revokes late-resolving stale URLs', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let streamRef!: MockSseStream;
+    const base1Signals: AbortSignal[] = [];
+    const base1Deferreds: Array<ReturnType<typeof deferred<Response>>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamRef = createMockSseStream(init?.signal);
+          streamRef.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-b1',
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: '1111111111111111111111111111111111111111',
+                source: 'merge-base',
+                availableRefs: ['main'],
+              },
+              files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'h1' })],
+            }),
+          );
+          return streamRef.response;
+        }
+        if (url === '/api/review/file-blob') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { baseSha?: string };
+          if (body.baseSha === '1111111111111111111111111111111111111111') {
+            if (init?.signal) base1Signals.push(init.signal);
+            const d = deferred<Response>();
+            base1Deferreds.push(d);
+            return d.promise;
+          }
+          return makeBlobResponse('image/png');
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(base1Deferreds.length).toBe(2);
+    expect(base1Signals.every((s) => !s.aborted)).toBe(true);
+
+    // Same repoRoot, new baseSha -> must abort in-flight fetches for base1
+    await act(async () => {
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-b2',
+          baseRefInfo: {
+            baseRef: 'main',
+            baseSha: '2222222222222222222222222222222222222222',
+            source: 'merge-base',
+            availableRefs: ['main'],
+          },
+          files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'h1' })],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(base1Signals.every((s) => s.aborted)).toBe(true);
+    const urlsBeforeStaleResolve = [...createdUrls];
+    expect(urlsBeforeStaleResolve.length).toBe(2);
+
+    // Resolve stale base1 fetches late -> any URL created for stale result must be revoked,
+    // and the rendered img srcs must remain the base2 URLs.
+    await act(async () => {
+      for (const d of base1Deferreds) {
+        d.resolve(makeBlobResponse('image/png'));
+      }
+    });
+    await flushMicrotasks();
+
+    const imgs = Array.from(container.querySelectorAll('img'));
+    const srcs = imgs.map((img) => img.getAttribute('src'));
+    for (const base2Url of urlsBeforeStaleResolve) {
+      expect(srcs).toContain(base2Url);
+      expect(revokedUrls).not.toContain(base2Url);
+    }
+    for (const url of createdUrls) {
+      if (!urlsBeforeStaleResolve.includes(url)) {
+        expect(revokedUrls).toContain(url);
+      }
+    }
+  });
+
+  it('does not lose or leak a newly loaded active image when completion interleaves with applySnapshot', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let streamRef!: MockSseStream;
+    const imgADeferreds: Array<ReturnType<typeof deferred<Response>>> = [];
+    const blobCalls: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamRef = createMockSseStream(init?.signal);
+          streamRef.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-1',
+              files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'ha' })],
+            }),
+          );
+          return streamRef.response;
+        }
+        if (url === '/api/review/file-blob') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { filePath?: string };
+          blobCalls.push(body.filePath ?? '');
+          if (body.filePath === 'assets/a.png') {
+            const d = deferred<Response>();
+            imgADeferreds.push(d);
+            return d.promise;
+          }
+          return makeBlobResponse('image/png');
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(imgADeferreds.length).toBe(2);
+
+    // Resolve assets/a.png and push a snapshot adding assets/b.png (keeping assets/a.png active)
+    // in the same act() turn before passive effects flush.
+    await act(async () => {
+      for (const d of imgADeferreds) {
+        d.resolve(makeBlobResponse('image/png'));
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-2',
+          files: [
+            makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'ha' }),
+            makeFile({ path: 'assets/b.png', isBinary: true, contentHash: 'hb' }),
+          ],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // assets/a.png should NOT have been re-fetched (was kept in imagesByKeyRef) and its URLs not revoked
+    const aFetches = blobCalls.filter((p) => p === 'assets/a.png');
+    expect(aFetches.length).toBe(2);
+    expect(revokedUrls.length).toBe(0);
+    const imgCardA = container.querySelector('section[aria-label="assets/a.png"]');
+    expect(imgCardA?.querySelectorAll('img').length).toBeGreaterThan(0);
+  });
+
+  it('on 401 in drainImageQueue sets authError, revokes cached image URLs, and stops draining queued requests', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let streamRef!: MockSseStream;
+    let should401 = false;
+    const blobCalls: string[] = [];
+
+    const filesBatch1 = [
+      makeFile({ path: 'assets/ok.png', isBinary: true, contentHash: 'ok-1' }),
+    ];
+    const filesBatch2 = [
+      makeFile({ path: 'assets/ok.png', isBinary: true, contentHash: 'ok-1' }),
+      makeFile({ path: 'assets/f1.png', isBinary: true, contentHash: 'h1' }),
+      makeFile({ path: 'assets/f2.png', isBinary: true, contentHash: 'h2' }),
+      makeFile({ path: 'assets/f3.png', isBinary: true, contentHash: 'h3' }),
+      makeFile({ path: 'assets/f4.png', isBinary: true, contentHash: 'h4' }),
+      makeFile({ path: 'assets/f5.png', isBinary: true, contentHash: 'h5' }),
+      makeFile({ path: 'assets/f6.png', isBinary: true, contentHash: 'h6' }),
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamRef = createMockSseStream(init?.signal);
+          streamRef.pushEvent(
+            'snapshot',
+            makeSnapshot({ etag: 'etag-1', files: filesBatch1 }),
+          );
+          return streamRef.response;
+        }
+        if (url === '/api/review/file-blob') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { filePath?: string };
+          blobCalls.push(body.filePath ?? '');
+          if (should401) {
+            return jsonResponse({ error: 'Unauthorized' }, 401);
+          }
+          return makeBlobResponse('image/png');
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // First image succeeded and created 2 object URLs
+    expect(createdUrls.length).toBe(2);
+    const cachedUrls = [...createdUrls];
+    blobCalls.length = 0;
+
+    // Now enqueue 6 more images (exceeding MAX_CONCURRENT_IMAGE_LOADS=4) and return 401
+    should401 = true;
+    await act(async () => {
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({ etag: 'etag-2', files: filesBatch2 }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain('401');
+    for (const url of cachedUrls) {
+      expect(revokedUrls).toContain(url);
+    }
+    // f5 and f6 were queued behind MAX_CONCURRENT_IMAGE_LOADS=4 and must NOT be fetched after 401
+    expect(blobCalls).not.toContain('assets/f5.png');
+    expect(blobCalls).not.toContain('assets/f6.png');
+  });
 });

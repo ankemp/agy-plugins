@@ -132,11 +132,7 @@ function toApiError(res: Response, text: string): ApiError {
   );
 }
 
-export async function apiPost<TReq, TRes>(
-  path: string,
-  body: TReq,
-  opts?: ApiRequestOptions,
-): Promise<TRes> {
+function buildAuthJsonHeaders(): Record<string, string> {
   const token = memoryToken ?? readStoredToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -144,10 +140,17 @@ export async function apiPost<TReq, TRes>(
   if (token) {
     headers['X-Sidecar-Token'] = token;
   }
+  return headers;
+}
 
+export async function apiPost<TReq, TRes>(
+  path: string,
+  body: TReq,
+  opts?: ApiRequestOptions,
+): Promise<TRes> {
   const res = await fetch(path, {
     method: 'POST',
-    headers,
+    headers: buildAuthJsonHeaders(),
     body: JSON.stringify(body),
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
@@ -174,17 +177,9 @@ export async function apiPostBlob<TReq>(
   body: TReq,
   opts?: ApiRequestOptions,
 ): Promise<FileBlobResult> {
-  const token = memoryToken ?? readStoredToken();
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (token) {
-    headers['X-Sidecar-Token'] = token;
-  }
-
   const res = await fetch(path, {
     method: 'POST',
-    headers,
+    headers: buildAuthJsonHeaders(),
     body: JSON.stringify(body),
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
@@ -196,7 +191,8 @@ export async function apiPostBlob<TReq>(
 
   const blob = await res.blob();
   const rawLen = res.headers.get('X-Blob-Byte-Length');
-  const parsedLen = rawLen !== null ? Number(rawLen) : Number.NaN;
+  const parsedLen =
+    rawLen !== null && rawLen.trim() !== '' ? Number(rawLen) : Number.NaN;
   const byteLength =
     Number.isFinite(parsedLen) && parsedLen >= 0 ? parsedLen : blob.size;
   const rawMime = res.headers.get('Content-Type');
@@ -215,7 +211,7 @@ export function fetchFileBlob(
   return apiPostBlob<FileBlobRequest>('/api/review/file-blob', req, opts);
 }
 
-function isAbortError(err: unknown): boolean {
+export function isAbortError(err: unknown): boolean {
   return (
     (err instanceof DOMException && err.name === 'AbortError') ||
     (err instanceof Error && err.name === 'AbortError')
@@ -260,15 +256,11 @@ export async function fetchFileImageDiff(
     file.status !== 'A' && file.status !== 'U' && hasBase;
   const shouldFetchNew = file.status !== 'D';
 
-  const createdUrls: string[] = [];
-  const revokeCreated = () => {
-    while (createdUrls.length > 0) {
-      const url = createdUrls.pop();
-      if (url) URL.revokeObjectURL(url);
-    }
-  };
+  type RawImageSideState =
+    | { status: 'raw_ok'; result: FileBlobResult }
+    | Exclude<ImageSideState, { status: 'ok' }>;
 
-  const fetchSide = async (side: FileBlobSide): Promise<ImageSideState> => {
+  const fetchSide = async (side: FileBlobSide): Promise<RawImageSideState> => {
     const req: FileBlobRequest = {
       repoRoot: params.repoRoot,
       baseSha,
@@ -293,14 +285,7 @@ export async function fetchFileImageDiff(
 
     try {
       const result = await fetchFileBlob(req, opts);
-      const objectUrl = URL.createObjectURL(result.blob);
-      createdUrls.push(objectUrl);
-      return {
-        status: 'ok',
-        objectUrl,
-        byteLength: result.byteLength,
-        mimeType: result.mimeType,
-      };
+      return { status: 'raw_ok', result };
     } catch (err) {
       if (isAbortError(err)) {
         throw err;
@@ -343,24 +328,42 @@ export async function fetchFileImageDiff(
     }
   };
 
+  const [oldRaw, newRaw] = await Promise.all([
+    shouldFetchOld
+      ? fetchSide('old')
+      : Promise.resolve<RawImageSideState>({ status: 'missing' }),
+    shouldFetchNew
+      ? fetchSide('new')
+      : Promise.resolve<RawImageSideState>({ status: 'missing' }),
+  ]);
+
+  if (opts?.signal?.aborted) {
+    throw makeAbortError();
+  }
+
+  const createdUrls: string[] = [];
+  const toSideState = (raw: RawImageSideState): ImageSideState => {
+    if (raw.status !== 'raw_ok') return raw;
+    const objectUrl = URL.createObjectURL(raw.result.blob);
+    createdUrls.push(objectUrl);
+    return {
+      status: 'ok',
+      objectUrl,
+      byteLength: raw.result.byteLength,
+      mimeType: raw.result.mimeType,
+    };
+  };
+
   try {
-    const [oldState, newState] = await Promise.all([
-      shouldFetchOld
-        ? fetchSide('old')
-        : Promise.resolve<ImageSideState>({ status: 'missing' }),
-      shouldFetchNew
-        ? fetchSide('new')
-        : Promise.resolve<ImageSideState>({ status: 'missing' }),
-    ]);
-
-    if (opts?.signal?.aborted) {
-      revokeCreated();
-      throw makeAbortError();
-    }
-
-    return { old: oldState, new: newState };
+    return {
+      old: toSideState(oldRaw),
+      new: toSideState(newRaw),
+    };
   } catch (err) {
-    revokeCreated();
+    while (createdUrls.length > 0) {
+      const url = createdUrls.pop();
+      if (url) URL.revokeObjectURL(url);
+    }
     throw err;
   }
 }

@@ -18,6 +18,7 @@ import {
   fetchPlanArtifact,
   fetchSnapshot,
   initAuthFromUrl,
+  isAbortError,
   openReviewStream,
   revokeImageDiffUrls,
   sendReviewRound,
@@ -55,8 +56,8 @@ import {
   shouldUseLazyLoading,
 } from './lib/autoCollapse';
 import {
+  isPreviewableImagePath,
   isPreviewableRasterFile,
-  isToggleableSvgFile,
 } from './lib/imageFiles';
 import { DiffWorkerProvider } from './lib/pierreConfig';
 import { resolveScopedView } from './lib/scope';
@@ -118,13 +119,6 @@ const MAX_PATCH_CACHE_ENTRIES = 50;
 const MAX_IMAGE_CACHE_ENTRIES = 25;
 const MAX_CONCURRENT_IMAGE_LOADS = 4;
 
-function isAbortError(err: unknown): boolean {
-  return (
-    (err instanceof DOMException && err.name === 'AbortError') ||
-    (err instanceof Error && err.name === 'AbortError')
-  );
-}
-
 function getAllSnapshotFiles(
   res: ReviewSnapshotDataResponse,
 ): DiffFileSummary[] {
@@ -139,59 +133,59 @@ function getAllSnapshotFiles(
   ];
 }
 
-function prunePatchesByKey(
-  prev: Record<string, FileDiffResponse | undefined>,
-  res: ReviewSnapshotDataResponse,
+function getSelectedPatchKey(
+  snapshot: ReviewSnapshotDataResponse | null,
   selectedFileKey: string | null,
-): Record<string, FileDiffResponse | undefined> {
-  const prevKeys = Object.keys(prev);
-  if (prevKeys.length === 0) return prev;
-
-  const currentBaseSha = res.baseRefInfo.baseSha;
-  const allFiles = getAllSnapshotFiles(res);
-  const activeKeys = new Set<string>();
-  let selectedPatchKey: string | null = null;
-
-  for (const file of allFiles) {
-    const patchKey = getFilePatchKey(currentBaseSha, file);
-    activeKeys.add(patchKey);
-    if (selectedFileKey && getFileSelectionKey(file) === selectedFileKey) {
-      selectedPatchKey = patchKey;
+): string | null {
+  if (!snapshot || !selectedFileKey) return null;
+  for (const file of getAllSnapshotFiles(snapshot)) {
+    if (getFileSelectionKey(file) === selectedFileKey) {
+      return getFilePatchKey(snapshot.baseRefInfo.baseSha, file);
     }
   }
-
-  const keptKeys = prevKeys.filter((k) => activeKeys.has(k));
-  const finalKeys =
-    keptKeys.length <= MAX_PATCH_CACHE_ENTRIES
-      ? keptKeys
-      : (() => {
-          const toKeep = new Set<string>();
-          if (selectedPatchKey && keptKeys.includes(selectedPatchKey)) {
-            toKeep.add(selectedPatchKey);
-          }
-          for (let i = keptKeys.length - 1; i >= 0; i -= 1) {
-            if (toKeep.size >= MAX_PATCH_CACHE_ENTRIES) break;
-            toKeep.add(keptKeys[i]);
-          }
-          return keptKeys.filter((k) => toKeep.has(k));
-        })();
-
-  if (finalKeys.length === prevKeys.length) {
-    return prev;
-  }
-
-  const next: Record<string, FileDiffResponse | undefined> = {};
-  for (const key of finalKeys) {
-    next[key] = prev[key];
-  }
-  return next;
+  return null;
 }
 
-function pruneImagesByKey(
-  prev: Record<string, FileImageDiffState | undefined>,
+function isPatchKeyActiveInSnapshot(
+  snapshot: ReviewSnapshotDataResponse | null,
+  patchKey: string,
+): boolean {
+  if (!snapshot) return false;
+  const currentBaseSha = snapshot.baseRefInfo.baseSha;
+  for (const file of getAllSnapshotFiles(snapshot)) {
+    if (getFilePatchKey(currentBaseSha, file) === patchKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function trimCacheLru<T>(
+  entries: Record<string, T | undefined>,
+  maxEntries: number,
+  protectedKeys: ReadonlySet<string>,
+  onEvict?: (value: T | undefined) => void,
+): void {
+  const keys = Object.keys(entries);
+  if (keys.length <= maxEntries) return;
+  let removed = 0;
+  const toRemove = keys.length - maxEntries;
+  for (const key of keys) {
+    if (removed >= toRemove) break;
+    if (protectedKeys.has(key)) continue;
+    onEvict?.(entries[key]);
+    delete entries[key];
+    removed += 1;
+  }
+}
+
+function pruneCacheByKey<T>(
+  prev: Record<string, T | undefined>,
   res: ReviewSnapshotDataResponse,
   selectedFileKey: string | null,
-): Record<string, FileImageDiffState | undefined> {
+  maxEntries: number,
+  onEvict?: (value: T | undefined) => void,
+): Record<string, T | undefined> {
   const prevKeys = Object.keys(prev);
   if (prevKeys.length === 0) return prev;
 
@@ -210,7 +204,7 @@ function pruneImagesByKey(
 
   const keptKeys = prevKeys.filter((k) => activeKeys.has(k));
   const finalKeys =
-    keptKeys.length <= MAX_IMAGE_CACHE_ENTRIES
+    keptKeys.length <= maxEntries
       ? keptKeys
       : (() => {
           const toKeep = new Set<string>();
@@ -218,7 +212,7 @@ function pruneImagesByKey(
             toKeep.add(selectedPatchKey);
           }
           for (let i = keptKeys.length - 1; i >= 0; i -= 1) {
-            if (toKeep.size >= MAX_IMAGE_CACHE_ENTRIES) break;
+            if (toKeep.size >= maxEntries) break;
             toKeep.add(keptKeys[i]);
           }
           return keptKeys.filter((k) => toKeep.has(k));
@@ -229,17 +223,41 @@ function pruneImagesByKey(
   }
 
   const finalSet = new Set(finalKeys);
-  for (const key of prevKeys) {
-    if (!finalSet.has(key)) {
-      revokeImageDiffUrls(prev[key]);
+  if (onEvict) {
+    for (const key of prevKeys) {
+      if (!finalSet.has(key)) {
+        onEvict(prev[key]);
+      }
     }
   }
 
-  const next: Record<string, FileImageDiffState | undefined> = {};
+  const next: Record<string, T | undefined> = {};
   for (const key of finalKeys) {
     next[key] = prev[key];
   }
   return next;
+}
+
+function prunePatchesByKey(
+  prev: Record<string, FileDiffResponse | undefined>,
+  res: ReviewSnapshotDataResponse,
+  selectedFileKey: string | null,
+): Record<string, FileDiffResponse | undefined> {
+  return pruneCacheByKey(prev, res, selectedFileKey, MAX_PATCH_CACHE_ENTRIES);
+}
+
+function pruneImagesByKey(
+  prev: Record<string, FileImageDiffState | undefined>,
+  res: ReviewSnapshotDataResponse,
+  selectedFileKey: string | null,
+): Record<string, FileImageDiffState | undefined> {
+  return pruneCacheByKey(
+    prev,
+    res,
+    selectedFileKey,
+    MAX_IMAGE_CACHE_ENTRIES,
+    revokeImageDiffUrls,
+  );
 }
 
 interface QueuedDiffBatch {
@@ -439,13 +457,21 @@ export function App() {
     };
   }, []);
 
-  useEffect(() => {
-    patchesByKeyRef.current = patchesByKey;
-  }, [patchesByKey]);
+  const commitPatchesByKey = useCallback(
+    (next: Record<string, FileDiffResponse | undefined>) => {
+      patchesByKeyRef.current = next;
+      setPatchesByKey(next);
+    },
+    [],
+  );
 
-  useEffect(() => {
-    imagesByKeyRef.current = imagesByKey;
-  }, [imagesByKey]);
+  const commitImagesByKey = useCallback(
+    (next: Record<string, FileImageDiffState | undefined>) => {
+      imagesByKeyRef.current = next;
+      setImagesByKey(next);
+    },
+    [],
+  );
 
   useEffect(() => {
     snapshotRef.current = snapshot;
@@ -489,15 +515,13 @@ export function App() {
     setImageLoadingKeys(new Set());
 
     if (clearCache) {
-      patchesByKeyRef.current = {};
-      setPatchesByKey({});
+      commitPatchesByKey({});
       for (const key of Object.keys(imagesByKeyRef.current)) {
         revokeImageDiffUrls(imagesByKeyRef.current[key]);
       }
-      imagesByKeyRef.current = {};
-      setImagesByKey({});
+      commitImagesByKey({});
     }
-  }, []);
+  }, [commitImagesByKey, commitPatchesByKey]);
 
   const applySnapshot = useCallback(
     (res: ReviewSnapshotDataResponse) => {
@@ -513,8 +537,13 @@ export function App() {
       }
 
       const prevRepoRoot = snapshotRef.current?.activeRepo?.repoRoot ?? null;
+      const prevBaseSha = snapshotRef.current?.baseRefInfo.baseSha ?? null;
       const nextRepoRoot = res.activeRepo?.repoRoot ?? null;
-      if (prevRepoRoot && nextRepoRoot && prevRepoRoot !== nextRepoRoot) {
+      if (
+        prevRepoRoot !== null &&
+        (prevRepoRoot !== nextRepoRoot ||
+          prevBaseSha !== res.baseRefInfo.baseSha)
+      ) {
         cancelAllDiffRequests(true);
       } else {
         const pruned = prunePatchesByKey(
@@ -523,8 +552,7 @@ export function App() {
           selectedFileKeyRef.current,
         );
         if (pruned !== patchesByKeyRef.current) {
-          patchesByKeyRef.current = pruned;
-          setPatchesByKey(pruned);
+          commitPatchesByKey(pruned);
         }
         const prunedImages = pruneImagesByKey(
           imagesByKeyRef.current,
@@ -532,8 +560,7 @@ export function App() {
           selectedFileKeyRef.current,
         );
         if (prunedImages !== imagesByKeyRef.current) {
-          imagesByKeyRef.current = prunedImages;
-          setImagesByKey(prunedImages);
+          commitImagesByKey(prunedImages);
         }
       }
 
@@ -549,7 +576,7 @@ export function App() {
         setSelectedRepoRoot(res.activeRepo.repoRoot);
       }
     },
-    [cancelAllDiffRequests],
+    [cancelAllDiffRequests, commitImagesByKey, commitPatchesByKey],
   );
 
   // One-shot refresh used immediately after local mutations (base-ref, rounds).
@@ -588,6 +615,7 @@ export function App() {
       if (isAbortError(err)) return;
       if (!mountedRef.current || gen !== requestGenRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
+        cancelAllDiffRequests(true);
         setAuthError(
           'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
         );
@@ -601,6 +629,7 @@ export function App() {
   }, [
     applySnapshot,
     authError,
+    cancelAllDiffRequests,
     compareRoundId,
     compareRoundPoint,
     conversationId,
@@ -710,6 +739,7 @@ export function App() {
 
         if (err instanceof ApiError && err.status === 401) {
           clearReconnectTimer();
+          cancelAllDiffRequests(true);
           setAuthError(
             'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
           );
@@ -848,44 +878,27 @@ export function App() {
             return;
           }
           const diffs = res.diffs ?? {};
-          const keysReturned = Object.keys(diffs);
+          const activeDiffs: Record<string, FileDiffResponse | undefined> = {};
+          const currentSnap = snapshotRef.current;
+          for (const key of Object.keys(diffs)) {
+            if (isPatchKeyActiveInSnapshot(currentSnap, key)) {
+              activeDiffs[key] = diffs[key];
+            }
+          }
+          const keysReturned = Object.keys(activeDiffs);
           if (keysReturned.length > 0) {
-            setPatchesByKey((prev) => {
-              const next: Record<string, FileDiffResponse | undefined> = {
-                ...prev,
-                ...diffs,
-              };
-              const keys = Object.keys(next);
-              if (keys.length > MAX_PATCH_CACHE_ENTRIES) {
-                const currentSnap = snapshotRef.current;
-                const selectedKey = selectedFileKeyRef.current;
-                let selectedPatchKey: string | null = null;
-                if (currentSnap && selectedKey) {
-                  for (const f of getAllSnapshotFiles(currentSnap)) {
-                    if (getFileSelectionKey(f) === selectedKey) {
-                      selectedPatchKey = getFilePatchKey(
-                        currentSnap.baseRefInfo.baseSha,
-                        f,
-                      );
-                      break;
-                    }
-                  }
-                }
-                const protectedKeys = new Set<string>(keysReturned);
-                if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
-
-                let removed = 0;
-                const toRemove = keys.length - MAX_PATCH_CACHE_ENTRIES;
-                for (const k of keys) {
-                  if (removed >= toRemove) break;
-                  if (protectedKeys.has(k)) continue;
-                  delete next[k];
-                  removed += 1;
-                }
-              }
-              patchesByKeyRef.current = next;
-              return next;
-            });
+            const next: Record<string, FileDiffResponse | undefined> = {
+              ...patchesByKeyRef.current,
+              ...activeDiffs,
+            };
+            const protectedKeys = new Set<string>(keysReturned);
+            const selectedPatchKey = getSelectedPatchKey(
+              currentSnap,
+              selectedFileKeyRef.current,
+            );
+            if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
+            trimCacheLru(next, MAX_PATCH_CACHE_ENTRIES, protectedKeys);
+            commitPatchesByKey(next);
           }
           for (const item of batch.items) {
             loadingKeysRef.current.delete(item.patchKey);
@@ -916,6 +929,7 @@ export function App() {
             return changed ? next : prev;
           });
           if (err instanceof ApiError && err.status === 401) {
+            cancelAllDiffRequests(true);
             setAuthError(
               'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
             );
@@ -949,7 +963,7 @@ export function App() {
           }
         });
     }
-  }, [conversationId]);
+  }, [cancelAllDiffRequests, commitPatchesByKey, conversationId]);
 
   const requestPatches = useCallback(
     (files: DiffFileSummary[], opts?: { prioritizeSelected?: boolean; twoStage?: boolean }) => {
@@ -1101,9 +1115,12 @@ export function App() {
             return;
           }
 
-          setImagesByKey((prev) => {
+          const currentSnap = snapshotRef.current;
+          if (!isPatchKeyActiveInSnapshot(currentSnap, item.patchKey)) {
+            revokeImageDiffUrls(result);
+          } else {
             const next: Record<string, FileImageDiffState | undefined> = {
-              ...prev,
+              ...imagesByKeyRef.current,
             };
             if (next[item.patchKey]) {
               revokeImageDiffUrls(next[item.patchKey]);
@@ -1111,39 +1128,20 @@ export function App() {
             }
             next[item.patchKey] = result;
 
-            const keys = Object.keys(next);
-            if (keys.length > MAX_IMAGE_CACHE_ENTRIES) {
-              const currentSnap = snapshotRef.current;
-              const selectedKey = selectedFileKeyRef.current;
-              let selectedPatchKey: string | null = null;
-              if (currentSnap && selectedKey) {
-                for (const f of getAllSnapshotFiles(currentSnap)) {
-                  if (getFileSelectionKey(f) === selectedKey) {
-                    selectedPatchKey = getFilePatchKey(
-                      currentSnap.baseRefInfo.baseSha,
-                      f,
-                    );
-                    break;
-                  }
-                }
-              }
-              const protectedKeys = new Set<string>([item.patchKey]);
-              if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
-
-              let removed = 0;
-              const toRemove = keys.length - MAX_IMAGE_CACHE_ENTRIES;
-              for (const k of keys) {
-                if (removed >= toRemove) break;
-                if (protectedKeys.has(k)) continue;
-                revokeImageDiffUrls(next[k]);
-                delete next[k];
-                removed += 1;
-              }
-            }
-
-            imagesByKeyRef.current = next;
-            return next;
-          });
+            const protectedKeys = new Set<string>([item.patchKey]);
+            const selectedPatchKey = getSelectedPatchKey(
+              currentSnap,
+              selectedFileKeyRef.current,
+            );
+            if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
+            trimCacheLru(
+              next,
+              MAX_IMAGE_CACHE_ENTRIES,
+              protectedKeys,
+              revokeImageDiffUrls,
+            );
+            commitImagesByKey(next);
+          }
 
           imageLoadingKeysRef.current.delete(item.patchKey);
           setImageLoadingKeys((prev) => {
@@ -1166,6 +1164,7 @@ export function App() {
             return next;
           });
           if (err instanceof ApiError && err.status === 401) {
+            cancelAllDiffRequests(true);
             setAuthError(
               'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
             );
@@ -1193,7 +1192,7 @@ export function App() {
           }
         });
     }
-  }, [conversationId]);
+  }, [cancelAllDiffRequests, commitImagesByKey, conversationId]);
 
   const requestImages = useCallback(
     (
@@ -1213,7 +1212,7 @@ export function App() {
       }> = [];
 
       for (const file of files) {
-        if (!isPreviewableRasterFile(file) && !isToggleableSvgFile(file)) {
+        if (!isPreviewableImagePath(file.path)) {
           continue;
         }
         const patchKey = getFilePatchKey(currentBaseSha, file);
@@ -1303,8 +1302,7 @@ export function App() {
     const activeSelectedKey = selectedFileKeyRef.current;
     let selectedEligible: DiffFileSummary | null = null;
     for (const file of files) {
-      const isImage =
-        isPreviewableRasterFile(file) || isToggleableSvgFile(file);
+      const isImage = isPreviewableImagePath(file.path);
       if ((file.isBinary && !isImage) || shouldAutoCollapse(file).collapsed) {
         continue;
       }
@@ -1324,7 +1322,7 @@ export function App() {
     const imageEligible: DiffFileSummary[] = [];
     const patchEligible: DiffFileSummary[] = [];
     for (const file of eligible) {
-      if (isPreviewableRasterFile(file) || isToggleableSvgFile(file)) {
+      if (isPreviewableImagePath(file.path)) {
         imageEligible.push(file);
       } else if (!file.isBinary) {
         patchEligible.push(file);
@@ -1346,7 +1344,7 @@ export function App() {
       (f) => getFileSelectionKey(f) === selectedFileKey,
     );
     if (!file) return;
-    if (isPreviewableRasterFile(file) || isToggleableSvgFile(file)) {
+    if (isPreviewableImagePath(file.path)) {
       requestImage(file);
       return;
     }

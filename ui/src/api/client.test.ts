@@ -784,12 +784,32 @@ describe('file blob & image diff client', () => {
     });
   });
 
-  it('fetchFileImageDiff rethrows 401 and AbortError and revokes created object URLs on mid-flight abort', async () => {
+  it('fetchFileBlob falls back to blob.size when X-Blob-Byte-Length is empty or whitespace', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2, 3, 4, 5]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '  ' },
+        }),
+      ),
+    );
+    const result = await fetchFileBlob({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      filePath: 'assets/logo.png',
+      status: 'A',
+      side: 'new',
+    });
+    expect(result.byteLength).toBe(5);
+  });
+
+  it('fetchFileImageDiff defers createObjectURL until both sides settle, rethrows 401/AbortError with zero leaks, and rolls back on createObjectURL throw', async () => {
     const createObjectURL = vi.fn(() => 'blob:temp-1');
     const revokeObjectURL = vi.fn();
     vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
 
-    // 401 rethrow & revoke other ok side
+    // 401 rethrow does not allocate any object URLs
     vi.stubGlobal(
       'fetch',
       vi
@@ -814,10 +834,10 @@ describe('file blob & image diff client', () => {
         file: makeImgFile({ status: 'M' }),
       }),
     ).rejects.toMatchObject({ status: 401 });
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:temp-1');
+    expect(createObjectURL).toHaveBeenCalledTimes(0);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(0);
 
-    // Mid-flight abort revokes created URLs and throws AbortError
-    revokeObjectURL.mockClear();
+    // Mid-flight abort does not allocate any object URLs and throws AbortError
     const controller = new AbortController();
     vi.stubGlobal(
       'fetch',
@@ -839,6 +859,104 @@ describe('file blob & image diff client', () => {
         { signal: controller.signal },
       ),
     ).rejects.toMatchObject({ name: 'AbortError' });
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:temp-1');
+    expect(createObjectURL).toHaveBeenCalledTimes(0);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(0);
+
+    // Asymmetric Promise.all: old rejects 401 immediately while new resolves later -> zero object URLs
+    let resolveNew!: (res: Response) => void;
+    const newPromise = new Promise<Response>((res) => {
+      resolveNew = res;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+        .mockReturnValueOnce(newPromise),
+    );
+    await expect(
+      fetchFileImageDiff({
+        repoRoot: '/repo',
+        baseSha: 'base1',
+        file: makeImgFile({ status: 'M' }),
+      }),
+    ).rejects.toMatchObject({ status: 401 });
+    resolveNew(
+      new Response(new Uint8Array([3, 4]), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '2' },
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(createObjectURL).toHaveBeenCalledTimes(0);
+
+    // Asymmetric Promise.all: old rejects AbortError immediately while new resolves later -> zero object URLs
+    let resolveNewAbort!: (res: Response) => void;
+    const newAbortPromise = new Promise<Response>((res) => {
+      resolveNewAbort = res;
+    });
+    const abortErr = new DOMException('Aborted', 'AbortError');
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockRejectedValueOnce(abortErr)
+        .mockReturnValueOnce(newAbortPromise),
+    );
+    await expect(
+      fetchFileImageDiff({
+        repoRoot: '/repo',
+        baseSha: 'base1',
+        file: makeImgFile({ status: 'M' }),
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    resolveNewAbort(
+      new Response(new Uint8Array([5, 6]), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '2' },
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(createObjectURL).toHaveBeenCalledTimes(0);
+
+    // Rollback: if the second URL.createObjectURL throws, the first URL is revoked
+    const boom = new Error('ObjectURL quota exceeded');
+    createObjectURL
+      .mockImplementationOnce(() => 'blob:first-ok')
+      .mockImplementationOnce(() => {
+        throw boom;
+      });
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(new Uint8Array([1, 2]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '2' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(new Uint8Array([3, 4]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '2' },
+          }),
+        ),
+    );
+    await expect(
+      fetchFileImageDiff({
+        repoRoot: '/repo',
+        baseSha: 'base1',
+        file: makeImgFile({ status: 'M' }),
+      }),
+    ).rejects.toBe(boom);
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:first-ok');
   });
 });
