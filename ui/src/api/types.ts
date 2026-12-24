@@ -16,11 +16,28 @@ export interface RepoInfo {
   headSha: string | null;
 }
 
+export type BaseRefSource =
+  | 'override'
+  | 'recorded'
+  | 'fork-point'
+  | 'merge-base'
+  | 'empty-tree'
+  | 'round';
+
+export interface AutoBaseInfo {
+  baseRef: string;
+  baseSha: string | null;
+  source: 'recorded' | 'fork-point' | 'merge-base' | 'empty-tree';
+}
+
 export interface BaseRefInfo {
   baseRef: string;
   baseSha: string | null;
-  source: 'override' | 'recorded' | 'merge-base' | 'empty-tree' | 'round';
+  source: BaseRefSource;
   availableRefs: string[];
+  localRefs?: string[];
+  remoteRefs?: string[];
+  autoBase?: AutoBaseInfo;
 }
 
 export interface CommitProvenance {

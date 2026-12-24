@@ -822,7 +822,7 @@ describe('review router and standalone server', () => {
     assert.equal(snap3.artifacts.implementationPlan, true);
   });
 
-  test('5. POST /api/review/base-ref rejects whitespace and control chars with 400 without poisoning snapshot', async () => {
+  test('5. POST /api/review/base-ref rejects whitespace, control chars, and unknown refs with 400 without poisoning snapshot', async () => {
     const badSpace = await postJson(
       baseUrl,
       '/api/review/base-ref',
@@ -839,6 +839,55 @@ describe('review router and standalone server', () => {
     );
     assert.equal(badTab.status, 400);
 
+    const badUnknown = await postJson(
+      baseUrl,
+      '/api/review/base-ref',
+      { repoRoot: realRepoDir, branch: 'feat/review', baseRef: 'refs-does-not-exist-xyz' },
+      UI_TOKEN,
+    );
+    assert.equal(badUnknown.status, 400);
+    assert.match(badUnknown.json.error, /Unknown git ref or commit/);
+
+    const badCaretHead = await postJson(
+      baseUrl,
+      '/api/review/base-ref',
+      { repoRoot: realRepoDir, branch: 'feat/review', baseRef: '^HEAD' },
+      UI_TOKEN,
+    );
+    assert.equal(badCaretHead.status, 400);
+
+    // Valid arbitrary rev expression (HEAD~1) succeeds and snapshot preserves autoBase & grouped refs
+    const revRes = await postJson(
+      baseUrl,
+      '/api/review/base-ref',
+      { repoRoot: realRepoDir, branch: 'feat/review', baseRef: 'HEAD~1' },
+      UI_TOKEN,
+    );
+    assert.equal(revRes.status, 200);
+    assert.equal(revRes.json.baseRefOverride, 'HEAD~1');
+
+    const snapOverride = await postJson(
+      baseUrl,
+      '/api/review/snapshot',
+      { conversationId: CONV_ID, repoRoot: realRepoDir },
+      UI_TOKEN,
+    );
+    assert.equal(snapOverride.status, 200);
+    assert.equal(snapOverride.json.baseRefInfo.source, 'override');
+    assert.equal(snapOverride.json.baseRefInfo.baseRef, 'HEAD~1');
+    assert.equal(snapOverride.json.baseRefInfo.autoBase.source, 'recorded');
+    assert.equal(snapOverride.json.baseRefInfo.autoBase.baseSha, shas.baseSha);
+    assert.ok(snapOverride.json.baseRefInfo.localRefs.includes('main'));
+
+    // Reset back to Auto so subsequent tests see clean state
+    const resetRes = await postJson(
+      baseUrl,
+      '/api/review/base-ref',
+      { repoRoot: realRepoDir, branch: 'feat/review', baseRef: null },
+      UI_TOKEN,
+    );
+    assert.equal(resetRes.status, 200);
+
     const snapAfter = await postJson(
       baseUrl,
       '/api/review/snapshot',
@@ -846,6 +895,205 @@ describe('review router and standalone server', () => {
       UI_TOKEN,
     );
     assert.equal(snapAfter.status, 200);
+    assert.equal(snapAfter.json.baseRefInfo.source, 'recorded');
+  });
+
+  test('5b. resolveBaseRefCached does not poison cache with aborted empty-tree result', async () => {
+    const hub = createChangeHub({ debounceMs: 40, idleGraceMs: 5000, degradedFallbackMs: 5000 });
+    const keepAliveSub = hub.subscribe({ repoRoot: realRepoDir, dataDir }, () => {});
+    let router = null;
+
+    try {
+      assert.equal(hub.hasActiveWatch(realRepoDir), true);
+
+      let abortTriggered = false;
+      let firstCallCtrl = null;
+      let resolveBaseRefCalls = 0;
+
+      const stubGit = {
+        ...git,
+        async resolveBaseRef(repoRoot, opts) {
+          resolveBaseRefCalls += 1;
+          if (!abortTriggered && firstCallCtrl) {
+            abortTriggered = true;
+            firstCallCtrl.abort();
+            return {
+              source: 'empty-tree',
+              baseRef: null,
+              baseSha: git.EMPTY_TREE_SHA,
+              availableRefs: [],
+              localRefs: [],
+              remoteRefs: [],
+            };
+          }
+          return git.resolveBaseRef(repoRoot, opts);
+        },
+      };
+
+      router = createReviewRouter({
+        env,
+        git: stubGit,
+        swarm: createSwarmWatcher({ appDataDir }),
+        state,
+        agent: { sendMessage: async () => ({}) },
+        getPort: () => port,
+        uiToken: UI_TOKEN,
+        dataDir,
+        changeHub: hub,
+      });
+
+      const makeMockSseRes = () => {
+        const chunks = [];
+        return {
+          chunks,
+          headersSent: false,
+          writableEnded: false,
+          destroyed: false,
+          writeHead() {
+            this.headersSent = true;
+          },
+          write(chunk) {
+            chunks.push(String(chunk));
+            return true;
+          },
+          end(chunk) {
+            if (chunk) chunks.push(String(chunk));
+            this.writableEnded = true;
+          },
+        };
+      };
+
+      const ctxHandler = router.postRoutes.get('/api/context');
+      assert.ok(ctxHandler, 'expected /api/context handler');
+      const ctxRes = await ctxHandler({
+        conversationId: CONV_ID,
+        workspaceUris: [`file://${realRepoDir}`],
+      });
+      assert.equal(ctxRes.status, 200);
+
+      const streamHandler = router.streamRoutes.get('/api/review/stream');
+      assert.ok(streamHandler, 'expected /api/review/stream handler');
+
+      // First call aborts mid-resolveBaseRef; stub resolves with degraded empty-tree result
+      firstCallCtrl = new AbortController();
+      const res1 = makeMockSseRes();
+      await streamHandler(
+        { conversationId: CONV_ID, repoRoot: realRepoDir },
+        {
+          res: res1,
+          signal: firstCallCtrl.signal,
+          startStream: () => {
+            res1.headersSent = true;
+          },
+        },
+      );
+      assert.equal(abortTriggered, true);
+
+      // Second cached stream hydration must NOT receive the poisoned empty-tree result
+      const ctrl2 = new AbortController();
+      const res2 = makeMockSseRes();
+      await streamHandler(
+        { conversationId: CONV_ID, repoRoot: realRepoDir },
+        {
+          res: res2,
+          signal: ctrl2.signal,
+          startStream: () => {
+            res2.headersSent = true;
+          },
+        },
+      );
+      ctrl2.abort();
+
+      const output = res2.chunks.join('');
+      const dataLine = output.split('\n').find((line) => line.startsWith('data: '));
+      assert.ok(dataLine, `expected SSE data line, got: ${output}`);
+      const payload = JSON.parse(dataLine.slice('data: '.length));
+      assert.notEqual(payload.baseRefInfo.source, 'empty-tree');
+      assert.notEqual(payload.baseRefInfo.baseSha, git.EMPTY_TREE_SHA);
+      assert.equal(payload.baseRefInfo.source, 'recorded');
+      assert.equal(payload.baseRefInfo.baseSha, shas.baseSha);
+      assert.ok(resolveBaseRefCalls >= 2);
+    } finally {
+      keepAliveSub.unsubscribe();
+      router?.close();
+      hub.close();
+    }
+  });
+
+  test('5c. POST /api/review/base-ref forwards signal and aborts without mutating state or returning 400', async () => {
+    const testBranch = 'feat/abort-base-ref-test';
+    state.saveBaseRefOverride(realRepoDir, testBranch, 'HEAD~1');
+    assert.equal(state.loadBranchState(realRepoDir, testBranch).baseRefOverride, 'HEAD~1');
+
+    let observedSignal = null;
+    let ctrlMidCall = null;
+
+    const stubGit = {
+      ...git,
+      async resolveCommitOrNull(_repoRoot, _ref, opts) {
+        observedSignal = opts?.signal ?? null;
+        if (ctrlMidCall) {
+          ctrlMidCall.abort();
+        }
+        return null;
+      },
+    };
+
+    const router = createReviewRouter({
+      env,
+      git: stubGit,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state,
+      agent: { sendMessage: async () => ({}) },
+      getPort: () => port,
+      uiToken: UI_TOKEN,
+      dataDir,
+    });
+
+    try {
+      const ctxHandler = router.postRoutes.get('/api/context');
+      assert.ok(ctxHandler, 'expected /api/context handler');
+      const ctxRes = await ctxHandler({
+        conversationId: CONV_ID,
+        workspaceUris: [`file://${realRepoDir}`],
+      });
+      assert.equal(ctxRes.status, 200);
+
+      const handler = router.postRoutes.get('/api/review/base-ref');
+      assert.ok(handler, 'expected /api/review/base-ref handler');
+
+      // (a) Pre-aborted signal with baseRef: 'main'
+      const preAborted1 = new AbortController();
+      preAborted1.abort();
+      const resMain = await handler(
+        { repoRoot: realRepoDir, branch: testBranch, baseRef: 'main' },
+        { signal: preAborted1.signal },
+      );
+      assert.equal(resMain.status, 500);
+      assert.equal(state.loadBranchState(realRepoDir, testBranch).baseRefOverride, 'HEAD~1');
+
+      // (a) Pre-aborted signal with baseRef: null
+      const preAborted2 = new AbortController();
+      preAborted2.abort();
+      const resNull = await handler(
+        { repoRoot: realRepoDir, branch: testBranch, baseRef: null },
+        { signal: preAborted2.signal },
+      );
+      assert.equal(resNull.status, 500);
+      assert.equal(state.loadBranchState(realRepoDir, testBranch).baseRefOverride, 'HEAD~1');
+
+      // (b) Signal aborted mid-call while resolveCommitOrNull returns null
+      ctrlMidCall = new AbortController();
+      const resMid = await handler(
+        { repoRoot: realRepoDir, branch: testBranch, baseRef: 'main' },
+        { signal: ctrlMidCall.signal },
+      );
+      assert.equal(observedSignal, ctrlMidCall.signal);
+      assert.equal(resMid.status, 500);
+      assert.equal(state.loadBranchState(realRepoDir, testBranch).baseRefOverride, 'HEAD~1');
+    } finally {
+      router.close();
+    }
   });
 
   test('6. POST /api/review/file-diff forwards oldPath for renames, rejects unsafe oldPath and non-share worktrees', async () => {

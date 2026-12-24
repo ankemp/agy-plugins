@@ -104,23 +104,6 @@
   white-space: nowrap;
 }
 
-.baseControl {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-xs);
-  color: var(--ui-fg-muted);
-}
-
-.sourceTag {
-  font-size: var(--text-2xs);
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--ui-fill);
-  color: var(--ui-fg-muted);
-  white-space: nowrap;
-}
-
 .pivotTabs {
   display: inline-flex;
   align-items: center;

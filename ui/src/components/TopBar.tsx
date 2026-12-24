@@ -9,6 +9,7 @@ import type {
   RoundPoint,
 } from '../api/types';
 import { formatRoundStatus } from '../lib/format';
+import { BaseRefCombobox } from './BaseRefCombobox';
 import styles from './TopBar.module.css';
 
 export interface TopBarProps {
@@ -17,7 +18,7 @@ export interface TopBarProps {
   onSelectRepo: (repoRoot: string) => void;
   branch: string;
   baseRefInfo: BaseRefInfo | null;
-  onChangeBaseRef: (baseRef: string | null) => void;
+  onChangeBaseRef: (baseRef: string | null) => void | Promise<void>;
   pivot: PivotMode;
   onChangePivot: (pivot: PivotMode) => void;
   viewStyle: DiffViewStyle;
@@ -81,18 +82,6 @@ export const TopBar = memo(function TopBar({
   const hasCompletedRounds = rounds.some((r) => r.status === 'completed');
   const showCloseOrReclassify = Boolean(openRound || hasCompletedRounds);
 
-  const availableRefs = Array.from(
-    new Set([
-      ...(baseRefInfo?.availableRefs ?? []),
-      ...(baseRefInfo && baseRefInfo.source !== 'round' && baseRefInfo.baseRef
-        ? [baseRefInfo.baseRef]
-        : []),
-    ]),
-  );
-
-  const selectedBaseValue =
-    baseRefInfo?.source === 'override' ? baseRefInfo.baseRef : '';
-
   const liveDotClass = [
     styles.liveDot,
     liveStatus === 'live'
@@ -146,27 +135,11 @@ export const TopBar = memo(function TopBar({
         ) : null}
 
         {baseRefInfo ? (
-          <label className={styles.baseControl}>
-            <span>vs</span>
-            <select
-              className={styles.select}
-              aria-label="Base ref"
-              value={selectedBaseValue}
-              onChange={(e) => onChangeBaseRef(e.target.value || null)}
-            >
-              <option value="">
-                Auto ({baseRefInfo.baseRef || 'merge-base'})
-              </option>
-              {availableRefs.map((ref) => (
-                <option key={ref} value={ref}>
-                  {ref}
-                </option>
-              ))}
-            </select>
-            <span className={styles.sourceTag} title={`Base ref source: ${baseRefInfo.source}`}>
-              {baseRefInfo.source}
-            </span>
-          </label>
+          <BaseRefCombobox
+            baseRefInfo={baseRefInfo}
+            currentBranch={branch}
+            onChangeBaseRef={onChangeBaseRef}
+          />
         ) : null}
       </div>
 

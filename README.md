@@ -52,7 +52,7 @@ After installing or symlinking, reload or enable **AGY Review Board** in Antigra
 - **Static `AUX_PANE` Launcher (`sidecars/review/launcher/`):** Zero-bundler HTML/CSS/JS synced to Antigravity Hub light/dark theme tokens via `preload.js` and `window.sidecar.*`.
 - **Zero-Dependency Node ESM Backend (`sidecars/review/`):**
   - `lib/env.mjs` — Conversation ID validation, app-data discovery, collision-free repo keys, and `realpathSync` path-containment guards.
-  - `lib/git.mjs` — Async Git engine, base-ref resolution (`override` > `recorded` > `merge-base` > `empty-tree`), diff summaries, patch loading, and verified worktree inspection.
+  - `lib/git.mjs` — Async Git engine, base-ref resolution (`override` > `recorded` > `fork-point` > `merge-base` > `empty-tree`), diff summaries, patch loading, and verified worktree inspection.
   - `lib/swarm.mjs` — Strictly read-only watcher over `.system_generated/swarm/` and allowlisted brain plan artifacts.
   - `lib/state.mjs` — External JSON state, provenance index, and exported `round-N.{md,json}` artifacts stored exclusively under `ANTIGRAVITY_EXECUTABLE_DATA_DIR`.
   - `lib/agent.mjs` — Async `agentapi` client for sending review turns with cached `projectId`.

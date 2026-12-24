@@ -586,7 +586,11 @@ export function createReviewRouter({
 
     const epochBefore = repoEpoch.get(repoRoot) ?? 0;
     const result = await git.resolveBaseRef(repoRoot, opts);
-    if ((repoEpoch.get(repoRoot) ?? 0) === epochBefore && hub.hasActiveWatch(repoRoot)) {
+    if (
+      !opts.signal?.aborted &&
+      (repoEpoch.get(repoRoot) ?? 0) === epochBefore &&
+      hub.hasActiveWatch(repoRoot)
+    ) {
       lruSet(baseRefCache, cacheKey, result, MAX_GIT_LAYER_CACHE_ENTRIES);
     }
     return result;
@@ -1134,6 +1138,13 @@ export function createReviewRouter({
                 baseSha: git.EMPTY_TREE_SHA,
                 source: 'empty-tree',
                 availableRefs: [],
+                localRefs: [],
+                remoteRefs: [],
+                autoBase: {
+                  baseRef: git.EMPTY_TREE_SHA,
+                  baseSha: git.EMPTY_TREE_SHA,
+                  source: 'empty-tree',
+                },
               },
               commits: [],
               files: [],
@@ -1194,6 +1205,9 @@ export function createReviewRouter({
             baseSha: selectedSha ?? null,
             source: 'round',
             availableRefs: normalBaseRefInfo.availableRefs,
+            localRefs: normalBaseRefInfo.localRefs ?? [],
+            remoteRefs: normalBaseRefInfo.remoteRefs ?? [],
+            ...(normalBaseRefInfo.autoBase ? { autoBase: normalBaseRefInfo.autoBase } : {}),
           };
         }
 
@@ -1243,6 +1257,11 @@ export function createReviewRouter({
       baseRefInfo.baseRef ?? null,
       baseRefInfo.source ?? null,
       baseRefInfo.availableRefs ?? [],
+      baseRefInfo.localRefs ?? [],
+      baseRefInfo.remoteRefs ?? [],
+      baseRefInfo.autoBase?.baseSha ?? null,
+      baseRefInfo.autoBase?.baseRef ?? null,
+      baseRefInfo.autoBase?.source ?? null,
       compareRoundId ?? '',
       compareRoundPoint ?? '',
       diffSummary.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`),
@@ -1713,9 +1732,10 @@ export function createReviewRouter({
   });
 
   // 7. POST /api/review/base-ref
-  registerPost('/api/review/base-ref', async (data) => {
+  registerPost('/api/review/base-ref', async (data, reqCtx = {}) => {
     const realRepoRoot = assertRegisteredRepo(data.repoRoot);
     const branch = requireNonEmptyString(data.branch, 'branch');
+    if (reqCtx.signal?.aborted) throw createAbortError();
     let baseRef = null;
     if (data.baseRef !== null && data.baseRef !== undefined && data.baseRef !== '') {
       if (typeof data.baseRef !== 'string') {
@@ -1723,6 +1743,15 @@ export function createReviewRouter({
       }
       baseRef = data.baseRef.trim();
       git.assertSafeRef(baseRef, 'baseRef');
+      if (baseRef !== git.EMPTY_TREE_SHA && typeof git.resolveCommitOrNull === 'function') {
+        const resolved = await git.resolveCommitOrNull(realRepoRoot, baseRef, {
+          signal: reqCtx.signal,
+        });
+        if (reqCtx.signal?.aborted) throw createAbortError();
+        if (!resolved) {
+          throw new HttpError(400, `Unknown git ref or commit: ${baseRef}`);
+        }
+      }
     }
 
     const updated = state.saveBaseRefOverride(realRepoRoot, branch, baseRef);

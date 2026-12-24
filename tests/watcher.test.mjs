@@ -476,7 +476,7 @@ describe('watcher.mjs', () => {
 
       const canonicalMain = fs.realpathSync(mainRepo);
       const canonicalWt = fs.realpathSync(wtDir);
-      const refsHeads = fs.realpathSync(path.join(mainRepo, '.git', 'refs', 'heads'));
+      const refsDir = fs.realpathSync(path.join(mainRepo, '.git', 'refs'));
       const dataDir = trackDir(makeTempDir());
 
       const origWatch = fs.watch;
@@ -486,7 +486,7 @@ describe('watcher.mjs', () => {
 
       fs.watch = function patchedWatch(target, options, listener) {
         const realTarget = fs.existsSync(target) ? fs.realpathSync(target) : target;
-        if (realTarget === refsHeads && options?.recursive && failRefsRecursive) {
+        if (realTarget === refsDir && options?.recursive && failRefsRecursive) {
           const err = new Error('recursive watch failed');
           err.code = 'ENOSPC';
           throw err;
@@ -538,6 +538,66 @@ describe('watcher.mjs', () => {
         sub2.unsubscribe();
       } finally {
         fs.watch = origWatch;
+      }
+    });
+
+    it('watches commonDir/refs recursively for linked worktrees including remotes and branches under logs/', async () => {
+      const root = trackDir(makeTempDir());
+      const mainRepo = path.join(root, 'main');
+      const wtDir = path.join(root, 'wt');
+      fs.mkdirSync(mainRepo, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainRepo });
+      fs.writeFileSync(path.join(mainRepo, 'init.txt'), 'init\n');
+      execFileSync('git', ['add', 'init.txt'], { cwd: mainRepo });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo });
+      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: mainRepo, encoding: 'utf8' }).trim();
+      execFileSync('git', ['worktree', 'add', '-b', 'wt-branch', wtDir], { cwd: mainRepo });
+
+      const events = [];
+      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 5000, degradedFallbackMs: 5000 }));
+      const sub = hub.subscribe({ repoRoot: wtDir }, (ev) => {
+        events.push(ev);
+      });
+
+      try {
+        // (a) Creating a remote ref under <main>/.git/refs/remotes/origin/remote-test fires git invalidation
+        const remoteRefDir = path.join(mainRepo, '.git', 'refs', 'remotes', 'origin');
+        fs.mkdirSync(remoteRefDir, { recursive: true });
+        fs.writeFileSync(path.join(remoteRefDir, 'remote-test'), `${headSha}\n`, 'utf8');
+
+        await waitFor(
+          () => events.some((ev) => ev.scopes?.includes?.('git') || ev.scope === 'git'),
+          { label: 'git invalidation for remote ref update' },
+        );
+
+        // (b) Creating a branch ref named logs/feature (<main>/.git/refs/heads/logs/feature) fires git invalidation
+        // and creating a top-level ref under <main>/.git/refs/logs/feature is not swallowed by logs/ ignore
+        events.length = 0;
+        const logsBranchDir = path.join(mainRepo, '.git', 'refs', 'logs');
+        fs.mkdirSync(logsBranchDir, { recursive: true });
+        fs.writeFileSync(path.join(logsBranchDir, 'feature'), `${headSha}\n`, 'utf8');
+
+        await waitFor(
+          () => events.some((ev) => ev.scopes?.includes?.('git') || ev.scope === 'git'),
+          { label: 'git invalidation for refs/logs/feature update' },
+        );
+
+        // Also verify heads/logs/feature works
+        events.length = 0;
+        const headsLogsDir = path.join(mainRepo, '.git', 'refs', 'heads', 'logs');
+        fs.mkdirSync(headsLogsDir, { recursive: true });
+        fs.writeFileSync(path.join(headsLogsDir, 'feature'), `${headSha}\n`, 'utf8');
+
+        await waitFor(
+          () => events.some((ev) => ev.scopes?.includes?.('git') || ev.scope === 'git'),
+          { label: 'git invalidation for refs/heads/logs/feature update' },
+        );
+
+        assert.equal(isIgnoredWatchPath('.git/logs/HEAD'), true);
+      } finally {
+        sub.unsubscribe();
       }
     });
   });

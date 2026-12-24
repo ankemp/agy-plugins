@@ -174,6 +174,9 @@ function isIgnoredForBinding(binding, filename) {
   if (!normalized) return false;
 
   if (binding.scope === 'git') {
+    if (binding.isRefsDir) {
+      return isTempOrLockBase(normalized);
+    }
     if (
       binding.isGitDir ||
       normalized.startsWith('.git/refs/') ||
@@ -580,6 +583,7 @@ export function createChangeHub({
           repoRoot: repoKey,
           isRepoRoot: true,
           isGitDir: false,
+          isRefsDir: false,
           isWorktree: false,
         });
       }
@@ -592,6 +596,7 @@ export function createChangeHub({
           repoRoot: repoKey,
           isRepoRoot: false,
           isGitDir: true,
+          isRefsDir: false,
           isWorktree: false,
         });
 
@@ -603,20 +608,22 @@ export function createChangeHub({
             repoRoot: repoKey,
             isRepoRoot: false,
             isGitDir: true,
+            isRefsDir: false,
             isWorktree: false,
           });
         }
 
         const refsBase = commonDir ?? gitDir;
-        const refsHeads = path.join(refsBase, 'refs', 'heads');
-        if (isDirectory(refsHeads)) {
-          const realRefsHeads = safeRealpath(refsHeads) ?? refsHeads;
-          addBinding(realRefsHeads, true, {
+        const refsDir = path.join(refsBase, 'refs');
+        if (isDirectory(refsDir)) {
+          const realRefsDir = safeRealpath(refsDir) ?? refsDir;
+          addBinding(realRefsDir, true, {
             scope: 'git',
             repoKey,
             repoRoot: repoKey,
             isRepoRoot: false,
             isGitDir: true,
+            isRefsDir: true,
             isWorktree: false,
           });
         }
@@ -637,6 +644,7 @@ export function createChangeHub({
           repoRoot: repoKey ?? canonicalKey(wt),
           isRepoRoot: false,
           isGitDir: false,
+          isRefsDir: false,
           isWorktree: true,
         });
       }
@@ -651,6 +659,7 @@ export function createChangeHub({
           repoRoot: null,
           isRepoRoot: false,
           isGitDir: false,
+          isRefsDir: false,
           isWorktree: false,
         });
       }
@@ -665,6 +674,7 @@ export function createChangeHub({
           repoRoot: null,
           isRepoRoot: false,
           isGitDir: false,
+          isRefsDir: false,
           isWorktree: false,
         });
       }
@@ -679,6 +689,7 @@ export function createChangeHub({
           repoRoot: null,
           isRepoRoot: false,
           isGitDir: false,
+          isRefsDir: false,
           isWorktree: false,
         });
 
@@ -691,6 +702,7 @@ export function createChangeHub({
             repoRoot: null,
             isRepoRoot: false,
             isGitDir: false,
+            isRefsDir: false,
             isWorktree: false,
           });
         }

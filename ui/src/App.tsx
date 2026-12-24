@@ -297,7 +297,11 @@ function isEditableElement(target: EventTarget | null): boolean {
   const tag = target.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if (target.isContentEditable) return true;
-  return Boolean(target.closest('input, textarea, select, [contenteditable="true"]'));
+  return Boolean(
+    target.closest(
+      'input, textarea, select, [contenteditable="true"], [role="combobox"], [role="listbox"], [data-combobox-open="true"]',
+    ),
+  );
 }
 
 function pickDefaultArtifact(
@@ -1497,27 +1501,21 @@ export function App() {
   );
 
   const handleChangeBaseRef = useCallback(
-    async (baseRef: string | null) => {
+    async (baseRef: string | null): Promise<void> => {
       if (!activeRepo) return;
       setActionError(null);
-      try {
-        await setBaseRef({
-          repoRoot: activeRepo.repoRoot,
-          branch: activeRepo.branch,
-          baseRef,
-        });
-        if (pivot === 'round') {
-          setPivot('all');
-          setCompareRoundId(null);
-          setSelectedScope({ kind: 'all' });
-        }
-        if (compareRoundId === null) {
-          await refreshSnapshot();
-        }
-      } catch (err) {
-        setActionError(
-          err instanceof Error ? err.message : 'Failed to update base ref.',
-        );
+      await setBaseRef({
+        repoRoot: activeRepo.repoRoot,
+        branch: activeRepo.branch,
+        baseRef,
+      });
+      if (pivot === 'round') {
+        setPivot('all');
+        setCompareRoundId(null);
+        setSelectedScope({ kind: 'all' });
+      }
+      if (compareRoundId === null) {
+        await refreshSnapshot();
       }
     },
     [activeRepo, compareRoundId, pivot, refreshSnapshot],
@@ -1693,13 +1691,6 @@ export function App() {
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   }, []);
-
-  const handleChangeBaseRefCb = useCallback(
-    (ref: string | null) => {
-      void handleChangeBaseRef(ref);
-    },
-    [handleChangeBaseRef],
-  );
 
   const handleOpenPlan = useCallback(() => {
     setPlanTargetAnchor(null);
@@ -1887,7 +1878,7 @@ export function App() {
           onSelectRepo={handleSelectRepo}
           branch={snapshot.activeRepo.branch}
           baseRefInfo={snapshot.baseRefInfo}
-          onChangeBaseRef={handleChangeBaseRefCb}
+          onChangeBaseRef={handleChangeBaseRef}
           pivot={pivot}
           onChangePivot={handleChangePivot}
           viewStyle={viewStyle}

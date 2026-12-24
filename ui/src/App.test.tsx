@@ -221,6 +221,24 @@ async function flushMicrotasks(ticks = 12): Promise<void> {
   }
 }
 
+async function selectBaseRef(container: HTMLElement, label: string): Promise<void> {
+  const baseTrigger = container.querySelector(
+    'button[aria-label="Base ref"]',
+  ) as HTMLButtonElement | null;
+  expect(baseTrigger).not.toBeNull();
+  await act(async () => {
+    baseTrigger!.click();
+  });
+  const option = Array.from(container.querySelectorAll('[role="option"]')).find(
+    (opt) => opt.textContent?.trim() === label,
+  ) as HTMLButtonElement | undefined;
+  expect(option).toBeDefined();
+  await act(async () => {
+    option!.click();
+  });
+  await flushMicrotasks();
+}
+
 describe('App integration (SSE & batched diffs)', () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -1144,15 +1162,7 @@ describe('App integration (SSE & batched diffs)', () => {
     }
 
     // Change base ref while comparing a round -> should NOT call /api/review/snapshot with stale compareRoundId
-    const baseSelect = Array.from(container.querySelectorAll('select')).find((s) =>
-      Array.from(s.options).some((o) => o.value === 'develop'),
-    );
-    expect(baseSelect).toBeDefined();
-    await act(async () => {
-      baseSelect!.value = 'develop';
-      baseSelect!.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await flushMicrotasks();
+    await selectBaseRef(container, 'develop');
 
     expect(snapshotCalls).toHaveLength(0);
   });
@@ -1272,17 +1282,130 @@ describe('App integration (SSE & batched diffs)', () => {
     await flushMicrotasks();
 
     // Mutation triggers refreshSnapshot -> must send /repo-b, not stale /repo-a
-    const baseSelect = Array.from(container.querySelectorAll('select')).find((s) =>
-      Array.from(s.options).some((o) => o.value === 'develop'),
+    await selectBaseRef(container, 'develop');
+
+    expect(snapshotRepos).toEqual(['/repo-b']);
+  });
+
+  it('shows base-ref failure only in combobox inline alert without duplicate global banner-error', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: 'bbbbbbb222222222222222222222222222222222',
+                source: 'merge-base',
+                availableRefs: ['main', 'develop'],
+              },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/base-ref') {
+          return jsonResponse({ error: 'Unknown git ref or commit: develop' }, 400);
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
     );
-    expect(baseSelect).toBeDefined();
+    vi.stubGlobal('fetch', fetchMock);
+
     await act(async () => {
-      baseSelect!.value = 'develop';
-      baseSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+      root.render(<App />);
     });
     await flushMicrotasks();
 
-    expect(snapshotRepos).toEqual(['/repo-b']);
+    await selectBaseRef(container, 'develop');
+
+    expect(container.querySelector('.banner-error')).toBeNull();
+    const inlineAlert = container.querySelector('[role="alert"]');
+    expect(inlineAlert?.textContent).toContain('Unknown git ref or commit: develop');
+
+    // Closing the popover leaves no lingering global error banner
+    const input = container.querySelector('input[role="combobox"]') as HTMLInputElement;
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('.banner-error')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('ignores global shortcut p while focus is on open base-ref combobox trigger or clearBtn', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: 'bbbbbbb222222222222222222222222222222222',
+                source: 'merge-base',
+                availableRefs: ['main', 'develop'],
+              },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const trigger = container.querySelector('button[aria-label="Base ref"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+
+    // Focus on trigger while popover is open
+    trigger.focus();
+    await act(async () => {
+      trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('[aria-label="Plan artifacts"]')).toBeNull();
+
+    // Type query to show clearBtn, focus clearBtn, press p
+    const input = container.querySelector('input[role="combobox"]') as HTMLInputElement;
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value',
+    )?.set;
+    await act(async () => {
+      nativeSetter?.call(input, 'dev');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const clearBtn = container.querySelector('button[aria-label="Clear search"]') as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+    clearBtn.focus();
+    await act(async () => {
+      clearBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('[aria-label="Plan artifacts"]')).toBeNull();
   });
 
   it('filters auto-collapsed files and prioritizes selectedFile before slicing MAX_EAGER_FILES', async () => {

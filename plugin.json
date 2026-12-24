@@ -1,7 +1,7 @@
 {
   "name": "agy-review-board",
   "displayName": "AGY Review Board",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Plan- and Swarm-aware local code review board with a compact AUX_PANE launcher and a full-width browser diff workspace.",
   "author": "ankemp",
   "logo": "assets/logo.svg",

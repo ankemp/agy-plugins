@@ -117,11 +117,28 @@ function makeInvalidRefError(label, value) {
   return err;
 }
 
+function isAbortError(err, signal) {
+  return Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR');
+}
+
+function isSelfRemoteRef(fullRef, currentBranch) {
+  if (!currentBranch || !fullRef.startsWith('refs/remotes/')) return false;
+  const rest = fullRef.slice('refs/remotes/'.length);
+  const slashIdx = rest.indexOf('/');
+  if (slashIdx <= 0) return false;
+  return rest.slice(slashIdx + 1) === currentBranch;
+}
+
 export function assertSafeRef(value, label = 'ref') {
   if (typeof value !== 'string' || value.length === 0) {
     throw makeInvalidRefError(label, value);
   }
-  if (value.startsWith('-') || value.includes('\0') || /[\s\x01-\x1f\x7f]/.test(value)) {
+  if (
+    value.startsWith('-') ||
+    value.startsWith('^') ||
+    value.includes('\0') ||
+    /[\s\x01-\x1f\x7f]/.test(value)
+  ) {
     throw makeInvalidRefError(label, value);
   }
 }
@@ -257,17 +274,32 @@ export async function isUnbornHead(repoRoot, opts = {}) {
   }
 }
 
-async function resolveCommitOrNull(repoRoot, ref, opts = {}) {
+export async function resolveCommitOrNull(repoRoot, ref, opts = {}) {
   if (!ref || typeof ref !== 'string') return null;
-  if (ref.startsWith('-') || ref.includes('\0')) return null;
+  if (ref.startsWith('-') || ref.startsWith('^') || ref.includes('\0')) return null;
   try {
     const { stdout } = await runGit(repoRoot, ['rev-parse', '--verify', `${ref}^{commit}`], {
       signal: opts.signal,
     });
     const sha = stdout.trim();
-    return sha || null;
-  } catch {
+    return FULL_SHA_RE.test(sha) ? sha : null;
+  } catch (err) {
+    if (isAbortError(err, opts.signal)) throw err;
     return null;
+  }
+}
+
+async function isCommitAncestor(repoRoot, ancestorRef, descendantRef, opts = {}) {
+  if (!ancestorRef || !descendantRef) return false;
+  if (ancestorRef === descendantRef) return true;
+  try {
+    await runGit(repoRoot, ['merge-base', '--is-ancestor', ancestorRef, descendantRef], {
+      signal: opts.signal,
+    });
+    return true;
+  } catch (err) {
+    if (isAbortError(err, opts.signal)) throw err;
+    return false;
   }
 }
 
@@ -278,28 +310,367 @@ async function getCurrentBranchName(repoRoot, opts = {}) {
     });
     const name = stdout.trim();
     return name || null;
-  } catch {
+  } catch (err) {
+    if (isAbortError(err, opts.signal)) throw err;
     return null;
   }
 }
 
-async function listAvailableRefs(repoRoot, opts = {}) {
+async function forEachBranchRef(repoRoot, extraArgs = [], opts = {}) {
   try {
     const { stdout } = await runGit(
       repoRoot,
-      ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'],
+      ['for-each-ref', ...extraArgs, '--format=%(refname)%09%(refname:short)', 'refs/heads', 'refs/remotes'],
       { signal: opts.signal },
     );
-    const refs = new Set();
+    const refs = [];
     for (const line of stdout.split(/\r?\n/)) {
-      const ref = line.trim();
-      if (!ref || ref.startsWith('-') || ref === 'origin' || ref.endsWith('/HEAD')) continue;
-      refs.add(ref);
+      if (!line) continue;
+      const tabIdx = line.indexOf('\t');
+      if (tabIdx === -1) continue;
+      const fullRef = line.slice(0, tabIdx).trim();
+      const shortRef = line.slice(tabIdx + 1).trim();
+      if (
+        !shortRef ||
+        shortRef.startsWith('-') ||
+        (fullRef.startsWith('refs/remotes/') && fullRef.endsWith('/HEAD'))
+      ) {
+        continue;
+      }
+      refs.push({ fullRef, shortRef });
     }
-    return [...refs].sort();
-  } catch {
+    return refs;
+  } catch (err) {
+    if (isAbortError(err, opts.signal)) throw err;
     return [];
   }
+}
+
+async function listAvailableRefsGrouped(repoRoot, opts = {}) {
+  const refs = await forEachBranchRef(repoRoot, [], opts);
+  const localSet = new Set();
+  const remoteSet = new Set();
+  for (const { fullRef, shortRef } of refs) {
+    if (fullRef.startsWith('refs/heads/')) {
+      localSet.add(shortRef);
+    } else if (fullRef.startsWith('refs/remotes/')) {
+      remoteSet.add(shortRef);
+    }
+  }
+  const localRefs = [...localSet].sort();
+  const remoteRefs = [...remoteSet].sort();
+  const availableRefs = [...new Set([...localRefs, ...remoteRefs])].sort();
+  return { availableRefs, localRefs, remoteRefs };
+}
+
+async function resolveDefaultMergeBase(repoRoot, currentBranch, headSha, opts = {}) {
+  const candidates = [];
+  try {
+    const { stdout } = await runGit(
+      repoRoot,
+      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+      { signal: opts.signal },
+    );
+    const originTarget = stdout.trim();
+    if (originTarget && !originTarget.startsWith('-')) {
+      candidates.push(originTarget);
+    }
+  } catch (err) {
+    if (isAbortError(err, opts.signal)) throw err;
+    // No origin/HEAD symbolic ref
+  }
+
+  if (currentBranch !== 'main') candidates.push('main');
+  if (currentBranch !== 'master') candidates.push('master');
+
+  const seenCandidates = new Set();
+  for (const candidate of candidates) {
+    if (seenCandidates.has(candidate)) continue;
+    seenCandidates.add(candidate);
+
+    const candSha = await resolveCommitOrNull(repoRoot, candidate, opts);
+    if (!candSha) continue;
+    try {
+      const { stdout } = await runGit(repoRoot, ['merge-base', headSha, candidate], {
+        signal: opts.signal,
+      });
+      const mb = stdout.trim();
+      if (mb) {
+        return {
+          baseRef: candidate,
+          baseSha: mb,
+          source: 'merge-base',
+        };
+      }
+    } catch (err) {
+      if (isAbortError(err, opts.signal)) throw err;
+      // No merge-base (unrelated histories, etc.)
+    }
+  }
+  return null;
+}
+
+async function isCommitContainedInOtherBranch(repoRoot, sha, currentBranch, opts = {}) {
+  const refs = await forEachBranchRef(repoRoot, ['--contains', sha], opts);
+  const currentFull = `refs/heads/${currentBranch}`;
+  for (const { fullRef } of refs) {
+    if (fullRef === currentFull || isSelfRemoteRef(fullRef, currentBranch)) continue;
+    return true;
+  }
+  return false;
+}
+
+async function findBranchPointingAt(repoRoot, sha, currentBranch, opts = {}) {
+  const refs = await forEachBranchRef(repoRoot, ['--points-at', sha], opts);
+  const currentFull = `refs/heads/${currentBranch}`;
+  const locals = [];
+  const remotes = [];
+  for (const { fullRef, shortRef } of refs) {
+    if (fullRef === currentFull || isSelfRemoteRef(fullRef, currentBranch)) continue;
+    if (fullRef.startsWith('refs/heads/')) {
+      locals.push(shortRef);
+    } else if (fullRef.startsWith('refs/remotes/')) {
+      remotes.push(shortRef);
+    }
+  }
+  if (locals.includes('main')) return 'main';
+  if (locals.includes('master')) return 'master';
+  locals.sort();
+  if (locals.length > 0) return locals[0];
+  remotes.sort();
+  if (remotes.length > 0) return remotes[0];
+  return null;
+}
+
+async function resolveBranchForkPoint(repoRoot, currentBranch, headSha, getDefaultMergeBase, opts = {}) {
+  if (!headSha || !currentBranch || currentBranch === 'HEAD') return null;
+
+  let reflogOut = '';
+  try {
+    const res = await runGit(
+      repoRoot,
+      ['reflog', 'show', '--format=%H%x09%gs', `refs/heads/${currentBranch}`],
+      { signal: opts.signal },
+    );
+    reflogOut = res.stdout;
+  } catch (err) {
+    if (isAbortError(err, opts.signal)) throw err;
+    return null;
+  }
+
+  const entries = [];
+  for (const line of reflogOut.split(/\r?\n/)) {
+    if (!line) continue;
+    const tabIdx = line.indexOf('\t');
+    if (tabIdx === -1) continue;
+    const sha = line.slice(0, tabIdx).trim();
+    const message = line.slice(tabIdx + 1).trim();
+    if (sha && message) entries.push({ sha, message });
+  }
+  if (entries.length === 0) return null;
+
+  let originIdx = -1;
+  let originMatch = null;
+  for (let i = 0; i < entries.length; i++) {
+    const match = entries[i].message.match(/^branch: (?:Created from|Reset to) (.+)$/);
+    if (match) {
+      originIdx = i;
+      originMatch = match;
+      break;
+    }
+  }
+  if (originIdx === -1 || !originMatch) return null;
+
+  const originSha = entries[originIdx].sha;
+  const rawSource = originMatch[1].trim();
+  if (!rawSource) return null;
+
+  // Ignore self-tracking remote checkouts (e.g. `git checkout feat/x` creating from `origin/feat/x`)
+  if (rawSource === currentBranch || rawSource === `refs/heads/${currentBranch}`) return null;
+  if (isSelfRemoteRef(rawSource, currentBranch)) return null;
+  if (!rawSource.startsWith('refs/') && isSelfRemoteRef(`refs/remotes/${rawSource}`, currentBranch)) {
+    const remoteSelf = await resolveCommitOrNull(repoRoot, `refs/remotes/${rawSource}`, opts);
+    if (remoteSelf) return null;
+  }
+
+  // Check if the branch was rebased onto another branch (ignoring intra-branch `rebase -i HEAD~N`)
+  let validRebaseOnto = null;
+  for (let i = 0; i < originIdx; i++) {
+    const rebaseMatch = entries[i].message.match(
+      /^(?:rebase|pull(?:\s+--rebase)?)\b[^:]*\(finish\): .* onto ([0-9a-f]{7,40})$/i,
+    );
+    if (!rebaseMatch) continue;
+    const ontoSha = await resolveCommitOrNull(repoRoot, rebaseMatch[1], opts);
+    if (!ontoSha) continue;
+    if (!(await isCommitAncestor(repoRoot, ontoSha, headSha, opts))) continue;
+    if (await isCommitContainedInOtherBranch(repoRoot, ontoSha, currentBranch, opts)) {
+      validRebaseOnto = ontoSha;
+      break;
+    }
+  }
+
+  // Check if rawSource names a branch ref (e.g. `main`, `origin/main`, `feat/parent`, `refs/heads/develop`)
+  let parentRef = null;
+  if (
+    rawSource !== 'HEAD' &&
+    !rawSource.startsWith('-') &&
+    !rawSource.startsWith('^') &&
+    !rawSource.includes('\0') &&
+    !/[\s\x00-\x1f\x7f]/.test(rawSource)
+  ) {
+    try {
+      const { stdout } = await runGit(
+        repoRoot,
+        ['rev-parse', '--verify', '--symbolic-full-name', rawSource],
+        { signal: opts.signal },
+      );
+      const fullRef = stdout.trim();
+      if (fullRef.startsWith('refs/heads/')) {
+        parentRef = fullRef.slice('refs/heads/'.length);
+      } else if (fullRef.startsWith('refs/remotes/')) {
+        parentRef = fullRef.slice('refs/remotes/'.length);
+      }
+      if (
+        parentRef === currentBranch ||
+        (fullRef.startsWith('refs/remotes/') && fullRef.endsWith('/HEAD')) ||
+        isSelfRemoteRef(fullRef, currentBranch)
+      ) {
+        parentRef = null;
+      }
+    } catch (err) {
+      if (isAbortError(err, opts.signal)) throw err;
+      parentRef = null;
+    }
+  }
+
+  if (parentRef) {
+    let parentForkSha = null;
+    try {
+      const { stdout } = await runGit(repoRoot, ['merge-base', '--fork-point', parentRef, headSha], {
+        signal: opts.signal,
+      });
+      parentForkSha = stdout.trim() || null;
+    } catch (err) {
+      if (isAbortError(err, opts.signal)) throw err;
+      // Fall back to regular merge-base below
+    }
+    if (!parentForkSha) {
+      try {
+        const { stdout } = await runGit(repoRoot, ['merge-base', headSha, parentRef], {
+          signal: opts.signal,
+        });
+        parentForkSha = stdout.trim() || null;
+      } catch (err) {
+        if (isAbortError(err, opts.signal)) throw err;
+        parentForkSha = null;
+      }
+    }
+
+    if (parentForkSha) {
+      if (
+        validRebaseOnto &&
+        validRebaseOnto !== parentForkSha &&
+        (await isCommitAncestor(repoRoot, parentForkSha, validRebaseOnto, opts))
+      ) {
+        const matchedBranch = await findBranchPointingAt(repoRoot, validRebaseOnto, currentBranch, opts);
+        return {
+          baseRef: matchedBranch ?? validRebaseOnto,
+          baseSha: validRebaseOnto,
+          source: 'fork-point',
+        };
+      }
+      return {
+        baseRef: parentRef,
+        baseSha: parentForkSha,
+        source: 'fork-point',
+      };
+    }
+  }
+
+  // `Created from HEAD`, raw commit SHA, tag, or deleted parent branch
+  let candidateSha = validRebaseOnto;
+  if (!candidateSha) {
+    const resolvedOrigin = await resolveCommitOrNull(repoRoot, originSha, opts);
+    if (!resolvedOrigin) return null;
+    if (!(await isCommitAncestor(repoRoot, originSha, headSha, opts))) return null;
+    candidateSha = resolvedOrigin;
+  }
+
+  const defaultMb = await getDefaultMergeBase();
+  if (
+    defaultMb &&
+    defaultMb.baseSha &&
+    defaultMb.baseSha !== candidateSha &&
+    (await isCommitAncestor(repoRoot, candidateSha, defaultMb.baseSha, opts))
+  ) {
+    // Default branch advanced past creation commit and was merged into HEAD
+    return defaultMb;
+  }
+
+  let baseRefLabel = null;
+  if (defaultMb && defaultMb.baseSha === candidateSha) {
+    baseRefLabel = defaultMb.baseRef;
+  } else {
+    baseRefLabel = await findBranchPointingAt(repoRoot, candidateSha, currentBranch, opts);
+  }
+
+  return {
+    baseRef: baseRefLabel ?? candidateSha,
+    baseSha: candidateSha,
+    source: 'fork-point',
+  };
+}
+
+async function resolveAutoBase(repoRoot, { recordedBaseSha, headSha, currentBranch, signal }) {
+  // 1. Valid recorded base SHA from Swarm provenance (must be ancestor of HEAD when HEAD exists)
+  if (recordedBaseSha) {
+    if (recordedBaseSha === EMPTY_TREE_SHA) {
+      return {
+        baseRef: EMPTY_TREE_SHA,
+        baseSha: EMPTY_TREE_SHA,
+        source: 'recorded',
+      };
+    }
+    const sha = await resolveCommitOrNull(repoRoot, recordedBaseSha, { signal });
+    if (sha && (!headSha || (await isCommitAncestor(repoRoot, sha, headSha, { signal })))) {
+      return {
+        baseRef: recordedBaseSha,
+        baseSha: sha,
+        source: 'recorded',
+      };
+    }
+  }
+
+  let defaultMbPromise = null;
+  const getDefaultMergeBase = () => {
+    if (!defaultMbPromise) {
+      defaultMbPromise = resolveDefaultMergeBase(repoRoot, currentBranch, headSha, { signal });
+    }
+    return defaultMbPromise;
+  };
+
+  if (headSha) {
+    // 2. Branch creation / fork-point from branch reflog (updates cleanly on rebase)
+    const forkPoint = await resolveBranchForkPoint(
+      repoRoot,
+      currentBranch,
+      headSha,
+      getDefaultMergeBase,
+      { signal },
+    );
+    if (forkPoint) return forkPoint;
+
+    // 3. merge-base HEAD <default> probing origin/HEAD, main, master
+    const defaultMb = await getDefaultMergeBase();
+    if (defaultMb) return defaultMb;
+  }
+
+  // 4. Unborn or single-branch fallback
+  return {
+    baseRef: EMPTY_TREE_SHA,
+    baseSha: EMPTY_TREE_SHA,
+    source: 'empty-tree',
+  };
 }
 
 /**
@@ -356,15 +727,24 @@ export async function detectGitRoots(workspacePaths, opts = {}) {
 /**
  * Resolves the effective base ref using strict priority:
  * 1. valid `overrideBaseRef`
- * 2. valid `recordedBaseSha`
- * 3. `git merge-base HEAD <default>` probing `origin/HEAD`, `main`, `master`
- * 4. `EMPTY_TREE_SHA` (`source: 'empty-tree'`) on unborn/single-branch repos
+ * 2. valid `recordedBaseSha` (must be an ancestor of `HEAD` when `HEAD` exists)
+ * 3. branch creation / fork-point from branch reflog (updates cleanly on rebase)
+ * 4. `git merge-base HEAD <default>` probing `origin/HEAD`, `main`, `master`
+ * 5. `EMPTY_TREE_SHA` (`source: 'empty-tree'`) on unborn/single-branch repos
  *
  * Rejects refs starting with `-`.
  *
  * @param {string} repoRoot
  * @param {{ overrideBaseRef?: string, recordedBaseSha?: string, includeAvailableRefs?: boolean, headSha?: string | null, branch?: string | null, signal?: AbortSignal }} [opts]
- * @returns {Promise<{ baseRef: string, baseSha: string | null, source: 'override' | 'recorded' | 'merge-base' | 'empty-tree', availableRefs: string[] }>}
+ * @returns {Promise<{
+ *   baseRef: string,
+ *   baseSha: string | null,
+ *   source: 'override' | 'recorded' | 'fork-point' | 'merge-base' | 'empty-tree',
+ *   availableRefs: string[],
+ *   localRefs: string[],
+ *   remoteRefs: string[],
+ *   autoBase?: { baseRef: string, baseSha: string | null, source: 'recorded' | 'fork-point' | 'merge-base' | 'empty-tree' }
+ * }>}
  */
 export async function resolveBaseRef(repoRoot, opts = {}) {
   const {
@@ -381,111 +761,72 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
     assertSafeRef(recordedBaseSha, 'recordedBaseSha');
   }
 
-  const availableRefsPromise = includeAvailableRefs
-    ? listAvailableRefs(repoRoot, { signal })
-    : Promise.resolve([]);
+  const refsPromise = includeAvailableRefs
+    ? listAvailableRefsGrouped(repoRoot, { signal })
+    : Promise.resolve({ availableRefs: [], localRefs: [], remoteRefs: [] });
+  refsPromise.catch(() => {});
+
+  let headShaPromise = null;
+  const getHeadSha = () => {
+    if (opts.headSha !== undefined) return Promise.resolve(opts.headSha);
+    if (!headShaPromise) {
+      headShaPromise = resolveCommitOrNull(repoRoot, 'HEAD', { signal });
+    }
+    return headShaPromise;
+  };
+
+  let branchPromise = null;
+  const getCurrentBranch = () => {
+    if (opts.branch !== undefined) return Promise.resolve(opts.branch);
+    if (!branchPromise) {
+      branchPromise = getCurrentBranchName(repoRoot, { signal });
+    }
+    return branchPromise;
+  };
+
+  const computeAutoBase = async () => {
+    const [headSha, currentBranch] = await Promise.all([getHeadSha(), getCurrentBranch()]);
+    return resolveAutoBase(repoRoot, {
+      recordedBaseSha,
+      headSha,
+      currentBranch,
+      signal,
+    });
+  };
 
   // 1. User override
   if (overrideBaseRef) {
+    let overrideSha = null;
     if (overrideBaseRef === EMPTY_TREE_SHA) {
-      return {
-        baseRef: EMPTY_TREE_SHA,
-        baseSha: EMPTY_TREE_SHA,
-        source: 'override',
-        availableRefs: await availableRefsPromise,
-      };
+      overrideSha = EMPTY_TREE_SHA;
+    } else {
+      overrideSha = await resolveCommitOrNull(repoRoot, overrideBaseRef, { signal });
     }
-    const sha = await resolveCommitOrNull(repoRoot, overrideBaseRef, { signal });
-    if (sha) {
+    if (overrideSha) {
+      const [refs, autoBase] = await Promise.all([
+        refsPromise,
+        includeAvailableRefs ? computeAutoBase() : Promise.resolve(undefined),
+      ]);
       return {
         baseRef: overrideBaseRef,
-        baseSha: sha,
+        baseSha: overrideSha,
         source: 'override',
-        availableRefs: await availableRefsPromise,
+        ...(autoBase ? { autoBase } : {}),
+        ...refs,
       };
     }
   }
 
-  // 2. Recorded base SHA from provenance / board.jsonl
-  if (recordedBaseSha) {
-    if (recordedBaseSha === EMPTY_TREE_SHA) {
-      return {
-        baseRef: EMPTY_TREE_SHA,
-        baseSha: EMPTY_TREE_SHA,
-        source: 'recorded',
-        availableRefs: await availableRefsPromise,
-      };
-    }
-    const sha = await resolveCommitOrNull(repoRoot, recordedBaseSha, { signal });
-    if (sha) {
-      return {
-        baseRef: recordedBaseSha,
-        baseSha: sha,
-        source: 'recorded',
-        availableRefs: await availableRefsPromise,
-      };
-    }
-  }
-
-  // 3. merge-base HEAD <default> probing origin/HEAD, main, master
-  const headSha =
-    opts.headSha !== undefined
-      ? opts.headSha
-      : await resolveCommitOrNull(repoRoot, 'HEAD', { signal });
-  if (headSha) {
-    const currentBranch =
-      opts.branch !== undefined
-        ? opts.branch
-        : await getCurrentBranchName(repoRoot, { signal });
-    const candidates = [];
-
-    try {
-      const { stdout } = await runGit(
-        repoRoot,
-        ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
-        { signal },
-      );
-      const originTarget = stdout.trim();
-      if (originTarget && !originTarget.startsWith('-')) {
-        candidates.push(originTarget);
-      }
-    } catch {
-      // No origin/HEAD symbolic ref
-    }
-
-    if (currentBranch !== 'main') candidates.push('main');
-    if (currentBranch !== 'master') candidates.push('master');
-
-    const seenCandidates = new Set();
-    for (const candidate of candidates) {
-      if (seenCandidates.has(candidate)) continue;
-      seenCandidates.add(candidate);
-
-      const candSha = await resolveCommitOrNull(repoRoot, candidate, { signal });
-      if (!candSha) continue;
-      try {
-        const { stdout } = await runGit(repoRoot, ['merge-base', 'HEAD', candidate], { signal });
-        const mb = stdout.trim();
-        if (mb) {
-          return {
-            baseRef: candidate,
-            baseSha: mb,
-            source: 'merge-base',
-            availableRefs: await availableRefsPromise,
-          };
-        }
-      } catch {
-        // No merge-base (unrelated histories, etc.)
-      }
-    }
-  }
-
-  // 4. Unborn or single-branch fallback
+  // 2-5. Smart Auto chain (recorded → fork-point → merge-base → empty-tree)
+  const [autoResult, refs] = await Promise.all([computeAutoBase(), refsPromise]);
   return {
-    baseRef: EMPTY_TREE_SHA,
-    baseSha: EMPTY_TREE_SHA,
-    source: 'empty-tree',
-    availableRefs: await availableRefsPromise,
+    ...autoResult,
+    autoBase: {
+      baseRef: autoResult.baseRef,
+      baseSha: autoResult.baseSha,
+      source: autoResult.source,
+    },
+    ...refs,
   };
 }
 
