@@ -12,7 +12,12 @@ import * as git from '../sidecars/review/lib/git.mjs';
 import { createSwarmWatcher } from '../sidecars/review/lib/swarm.mjs';
 import { createStateStore } from '../sidecars/review/lib/state.mjs';
 import { createChangeHub } from '../sidecars/review/lib/watcher.mjs';
-import { createReviewRouter, HttpError } from '../sidecars/review/lib/router.mjs';
+import {
+  createReviewRouter,
+  HttpError,
+  isGitLfsPointer,
+  sniffImageMime,
+} from '../sidecars/review/lib/router.mjs';
 import * as mainModule from '../sidecars/review/main.mjs';
 const { createStandaloneServer } = mainModule;
 
@@ -2767,5 +2772,500 @@ describe('review router and standalone server', () => {
 
     router.close();
     hub.close();
+  });
+});
+
+describe('image blob route, magic-byte sniffing, and LFS detection', () => {
+  const tmpRoots = [];
+  const UI_TOKEN = 'test-blob-token-99999';
+  const CONV_ID = '22222222-3333-4444-5555-666666666666';
+
+  const PNG_BYTES = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+  const PNG_BYTES_V2 = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x53,
+  ]);
+  const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  const WEBP_BYTES = Buffer.concat([
+    Buffer.from('RIFF', 'ascii'),
+    Buffer.from([0x10, 0x00, 0x00, 0x00]),
+    Buffer.from('WEBP', 'ascii'),
+    Buffer.from('VP8 ', 'ascii'),
+  ]);
+  const GIF_BYTES = Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;', 'binary');
+  const BMP_BYTES = Buffer.from([0x42, 0x4d, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  const ICO_BYTES = Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10]);
+  const CUR_BYTES = Buffer.from([0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x10, 0x10]);
+  const AVIF_MAJOR_BYTES = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x14]),
+    Buffer.from('ftyp', 'ascii'),
+    Buffer.from('avif', 'ascii'),
+    Buffer.from([0x00, 0x00, 0x00, 0x00]),
+    Buffer.from('mif1', 'ascii'),
+  ]);
+  const AVIF_COMPAT_BYTES = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x18]),
+    Buffer.from('ftyp', 'ascii'),
+    Buffer.from('mif1', 'ascii'),
+    Buffer.from([0x00, 0x00, 0x00, 0x00]),
+    Buffer.from('miaf', 'ascii'),
+    Buffer.from('avis', 'ascii'),
+  ]);
+  const SVG_BYTES = Buffer.from(
+    '\uFEFF<?xml version="1.0" encoding="UTF-8"?>\n<!-- comment -->\n<!DOCTYPE svg>\n<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>',
+    'utf8',
+  );
+  const LFS_POINTER_BYTES = Buffer.from(
+    'version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n',
+    'utf8',
+  );
+
+  let appDataDir;
+  let dataDir;
+  let repoDir;
+  let realRepoDir;
+  let wtDir;
+  let realWtDir;
+  let baseSha;
+  let headSha;
+  let server;
+  let baseUrl;
+  let port;
+  let router;
+
+  async function postRaw(route, body, token = UI_TOKEN) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (token !== null) {
+      headers['X-Sidecar-Token'] = token;
+    }
+    const res = await fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+    const arrayBuffer = await res.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+    let json = null;
+    try {
+      json = JSON.parse(buffer.toString('utf8'));
+    } catch {
+      json = null;
+    }
+    return { status: res.status, headers: res.headers, buffer, json };
+  }
+
+  before(async () => {
+    appDataDir = makeTempDir('agy-blob-appdata-');
+    dataDir = makeTempDir('agy-blob-data-');
+    repoDir = makeTempDir('agy-blob-repo-');
+    const wtParent = makeTempDir('agy-blob-wt-');
+    wtDir = path.join(wtParent, 'worker-wt');
+    tmpRoots.push(appDataDir, dataDir, repoDir, wtParent);
+
+    realRepoDir = fs.realpathSync(repoDir);
+    runGitSync(realRepoDir, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(realRepoDir, 'README.md'), 'hello\n', 'utf8');
+    fs.writeFileSync(path.join(realRepoDir, 'logo.png'), PNG_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'photo.jpg'), JPEG_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'banner.webp'), WEBP_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'anim.gif'), GIF_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'tile.bmp'), BMP_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'favicon.ico'), ICO_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'hero.avif'), AVIF_MAJOR_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'icon.svg'), SVG_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'deleted.png'), PNG_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'old-name.png'), PNG_BYTES);
+    fs.writeFileSync(path.join(realRepoDir, 'fake.png'), Buffer.from('<html><body>hi</body></html>', 'utf8'));
+    fs.writeFileSync(path.join(realRepoDir, 'lfs.png'), LFS_POINTER_BYTES);
+    fs.symlinkSync('logo.png', path.join(realRepoDir, 'link.png'));
+    runGitSync(realRepoDir, ['add', '.']);
+    runGitSync(realRepoDir, ['commit', '-m', 'chore: initial images']);
+    baseSha = runGitSync(realRepoDir, ['rev-parse', 'HEAD']);
+
+    // Commit changes for modified, added, deleted, renamed
+    fs.writeFileSync(path.join(realRepoDir, 'logo.png'), PNG_BYTES_V2);
+    fs.writeFileSync(path.join(realRepoDir, 'added.png'), PNG_BYTES);
+    fs.rmSync(path.join(realRepoDir, 'deleted.png'));
+    runGitSync(realRepoDir, ['mv', 'old-name.png', 'new-name.png']);
+    runGitSync(realRepoDir, ['add', '-A']);
+    runGitSync(realRepoDir, ['commit', '-m', 'feat: update images']);
+    headSha = runGitSync(realRepoDir, ['rev-parse', 'HEAD']);
+
+    // Uncommitted override on logo.png to verify includeUncommitted: false vs true
+    const UNCOMMITTED_PNG = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x54,
+    ]);
+    fs.writeFileSync(path.join(realRepoDir, 'logo.png'), UNCOMMITTED_PNG);
+
+    // Oversized file (just over MAX_IMAGE_BLOB_BYTES)
+    const oversized = Buffer.alloc(git.MAX_IMAGE_BLOB_BYTES + 16, 0x41);
+    PNG_BYTES.copy(oversized, 0);
+    fs.writeFileSync(path.join(realRepoDir, 'huge.png'), oversized);
+
+    // Share worktree
+    runGitSync(realRepoDir, ['worktree', 'add', '-b', 'wt/img-worker', wtDir, headSha]);
+    realWtDir = fs.realpathSync(wtDir);
+    fs.writeFileSync(path.join(realWtDir, 'wt-image.png'), PNG_BYTES_V2);
+
+    // Swarm state allowing realWtDir as active share worktree
+    const swarmDir = path.join(appDataDir, 'brain', CONV_ID, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'native', swarm_id: 's-blob', created_at: '2026-01-01T00:00:00Z' }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Blob Swarm',
+        members: {
+          'img-worker': {
+            role: 'worker',
+            phase: 'WORKING',
+            workspace_mode: 'share',
+            workspace: realWtDir,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const swarm = createSwarmWatcher({ appDataDir });
+    const state = createStateStore(dataDir);
+    router = createReviewRouter({
+      env,
+      git,
+      swarm,
+      state,
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => port,
+      uiToken: UI_TOKEN,
+    });
+
+    server = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    port = server.address().port;
+    baseUrl = `http://127.0.0.1:${port}`;
+
+    await postRaw('/api/context', {
+      conversationId: CONV_ID,
+      workspaceUris: [`file://${realRepoDir}`],
+    });
+  });
+
+  after(async () => {
+    if (server) {
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
+    for (const dir of tmpRoots) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('HttpError supports optional details payload', () => {
+    const plain = new HttpError(400, 'bad');
+    assert.equal(plain.status, 400);
+    assert.equal(plain.message, 'bad');
+    assert.equal(plain.details, null);
+
+    const detailed = new HttpError(413, 'too big', { code: 'BLOB_TOO_LARGE', byteLength: 11, maxBytes: 10 });
+    assert.equal(detailed.details.code, 'BLOB_TOO_LARGE');
+    assert.equal(detailed.details.byteLength, 11);
+    assert.equal(detailed.details.maxBytes, 10);
+  });
+
+  test('isGitLfsPointer detects valid LFS pointers and rejects invalid inputs', () => {
+    assert.equal(isGitLfsPointer(LFS_POINTER_BYTES), true);
+    assert.equal(
+      isGitLfsPointer(
+        Buffer.from('version https://git-lfs.github.com/spec/v1\r\noid sha256:abcdef\r\nsize 10\r\n', 'utf8'),
+      ),
+      true,
+    );
+    assert.equal(isGitLfsPointer(Buffer.alloc(0)), false);
+    assert.equal(isGitLfsPointer(PNG_BYTES), false);
+    assert.equal(isGitLfsPointer(Buffer.from('version https://git-lfs.github.com/spec/v1\nsize 10\n', 'utf8')), false);
+    assert.equal(isGitLfsPointer(Buffer.alloc(1025, 0x61)), false);
+  });
+
+  test('sniffImageMime identifies all supported formats and enforces svg/raster isolation', () => {
+    assert.equal(sniffImageMime(PNG_BYTES, 'a.png'), 'image/png');
+    assert.equal(sniffImageMime(JPEG_BYTES, 'a.jpg'), 'image/jpeg');
+    assert.equal(sniffImageMime(WEBP_BYTES, 'a.webp'), 'image/webp');
+    assert.equal(sniffImageMime(GIF_BYTES, 'a.gif'), 'image/gif');
+    assert.equal(sniffImageMime(BMP_BYTES, 'a.bmp'), 'image/bmp');
+    assert.equal(sniffImageMime(ICO_BYTES, 'a.ico'), 'image/x-icon');
+    assert.equal(sniffImageMime(CUR_BYTES, 'a.ico'), 'image/x-icon');
+    assert.equal(sniffImageMime(AVIF_MAJOR_BYTES, 'a.avif'), 'image/avif');
+    assert.equal(sniffImageMime(AVIF_COMPAT_BYTES, 'a.avif'), 'image/avif');
+    assert.equal(sniffImageMime(SVG_BYTES, 'a.svg'), 'image/svg+xml');
+    assert.equal(sniffImageMime(SVG_BYTES, 'a.png'), null);
+    assert.equal(sniffImageMime(PNG_BYTES, 'a.svg'), null);
+    assert.equal(sniffImageMime(Buffer.concat([SVG_BYTES, Buffer.from([0])]), 'a.svg'), null);
+    assert.equal(sniffImageMime(Buffer.from('<html></html>', 'utf8'), 'a.png'), null);
+    assert.equal(sniffImageMime(Buffer.alloc(0), 'a.png'), null);
+  });
+
+  test('POST /api/review/file-blob serves raw bytes and security headers for all supported image formats', async () => {
+    const cases = [
+      { filePath: 'logo.png', side: 'old', mime: 'image/png', bytes: PNG_BYTES },
+      { filePath: 'photo.jpg', side: 'old', mime: 'image/jpeg', bytes: JPEG_BYTES },
+      { filePath: 'banner.webp', side: 'old', mime: 'image/webp', bytes: WEBP_BYTES },
+      { filePath: 'anim.gif', side: 'old', mime: 'image/gif', bytes: GIF_BYTES },
+      { filePath: 'tile.bmp', side: 'old', mime: 'image/bmp', bytes: BMP_BYTES },
+      { filePath: 'favicon.ico', side: 'old', mime: 'image/x-icon', bytes: ICO_BYTES },
+      { filePath: 'hero.avif', side: 'old', mime: 'image/avif', bytes: AVIF_MAJOR_BYTES },
+      { filePath: 'icon.svg', side: 'old', mime: 'image/svg+xml', bytes: SVG_BYTES },
+    ];
+
+    for (const tc of cases) {
+      const res = await postRaw('/api/review/file-blob', {
+        conversationId: CONV_ID,
+        repoRoot: realRepoDir,
+        baseSha,
+        headRef: headSha,
+        filePath: tc.filePath,
+        side: tc.side,
+      });
+      assert.equal(res.status, 200, `expected 200 for ${tc.filePath}`);
+      assert.equal(res.headers.get('content-type'), tc.mime);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      assert.equal(res.headers.get('x-blob-byte-length'), String(tc.bytes.length));
+      assert.deepEqual(res.buffer, tc.bytes);
+      if (tc.mime === 'image/svg+xml') {
+        assert.equal(
+          res.headers.get('content-security-policy'),
+          "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        );
+      } else {
+        assert.equal(res.headers.get('content-security-policy'), null);
+      }
+    }
+  });
+
+  test('GET returns 405 and unauthenticated POST returns 401', async () => {
+    const getRes = await fetch(`${baseUrl}/api/review/file-blob?token=${encodeURIComponent(UI_TOKEN)}`);
+    assert.equal(getRes.status, 405);
+
+    const unauthRes = await postRaw(
+      '/api/review/file-blob',
+      {
+        conversationId: CONV_ID,
+        repoRoot: realRepoDir,
+        baseSha,
+        filePath: 'logo.png',
+        side: 'old',
+      },
+      null,
+    );
+    assert.equal(unauthRes.status, 401);
+  });
+
+  test('resolves old/new sides across modified, added, deleted, renamed, includeUncommitted, and share worktrees', async () => {
+    // Modified with includeUncommitted: false -> committed headSha bytes
+    const modCommitted = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      headRef: headSha,
+      includeUncommitted: false,
+      filePath: 'logo.png',
+      status: 'M',
+      side: 'new',
+    });
+    assert.equal(modCommitted.status, 200);
+    assert.deepEqual(modCommitted.buffer, PNG_BYTES_V2);
+
+    // Added: old is 404, new is 200
+    const addedOld = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      headRef: headSha,
+      filePath: 'added.png',
+      status: 'A',
+      side: 'old',
+    });
+    assert.equal(addedOld.status, 404);
+    assert.equal(addedOld.json?.code, 'BLOB_MISSING');
+
+    const addedNew = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      headRef: headSha,
+      filePath: 'added.png',
+      status: 'A',
+      side: 'new',
+    });
+    assert.equal(addedNew.status, 200);
+    assert.deepEqual(addedNew.buffer, PNG_BYTES);
+
+    // Deleted: old is 200, new is 404
+    const delOld = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      headRef: headSha,
+      filePath: 'deleted.png',
+      status: 'D',
+      side: 'old',
+    });
+    assert.equal(delOld.status, 200);
+    assert.deepEqual(delOld.buffer, PNG_BYTES);
+
+    const delNew = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      headRef: headSha,
+      filePath: 'deleted.png',
+      status: 'D',
+      side: 'new',
+    });
+    assert.equal(delNew.status, 404);
+    assert.equal(delNew.json?.code, 'BLOB_MISSING');
+
+    // Renamed: old uses oldPath
+    const renOld = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      headRef: headSha,
+      filePath: 'new-name.png',
+      oldPath: 'old-name.png',
+      status: 'R',
+      side: 'old',
+    });
+    assert.equal(renOld.status, 200);
+    assert.deepEqual(renOld.buffer, PNG_BYTES);
+
+    const renNew = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      headRef: headSha,
+      filePath: 'new-name.png',
+      oldPath: 'old-name.png',
+      status: 'R',
+      side: 'new',
+    });
+    assert.equal(renNew.status, 200);
+    assert.deepEqual(renNew.buffer, PNG_BYTES);
+
+    // Verified share worktree
+    const wtRes = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      worktreePath: realWtDir,
+      baseSha,
+      headRef: headSha,
+      filePath: 'wt-image.png',
+      status: 'A',
+      side: 'new',
+    });
+    assert.equal(wtRes.status, 200);
+    assert.deepEqual(wtRes.buffer, PNG_BYTES_V2);
+
+    // Vanished worktree -> 404 BLOB_MISSING
+    const vanishedRes = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      worktreePath: path.join(path.dirname(realWtDir), 'does-not-exist'),
+      baseSha,
+      filePath: 'wt-image.png',
+      side: 'new',
+    });
+    assert.equal(vanishedRes.status, 404);
+    assert.equal(vanishedRes.json?.code, 'BLOB_MISSING');
+  });
+
+  test('rejects invalid side, traversal, non-image, fake PNG, LFS pointer, oversized blob, symlink, and missing file', async () => {
+    const badSide = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      filePath: 'logo.png',
+      side: 'middle',
+    });
+    assert.equal(badSide.status, 400);
+
+    const traversal = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      filePath: '../secret.png',
+      side: 'new',
+    });
+    assert.equal(traversal.status, 403);
+
+    const nonImage = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      filePath: 'README.md',
+      side: 'old',
+    });
+    assert.equal(nonImage.status, 415);
+    assert.equal(nonImage.json?.code, 'UNSUPPORTED_IMAGE');
+
+    const fakePng = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      filePath: 'fake.png',
+      side: 'old',
+    });
+    assert.equal(fakePng.status, 415);
+    assert.equal(fakePng.json?.code, 'UNSUPPORTED_IMAGE');
+
+    const lfs = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      filePath: 'lfs.png',
+      side: 'old',
+    });
+    assert.equal(lfs.status, 415);
+    assert.equal(lfs.json?.code, 'LFS_POINTER');
+
+    const huge = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      includeUncommitted: true,
+      filePath: 'huge.png',
+      side: 'new',
+    });
+    assert.equal(huge.status, 413);
+    assert.equal(huge.json?.code, 'BLOB_TOO_LARGE');
+    assert.ok(huge.json?.byteLength > git.MAX_IMAGE_BLOB_BYTES);
+    assert.equal(huge.json?.maxBytes, git.MAX_IMAGE_BLOB_BYTES);
+
+    const symlink = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      includeUncommitted: true,
+      filePath: 'link.png',
+      side: 'new',
+    });
+    assert.equal(symlink.status, 415);
+    assert.equal(symlink.json?.code, 'UNSUPPORTED_IMAGE');
+
+    const missing = await postRaw('/api/review/file-blob', {
+      conversationId: CONV_ID,
+      repoRoot: realRepoDir,
+      baseSha,
+      filePath: 'nonexistent.png',
+      side: 'old',
+    });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.json?.code, 'BLOB_MISSING');
   });
 });

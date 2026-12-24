@@ -31,6 +31,8 @@ const MIME_TYPES = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
@@ -49,15 +51,151 @@ const INACTIVE_SWARM_STATE = {
   latestSeq: 0,
 };
 
+const PREVIEWABLE_IMAGE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.avif',
+  '.bmp',
+  '.ico',
+  '.svg',
+]);
+
+const LFS_POINTER_PREFIX_LF = 'version https://git-lfs.github.com/spec/v1\n';
+const LFS_POINTER_PREFIX_CRLF = 'version https://git-lfs.github.com/spec/v1\r\n';
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SVG_START_RE = /^<svg(?=[\s>/])/i;
+
+/**
+ * Detects whether a raw blob buffer is a Git LFS pointer file.
+ *
+ * @param {Buffer} buffer
+ * @returns {boolean}
+ */
+export function isGitLfsPointer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > 1024) {
+    return false;
+  }
+  const text = buffer.toString('utf8');
+  const hasPrefix =
+    text.startsWith(LFS_POINTER_PREFIX_LF) || text.startsWith(LFS_POINTER_PREFIX_CRLF);
+  if (!hasPrefix) {
+    return false;
+  }
+  return text.includes('\noid sha256:');
+}
+
+function stripSvgPreamble(text) {
+  let s = text.startsWith('\uFEFF') ? text.slice(1) : text;
+  while (s.length > 0) {
+    s = s.trimStart();
+    if (s.startsWith('<?xml')) {
+      const end = s.indexOf('?>');
+      if (end === -1) return '';
+      s = s.slice(end + 2);
+      continue;
+    }
+    if (s.startsWith('<!--')) {
+      const end = s.indexOf('-->');
+      if (end === -1) return '';
+      s = s.slice(end + 3);
+      continue;
+    }
+    if (/^<!DOCTYPE\b/i.test(s)) {
+      const end = s.indexOf('>');
+      if (end === -1) return '';
+      s = s.slice(end + 1);
+      continue;
+    }
+    break;
+  }
+  return s;
+}
+
+/**
+ * Sniffs the image MIME type from raw magic bytes (or SVG structure for `.svg`
+ * files only). Enforces strict isolation between SVG and raster extensions.
+ *
+ * @param {Buffer} buffer
+ * @param {string} filePath
+ * @returns {string | null}
+ */
+export function sniffImageMime(buffer, filePath) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return null;
+  }
+  const ext = typeof filePath === 'string' ? path.extname(filePath).toLowerCase() : '';
+  if (ext === '.svg') {
+    if (buffer.includes(0)) {
+      return null;
+    }
+    const stripped = stripSvgPreamble(buffer.toString('utf8'));
+    return SVG_START_RE.test(stripped) ? 'image/svg+xml' : null;
+  }
+
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(PNG_MAGIC)) {
+    return 'image/png';
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buffer.length >= 6) {
+    const gifSig = buffer.toString('ascii', 0, 6);
+    if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
+      return 'image/gif';
+    }
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  if (buffer.length >= 2 && buffer[0] === 0x42 && buffer[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  if (
+    buffer.length >= 4 &&
+    buffer[0] === 0x00 &&
+    buffer[1] === 0x00 &&
+    (buffer[2] === 0x01 || buffer[2] === 0x02) &&
+    buffer[3] === 0x00
+  ) {
+    return 'image/x-icon';
+  }
+  if (buffer.length >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp') {
+    const boxSize = buffer.readUInt32BE(0);
+    if (boxSize >= 12) {
+      const majorBrand = buffer.toString('ascii', 8, 12);
+      if (majorBrand === 'avif' || majorBrand === 'avis') {
+        return 'image/avif';
+      }
+      const boxEnd = Math.min(boxSize, buffer.length);
+      for (let offset = 16; offset + 4 <= boxEnd; offset += 4) {
+        const brand = buffer.toString('ascii', offset, offset + 4);
+        if (brand === 'avif' || brand === 'avis') {
+          return 'image/avif';
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export class HttpError extends Error {
   /**
    * @param {number} status
    * @param {string} message
+   * @param {Record<string, unknown> | null} [details]
    */
-  constructor(status, message) {
+  constructor(status, message, details = null) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -219,7 +357,10 @@ function requireNonEmptyString(value, fieldName) {
 
 function errorToResponse(err) {
   if (err instanceof HttpError) {
-    return jsonResponse(err.status, { error: err.message });
+    return jsonResponse(
+      err.status,
+      err.details ? { error: err.message, ...err.details } : { error: err.message },
+    );
   }
   if (err && err.code === 'EACCES_PATH') {
     return jsonResponse(403, { error: err.message || 'Path access denied' });
@@ -809,6 +950,16 @@ export function createReviewRouter({
     });
   }
 
+  function registerRawPost(route, handler) {
+    postRoutes.set(route, async (data = {}, reqCtx = {}) => {
+      try {
+        return await handler(data && typeof data === 'object' ? data : {}, reqCtx);
+      } catch (err) {
+        return errorToResponse(err);
+      }
+    });
+  }
+
   async function buildLauncherSummary(data, { signal, useGitCache = false } = {}) {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const { repos, activeRepo } = await resolveReposAndActive(conversationId, data.repoRoot);
@@ -1314,6 +1465,118 @@ export function createReviewRouter({
       patch: patchRes.patch,
       isBinary: patchRes.isBinary,
       truncated: patchRes.truncated,
+    };
+  });
+
+  // 5a. POST /api/review/file-blob (raw binary image response)
+  registerRawPost('/api/review/file-blob', async (data, reqCtx) => {
+    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
+    const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
+
+    if (data.side !== 'old' && data.side !== 'new') {
+      throw new HttpError(400, "side must be 'old' or 'new'");
+    }
+    const side = data.side;
+
+    const headRef =
+      typeof data.headRef === 'string' && data.headRef.trim().length > 0
+        ? data.headRef.trim()
+        : 'HEAD';
+    git.assertSafeRef(headRef, 'headRef');
+
+    const baseSha =
+      typeof data.baseSha === 'string' && data.baseSha.trim().length > 0
+        ? data.baseSha.trim()
+        : null;
+    if (baseSha !== null) {
+      git.assertSafeRef(baseSha, 'baseSha');
+    }
+
+    const includeUncommitted =
+      data.includeUncommitted !== undefined ? Boolean(data.includeUncommitted) : true;
+
+    let validated;
+    try {
+      validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, data);
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 404) {
+        throw new HttpError(404, err.message, { code: 'BLOB_MISSING' });
+      }
+      throw err;
+    }
+
+    const targetPath =
+      side === 'old' ? validated.oldPath || validated.filePath : validated.filePath;
+    const ext = path.extname(targetPath).toLowerCase();
+    if (!PREVIEWABLE_IMAGE_EXTENSIONS.has(ext)) {
+      throw new HttpError(415, 'Unsupported image file extension', {
+        code: 'UNSUPPORTED_IMAGE',
+      });
+    }
+
+    let blobRes;
+    try {
+      blobRes = await git.readFileBlob(validated.targetRoot, baseSha, headRef, validated.filePath, {
+        side,
+        oldPath: validated.oldPath ?? null,
+        status: validated.status,
+        includeUncommitted,
+        maxBytes: git.MAX_IMAGE_BLOB_BYTES,
+        signal: reqCtx.signal,
+      });
+    } catch (err) {
+      if (validated.verifiedWorktreePath && git.isVanishedError(err, validated.verifiedWorktreePath)) {
+        throw new HttpError(404, 'Worktree vanished while reading image blob', {
+          code: 'BLOB_MISSING',
+        });
+      }
+      throw err;
+    }
+
+    if (blobRes.status === 'missing') {
+      throw new HttpError(404, 'Image blob not found', { code: 'BLOB_MISSING' });
+    }
+    if (blobRes.status === 'too_large') {
+      throw new HttpError(413, 'Image blob exceeds size limit', {
+        code: 'BLOB_TOO_LARGE',
+        byteLength: blobRes.byteLength,
+        maxBytes: blobRes.maxBytes,
+      });
+    }
+    if (blobRes.status === 'non_regular') {
+      throw new HttpError(415, 'Non-regular file cannot be previewed as an image', {
+        code: 'UNSUPPORTED_IMAGE',
+      });
+    }
+
+    if (isGitLfsPointer(blobRes.buffer)) {
+      throw new HttpError(415, 'Git LFS pointer cannot be previewed', {
+        code: 'LFS_POINTER',
+      });
+    }
+
+    const mime = sniffImageMime(blobRes.buffer, targetPath);
+    if (!mime) {
+      throw new HttpError(415, 'File content is not a supported image format', {
+        code: 'UNSUPPORTED_IMAGE',
+      });
+    }
+
+    const headers = {
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+      'X-Blob-Byte-Length': String(blobRes.byteLength),
+    };
+    if (mime === 'image/svg+xml') {
+      headers['Content-Security-Policy'] =
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    }
+
+    return {
+      status: 200,
+      contentType: mime,
+      headers,
+      body: blobRes.buffer,
     };
   });
 
