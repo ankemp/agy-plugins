@@ -1,28 +1,35 @@
-import type {
-  AddCommentRequest,
-  AddCommentResponse,
-  DeleteCommentRequest,
-  DeleteCommentResponse,
-  FileDiffRequest,
-  FileDiffResponse,
-  FileDiffsBatchRequest,
-  FileDiffsBatchResponse,
-  PlanArtifactRequest,
-  PlanArtifactResponse,
-  ReviewSnapshotDataResponse,
-  ReviewSnapshotRequest,
-  ReviewSnapshotResponse,
-  ReviewStreamRequest,
-  SendReviewRoundRequest,
-  SendReviewRoundResponse,
-  SetBaseRefRequest,
-  SetBaseRefResponse,
-  SetFileViewedRequest,
-  SetFileViewedResponse,
-  UpdateCommentRequest,
-  UpdateCommentResponse,
-  UpdateReviewRoundRequest,
-  UpdateReviewRoundResponse,
+import {
+  EMPTY_TREE_SHA,
+  type AddCommentRequest,
+  type AddCommentResponse,
+  type DeleteCommentRequest,
+  type DeleteCommentResponse,
+  type DiffFileSummary,
+  type FileBlobRequest,
+  type FileBlobResult,
+  type FileBlobSide,
+  type FileDiffRequest,
+  type FileDiffResponse,
+  type FileDiffsBatchRequest,
+  type FileDiffsBatchResponse,
+  type FileImageDiffState,
+  type ImageSideState,
+  type PlanArtifactRequest,
+  type PlanArtifactResponse,
+  type ReviewSnapshotDataResponse,
+  type ReviewSnapshotRequest,
+  type ReviewSnapshotResponse,
+  type ReviewStreamRequest,
+  type SendReviewRoundRequest,
+  type SendReviewRoundResponse,
+  type SetBaseRefRequest,
+  type SetBaseRefResponse,
+  type SetFileViewedRequest,
+  type SetFileViewedResponse,
+  type UpdateCommentRequest,
+  type UpdateCommentResponse,
+  type UpdateReviewRoundRequest,
+  type UpdateReviewRoundResponse,
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'agy_review_token';
@@ -31,11 +38,20 @@ let memoryToken: string | null = null;
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
+  readonly details?: Record<string, unknown>;
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
+    this.details = details;
   }
 }
 
@@ -92,6 +108,30 @@ export interface ApiRequestOptions {
   signal?: AbortSignal;
 }
 
+function toApiError(res: Response, text: string): ApiError {
+  let parsed: unknown = null;
+  if (text.length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  const obj =
+    parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, unknown>)
+      : null;
+  const serverMessage =
+    obj && typeof obj.error === 'string' ? obj.error : null;
+  const code = obj && typeof obj.code === 'string' ? obj.code : undefined;
+  return new ApiError(
+    res.status,
+    serverMessage || res.statusText || `HTTP ${res.status}`,
+    code,
+    obj ?? undefined,
+  );
+}
+
 export async function apiPost<TReq, TRes>(
   path: string,
   body: TReq,
@@ -113,6 +153,10 @@ export async function apiPost<TReq, TRes>(
   });
 
   const text = await res.text();
+  if (!res.ok) {
+    throw toApiError(res, text);
+  }
+
   let parsed: unknown = null;
   if (text.length > 0) {
     try {
@@ -122,21 +166,203 @@ export async function apiPost<TReq, TRes>(
     }
   }
 
-  if (!res.ok) {
-    const serverMessage =
-      parsed &&
-      typeof parsed === 'object' &&
-      'error' in parsed &&
-      typeof (parsed as { error: unknown }).error === 'string'
-        ? (parsed as { error: string }).error
-        : null;
-    throw new ApiError(
-      res.status,
-      serverMessage || res.statusText || `HTTP ${res.status}`,
-    );
+  return parsed as TRes;
+}
+
+export async function apiPostBlob<TReq>(
+  path: string,
+  body: TReq,
+  opts?: ApiRequestOptions,
+): Promise<FileBlobResult> {
+  const token = memoryToken ?? readStoredToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers['X-Sidecar-Token'] = token;
   }
 
-  return parsed as TRes;
+  const res = await fetch(path, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw toApiError(res, text);
+  }
+
+  const blob = await res.blob();
+  const rawLen = res.headers.get('X-Blob-Byte-Length');
+  const parsedLen = rawLen !== null ? Number(rawLen) : Number.NaN;
+  const byteLength =
+    Number.isFinite(parsedLen) && parsedLen >= 0 ? parsedLen : blob.size;
+  const rawMime = res.headers.get('Content-Type');
+  const mimeType =
+    (rawMime ? rawMime.split(';')[0]?.trim() : '') ||
+    blob.type ||
+    'application/octet-stream';
+
+  return { blob, byteLength, mimeType };
+}
+
+export function fetchFileBlob(
+  req: FileBlobRequest,
+  opts?: ApiRequestOptions,
+): Promise<FileBlobResult> {
+  return apiPostBlob<FileBlobRequest>('/api/review/file-blob', req, opts);
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function makeAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('Aborted', 'AbortError');
+  }
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function revokeImageDiffUrls(
+  diff: FileImageDiffState | undefined,
+): void {
+  if (!diff) return;
+  if (diff.old.status === 'ok') {
+    URL.revokeObjectURL(diff.old.objectUrl);
+  }
+  if (diff.new.status === 'ok') {
+    URL.revokeObjectURL(diff.new.objectUrl);
+  }
+}
+
+export async function fetchFileImageDiff(
+  params: {
+    repoRoot: string;
+    conversationId?: string | null;
+    baseSha: string | null;
+    headRef?: string;
+    includeUncommitted?: boolean;
+    file: DiffFileSummary;
+  },
+  opts?: ApiRequestOptions,
+): Promise<FileImageDiffState> {
+  const { file, baseSha } = params;
+  const hasBase = Boolean(baseSha && baseSha !== EMPTY_TREE_SHA);
+  const shouldFetchOld =
+    file.status !== 'A' && file.status !== 'U' && hasBase;
+  const shouldFetchNew = file.status !== 'D';
+
+  const createdUrls: string[] = [];
+  const revokeCreated = () => {
+    while (createdUrls.length > 0) {
+      const url = createdUrls.pop();
+      if (url) URL.revokeObjectURL(url);
+    }
+  };
+
+  const fetchSide = async (side: FileBlobSide): Promise<ImageSideState> => {
+    const req: FileBlobRequest = {
+      repoRoot: params.repoRoot,
+      baseSha,
+      filePath: file.path,
+      status: file.status,
+      side,
+      ...(file.worktreePath !== undefined
+        ? { worktreePath: file.worktreePath }
+        : {}),
+      ...(params.conversationId
+        ? { conversationId: params.conversationId }
+        : {}),
+      ...(params.headRef !== undefined ? { headRef: params.headRef } : {}),
+      ...(params.includeUncommitted !== undefined
+        ? { includeUncommitted: params.includeUncommitted }
+        : {}),
+      ...((file.status === 'R' || file.status === 'C') &&
+      file.oldPath !== undefined
+        ? { oldPath: file.oldPath }
+        : {}),
+    };
+
+    try {
+      const result = await fetchFileBlob(req, opts);
+      const objectUrl = URL.createObjectURL(result.blob);
+      createdUrls.push(objectUrl);
+      return {
+        status: 'ok',
+        objectUrl,
+        byteLength: result.byteLength,
+        mimeType: result.mimeType,
+      };
+    } catch (err) {
+      if (isAbortError(err)) {
+        throw err;
+      }
+      if (err instanceof ApiError) {
+        if (err.status === 401) {
+          throw err;
+        }
+        if (err.code === 'BLOB_MISSING' || err.status === 404) {
+          return { status: 'missing' };
+        }
+        if (err.code === 'BLOB_TOO_LARGE' || err.status === 413) {
+          const byteLength =
+            typeof err.details?.byteLength === 'number'
+              ? err.details.byteLength
+              : 0;
+          const maxBytes =
+            typeof err.details?.maxBytes === 'number'
+              ? err.details.maxBytes
+              : 0;
+          return {
+            status: 'too_large',
+            byteLength,
+            maxBytes,
+            message: err.message,
+          };
+        }
+        if (err.code === 'LFS_POINTER') {
+          return { status: 'lfs_pointer', message: err.message };
+        }
+        if (err.code === 'UNSUPPORTED_IMAGE' || err.status === 415) {
+          return { status: 'unsupported', message: err.message };
+        }
+        return { status: 'error', message: err.message };
+      }
+      return {
+        status: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  try {
+    const [oldState, newState] = await Promise.all([
+      shouldFetchOld
+        ? fetchSide('old')
+        : Promise.resolve<ImageSideState>({ status: 'missing' }),
+      shouldFetchNew
+        ? fetchSide('new')
+        : Promise.resolve<ImageSideState>({ status: 'missing' }),
+    ]);
+
+    if (opts?.signal?.aborted) {
+      revokeCreated();
+      throw makeAbortError();
+    }
+
+    return { old: oldState, new: newState };
+  } catch (err) {
+    revokeCreated();
+    throw err;
+  }
 }
 
 export function fetchSnapshot(

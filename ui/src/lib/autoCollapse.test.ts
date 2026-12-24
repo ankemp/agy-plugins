@@ -40,11 +40,52 @@ describe('shouldAutoCollapse', () => {
     });
   });
 
-  it('collapses binary files', () => {
-    expect(shouldAutoCollapse(makeFile({ path: 'assets/logo.png', isBinary: true }))).toEqual({
+  it('collapses non-image binary files', () => {
+    expect(shouldAutoCollapse(makeFile({ path: 'assets/font.woff2', isBinary: true }))).toEqual({
       collapsed: true,
       reason: 'binary',
     });
+  });
+
+  it.each([
+    ['assets/logo.png', 'M'],
+    ['assets/banner.webp', 'A'],
+    ['assets/photo.jpg', 'U'],
+  ] as const)('does not auto-collapse previewable raster image %s (%s)', (path, status) => {
+    expect(shouldAutoCollapse(makeFile({ path, status, isBinary: true }))).toEqual({
+      collapsed: false,
+    });
+  });
+
+  it('collapses deleted raster and svg images with reason deleted', () => {
+    expect(shouldAutoCollapse(makeFile({ path: 'assets/old.png', status: 'D', isBinary: true }))).toEqual({
+      collapsed: true,
+      reason: 'deleted',
+    });
+    expect(shouldAutoCollapse(makeFile({ path: 'assets/old.svg', status: 'D', isBinary: false }))).toEqual({
+      collapsed: true,
+      reason: 'deleted',
+    });
+  });
+
+  it('still collapses generated images under dist/', () => {
+    expect(shouldAutoCollapse(makeFile({ path: 'dist/logo.png', status: 'M', isBinary: true }))).toEqual({
+      collapsed: true,
+      reason: 'generated',
+    });
+  });
+
+  it('exempts large non-binary raster images and SVGs from large auto-collapse', () => {
+    expect(
+      shouldAutoCollapse(
+        makeFile({ path: 'assets/big.png', status: 'M', isBinary: false, additions: 900, deletions: 50 }),
+      ),
+    ).toEqual({ collapsed: false });
+    expect(
+      shouldAutoCollapse(
+        makeFile({ path: 'assets/diagram.svg', status: 'M', isBinary: false, additions: 1000, deletions: 200 }),
+      ),
+    ).toEqual({ collapsed: false });
   });
 
   it.each([

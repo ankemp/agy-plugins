@@ -2,14 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   apiPost,
+  fetchFileBlob,
   fetchFileDiff,
   fetchFileDiffs,
+  fetchFileImageDiff,
   fetchSnapshot,
   initAuthFromUrl,
   openReviewStream,
   resetAuthTokenForTests,
+  revokeImageDiffUrls,
 } from './client';
-import type { ReviewSnapshotDataResponse } from './types';
+import { EMPTY_TREE_SHA, type DiffFileSummary, type ReviewSnapshotDataResponse } from './types';
 
 const TOKEN_STORAGE_KEY = 'agy_review_token';
 
@@ -466,5 +469,376 @@ describe('api client auth & transport', () => {
 
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     expect(releaseLockSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('file blob & image diff client', () => {
+  const makeImgFile = (overrides: Partial<DiffFileSummary> = {}): DiffFileSummary => ({
+    path: 'assets/logo.png',
+    status: 'M',
+    additions: 0,
+    deletions: 0,
+    isBinary: true,
+    contentHash: 'h1',
+    hasUncommitted: false,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    resetAuthTokenForTests();
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'blob-tok');
+    initAuthFromUrl();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('fetchFileBlob sends POST with X-Sidecar-Token (no ?token=) and returns FileBlobResult', async () => {
+    const payload = new Uint8Array([137, 80, 78, 71]);
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(payload, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Blob-Byte-Length': '4',
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await fetchFileBlob({
+      repoRoot: '/repo',
+      baseSha: 'abc123',
+      filePath: 'assets/logo.png',
+      status: 'M',
+      side: 'new',
+    });
+
+    expect(result.mimeType).toBe('image/png');
+    expect(result.byteLength).toBe(4);
+    expect(result.blob).toBeInstanceOf(Blob);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/file-blob');
+    expect(url).not.toContain('token=');
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('blob-tok');
+  });
+
+  it('fetchFileBlob parses structured error code and details into ApiError', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: 'Image exceeds maximum size',
+            code: 'BLOB_TOO_LARGE',
+            byteLength: 12000000,
+            maxBytes: 10485760,
+          }),
+          {
+            status: 413,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+      ),
+    );
+
+    let caught: unknown;
+    try {
+      await fetchFileBlob({
+        repoRoot: '/repo',
+        baseSha: 'abc123',
+        filePath: 'assets/huge.png',
+        side: 'new',
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    const apiErr = caught as ApiError;
+    expect(apiErr.status).toBe(413);
+    expect(apiErr.code).toBe('BLOB_TOO_LARGE');
+    expect(apiErr.details).toMatchObject({
+      byteLength: 12000000,
+      maxBytes: 10485760,
+    });
+  });
+
+  it('fetchFileImageDiff only fetches new for A/U, only old for D, and both in parallel for M/R/C with oldPath and worktreePath', async () => {
+    let urlCounter = 0;
+    const createObjectURL = vi.fn(() => `blob:test-${++urlCounter}`);
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+    const makeOkResponse = () =>
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '3' },
+      });
+
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(makeOkResponse()));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Status A -> only new
+    const added = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      file: makeImgFile({ status: 'A' }),
+    });
+    expect(added.old).toEqual({ status: 'missing' });
+    expect(added.new.status).toBe('ok');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side).toBe('new');
+    revokeImageDiffUrls(added);
+
+    // Status U -> only new
+    fetchMock.mockClear();
+    const untracked = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      file: makeImgFile({ status: 'U' }),
+    });
+    expect(untracked.old).toEqual({ status: 'missing' });
+    expect(untracked.new.status).toBe('ok');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side).toBe('new');
+    revokeImageDiffUrls(untracked);
+
+    // Status D -> only old
+    fetchMock.mockClear();
+    const deleted = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      file: makeImgFile({ status: 'D' }),
+    });
+    expect(deleted.old.status).toBe('ok');
+    expect(deleted.new).toEqual({ status: 'missing' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side).toBe('old');
+    revokeImageDiffUrls(deleted);
+
+    // Status R with oldPath and worktreePath -> both sides
+    fetchMock.mockClear();
+    const renamed = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      file: makeImgFile({
+        status: 'R',
+        path: 'assets/new.png',
+        oldPath: 'assets/old.png',
+        worktreePath: '/wt/worker-1',
+      }),
+    });
+    expect(renamed.old.status).toBe('ok');
+    expect(renamed.new.status).toBe('ok');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const bodies = fetchMock.mock.calls.map((c) =>
+      JSON.parse(String((c as [string, RequestInit])[1].body)),
+    );
+    expect(bodies.map((b) => b.side).sort()).toEqual(['new', 'old']);
+    for (const body of bodies) {
+      expect(body.oldPath).toBe('assets/old.png');
+      expect(body.worktreePath).toBe('/wt/worker-1');
+    }
+    revokeImageDiffUrls(renamed);
+
+    // Status C -> both sides with oldPath
+    fetchMock.mockClear();
+    const copied = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      file: makeImgFile({
+        status: 'C',
+        path: 'assets/copy.png',
+        oldPath: 'assets/orig.png',
+      }),
+    });
+    expect(copied.old.status).toBe('ok');
+    expect(copied.new.status).toBe('ok');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const copyBodies = fetchMock.mock.calls.map((c) =>
+      JSON.parse(String((c as [string, RequestInit])[1].body)),
+    );
+    for (const body of copyBodies) {
+      expect(body.oldPath).toBe('assets/orig.png');
+    }
+    revokeImageDiffUrls(copied);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(7);
+  });
+
+  it('fetchFileImageDiff skips old when baseSha is null or EMPTY_TREE_SHA', async () => {
+    const createObjectURL = vi.fn(() => 'blob:only-new');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(new Uint8Array([1, 2]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '2' },
+        }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    for (const baseSha of [null, EMPTY_TREE_SHA]) {
+      fetchMock.mockClear();
+      const diff = await fetchFileImageDiff({
+        repoRoot: '/repo',
+        baseSha,
+        file: makeImgFile({ status: 'M' }),
+      });
+      expect(diff.old).toEqual({ status: 'missing' });
+      expect(diff.new.status).toBe('ok');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side).toBe('new');
+      revokeImageDiffUrls(diff);
+    }
+  });
+
+  it('fetchFileImageDiff maps structured error responses cleanly into ImageSideState', async () => {
+    const fetchMock = vi
+      .fn()
+      // plain 404 (vanished worktree)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Worktree not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // BLOB_MISSING 404
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Missing blob', code: 'BLOB_MISSING' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // BLOB_TOO_LARGE 413
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: 'Too big',
+            code: 'BLOB_TOO_LARGE',
+            byteLength: 5000000,
+            maxBytes: 1000000,
+          }),
+          { status: 413, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // LFS_POINTER 415
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Git LFS pointer', code: 'LFS_POINTER' }), {
+          status: 415,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // UNSUPPORTED_IMAGE 415
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Unsupported format', code: 'UNSUPPORTED_IMAGE' }), {
+          status: 415,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 500 generic error
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Server failed' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      file: makeImgFile({ status: 'M' }),
+    });
+    expect(first).toEqual({
+      old: { status: 'missing' },
+      new: { status: 'missing' },
+    });
+
+    const second = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      file: makeImgFile({ status: 'M' }),
+    });
+    expect(second).toEqual({
+      old: { status: 'too_large', byteLength: 5000000, maxBytes: 1000000, message: 'Too big' },
+      new: { status: 'lfs_pointer', message: 'Git LFS pointer' },
+    });
+
+    const third = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      baseSha: 'base1',
+      file: makeImgFile({ status: 'M' }),
+    });
+    expect(third).toEqual({
+      old: { status: 'unsupported', message: 'Unsupported format' },
+      new: { status: 'error', message: 'Server failed' },
+    });
+  });
+
+  it('fetchFileImageDiff rethrows 401 and AbortError and revokes created object URLs on mid-flight abort', async () => {
+    const createObjectURL = vi.fn(() => 'blob:temp-1');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+    // 401 rethrow & revoke other ok side
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(new Uint8Array([1, 2]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '2' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        ),
+    );
+    await expect(
+      fetchFileImageDiff({
+        repoRoot: '/repo',
+        baseSha: 'base1',
+        file: makeImgFile({ status: 'M' }),
+      }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:temp-1');
+
+    // Mid-flight abort revokes created URLs and throws AbortError
+    revokeObjectURL.mockClear();
+    const controller = new AbortController();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async () => {
+        controller.abort();
+        return new Response(new Uint8Array([1, 2]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '2' },
+        });
+      }),
+    );
+    await expect(
+      fetchFileImageDiff(
+        {
+          repoRoot: '/repo',
+          baseSha: 'base1',
+          file: makeImgFile({ status: 'A' }),
+        },
+        { signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:temp-1');
   });
 });

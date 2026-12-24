@@ -1,4 +1,5 @@
 import type { DiffFileSummary } from '../api/types';
+import { isPreviewableImagePath } from './imageFiles';
 
 export const LAZY_FILE_THRESHOLD = 40;
 export const LAZY_LINE_THRESHOLD = 4000;
@@ -43,7 +44,9 @@ export function shouldAutoCollapse(file: DiffFileSummary): AutoCollapseResult {
     return { collapsed: true, reason: 'deleted' };
   }
 
-  if (file.isBinary) {
+  const isPreviewableImage = isPreviewableImagePath(file.path);
+
+  if (file.isBinary && !isPreviewableImage) {
     return { collapsed: true, reason: 'binary' };
   }
 
@@ -61,7 +64,7 @@ export function shouldAutoCollapse(file: DiffFileSummary): AutoCollapseResult {
     }
   }
 
-  if (file.additions + file.deletions > LARGE_FILE_LINE_THRESHOLD) {
+  if (!isPreviewableImage && file.additions + file.deletions > LARGE_FILE_LINE_THRESHOLD) {
     return { collapsed: true, reason: 'large' };
   }
 

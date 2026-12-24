@@ -243,6 +243,42 @@ export interface FileDiffsBatchResponse {
   diffs: Record<string, FileDiffResponse>;
 }
 
+export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+export type FileBlobSide = 'old' | 'new';
+
+export interface FileBlobRequest {
+  repoRoot: string;
+  worktreePath?: string;
+  conversationId?: string;
+  baseSha: string | null;
+  headRef?: string;
+  includeUncommitted?: boolean;
+  filePath: string;
+  oldPath?: string;
+  status?: DiffFileSummary['status'];
+  side: FileBlobSide;
+}
+
+export interface FileBlobResult {
+  blob: Blob;
+  byteLength: number;
+  mimeType: string;
+}
+
+export type ImageSideState =
+  | { status: 'ok'; objectUrl: string; byteLength: number; mimeType: string }
+  | { status: 'missing' }
+  | { status: 'too_large'; byteLength: number; maxBytes: number; message: string }
+  | { status: 'lfs_pointer'; message: string }
+  | { status: 'unsupported'; message: string }
+  | { status: 'error'; message: string };
+
+export interface FileImageDiffState {
+  old: ImageSideState;
+  new: ImageSideState;
+}
+
 export interface PlanArtifactRequest {
   conversationId: string;
   name: PlanArtifactName;
