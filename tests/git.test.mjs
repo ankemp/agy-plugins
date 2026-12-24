@@ -16,6 +16,7 @@ import {
   resolveCommitShas,
   getBranchDiffSummary,
   getFilePatch,
+  getFilePatchesBatch,
   listVerifiedWorktrees,
   getWorktreeChanges,
 } from '../sidecars/review/lib/git.mjs';
@@ -845,6 +846,218 @@ describe('git.mjs', () => {
       } finally {
         fs.rmSync(untrackedAbs, { force: true });
       }
+    });
+  });
+
+  describe('Task 1 batch diff streaming and LRU caches', () => {
+    it('getFilePatchesBatch returns matching patches for mixed tracked, renamed, glob-like, binary, truncated, and untracked files', async () => {
+      const batchRepo = path.join(tmpRoot, 'batch-repo');
+      initRepo(batchRepo, 'main');
+      const base = commitFile(batchRepo, 'keep.txt', 'alpha\nbeta\ngamma\n', 'base keep');
+      commitFile(batchRepo, 'gone.txt', 'delete me 1\ndelete me 2\n', 'base gone');
+      commitFile(batchRepo, 'old-name.txt', 'rename line 1\nrename line 2\nrename line 3\n', 'base rename');
+      const baseSha = gitSync(batchRepo, ['rev-parse', 'HEAD']);
+
+      gitSync(batchRepo, ['checkout', '-b', 'feat/batch']);
+      fs.writeFileSync(path.join(batchRepo, 'keep.txt'), 'alpha\nbeta-mod\ngamma\n');
+      fs.writeFileSync(path.join(batchRepo, 'added.txt'), 'new 1\nnew 2\n');
+      fs.writeFileSync(path.join(batchRepo, '[id].tsx'), 'export const id = 42;\n');
+      fs.writeFileSync(
+        path.join(batchRepo, 'pic.bin'),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]),
+      );
+      gitSync(batchRepo, ['add', '--', 'keep.txt', 'added.txt', '[id].tsx', 'pic.bin']);
+      gitSync(batchRepo, ['rm', 'gone.txt']);
+      gitSync(batchRepo, ['mv', 'old-name.txt', 'new-name.txt']);
+      execFileSync('git', ['commit', '-m', 'batch changes'], { cwd: batchRepo, encoding: 'utf8' });
+
+      const untrackedRel = 'draft-untracked.txt';
+      fs.writeFileSync(path.join(batchRepo, untrackedRel), 'draft line 1\ndraft line 2\n');
+
+      const items = [
+        { key: 'mod', filePath: 'keep.txt', status: 'M' },
+        { key: 'add', filePath: 'added.txt', status: 'A' },
+        { key: 'del', filePath: 'gone.txt', status: 'D' },
+        { key: 'ren', filePath: 'new-name.txt', oldPath: 'old-name.txt', status: 'R' },
+        { key: 'glob', filePath: '[id].tsx', status: 'A' },
+        { key: 'bin', filePath: 'pic.bin', status: 'A' },
+        { key: 'untracked', filePath: untrackedRel, status: 'U' },
+      ];
+
+      const batch = await getFilePatchesBatch(batchRepo, baseSha, 'HEAD', items, {
+        includeUncommitted: true,
+      });
+
+      assert.equal(Object.keys(batch).length, items.length);
+      assert.equal(batch.mod.path, 'keep.txt');
+      assert.ok(batch.mod.patch.includes('-beta'));
+      assert.ok(batch.mod.patch.includes('+beta-mod'));
+      assert.equal(batch.mod.isBinary, false);
+
+      assert.equal(batch.add.path, 'added.txt');
+      assert.ok(batch.add.patch.includes('+new 1'));
+
+      assert.equal(batch.del.path, 'gone.txt');
+      assert.ok(batch.del.patch.includes('-delete me 1'));
+
+      assert.equal(batch.ren.path, 'new-name.txt');
+      assert.ok(batch.ren.patch.includes('rename from old-name.txt'));
+      assert.ok(batch.ren.patch.includes('rename to new-name.txt'));
+
+      assert.equal(batch.glob.path, '[id].tsx');
+      assert.equal(
+        batch.glob.patch.split('\n').filter((l) => l.startsWith('diff --git ')).length,
+        1,
+      );
+      assert.ok(batch.glob.patch.includes('+export const id = 42;'));
+
+      assert.equal(batch.bin.path, 'pic.bin');
+      assert.equal(batch.bin.isBinary, true);
+
+      assert.equal(batch.untracked.path, untrackedRel);
+      assert.equal(batch.untracked.isBinary, false);
+      assert.ok(batch.untracked.patch.includes(`diff --git a/${untrackedRel} b/${untrackedRel}`));
+      assert.ok(batch.untracked.patch.includes('--- /dev/null'));
+      assert.ok(batch.untracked.patch.includes(`+++ b/${untrackedRel}`));
+      assert.ok(batch.untracked.patch.includes('@@ -0,0 +1,2 @@'));
+      assert.ok(batch.untracked.patch.includes('+draft line 1'));
+
+      // Verify maxPatchBytes truncation in batch mode
+      const truncated = await getFilePatchesBatch(
+        batchRepo,
+        baseSha,
+        'HEAD',
+        [
+          { key: 'mod', filePath: 'keep.txt', status: 'M' },
+          { key: 'untracked', filePath: untrackedRel, status: 'U' },
+        ],
+        { includeUncommitted: true, maxPatchBytes: 40 },
+      );
+      assert.equal(truncated.mod.truncated, true);
+      assert.ok(Buffer.byteLength(truncated.mod.patch, 'utf8') <= 40);
+      assert.equal(truncated.untracked.truncated, true);
+      assert.ok(Buffer.byteLength(truncated.untracked.patch, 'utf8') <= 40);
+
+      // Verify binary untracked file detection
+      const binUntracked = 'untracked.bin';
+      fs.writeFileSync(path.join(batchRepo, binUntracked), Buffer.from([0x01, 0x02, 0x00, 0x03]));
+      const binBatch = await getFilePatchesBatch(
+        batchRepo,
+        baseSha,
+        'HEAD',
+        [{ key: 'ub', filePath: binUntracked, status: 'U' }],
+        { includeUncommitted: true },
+      );
+      assert.equal(binBatch.ub.isBinary, true);
+
+      // Also verify unborn HEAD repo works with getFilePatchesBatch
+      const unbornBatchRepo = path.join(tmpRoot, 'unborn-batch-repo');
+      initRepo(unbornBatchRepo, 'main');
+      fs.writeFileSync(path.join(unbornBatchRepo, 'staged.txt'), 'staged line\n');
+      gitSync(unbornBatchRepo, ['add', '--', 'staged.txt']);
+      fs.writeFileSync(path.join(unbornBatchRepo, 'fresh.txt'), 'fresh line\n');
+      const unbornBatch = await getFilePatchesBatch(
+        unbornBatchRepo,
+        EMPTY_TREE_SHA,
+        'HEAD',
+        [
+          { key: 's', filePath: 'staged.txt', status: 'A' },
+          { key: 'u', filePath: 'fresh.txt', status: 'U' },
+        ],
+        { includeUncommitted: true },
+      );
+      assert.ok(unbornBatch.s.patch.includes('+staged line'));
+      assert.ok(unbornBatch.u.patch.includes('+fresh line'));
+      void base;
+    });
+
+    it('getFilePatch caches by opts.cacheKey and invalidates when cacheKey changes', async () => {
+      const cacheRepo = path.join(tmpRoot, 'patch-cache-repo');
+      initRepo(cacheRepo, 'main');
+      const base = commitFile(cacheRepo, 'file.txt', 'v1\n', 'v1');
+      fs.writeFileSync(path.join(cacheRepo, 'file.txt'), 'v2\n');
+
+      const p1 = await getFilePatch(cacheRepo, base, 'HEAD', 'file.txt', {
+        includeUncommitted: true,
+        status: 'M',
+        cacheKey: 'ck-1',
+      });
+      assert.ok(p1.patch.includes('+v2'));
+
+      // Mutate file on disk without changing cacheKey -> must serve cached v2 patch
+      fs.writeFileSync(path.join(cacheRepo, 'file.txt'), 'v3\n');
+      const p1Cached = await getFilePatch(cacheRepo, base, 'HEAD', 'file.txt', {
+        includeUncommitted: true,
+        status: 'M',
+        cacheKey: 'ck-1',
+      });
+      assert.equal(p1Cached.patch, p1.patch);
+      assert.ok(p1Cached.patch.includes('+v2'));
+
+      // Change cacheKey -> must invalidate and return v3 patch
+      const p2 = await getFilePatch(cacheRepo, base, 'HEAD', 'file.txt', {
+        includeUncommitted: true,
+        status: 'M',
+        cacheKey: 'ck-2',
+      });
+      assert.ok(p2.patch.includes('+v3'));
+      assert.notEqual(p2.patch, p1.patch);
+    });
+
+    it('listCommits caches immutable results by resolved headSha and distinct maxCommits while ignoring headSha for non-HEAD headRef', async () => {
+      const full1 = await listCommits(singleBranchRepo, EMPTY_TREE_SHA, 'HEAD', {
+        headSha: singleC2,
+        maxCommits: 1,
+      });
+      const full2 = await listCommits(singleBranchRepo, EMPTY_TREE_SHA, 'HEAD', {
+        headSha: singleC2,
+        maxCommits: 2,
+      });
+      assert.equal(full1.length, 1);
+      assert.equal(full1[0].sha, singleC2);
+      assert.equal(full2.length, 2);
+
+      // Mutate returned array/entry and verify cached entry is unaffected
+      full1[0].files.push('mutated.txt');
+      full1.pop();
+      const full1Again = await listCommits(singleBranchRepo, EMPTY_TREE_SHA, 'HEAD', {
+        headSha: singleC2,
+        maxCommits: 1,
+      });
+      assert.equal(full1Again.length, 1);
+      assert.equal(full1Again[0].files.includes('mutated.txt'), false);
+
+      // Non-HEAD headRef ignores opts.headSha and does not collide with mainRepo HEAD entry
+      const nonHead = await listCommits(mainRepo, mainBaseSha, featCommit1, {
+        headSha: featCommit3,
+      });
+      assert.deepEqual(
+        nonHead.map((c) => c.sha),
+        [featCommit1],
+      );
+      const headFull = await listCommits(mainRepo, mainBaseSha, 'HEAD', {
+        headSha: featCommit3,
+      });
+      assert.deepEqual(
+        headFull.map((c) => c.sha),
+        [featCommit1, featCommit2, featCommit3],
+      );
+    });
+
+    it('getFilePatchesBatch rejects with AbortError when passed an aborted AbortSignal', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        () =>
+          getFilePatchesBatch(
+            mainRepo,
+            mainBaseSha,
+            'HEAD',
+            [{ key: 'mod', filePath: 'keep.txt', status: 'M' }],
+            { signal: controller.signal },
+          ),
+        (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'),
+      );
     });
   });
 });

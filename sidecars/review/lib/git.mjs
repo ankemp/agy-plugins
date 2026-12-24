@@ -14,14 +14,19 @@ const BINARY_PROBE_BYTES = 8192;
 const MAX_CONCURRENT_GIT = 8;
 const MAX_SHA_CACHE_ENTRIES = 1024;
 const MAX_FILE_HASH_CACHE = 512;
+const MAX_COMMIT_LIST_CACHE = 128;
+const MAX_PATCH_CACHE = 128;
 const DEFAULT_EMPTY_TREE_MAX_COMMITS = 500;
 const ZERO_OID_RE = /^0+$/;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const TRACKED_STATUS_SET = new Set(['A', 'M', 'D', 'R', 'C']);
 const GIT_ENV = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
 
 const shaCache = new Map();
 const fileHashCache = new Map();
+const commitListCache = new Map();
+const patchCache = new Map();
 
 let activeGitSlots = 0;
 const gitWaitQueue = [];
@@ -375,9 +380,9 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
     assertSafeRef(recordedBaseSha, 'recordedBaseSha');
   }
 
-  const availableRefs = includeAvailableRefs
-    ? await listAvailableRefs(repoRoot, { signal })
-    : [];
+  const availableRefsPromise = includeAvailableRefs
+    ? listAvailableRefs(repoRoot, { signal })
+    : Promise.resolve([]);
 
   // 1. User override
   if (overrideBaseRef) {
@@ -386,7 +391,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
         baseRef: EMPTY_TREE_SHA,
         baseSha: EMPTY_TREE_SHA,
         source: 'override',
-        availableRefs,
+        availableRefs: await availableRefsPromise,
       };
     }
     const sha = await resolveCommitOrNull(repoRoot, overrideBaseRef, { signal });
@@ -395,7 +400,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
         baseRef: overrideBaseRef,
         baseSha: sha,
         source: 'override',
-        availableRefs,
+        availableRefs: await availableRefsPromise,
       };
     }
   }
@@ -407,7 +412,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
         baseRef: EMPTY_TREE_SHA,
         baseSha: EMPTY_TREE_SHA,
         source: 'recorded',
-        availableRefs,
+        availableRefs: await availableRefsPromise,
       };
     }
     const sha = await resolveCommitOrNull(repoRoot, recordedBaseSha, { signal });
@@ -416,7 +421,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
         baseRef: recordedBaseSha,
         baseSha: sha,
         source: 'recorded',
-        availableRefs,
+        availableRefs: await availableRefsPromise,
       };
     }
   }
@@ -465,7 +470,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
             baseRef: candidate,
             baseSha: mb,
             source: 'merge-base',
-            availableRefs,
+            availableRefs: await availableRefsPromise,
           };
         }
       } catch {
@@ -479,7 +484,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
     baseRef: EMPTY_TREE_SHA,
     baseSha: EMPTY_TREE_SHA,
     source: 'empty-tree',
-    availableRefs,
+    availableRefs: await availableRefsPromise,
   };
 }
 
@@ -509,13 +514,28 @@ export async function listCommits(repoRoot, baseSha, headRef = 'HEAD', opts = {}
 
   const revArgs =
     !baseSha || baseSha === EMPTY_TREE_SHA ? [headRef] : [`${baseSha}..${headRef}`];
-  const maxCommits =
+  const effectiveMaxCommits =
     typeof opts.maxCommits === 'number' && Number.isFinite(opts.maxCommits) && opts.maxCommits > 0
       ? Math.floor(opts.maxCommits)
       : baseSha === EMPTY_TREE_SHA
         ? DEFAULT_EMPTY_TREE_MAX_COMMITS
         : null;
-  const limitArgs = maxCommits !== null ? ['-n', String(maxCommits)] : [];
+  const canCache =
+    typeof baseSha === 'string' &&
+    FULL_SHA_RE.test(baseSha) &&
+    typeof headSha === 'string' &&
+    FULL_SHA_RE.test(headSha);
+  const cacheKey = canCache
+    ? `${repoRoot}\0${baseSha}\0${headSha}\0${effectiveMaxCommits ?? ''}`
+    : null;
+  if (cacheKey !== null) {
+    const cached = lruGet(commitListCache, cacheKey);
+    if (cached !== undefined) {
+      return cached.map((c) => ({ ...c, files: c.files.slice() }));
+    }
+  }
+
+  const limitArgs = effectiveMaxCommits !== null ? ['-n', String(effectiveMaxCommits)] : [];
 
   const { stdout } = await runGit(
     repoRoot,
@@ -532,7 +552,12 @@ export async function listCommits(repoRoot, baseSha, headRef = 'HEAD', opts = {}
     { signal: opts.signal },
   );
 
-  if (!stdout) return [];
+  if (!stdout) {
+    if (cacheKey !== null) {
+      lruSet(commitListCache, cacheKey, [], MAX_COMMIT_LIST_CACHE);
+    }
+    return [];
+  }
 
   const commits = [];
   const records = stdout.split('\x1e');
@@ -556,6 +581,15 @@ export async function listCommits(repoRoot, baseSha, headRef = 'HEAD', opts = {}
       committedAt: committedAt ?? '',
       files,
     });
+  }
+
+  if (cacheKey !== null) {
+    lruSet(
+      commitListCache,
+      cacheKey,
+      commits.map((c) => ({ ...c, files: c.files.slice() })),
+      MAX_COMMIT_LIST_CACHE,
+    );
   }
 
   return commits;
@@ -933,7 +967,8 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
   }
 
   const diffTargets = !headSha || includeUncommitted ? [diffBase] : [diffBase, headRef];
-  const diffArgs = ['-c', 'core.quotepath=false', 'diff', '-M', '--raw'];
+  const renameArgs = diffBase === EMPTY_TREE_SHA ? [] : ['-M', '-l200'];
+  const diffArgs = ['-c', 'core.quotepath=false', 'diff', ...renameArgs, '--raw'];
   if (includeNumstat) diffArgs.push('--numstat');
   diffArgs.push('-z', ...diffTargets);
 
@@ -1067,16 +1102,21 @@ function normalizeNoIndexPatchHeader(patchText, relPath) {
   return `${normalized.join('\n')}${bodyPart}`;
 }
 
+function buildPatchCacheKey(repoRoot, baseSha, effectiveHeadRef, includeUncommitted, filePath, oldPath, maxPatchBytes, cacheKey) {
+  if (typeof cacheKey !== 'string' || cacheKey.length === 0) return null;
+  return `${repoRoot}\0${baseSha ?? ''}\0${includeUncommitted ? 'WT' : effectiveHeadRef}\0${filePath}\0${oldPath}\0${maxPatchBytes}\0${cacheKey}`;
+}
+
 /**
  * Returns the unified diff patch for a single file, strictly separating `filePath` with `--`.
  * Handles `EMPTY_TREE_SHA`, unborn `HEAD`, untracked files (`git diff --no-index`),
- * and enforces `maxPatchBytes` (default 2 MB).
+ * optional `opts.cacheKey` LRU caching, and enforces `maxPatchBytes` (default 2 MB).
  *
  * @param {string} repoRoot
  * @param {string | null} baseSha
  * @param {string} headRef
  * @param {string} filePath
- * @param {{ includeUncommitted?: boolean, maxPatchBytes?: number, oldPath?: string, status?: 'A'|'M'|'D'|'R'|'C'|'U', signal?: AbortSignal }} [opts]
+ * @param {{ includeUncommitted?: boolean, maxPatchBytes?: number, oldPath?: string, status?: 'A'|'M'|'D'|'R'|'C'|'U', cacheKey?: string | null, signal?: AbortSignal }} [opts]
  * @returns {Promise<{ path: string, patch: string, isBinary: boolean, truncated: boolean }>}
  */
 export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = {}) {
@@ -1093,6 +1133,26 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
   const maxPatchBytes = opts.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
   const maxBuffer = Math.max(DEFAULT_MAX_BUFFER, maxPatchBytes * 2);
   const signal = opts.signal;
+  const oldPath =
+    opts.oldPath && typeof opts.oldPath === 'string' && !opts.oldPath.includes('\0')
+      ? opts.oldPath
+      : '';
+  const patchCacheKey = buildPatchCacheKey(
+    repoRoot,
+    baseSha,
+    effectiveHeadRef,
+    includeUncommitted,
+    filePath,
+    oldPath,
+    maxPatchBytes,
+    opts.cacheKey,
+  );
+  if (patchCacheKey !== null) {
+    const cached = lruGet(patchCache, patchCacheKey);
+    if (cached !== undefined) {
+      return { ...cached };
+    }
+  }
 
   let rawPatch = '';
   let bufferOverflowTruncated = false;
@@ -1147,29 +1207,30 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
       rawPatch = normalizeNoIndexPatchHeader(rawPatch, filePath);
       const isBinary = detectBinaryPatch(rawPatch);
       const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
-      return {
+      const result = {
         path: filePath,
         patch: truncatedResult.text,
         isBinary,
         truncated: bufferOverflowTruncated || truncatedResult.truncated,
       };
+      if (patchCacheKey !== null) {
+        lruSet(patchCache, patchCacheKey, { ...result }, MAX_PATCH_CACHE);
+      }
+      return result;
+    }
+  } else {
+    const headSha = await resolveCommitOrNull(repoRoot, effectiveHeadRef, { signal });
+    if (!headSha) {
+      return { path: filePath, patch: '', isBinary: false, truncated: false };
     }
   }
 
-  const headSha = await resolveCommitOrNull(repoRoot, effectiveHeadRef, { signal });
-  if (!headSha && !includeUncommitted) {
-    return { path: filePath, patch: '', isBinary: false, truncated: false };
-  }
-
   const diffBase = !baseSha || baseSha === EMPTY_TREE_SHA ? EMPTY_TREE_SHA : baseSha;
-  const pathspecs =
-    opts.oldPath && typeof opts.oldPath === 'string' && !opts.oldPath.includes('\0')
-      ? [opts.oldPath, filePath]
-      : [filePath];
-  const args =
-    !headSha || includeUncommitted
-      ? ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-M', diffBase, '--', ...pathspecs]
-      : ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '-M', diffBase, effectiveHeadRef, '--', ...pathspecs];
+  const renameArgs = !oldPath || diffBase === EMPTY_TREE_SHA ? ['--no-renames'] : ['-M', '-l200'];
+  const pathspecs = oldPath ? [oldPath, filePath] : [filePath];
+  const args = includeUncommitted
+    ? ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', ...renameArgs, diffBase, '--', ...pathspecs]
+    : ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', ...renameArgs, diffBase, effectiveHeadRef, '--', ...pathspecs];
 
   try {
     const res = await runGit(repoRoot, args, { maxBuffer, signal });
@@ -1185,12 +1246,402 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
 
   const isBinary = detectBinaryPatch(rawPatch);
   const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
-  return {
+  const result = {
     path: filePath,
     patch: truncatedResult.text,
     isBinary,
     truncated: bufferOverflowTruncated || truncatedResult.truncated,
   };
+  if (patchCacheKey !== null) {
+    lruSet(patchCache, patchCacheKey, { ...result }, MAX_PATCH_CACHE);
+  }
+  return result;
+}
+
+async function formatUntrackedPatch(repoRoot, filePath, maxPatchBytes) {
+  const absPath = path.resolve(repoRoot, filePath);
+  let lstat;
+  try {
+    lstat = await fs.promises.lstat(absPath);
+  } catch {
+    return null;
+  }
+  if (!lstat.isFile()) {
+    return null;
+  }
+
+  const readCap = Math.max(BINARY_PROBE_BYTES, maxPatchBytes + 1);
+  let buf;
+  let readTruncated = false;
+  let fh;
+  try {
+    fh = await fs.promises.open(absPath, 'r');
+    const toRead = Math.min(lstat.size, readCap);
+    buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const { bytesRead } = await fh.read(buf, offset, toRead - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset < toRead) buf = buf.subarray(0, offset);
+    readTruncated = lstat.size > toRead;
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+
+  const probe = buf.subarray(0, Math.min(buf.length, BINARY_PROBE_BYTES));
+  if (probe.includes(0)) {
+    const rawPatch = `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\nBinary files /dev/null and b/${filePath} differ\n`;
+    const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+    return {
+      path: filePath,
+      patch: truncatedResult.text,
+      isBinary: true,
+      truncated: truncatedResult.truncated,
+    };
+  }
+
+  if (buf.length === 0) {
+    const rawPatch = `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/${filePath}\n`;
+    const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+    return {
+      path: filePath,
+      patch: truncatedResult.text,
+      isBinary: false,
+      truncated: truncatedResult.truncated,
+    };
+  }
+
+  const text = buf.toString('utf8');
+  const endsWithNewline = text.endsWith('\n');
+  const lines = text.split('\n');
+  if (endsWithNewline) lines.pop();
+
+  let rawPatch = `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${lines.length} @@\n`;
+  for (const line of lines) {
+    rawPatch += `+${line}\n`;
+  }
+  if (!endsWithNewline && !readTruncated) {
+    rawPatch += '\\ No newline at end of file\n';
+  }
+
+  const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+  return {
+    path: filePath,
+    patch: truncatedResult.text,
+    isBinary: false,
+    truncated: readTruncated || truncatedResult.truncated,
+  };
+}
+
+async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, signal }) {
+  const matched = new Map();
+  if (itemByHeader.size === 0) return matched;
+
+  await acquireGitSlot(signal);
+  try {
+    await new Promise((resolve, reject) => {
+      const child = spawn('git', args, {
+        cwd: repoRoot,
+        env: GIT_ENV,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        signal,
+      });
+
+      let settled = false;
+      let remainder = '';
+      let currentItems = null;
+      let currentChunks = [];
+      let currentBytes = 0;
+      let currentTruncated = false;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          child.kill();
+          finish(new Error(`git diff batch timed out after ${DEFAULT_TIMEOUT_MS}ms`));
+        }
+      }, DEFAULT_TIMEOUT_MS);
+
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const flushSection = () => {
+        if (!currentItems) return;
+        const rawPatch = currentChunks.join('');
+        const isBinary = detectBinaryPatch(rawPatch);
+        const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+        for (const item of currentItems) {
+          matched.set(item.key, {
+            path: item.filePath,
+            patch: truncatedResult.text,
+            isBinary,
+            truncated: currentTruncated || truncatedResult.truncated,
+          });
+        }
+        currentItems = null;
+        currentChunks = [];
+        currentBytes = 0;
+        currentTruncated = false;
+      };
+
+      const processLine = (line) => {
+        if (line.startsWith('diff --git ')) {
+          flushSection();
+          const headerKey = line.endsWith('\n') ? line.slice(0, -1) : line;
+          const itemsForHeader = itemByHeader.get(headerKey);
+          if (itemsForHeader) {
+            currentItems = itemsForHeader;
+            currentChunks = [line];
+            currentBytes = Buffer.byteLength(line, 'utf8');
+            currentTruncated = currentBytes > maxPatchBytes;
+          }
+          return;
+        }
+        if (!currentItems || currentTruncated) return;
+        const lineBytes = Buffer.byteLength(line, 'utf8');
+        if (currentBytes + lineBytes > maxPatchBytes) {
+          currentChunks.push(line);
+          currentBytes += lineBytes;
+          currentTruncated = true;
+        } else {
+          currentChunks.push(line);
+          currentBytes += lineBytes;
+        }
+      };
+
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        const text = remainder + chunk;
+        let start = 0;
+        let nlIdx = text.indexOf('\n', start);
+        while (nlIdx !== -1) {
+          processLine(text.slice(start, nlIdx + 1));
+          start = nlIdx + 1;
+          nlIdx = text.indexOf('\n', start);
+        }
+        remainder = text.slice(start);
+      });
+      child.stderr.resume();
+      child.on('error', (err) => {
+        if (signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+          finish(makeAbortError(signal));
+          return;
+        }
+        finish(err);
+      });
+      child.on('close', () => {
+        if (signal?.aborted) {
+          finish(makeAbortError(signal));
+          return;
+        }
+        if (remainder.length > 0) {
+          processLine(remainder);
+          remainder = '';
+        }
+        flushSection();
+        finish(null);
+      });
+    });
+  } finally {
+    releaseGitSlot();
+  }
+
+  return matched;
+}
+
+/**
+ * Loads unified diff patches for multiple files in batched streaming `git diff` calls,
+ * serving `patchCache` hits first, formatting untracked regular text files directly,
+ * and falling back to `getFilePatch` for unmatched or special files.
+ *
+ * @param {string} repoRoot
+ * @param {string | null} baseSha
+ * @param {string} headRef
+ * @param {Array<{ key: string, filePath: string, oldPath?: string | null, status?: string | null, cacheKey?: string | null }>} items
+ * @param {{ includeUncommitted?: boolean, maxPatchBytes?: number, signal?: AbortSignal }} [opts]
+ * @returns {Promise<Record<string, { path: string, patch: string, isBinary: boolean, truncated: boolean }>>}
+ */
+export async function getFilePatchesBatch(repoRoot, baseSha, headRef, items, opts = {}) {
+  const signal = opts.signal;
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  if (!Array.isArray(items) || items.length === 0) {
+    return {};
+  }
+
+  const effectiveHeadRef = headRef || 'HEAD';
+  assertSafeRef(effectiveHeadRef, 'headRef');
+  if (baseSha !== null && baseSha !== undefined && baseSha !== '') {
+    assertSafeRef(baseSha, 'baseSha');
+  }
+
+  const includeUncommitted = Boolean(opts.includeUncommitted);
+  const maxPatchBytes = opts.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
+  const diffBase = !baseSha || baseSha === EMPTY_TREE_SHA ? EMPTY_TREE_SHA : baseSha;
+
+  const results = {};
+  const untrackedItems = [];
+  const plainTrackedItems = [];
+  const renameTrackedItems = [];
+
+  for (const raw of items) {
+    if (!raw || typeof raw.filePath !== 'string' || raw.filePath.length === 0 || raw.filePath.includes('\0')) {
+      throw new Error('Invalid filePath');
+    }
+    const oldPath =
+      raw.oldPath && typeof raw.oldPath === 'string' && !raw.oldPath.includes('\0')
+        ? raw.oldPath
+        : '';
+    const cacheKey = buildPatchCacheKey(
+      repoRoot,
+      baseSha,
+      effectiveHeadRef,
+      includeUncommitted,
+      raw.filePath,
+      oldPath,
+      maxPatchBytes,
+      raw.cacheKey,
+    );
+    if (cacheKey !== null) {
+      const cached = lruGet(patchCache, cacheKey);
+      if (cached !== undefined) {
+        results[raw.key] = { ...cached };
+        continue;
+      }
+    }
+
+    const item = {
+      key: raw.key,
+      filePath: raw.filePath,
+      oldPath,
+      status: raw.status ?? null,
+      cacheKey: raw.cacheKey ?? null,
+      patchCacheKey: cacheKey,
+    };
+
+    if (includeUncommitted && item.status === 'U') {
+      untrackedItems.push(item);
+    } else if (oldPath && diffBase !== EMPTY_TREE_SHA) {
+      renameTrackedItems.push(item);
+    } else {
+      plainTrackedItems.push(item);
+    }
+  }
+
+  const storeResult = (item, result) => {
+    results[item.key] = result;
+    if (item.patchCacheKey !== null) {
+      lruSet(patchCache, item.patchCacheKey, { ...result }, MAX_PATCH_CACHE);
+    }
+  };
+
+  const fallbackItems = [];
+
+  // 1. Format untracked regular files directly
+  if (untrackedItems.length > 0) {
+    const formatted = await mapWithConcurrency(untrackedItems, MAX_CONCURRENT_GIT, async (item) => {
+      if (signal?.aborted) throw makeAbortError(signal);
+      return formatUntrackedPatch(repoRoot, item.filePath, maxPatchBytes);
+    });
+    for (let i = 0; i < untrackedItems.length; i += 1) {
+      if (formatted[i] !== null) {
+        storeResult(untrackedItems[i], formatted[i]);
+      } else {
+        fallbackItems.push(untrackedItems[i]);
+      }
+    }
+  }
+
+  // 2. Check HEAD existence once if !includeUncommitted and there are tracked items
+  const hasTracked = plainTrackedItems.length > 0 || renameTrackedItems.length > 0;
+  if (hasTracked && !includeUncommitted) {
+    const headSha = await resolveCommitOrNull(repoRoot, effectiveHeadRef, { signal });
+    if (!headSha) {
+      for (const item of [...plainTrackedItems, ...renameTrackedItems]) {
+        results[item.key] = { path: item.filePath, patch: '', isBinary: false, truncated: false };
+      }
+      plainTrackedItems.length = 0;
+      renameTrackedItems.length = 0;
+    }
+  }
+
+  const registerHeader = (map, header, item) => {
+    let list = map.get(header);
+    if (!list) {
+      list = [];
+      map.set(header, list);
+    }
+    list.push(item);
+  };
+
+  const runTrackedGroup = async (groupItems, renameArgs) => {
+    if (groupItems.length === 0) return;
+    const pathspecSet = new Set();
+    const itemByHeader = new Map();
+    for (const item of groupItems) {
+      pathspecSet.add(item.filePath);
+      registerHeader(itemByHeader, `diff --git a/${item.filePath} b/${item.filePath}`, item);
+      if (item.oldPath) {
+        pathspecSet.add(item.oldPath);
+        registerHeader(itemByHeader, `diff --git a/${item.oldPath} b/${item.filePath}`, item);
+      }
+    }
+    const baseArgs = includeUncommitted ? [diffBase] : [diffBase, effectiveHeadRef];
+    const args = [
+      '--literal-pathspecs',
+      '-c',
+      'core.quotepath=false',
+      'diff',
+      ...renameArgs,
+      ...baseArgs,
+      '--',
+      ...pathspecSet,
+    ];
+    const matched = await runGitDiffBatch(repoRoot, args, {
+      itemByHeader,
+      maxPatchBytes,
+      signal,
+    });
+    for (const item of groupItems) {
+      const hit = matched.get(item.key);
+      if (hit) {
+        storeResult(item, hit);
+      } else {
+        fallbackItems.push(item);
+      }
+    }
+  };
+
+  await Promise.all([
+    runTrackedGroup(plainTrackedItems, ['--no-renames']),
+    runTrackedGroup(renameTrackedItems, ['-M', '-l200']),
+  ]);
+
+  // 3. Fallback to getFilePatch for any unmatched or special files
+  if (fallbackItems.length > 0) {
+    await mapWithConcurrency(fallbackItems, MAX_CONCURRENT_GIT, async (item) => {
+      const patch = await getFilePatch(repoRoot, baseSha, effectiveHeadRef, item.filePath, {
+        includeUncommitted,
+        maxPatchBytes,
+        oldPath: item.oldPath || undefined,
+        status: item.status || undefined,
+        cacheKey: item.cacheKey,
+        signal,
+      });
+      results[item.key] = patch;
+    });
+  }
+
+  return results;
 }
 
 /**
