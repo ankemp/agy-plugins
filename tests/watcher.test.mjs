@@ -1,11 +1,13 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import {
   resolveGitDir,
+  resolveGitCommonDir,
   isIgnoredWatchPath,
   createChangeHub,
 } from '../sidecars/review/lib/watcher.mjs';
@@ -341,6 +343,202 @@ describe('watcher.mjs', () => {
       hub.close();
       assert.equal(hub.getStats().activeWatchers, 0);
       assert.equal(hub.getStats().subscribers, 0);
+    });
+
+    it('detects linked worktree commits on slashed branch feat/build and emits canonicalized symlink repoRoot', async () => {
+      const root = trackDir(makeTempDir());
+      const mainRepo = path.join(root, 'main');
+      const wtDir = path.join(root, 'wt');
+      fs.mkdirSync(mainRepo, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainRepo });
+      fs.writeFileSync(path.join(mainRepo, 'init.txt'), 'init\n');
+      execFileSync('git', ['add', 'init.txt'], { cwd: mainRepo });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo });
+      execFileSync('git', ['worktree', 'add', '-b', 'feat/build', wtDir], { cwd: mainRepo });
+
+      const wtGitDir = resolveGitDir(wtDir);
+      const commonDir = resolveGitCommonDir(wtGitDir);
+      assert.equal(commonDir, fs.realpathSync(path.join(mainRepo, '.git')));
+
+      const wtLink = path.join(root, 'wt-link');
+      fs.symlinkSync(wtDir, wtLink);
+      const canonicalWt = fs.realpathSync(wtDir);
+
+      const events = [];
+      const invalidations = [];
+      const hub = trackHub(
+        createChangeHub({
+          debounceMs: 40,
+          idleGraceMs: 50,
+          onRepoInvalidated: (r, reason) => invalidations.push({ repoRoot: r, reason }),
+        }),
+      );
+
+      const sub = hub.subscribe({ repoRoot: wtLink }, (ev) => events.push(ev));
+      await delay(200);
+      events.length = 0;
+      invalidations.length = 0;
+
+      // Write directly to the ref file under commonDir/refs/heads/feat/build
+      const refFile = path.join(commonDir, 'refs', 'heads', 'feat', 'build');
+      const curSha = fs.readFileSync(refFile, 'utf8').trim();
+      fs.writeFileSync(refFile, `${curSha}\n`);
+
+      await waitFor(() => events.some((e) => e.scopes.includes('git')), {
+        label: 'git event on feat/build ref update',
+      });
+      assert.ok(invalidations.some((i) => i.repoRoot === canonicalWt && i.reason === 'change'));
+
+      // notifyMutation with symlink path also emits canonical repoRoot
+      invalidations.length = 0;
+      hub.notifyMutation({ scope: 'git', repoRoot: wtLink });
+      assert.equal(invalidations.length, 1);
+      assert.equal(invalidations[0].repoRoot, canonicalWt);
+
+      sub.unsubscribe();
+    });
+
+    it('watches pre-existing .system_generated/ and promotes to .system_generated/swarm/ on updateTargets', async () => {
+      const brainDir = trackDir(makeTempDir());
+      const sysGen = path.join(brainDir, '.system_generated');
+      const swarmDir = path.join(sysGen, 'swarm');
+      fs.mkdirSync(sysGen, { recursive: true });
+
+      const events = [];
+      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
+      const sub = hub.subscribe({ brainDir }, (ev) => events.push(ev));
+
+      await delay(150);
+      events.length = 0;
+
+      // Creating swarm/ inside already-existing .system_generated/ must fire swarm event
+      fs.mkdirSync(swarmDir, { recursive: true });
+      await waitFor(() => events.some((e) => e.scopes.includes('swarm')), {
+        label: 'swarm dir creation inside pre-existing .system_generated',
+      });
+
+      // Promote via updateTargets and verify board.jsonl edits inside swarmDir fire
+      sub.updateTargets({ brainDir });
+      await delay(120);
+      events.length = 0;
+      fs.writeFileSync(path.join(swarmDir, 'board.jsonl'), '{}\n');
+      await waitFor(() => events.some((e) => e.scopes.includes('swarm')), {
+        label: 'board.jsonl event after swarm promotion',
+      });
+
+      sub.unsubscribe();
+    });
+
+    it('notifyMutation matches conversationId null for context scope and increments revision with 0 subscribers', async () => {
+      const hub = trackHub(createChangeHub({ debounceMs: 40, mutationDebounceMs: 10 }));
+      const rev0 = hub.getRevision();
+
+      // 0 matching subscribers still increments rev
+      hub.notifyMutation({ scope: 'context', conversationId: 'nobody' });
+      assert.equal(hub.getRevision(), rev0 + 1);
+
+      const nullEvents = [];
+      const convEvents = [];
+      const subNull = hub.subscribe({ conversationId: null }, (ev) => nullEvents.push(ev));
+      const subConv = hub.subscribe({ conversationId: 'conv-1' }, (ev) => convEvents.push(ev));
+
+      hub.notifyMutation({ scope: 'context', conversationId: null });
+      await waitFor(() => nullEvents.length === 1, {
+        label: 'context event for null conversationId',
+      });
+      await delay(40);
+      assert.deepEqual(nullEvents[0].scopes, ['context']);
+      assert.equal(convEvents.length, 0);
+
+      // swarm scope must NOT match null === null
+      hub.notifyMutation({ scope: 'swarm', conversationId: null });
+      await delay(50);
+      assert.equal(nullEvents.length, 1);
+
+      subNull.unsubscribe();
+      subConv.unsubscribe();
+    });
+
+    it('degrades all repos sharing a failing commonDir/refs watch including late-joining worktree and retries failed non-degraded entries', async () => {
+      const root = trackDir(makeTempDir());
+      const mainRepo = path.join(root, 'main');
+      const wtDir = path.join(root, 'wt');
+      fs.mkdirSync(mainRepo, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainRepo });
+      fs.writeFileSync(path.join(mainRepo, 'init.txt'), 'init\n');
+      execFileSync('git', ['add', 'init.txt'], { cwd: mainRepo });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo });
+      execFileSync('git', ['worktree', 'add', '-b', 'wt-branch', wtDir], { cwd: mainRepo });
+
+      const canonicalMain = fs.realpathSync(mainRepo);
+      const canonicalWt = fs.realpathSync(wtDir);
+      const refsHeads = fs.realpathSync(path.join(mainRepo, '.git', 'refs', 'heads'));
+      const dataDir = trackDir(makeTempDir());
+
+      const origWatch = fs.watch;
+      let failRefsRecursive = true;
+      let failDataDirOnce = true;
+      const retryCounts = new Map();
+
+      fs.watch = function patchedWatch(target, options, listener) {
+        const realTarget = fs.existsSync(target) ? fs.realpathSync(target) : target;
+        if (realTarget === refsHeads && options?.recursive && failRefsRecursive) {
+          const err = new Error('recursive watch failed');
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        if (realTarget === fs.realpathSync(dataDir) && failDataDirOnce) {
+          failDataDirOnce = false;
+          retryCounts.set('dataDir', (retryCounts.get('dataDir') ?? 0) + 1);
+          const err = new Error('transient dataDir failure');
+          err.code = 'EMFILE';
+          throw err;
+        }
+        if (realTarget === fs.realpathSync(dataDir)) {
+          retryCounts.set('dataDir', (retryCounts.get('dataDir') ?? 0) + 1);
+        }
+        return origWatch.call(fs, target, options, listener);
+      };
+
+      try {
+        const invalidations = [];
+        const hub = trackHub(
+          createChangeHub({
+            debounceMs: 40,
+            idleGraceMs: 50,
+            degradedFallbackMs: 5000,
+            onRepoInvalidated: (r, reason) => invalidations.push({ repoRoot: r, reason }),
+          }),
+        );
+
+        const sub1 = hub.subscribe({ repoRoot: mainRepo, dataDir }, () => {});
+        assert.equal(hub.hasActiveWatch(canonicalMain), false);
+        assert.equal(hub.getStats().degraded, true);
+        assert.ok(
+          invalidations.some((i) => i.repoRoot === canonicalMain && i.reason === 'teardown'),
+          `expected teardown invalidation for mainRepo, got ${JSON.stringify(invalidations)}`,
+        );
+
+        // Late-joining worktree sharing already-degraded refs/heads must also be degraded
+        // AND dataDir (non-degraded, watcher === null) should be retried on acquireWatch
+        invalidations.length = 0;
+        const sub2 = hub.subscribe({ repoRoot: wtDir, dataDir }, () => {});
+        assert.equal(hub.hasActiveWatch(canonicalWt), false);
+        assert.ok(
+          invalidations.some((i) => i.repoRoot === canonicalWt && i.reason === 'teardown'),
+          `expected teardown invalidation for late-joining wtDir, got ${JSON.stringify(invalidations)}`,
+        );
+        assert.equal(retryCounts.get('dataDir'), 2);
+
+        sub1.unsubscribe();
+        sub2.unsubscribe();
+      } finally {
+        fs.watch = origWatch;
+      }
     });
   });
 });

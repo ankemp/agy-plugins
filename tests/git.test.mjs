@@ -1059,5 +1059,129 @@ describe('git.mjs', () => {
         (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'),
       );
     });
+
+    it('concatenates consecutive diff sections for regular-to-symlink typechange under shared maxPatchBytes', async () => {
+      const tcRepo = path.join(tmpRoot, 'typechange-repo');
+      initRepo(tcRepo, 'main');
+      const base = commitFile(tcRepo, 'entry', 'original file content\n', 'add regular file');
+      const entryPath = path.join(tcRepo, 'entry');
+      fs.unlinkSync(entryPath);
+      fs.symlinkSync('target.txt', entryPath);
+      gitSync(tcRepo, ['add', 'entry']);
+      execFileSync('git', ['commit', '-m', 'replace regular file with symlink'], {
+        cwd: tcRepo,
+        encoding: 'utf8',
+      });
+
+      const batch = await getFilePatchesBatch(
+        tcRepo,
+        base,
+        'HEAD',
+        [{ key: 'tc', filePath: 'entry', status: 'T' }],
+        { includeUncommitted: false },
+      );
+      assert.ok(
+        batch.tc.patch.includes('deleted file mode 100644'),
+        `expected deleted regular file section in:\n${batch.tc.patch}`,
+      );
+      assert.ok(
+        batch.tc.patch.includes('new file mode 120000'),
+        `expected new symlink section in:\n${batch.tc.patch}`,
+      );
+      assert.ok(batch.tc.patch.includes('-original file content'));
+      assert.ok(batch.tc.patch.includes('+target.txt'));
+    });
+
+    it('matches batch diff headers even when diff.noprefix=true or diff.mnemonicPrefix=true', async () => {
+      for (const [cfgKey, cfgVal] of [
+        ['diff.noprefix', 'true'],
+        ['diff.mnemonicPrefix', 'true'],
+      ]) {
+        const cfgRepo = path.join(tmpRoot, `cfg-${cfgKey.replace('.', '-')}`);
+        initRepo(cfgRepo, 'main');
+        gitSync(cfgRepo, ['config', cfgKey, cfgVal]);
+        const base = commitFile(cfgRepo, 'hello.txt', 'before\n', 'init');
+        fs.writeFileSync(path.join(cfgRepo, 'hello.txt'), 'after\n');
+        gitSync(cfgRepo, ['add', 'hello.txt']);
+        execFileSync('git', ['commit', '-m', 'edit'], { cwd: cfgRepo, encoding: 'utf8' });
+
+        const batch = await getFilePatchesBatch(
+          cfgRepo,
+          base,
+          'HEAD',
+          [{ key: 'h', filePath: 'hello.txt', status: 'M' }],
+          { includeUncommitted: false },
+        );
+        assert.equal(batch.h.path, 'hello.txt');
+        assert.ok(batch.h.patch.includes('diff --git a/hello.txt b/hello.txt'));
+        assert.ok(batch.h.patch.includes('-before'));
+        assert.ok(batch.h.patch.includes('+after'));
+      }
+    });
+
+    it('rejects getFilePatchesBatch on invalid baseSha without partial caching', async () => {
+      const badSha = '0'.repeat(40);
+      await assert.rejects(
+        () =>
+          getFilePatchesBatch(
+            mainRepo,
+            badSha,
+            'HEAD',
+            [{ key: 'mod', filePath: 'keep.txt', status: 'M', cacheKey: 'bad-base-ck' }],
+            { includeUncommitted: false },
+          ),
+        (err) => err instanceof Error && err.code !== 0,
+      );
+    });
+
+    it('returns empty patch without cache poisoning when untracked file is deleted before diff (ENOENT)', async () => {
+      const enoentRepo = path.join(tmpRoot, 'enoent-untracked-repo');
+      initRepo(enoentRepo, 'main');
+      const base = commitFile(enoentRepo, 'init.txt', 'base\n', 'init');
+      const rel = 'ephemeral.txt';
+      const abs = path.join(enoentRepo, rel);
+
+      const missing = await getFilePatchesBatch(
+        enoentRepo,
+        base,
+        'HEAD',
+        [{ key: 'u', filePath: rel, status: 'U', cacheKey: 'eph-ck' }],
+        { includeUncommitted: true },
+      );
+      assert.deepEqual(missing.u, {
+        path: rel,
+        patch: '',
+        isBinary: false,
+        truncated: false,
+      });
+
+      // Recreate with the SAME cacheKey -> must NOT return stale cached empty patch
+      fs.writeFileSync(abs, 'recreated line\n');
+      const recreated = await getFilePatchesBatch(
+        enoentRepo,
+        base,
+        'HEAD',
+        [{ key: 'u', filePath: rel, status: 'U', cacheKey: 'eph-ck' }],
+        { includeUncommitted: true },
+      );
+      assert.ok(
+        recreated.u.patch.includes('+recreated line'),
+        `expected recreated patch, got:\n${recreated.u.patch}`,
+      );
+    });
+
+    it('pins listCommits git log to opts.headSha after HEAD advances', async () => {
+      const pinRepo = path.join(tmpRoot, 'pin-headsha-repo');
+      initRepo(pinRepo, 'main');
+      const base = commitFile(pinRepo, 'base.txt', 'b\n', 'base');
+      const c1 = commitFile(pinRepo, 'c1.txt', '1\n', 'commit 1');
+      commitFile(pinRepo, 'c2.txt', '2\n', 'commit 2');
+
+      const commits = await listCommits(pinRepo, base, 'HEAD', { headSha: c1 });
+      assert.deepEqual(
+        commits.map((c) => c.sha),
+        [c1],
+      );
+    });
   });
 });

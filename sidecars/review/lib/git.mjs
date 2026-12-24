@@ -512,8 +512,10 @@ export async function listCommits(repoRoot, baseSha, headRef = 'HEAD', opts = {}
       : await resolveCommitOrNull(repoRoot, headRef, { signal: opts.signal });
   if (!headSha) return [];
 
+  const revRef =
+    typeof headSha === 'string' && FULL_SHA_RE.test(headSha) ? headSha : headRef;
   const revArgs =
-    !baseSha || baseSha === EMPTY_TREE_SHA ? [headRef] : [`${baseSha}..${headRef}`];
+    !baseSha || baseSha === EMPTY_TREE_SHA ? [revRef] : [`${baseSha}..${revRef}`];
   const effectiveMaxCommits =
     typeof opts.maxCommits === 'number' && Number.isFinite(opts.maxCommits) && opts.maxCommits > 0
       ? Math.floor(opts.maxCommits)
@@ -1263,7 +1265,10 @@ async function formatUntrackedPatch(repoRoot, filePath, maxPatchBytes) {
   let lstat;
   try {
     lstat = await fs.promises.lstat(absPath);
-  } catch {
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { path: filePath, patch: '', isBinary: false, truncated: false, skipCache: true };
+    }
     return null;
   }
   if (!lstat.isFile()) {
@@ -1286,7 +1291,10 @@ async function formatUntrackedPatch(repoRoot, filePath, maxPatchBytes) {
     }
     if (offset < toRead) buf = buf.subarray(0, offset);
     readTruncated = lstat.size > toRead;
-  } catch {
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { path: filePath, patch: '', isBinary: false, truncated: false, skipCache: true };
+    }
     return null;
   } finally {
     if (fh) await fh.close().catch(() => {});
@@ -1341,6 +1349,8 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
   const matched = new Map();
   if (itemByHeader.size === 0) return matched;
 
+  const MAX_STDERR_BYTES = 8192;
+
   await acquireGitSlot(signal);
   try {
     await new Promise((resolve, reject) => {
@@ -1354,9 +1364,9 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
       let settled = false;
       let remainder = '';
       let currentItems = null;
-      let currentChunks = [];
-      let currentBytes = 0;
-      let currentTruncated = false;
+      const sectionsByKey = new Map();
+      const stderrChunks = [];
+      let stderrBytes = 0;
 
       const timer = setTimeout(() => {
         if (!settled) {
@@ -1373,48 +1383,37 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
         else resolve();
       };
 
-      const flushSection = () => {
+      const appendLine = (line) => {
         if (!currentItems) return;
-        const rawPatch = currentChunks.join('');
-        const isBinary = detectBinaryPatch(rawPatch);
-        const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+        const lineBuf = Buffer.from(line, 'utf8');
         for (const item of currentItems) {
-          matched.set(item.key, {
-            path: item.filePath,
-            patch: truncatedResult.text,
-            isBinary,
-            truncated: currentTruncated || truncatedResult.truncated,
-          });
+          let sec = sectionsByKey.get(item.key);
+          if (!sec) {
+            sec = { item, chunks: [], bytes: 0, truncated: false };
+            sectionsByKey.set(item.key, sec);
+          }
+          if (sec.truncated) continue;
+          sec.chunks.push(lineBuf);
+          sec.bytes += lineBuf.length;
+          if (sec.bytes > maxPatchBytes) {
+            sec.truncated = true;
+          }
         }
-        currentItems = null;
-        currentChunks = [];
-        currentBytes = 0;
-        currentTruncated = false;
       };
 
       const processLine = (line) => {
         if (line.startsWith('diff --git ')) {
-          flushSection();
           const headerKey = line.endsWith('\n') ? line.slice(0, -1) : line;
           const itemsForHeader = itemByHeader.get(headerKey);
           if (itemsForHeader) {
             currentItems = itemsForHeader;
-            currentChunks = [line];
-            currentBytes = Buffer.byteLength(line, 'utf8');
-            currentTruncated = currentBytes > maxPatchBytes;
+            appendLine(line);
+          } else {
+            currentItems = null;
           }
           return;
         }
-        if (!currentItems || currentTruncated) return;
-        const lineBytes = Buffer.byteLength(line, 'utf8');
-        if (currentBytes + lineBytes > maxPatchBytes) {
-          currentChunks.push(line);
-          currentBytes += lineBytes;
-          currentTruncated = true;
-        } else {
-          currentChunks.push(line);
-          currentBytes += lineBytes;
-        }
+        appendLine(line);
       };
 
       child.stdout.setEncoding('utf8');
@@ -1429,7 +1428,14 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
         }
         remainder = text.slice(start);
       });
-      child.stderr.resume();
+      child.stderr.on('data', (chunk) => {
+        if (stderrBytes >= MAX_STDERR_BYTES) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const remaining = MAX_STDERR_BYTES - stderrBytes;
+        const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+        stderrChunks.push(slice);
+        stderrBytes += slice.length;
+      });
       child.on('error', (err) => {
         if (signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR') {
           finish(makeAbortError(signal));
@@ -1437,16 +1443,37 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
         }
         finish(err);
       });
-      child.on('close', () => {
+      child.on('close', (code, killSignal) => {
         if (signal?.aborted) {
           finish(makeAbortError(signal));
+          return;
+        }
+        if (code !== 0 || killSignal) {
+          const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+          const err = new Error(
+            stderr ||
+              `git diff batch failed (${killSignal ? `signal ${killSignal}` : `exit code ${code}`})`,
+          );
+          err.code = code ?? killSignal;
+          err.stderr = stderr;
+          finish(err);
           return;
         }
         if (remainder.length > 0) {
           processLine(remainder);
           remainder = '';
         }
-        flushSection();
+        for (const sec of sectionsByKey.values()) {
+          const rawPatch = Buffer.concat(sec.chunks).toString('utf8');
+          const isBinary = detectBinaryPatch(rawPatch);
+          const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+          matched.set(sec.item.key, {
+            path: sec.item.filePath,
+            patch: truncatedResult.text,
+            isBinary,
+            truncated: sec.truncated || truncatedResult.truncated,
+          });
+        }
         finish(null);
       });
     });
@@ -1554,7 +1581,13 @@ export async function getFilePatchesBatch(repoRoot, baseSha, headRef, items, opt
     });
     for (let i = 0; i < untrackedItems.length; i += 1) {
       if (formatted[i] !== null) {
-        storeResult(untrackedItems[i], formatted[i]);
+        const res = formatted[i];
+        if (res.skipCache) {
+          const { skipCache: _skipCache, ...clean } = res;
+          results[untrackedItems[i].key] = clean;
+        } else {
+          storeResult(untrackedItems[i], res);
+        }
       } else {
         fallbackItems.push(untrackedItems[i]);
       }
@@ -1601,6 +1634,8 @@ export async function getFilePatchesBatch(repoRoot, baseSha, headRef, items, opt
       '-c',
       'core.quotepath=false',
       'diff',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
       ...renameArgs,
       ...baseArgs,
       '--',

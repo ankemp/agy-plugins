@@ -2,12 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const IGNORED_SEGMENTS = new Set(['node_modules', '.next', 'dist', 'build', 'target']);
-const DEGRADED_ERROR_CODES = new Set([
-  'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM',
-  'ENOSPC',
-  'EMFILE',
-  'ENOENT',
-]);
 
 function safeRealpath(dirPath) {
   if (!dirPath || typeof dirPath !== 'string') return null;
@@ -102,6 +96,29 @@ export function resolveGitDir(repoRoot) {
 }
 
 /**
+ * Resolves the canonical common git directory for a `.git` directory or linked
+ * worktree gitdir by reading `<gitDir>/commondir` when present.
+ */
+export function resolveGitCommonDir(gitDir) {
+  if (!gitDir || typeof gitDir !== 'string') return null;
+  const canonicalGitDir = safeRealpath(gitDir) ?? path.resolve(gitDir);
+  const commondirFile = path.join(canonicalGitDir, 'commondir');
+  let raw;
+  try {
+    raw = fs.readFileSync(commondirFile, 'utf8');
+  } catch {
+    return canonicalGitDir;
+  }
+  const rel = raw.trim();
+  if (!rel) return canonicalGitDir;
+  const resolved = path.isAbsolute(rel)
+    ? path.resolve(rel)
+    : path.resolve(canonicalGitDir, rel);
+  if (!isDirectory(resolved)) return canonicalGitDir;
+  return safeRealpath(resolved) ?? resolved;
+}
+
+/**
  * Returns true if a relative filesystem event path should be ignored before
  * debouncing or invalidating caches.
  */
@@ -140,26 +157,7 @@ export function isIgnoredWatchPath(relPath) {
   return false;
 }
 
-function isIgnoredForBinding(binding, filename) {
-  if (filename == null || filename === '') return false;
-  const normalized = normalizeRelPath(filename);
-  if (!normalized) return false;
-
-  if (binding.scope === 'git') {
-    if (binding.isGitDir) {
-      if (
-        normalized === 'objects' ||
-        normalized.startsWith('objects/') ||
-        normalized === 'logs' ||
-        normalized.startsWith('logs/') ||
-        normalized === 'index.lock'
-      ) {
-        return true;
-      }
-    }
-    return isIgnoredWatchPath(normalized);
-  }
-
+function isTempOrLockBase(normalized) {
   const base = normalized.split('/').pop() ?? '';
   return (
     base === '.DS_Store' ||
@@ -168,6 +166,39 @@ function isIgnoredForBinding(binding, filename) {
     base.endsWith('.tmp') ||
     base.endsWith('~')
   );
+}
+
+function isIgnoredForBinding(binding, filename) {
+  if (filename == null || filename === '') return false;
+  const normalized = normalizeRelPath(filename);
+  if (!normalized) return false;
+
+  if (binding.scope === 'git') {
+    if (
+      binding.isGitDir ||
+      normalized.startsWith('.git/refs/') ||
+      normalized.startsWith('refs/')
+    ) {
+      if (
+        normalized === 'objects' ||
+        normalized.startsWith('objects/') ||
+        normalized === 'logs' ||
+        normalized.startsWith('logs/') ||
+        normalized === '.git/objects' ||
+        normalized.startsWith('.git/objects/') ||
+        normalized === '.git/logs' ||
+        normalized.startsWith('.git/logs/') ||
+        normalized === 'index.lock' ||
+        normalized === '.git/index.lock'
+      ) {
+        return true;
+      }
+      return isTempOrLockBase(normalized);
+    }
+    return isIgnoredWatchPath(normalized);
+  }
+
+  return isTempOrLockBase(normalized);
 }
 
 /**
@@ -260,7 +291,7 @@ export function createChangeHub({
       const bindings = entry.bindings.get(sub);
       if (!bindings) continue;
       for (const b of bindings) {
-        if (b.isRepoRoot || b.isWorktree) return true;
+        if (b.isRepoRoot || b.isWorktree || b.isGitDir) return true;
       }
     }
     return false;
@@ -346,8 +377,9 @@ export function createChangeHub({
       if (sub.unsubscribed) continue;
       for (const binding of bindings) {
         if (isIgnoredForBinding(binding, rawName)) continue;
-        if (binding.scope === 'git' && binding.repoRoot) {
-          invalidatedRepos.add(binding.repoRoot);
+        const repoKey = binding.repoKey ?? (binding.repoRoot ? canonicalKey(binding.repoRoot) : null);
+        if (binding.scope === 'git' && repoKey) {
+          invalidatedRepos.add(repoKey);
         }
         let scopes = pendingBySub.get(sub);
         if (!scopes) {
@@ -367,19 +399,44 @@ export function createChangeHub({
     }
   }
 
-  function attachOsWatcher(entry) {
-    if (entry.watcher || entry.degraded) return;
+  function collectGitDirRepoKeys(entry) {
+    const repoKeys = new Set();
+    for (const bindings of entry.bindings.values()) {
+      for (const b of bindings) {
+        if (b.isGitDir && b.repoKey) {
+          repoKeys.add(b.repoKey);
+        }
+      }
+    }
+    return repoKeys;
+  }
+
+  function degradeEntryAndNotify(entry) {
+    if (entry.recursive) {
+      entry.degraded = true;
+    }
+    const affectedRepoKeys = collectGitDirRepoKeys(entry);
+    if (affectedRepoKeys.size > 0) {
+      entry.degraded = true;
+      for (const repoKey of affectedRepoKeys) {
+        const repoEntry = watchers.get(`R:${repoKey}`);
+        if (repoEntry) {
+          repoEntry.degraded = true;
+        }
+        emitRepoInvalidated(repoKey, 'teardown');
+      }
+    }
+  }
+
+  function attachNonRecursiveFallback(entry) {
+    if (entry.watcher || !entry.recursive) return;
+    if (collectGitDirRepoKeys(entry).size === 0) return;
     try {
-      const options = entry.recursive ? { recursive: true } : undefined;
-      const w = fs.watch(entry.dirPath, options, (_eventType, filename) => {
+      const w = fs.watch(entry.dirPath, undefined, (_eventType, filename) => {
         handleWatchEvent(entry, filename);
       });
-      w.on('error', (err) => {
+      w.on('error', () => {
         if (closed) return;
-        const code = err?.code;
-        if (entry.recursive && (DEGRADED_ERROR_CODES.has(code) || true)) {
-          entry.degraded = true;
-        }
         try {
           w.close();
         } catch {
@@ -388,27 +445,56 @@ export function createChangeHub({
         if (entry.watcher === w) {
           entry.watcher = null;
         }
+        degradeEntryAndNotify(entry);
         syncDegradedTimer();
       });
       entry.watcher = w;
-    } catch (err) {
-      const code = err?.code;
-      if (entry.recursive && (DEGRADED_ERROR_CODES.has(code) || true)) {
-        entry.degraded = true;
-      }
+    } catch {
       entry.watcher = null;
+    }
+  }
+
+  function attachOsWatcher(entry) {
+    if (entry.watcher || entry.degraded) return;
+    try {
+      const options = entry.recursive ? { recursive: true } : undefined;
+      const w = fs.watch(entry.dirPath, options, (_eventType, filename) => {
+        handleWatchEvent(entry, filename);
+      });
+      w.on('error', () => {
+        if (closed) return;
+        try {
+          w.close();
+        } catch {
+          // ignore
+        }
+        if (entry.watcher === w) {
+          entry.watcher = null;
+        }
+        degradeEntryAndNotify(entry);
+        syncDegradedTimer();
+      });
+      entry.watcher = w;
+    } catch {
+      entry.watcher = null;
+      degradeEntryAndNotify(entry);
+      if (entry.recursive && entry.degraded) {
+        attachNonRecursiveFallback(entry);
+      }
     }
   }
 
   function acquireWatch(key, spec, sub, binding) {
     let entry = watchers.get(key);
+    const bindingRepoKey =
+      binding.repoKey ?? (binding.repoRoot ? canonicalKey(binding.repoRoot) : null);
     if (!entry) {
       entry = {
         key,
         dirPath: spec.dirPath,
         recursive: spec.recursive,
         isRepoRoot: Boolean(binding.isRepoRoot),
-        repoRoot: binding.isRepoRoot ? binding.repoRoot : null,
+        repoRoot: binding.isRepoRoot ? bindingRepoKey : null,
         refCount: 0,
         degraded: false,
         watcher: null,
@@ -416,7 +502,6 @@ export function createChangeHub({
         bindings: new Map(),
       };
       watchers.set(key, entry);
-      attachOsWatcher(entry);
     } else if (entry.graceTimer) {
       clearTimeout(entry.graceTimer);
       entry.graceTimer = null;
@@ -424,8 +509,8 @@ export function createChangeHub({
 
     if (binding.isRepoRoot) {
       entry.isRepoRoot = true;
-      if (!entry.repoRoot && binding.repoRoot) {
-        entry.repoRoot = binding.repoRoot;
+      if (!entry.repoRoot && bindingRepoKey) {
+        entry.repoRoot = bindingRepoKey;
       }
     }
 
@@ -434,6 +519,16 @@ export function createChangeHub({
       entry.refCount += 1;
     }
     entry.bindings.get(sub).add(binding);
+
+    if (!entry.watcher && !entry.degraded) {
+      attachOsWatcher(entry);
+    } else if (entry.degraded && binding.isGitDir && binding.repoKey) {
+      const repoEntry = watchers.get(`R:${binding.repoKey}`);
+      if (repoEntry) {
+        repoEntry.degraded = true;
+      }
+      emitRepoInvalidated(binding.repoKey, 'teardown');
+    }
   }
 
   function releaseWatch(key, sub) {
@@ -482,7 +577,7 @@ export function createChangeHub({
         addBinding(realRepo, true, {
           scope: 'git',
           repoKey,
-          repoRoot,
+          repoRoot: repoKey,
           isRepoRoot: true,
           isGitDir: false,
           isWorktree: false,
@@ -494,19 +589,32 @@ export function createChangeHub({
         addBinding(gitDir, false, {
           scope: 'git',
           repoKey,
-          repoRoot,
+          repoRoot: repoKey,
           isRepoRoot: false,
           isGitDir: true,
           isWorktree: false,
         });
 
-        const refsHeads = path.join(gitDir, 'refs', 'heads');
-        if (isDirectory(refsHeads)) {
-          const realRefsHeads = safeRealpath(refsHeads) ?? refsHeads;
-          addBinding(realRefsHeads, false, {
+        const commonDir = resolveGitCommonDir(gitDir);
+        if (commonDir && commonDir !== gitDir && isDirectory(commonDir)) {
+          addBinding(commonDir, false, {
             scope: 'git',
             repoKey,
-            repoRoot,
+            repoRoot: repoKey,
+            isRepoRoot: false,
+            isGitDir: true,
+            isWorktree: false,
+          });
+        }
+
+        const refsBase = commonDir ?? gitDir;
+        const refsHeads = path.join(refsBase, 'refs', 'heads');
+        if (isDirectory(refsHeads)) {
+          const realRefsHeads = safeRealpath(refsHeads) ?? refsHeads;
+          addBinding(realRefsHeads, true, {
+            scope: 'git',
+            repoKey,
+            repoRoot: repoKey,
             isRepoRoot: false,
             isGitDir: true,
             isWorktree: false,
@@ -526,7 +634,7 @@ export function createChangeHub({
         addBinding(realWt, true, {
           scope: 'git',
           repoKey,
-          repoRoot: repoRoot ?? wt,
+          repoRoot: repoKey ?? canonicalKey(wt),
           isRepoRoot: false,
           isGitDir: false,
           isWorktree: true,
@@ -575,9 +683,9 @@ export function createChangeHub({
         });
 
         const swarmDir = path.join(realBrain, '.system_generated', 'swarm');
-        if (isDirectory(swarmDir)) {
-          const realSwarm = safeRealpath(swarmDir) ?? swarmDir;
-          addBinding(realSwarm, false, {
+        const targetSwarm = resolveNearestExistingDir(swarmDir, realBrain);
+        if (targetSwarm) {
+          addBinding(targetSwarm, false, {
             scope: 'swarm',
             repoKey: null,
             repoRoot: null,
@@ -617,8 +725,9 @@ export function createChangeHub({
           set.add(b);
           if (b.isRepoRoot) {
             entry.isRepoRoot = true;
-            if (!entry.repoRoot && b.repoRoot) {
-              entry.repoRoot = b.repoRoot;
+            const bRepoKey = b.repoKey ?? (b.repoRoot ? canonicalKey(b.repoRoot) : null);
+            if (!entry.repoRoot && bRepoKey) {
+              entry.repoRoot = bRepoKey;
             }
           }
         }
@@ -701,15 +810,18 @@ export function createChangeHub({
 
   function notifyMutation({ scope, repoRoot = null, conversationId = null } = {}) {
     if (closed || !scope) return;
-    if (scope === 'git' && repoRoot) {
-      emitRepoInvalidated(repoRoot, 'change');
+    rev += 1;
+    const targetRepoKey = repoRoot ? canonicalKey(repoRoot) : null;
+    if (scope === 'git' && targetRepoKey) {
+      emitRepoInvalidated(targetRepoKey, 'change');
     }
 
-    const targetRepoKey = repoRoot ? canonicalKey(repoRoot) : null;
     for (const sub of subscribers) {
       if (sub.unsubscribed) continue;
       let match = false;
-      if (scope === 'context' || scope === 'swarm') {
+      if (scope === 'context') {
+        match = sub.targets.conversationId === conversationId;
+      } else if (scope === 'swarm') {
         match = conversationId != null && sub.targets.conversationId === conversationId;
       } else if (scope === 'state' || scope === 'git') {
         match = targetRepoKey != null && sub.repoKey === targetRepoKey;
