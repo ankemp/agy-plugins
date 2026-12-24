@@ -3,8 +3,14 @@ import type { DiffFileSummary } from '../api/types';
 export const LAZY_FILE_THRESHOLD = 40;
 export const LAZY_LINE_THRESHOLD = 4000;
 export const MAX_EAGER_FILES = 15;
+export const LARGE_FILE_LINE_THRESHOLD = 800;
 
-export type AutoCollapseReason = 'deleted' | 'lockfile' | 'generated' | 'binary';
+export type AutoCollapseReason =
+  | 'deleted'
+  | 'lockfile'
+  | 'generated'
+  | 'binary'
+  | 'large';
 
 export interface AutoCollapseResult {
   collapsed: boolean;
@@ -53,6 +59,10 @@ export function shouldAutoCollapse(file: DiffFileSummary): AutoCollapseResult {
     if (pattern.test(normalizedPath)) {
       return { collapsed: true, reason: 'generated' };
     }
+  }
+
+  if (file.additions + file.deletions > LARGE_FILE_LINE_THRESHOLD) {
+    return { collapsed: true, reason: 'large' };
   }
 
   return { collapsed: false };

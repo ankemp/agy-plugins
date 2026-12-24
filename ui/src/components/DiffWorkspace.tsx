@@ -8,9 +8,10 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
-import { parsePatchFiles } from '@pierre/diffs';
+import { parsePatchFiles, type FileDiffMetadata } from '@pierre/diffs';
 import {
   FileDiff,
+  Virtualizer,
   type DiffLineAnnotation,
   type FileDiffOptions,
   type SelectedLineRange,
@@ -38,6 +39,7 @@ import {
 import {
   shouldAutoCollapse,
   shouldUseLazyLoading,
+  type AutoCollapseReason,
 } from '../lib/autoCollapse';
 import { getErrorMessage, statusBadgeKey } from '../lib/format';
 import { buildBaseDiffOptions } from '../lib/pierreConfig';
@@ -71,6 +73,7 @@ export interface DiffWorkspaceProps {
   patchesByKey: Record<string, FileDiffResponse | undefined>;
   loadingKeys: ReadonlySet<string>;
   onRequestPatch: (file: DiffFileSummary) => void;
+  onRequestPatches?: (files: DiffFileSummary[]) => void;
   viewStyle: DiffViewStyle;
   theme: DiffTheme;
   comments: ReviewComment[];
@@ -269,6 +272,62 @@ function CommentComposer({
 }
 
 const EMPTY_COMMENTS: ReviewComment[] = [];
+const VIRTUALIZER_CONFIG = {
+  overscrollSize: 1000,
+  intersectionObserverMargin: 2500,
+};
+const MAX_PARSED_DIFF_CACHE = 80;
+const PARSED_DIFF_CACHE = new Map<
+  string,
+  { patch: string; fileDiff: FileDiffMetadata }
+>();
+
+function getCachedParsedDiff(patchKey: string, patch: string): FileDiffMetadata {
+  const cached = PARSED_DIFF_CACHE.get(patchKey);
+  if (cached && cached.patch === patch) {
+    PARSED_DIFF_CACHE.delete(patchKey);
+    PARSED_DIFF_CACHE.set(patchKey, cached);
+    return cached.fileDiff;
+  }
+
+  const parsed = parsePatchFiles(patch, { cacheKeyPrefix: patchKey });
+  if (parsed.length !== 1 || parsed[0].files.length !== 1) {
+    throw new Error(
+      'FileDiff: Provided patch must contain exactly 1 file diff',
+    );
+  }
+  const fileDiff = parsed[0].files[0];
+  if (PARSED_DIFF_CACHE.has(patchKey)) {
+    PARSED_DIFF_CACHE.delete(patchKey);
+  } else if (PARSED_DIFF_CACHE.size >= MAX_PARSED_DIFF_CACHE) {
+    const oldestKey = PARSED_DIFF_CACHE.keys().next().value;
+    if (oldestKey !== undefined) {
+      PARSED_DIFF_CACHE.delete(oldestKey);
+    }
+  }
+  PARSED_DIFF_CACHE.set(patchKey, { patch, fileDiff });
+  return fileDiff;
+}
+
+function areFileSummaryEqual(a: DiffFileSummary, b: DiffFileSummary): boolean {
+  if (a === b) return true;
+  return (
+    a.path === b.path &&
+    a.oldPath === b.oldPath &&
+    a.status === b.status &&
+    a.additions === b.additions &&
+    a.deletions === b.deletions &&
+    a.isBinary === b.isBinary &&
+    a.contentHash === b.contentHash &&
+    a.hasUncommitted === b.hasUncommitted &&
+    a.worktreePath === b.worktreePath &&
+    a.workerName === b.workerName
+  );
+}
+
+function formatAutoCollapseLabel(reason: AutoCollapseReason): string {
+  return reason === 'large' ? 'Large diff' : reason;
+}
 
 function areCommentArraysShallowEqual(
   prev: ReviewComment[],
@@ -304,7 +363,7 @@ interface CachedFileDiffProps {
   ) => ReactNode;
 }
 
-function CachedFileDiff({
+const CachedFileDiff = memo(function CachedFileDiff({
   patch,
   patchKey,
   options,
@@ -312,15 +371,10 @@ function CachedFileDiff({
   selectedLines,
   renderAnnotation,
 }: CachedFileDiffProps) {
-  const parsedDiff = useMemo(() => {
-    const parsed = parsePatchFiles(patch, { cacheKeyPrefix: patchKey });
-    if (parsed.length !== 1 || parsed[0].files.length !== 1) {
-      throw new Error(
-        'FileDiff: Provided patch must contain exactly 1 file diff',
-      );
-    }
-    return parsed[0].files[0];
-  }, [patch, patchKey]);
+  const parsedDiff = useMemo(
+    () => getCachedParsedDiff(patchKey, patch),
+    [patch, patchKey],
+  );
 
   return (
     <FileDiff<MergedAnnotationPayload>
@@ -331,11 +385,12 @@ function CachedFileDiff({
       renderAnnotation={renderAnnotation}
     />
   );
-}
+});
 
 interface FileDiffCardProps {
   baseSha: string | null;
   file: DiffFileSummary;
+  collapseReason: AutoCollapseReason | undefined;
   patchResponse: FileDiffResponse | undefined;
   isLoading: boolean;
   isExpanded: boolean;
@@ -347,6 +402,7 @@ interface FileDiffCardProps {
   fileComments: ReviewComment[];
   onToggleExpand: (selectionKey: string, nextExpanded: boolean) => void;
   onRequestPatch: (file: DiffFileSummary) => void;
+  registerObserveNode: (selectionKey: string, node: Element | null) => void;
   onToggleViewed: (file: DiffFileSummary, viewed: boolean) => void;
   onAddComment: (input: AddCommentInput) => Promise<void> | void;
   onUpdateComment: (
@@ -356,9 +412,38 @@ interface FileDiffCardProps {
   onDeleteComment: (id: string) => Promise<void> | void;
 }
 
+function areFileDiffCardPropsEqual(
+  prev: FileDiffCardProps,
+  next: FileDiffCardProps,
+): boolean {
+  return (
+    prev.baseSha === next.baseSha &&
+    areFileSummaryEqual(prev.file, next.file) &&
+    prev.collapseReason === next.collapseReason &&
+    prev.patchResponse === next.patchResponse &&
+    prev.isLoading === next.isLoading &&
+    prev.isExpanded === next.isExpanded &&
+    prev.isActive === next.isActive &&
+    prev.isViewed === next.isViewed &&
+    prev.lazyMode === next.lazyMode &&
+    prev.viewStyle === next.viewStyle &&
+    prev.theme === next.theme &&
+    (prev.fileComments === next.fileComments ||
+      areCommentArraysShallowEqual(prev.fileComments, next.fileComments)) &&
+    prev.onToggleExpand === next.onToggleExpand &&
+    prev.onRequestPatch === next.onRequestPatch &&
+    prev.registerObserveNode === next.registerObserveNode &&
+    prev.onToggleViewed === next.onToggleViewed &&
+    prev.onAddComment === next.onAddComment &&
+    prev.onUpdateComment === next.onUpdateComment &&
+    prev.onDeleteComment === next.onDeleteComment
+  );
+}
+
 const FileDiffCard = memo(function FileDiffCard({
   baseSha,
   file,
+  collapseReason,
   patchResponse,
   isLoading,
   isExpanded,
@@ -370,20 +455,19 @@ const FileDiffCard = memo(function FileDiffCard({
   fileComments,
   onToggleExpand,
   onRequestPatch,
+  registerObserveNode,
   onToggleViewed,
   onAddComment,
   onUpdateComment,
   onDeleteComment,
 }: FileDiffCardProps) {
   const cardRef = useRef<HTMLElement | null>(null);
-  const autoRequestedRef = useRef<Set<string>>(new Set());
   const [fileComposerOpen, setFileComposerOpen] = useState(false);
   const [orphanedExpanded, setOrphanedExpanded] = useState(true);
   const [draft, setDraft] = useState<DraftLineComment | null>(null);
 
   const selectionKey = getFileSelectionKey(file);
   const patchKey = getFilePatchKey(baseSha, file);
-  const collapseInfo = useMemo(() => shouldAutoCollapse(file), [file]);
 
   // Clear stale selection drafts whenever the underlying patch changes.
   useEffect(() => {
@@ -403,30 +487,16 @@ const FileDiffCard = memo(function FileDiffCard({
     [reanchored.anchored],
   );
 
-  // Lazy-load patch when expanded card scrolls near viewport (applies even when lazyMode is false for 16-40 file reviews).
+  // Register expanded, unloaded cards with the workspace's shared IntersectionObserver.
   useEffect(() => {
-    if (!isExpanded || patchResponse || isLoading) return;
-    if (autoRequestedRef.current.has(patchKey)) return;
-
     const el = cardRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          if (!autoRequestedRef.current.has(patchKey)) {
-            autoRequestedRef.current.add(patchKey);
-            onRequestPatch(file);
-          }
-          observer.disconnect();
-        }
-      },
-      { rootMargin: '300px 0px' },
-    );
-
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [file, isExpanded, isLoading, onRequestPatch, patchKey, patchResponse]);
+    if (!isExpanded || patchResponse || isLoading || !el) {
+      registerObserveNode(selectionKey, null);
+      return;
+    }
+    registerObserveNode(selectionKey, el);
+    return () => registerObserveNode(selectionKey, null);
+  }, [isExpanded, isLoading, patchResponse, registerObserveNode, selectionKey]);
 
   const handleLineSelectionEnd = useCallback(
     (range: SelectedLineRange | null) => {
@@ -635,8 +705,10 @@ const FileDiffCard = memo(function FileDiffCard({
             </span>
           ) : null}
 
-          {collapseInfo.reason ? (
-            <span className={styles.pill}>{collapseInfo.reason}</span>
+          {collapseReason ? (
+            <span className={styles.pill}>
+              {formatAutoCollapseLabel(collapseReason)}
+            </span>
           ) : null}
 
           {fileComments.length > 0 ? (
@@ -834,7 +906,7 @@ const FileDiffCard = memo(function FileDiffCard({
       ) : null}
     </section>
   );
-});
+}, areFileDiffCardPropsEqual);
 
 export function DiffWorkspace({
   baseSha,
@@ -844,6 +916,7 @@ export function DiffWorkspace({
   patchesByKey,
   loadingKeys,
   onRequestPatch,
+  onRequestPatches,
   viewStyle,
   theme,
   comments,
@@ -866,6 +939,156 @@ export function DiffWorkspace({
   >({});
 
   const lazyMode = useMemo(() => shouldUseLazyLoading(files), [files]);
+
+  const autoCollapseByKey = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof shouldAutoCollapse>>();
+    for (const file of files) {
+      map.set(getFileSelectionKey(file), shouldAutoCollapse(file));
+    }
+    return map;
+  }, [files]);
+
+  // Shared IntersectionObserver + 1-frame micro-batching for lazy patch loads.
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const observedNodesRef = useRef<Map<string, Element>>(new Map());
+  const filesByKeyRef = useRef<Map<string, DiffFileSummary>>(new Map());
+  const baseShaRef = useRef(baseSha);
+  const patchesByKeyRef = useRef(patchesByKey);
+  const loadingKeysRef = useRef(loadingKeys);
+  const onRequestPatchRef = useRef(onRequestPatch);
+  const onRequestPatchesRef = useRef(onRequestPatches);
+  const autoRequestedRef = useRef<Set<string>>(new Set());
+  const everHadPatchRef = useRef<Set<string>>(new Set());
+  const pendingBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
+  const flushTimerRef = useRef<
+    { kind: 'raf' | 'timeout'; id: number } | null
+  >(null);
+
+  baseShaRef.current = baseSha;
+  patchesByKeyRef.current = patchesByKey;
+  loadingKeysRef.current = loadingKeys;
+  onRequestPatchRef.current = onRequestPatch;
+  onRequestPatchesRef.current = onRequestPatches;
+
+  const filesByKey = useMemo(() => {
+    const map = new Map<string, DiffFileSummary>();
+    for (const file of files) {
+      map.set(getFileSelectionKey(file), file);
+    }
+    return map;
+  }, [files]);
+  filesByKeyRef.current = filesByKey;
+
+  // Clear autoRequested entries when a previously-loaded patch is evicted by LRU.
+  useEffect(() => {
+    for (const file of files) {
+      const patchKey = getFilePatchKey(baseSha, file);
+      if (patchesByKey[patchKey]) {
+        everHadPatchRef.current.add(patchKey);
+      } else if (
+        everHadPatchRef.current.has(patchKey) &&
+        !loadingKeys.has(patchKey)
+      ) {
+        everHadPatchRef.current.delete(patchKey);
+        autoRequestedRef.current.delete(patchKey);
+      }
+    }
+  }, [baseSha, files, loadingKeys, patchesByKey]);
+
+  const flushPendingBatch = useCallback(() => {
+    flushTimerRef.current = null;
+    if (pendingBatchRef.current.size === 0) return;
+    const batch = Array.from(pendingBatchRef.current.values());
+    pendingBatchRef.current.clear();
+    if (onRequestPatchesRef.current) {
+      onRequestPatchesRef.current(batch);
+    } else {
+      for (const file of batch) {
+        onRequestPatchRef.current(file);
+      }
+    }
+  }, []);
+
+  const scheduleFlush = useCallback(() => {
+    if (flushTimerRef.current !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(flushPendingBatch);
+      flushTimerRef.current = { kind: 'raf', id };
+    } else {
+      const id = window.setTimeout(flushPendingBatch, 16);
+      flushTimerRef.current = { kind: 'timeout', id };
+    }
+  }, [flushPendingBatch]);
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        let added = false;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const selectionKey = entry.target.getAttribute('data-file-key');
+          if (!selectionKey) continue;
+          const file = filesByKeyRef.current.get(selectionKey);
+          if (!file) continue;
+          const patchKey = getFilePatchKey(baseShaRef.current, file);
+          if (
+            patchesByKeyRef.current[patchKey] ||
+            loadingKeysRef.current.has(patchKey) ||
+            autoRequestedRef.current.has(patchKey)
+          ) {
+            continue;
+          }
+          autoRequestedRef.current.add(patchKey);
+          pendingBatchRef.current.set(selectionKey, file);
+          added = true;
+        }
+        if (added) {
+          scheduleFlush();
+        }
+      },
+      { rootMargin: '300px 0px' },
+    );
+
+    observerRef.current = observer;
+    for (const el of observedNodesRef.current.values()) {
+      observer.observe(el);
+    }
+
+    return () => {
+      observer.disconnect();
+      observerRef.current = null;
+      if (flushTimerRef.current !== null) {
+        if (
+          flushTimerRef.current.kind === 'raf' &&
+          typeof cancelAnimationFrame === 'function'
+        ) {
+          cancelAnimationFrame(flushTimerRef.current.id);
+        } else {
+          window.clearTimeout(flushTimerRef.current.id);
+        }
+        flushTimerRef.current = null;
+      }
+      pendingBatchRef.current.clear();
+    };
+  }, [scheduleFlush]);
+
+  const registerObserveNode = useCallback(
+    (selectionKey: string, node: Element | null) => {
+      const prev = observedNodesRef.current.get(selectionKey);
+      if (prev === node) return;
+      if (prev && observerRef.current) {
+        observerRef.current.unobserve(prev);
+      }
+      if (node) {
+        observedNodesRef.current.set(selectionKey, node);
+        observerRef.current?.observe(node);
+      } else {
+        observedNodesRef.current.delete(selectionKey);
+      }
+    },
+    [],
+  );
 
   const generalComments = useMemo(
     () => comments.filter((c) => c.filePath === '' && c.lineNumber === 0),
@@ -951,7 +1174,7 @@ export function DiffWorkspace({
 
     const el = document.getElementById(fileCardDomId(activeFileKey));
     if (el && typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      el.scrollIntoView({ behavior: 'auto', block: 'start' });
     }
   }, [activeFileKey, files]);
 
@@ -970,7 +1193,11 @@ export function DiffWorkspace({
   const showGeneralBody = generalExpanded || generalComposerOpen;
 
   return (
-    <div className={styles.workspace}>
+    <Virtualizer
+      className={styles.virtualizerRoot}
+      contentClassName={styles.workspace}
+      config={VIRTUALIZER_CONFIG}
+    >
         {/* General Review Comments Panel */}
         <section className={styles.panel} aria-label="General review comments">
           <div
@@ -1206,7 +1433,8 @@ export function DiffWorkspace({
           files.map((file) => {
             const selectionKey = getFileSelectionKey(file);
             const patchKey = getFilePatchKey(baseSha, file);
-            const defaultExpanded = !shouldAutoCollapse(file).collapsed;
+            const collapseInfo = autoCollapseByKey.get(selectionKey);
+            const defaultExpanded = !collapseInfo?.collapsed;
             const isExpanded =
               expandedOverrides[selectionKey] ?? defaultExpanded;
             const isViewed =
@@ -1218,6 +1446,7 @@ export function DiffWorkspace({
                 key={selectionKey}
                 baseSha={baseSha}
                 file={file}
+                collapseReason={collapseInfo?.reason}
                 patchResponse={patchesByKey[patchKey]}
                 isLoading={loadingKeys.has(patchKey)}
                 isExpanded={isExpanded}
@@ -1229,6 +1458,7 @@ export function DiffWorkspace({
                 fileComments={fileComments}
                 onToggleExpand={toggleFileExpanded}
                 onRequestPatch={onRequestPatch}
+                registerObserveNode={registerObserveNode}
                 onToggleViewed={onToggleViewed}
                 onAddComment={onAddComment}
                 onUpdateComment={onUpdateComment}
@@ -1237,6 +1467,6 @@ export function DiffWorkspace({
             );
           })
         )}
-    </div>
+    </Virtualizer>
   );
 }

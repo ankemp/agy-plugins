@@ -1,3 +1,11 @@
+.virtualizerRoot {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  padding: var(--space-4);
+}
+
 .workspace {
   display: flex;
   flex-direction: column;

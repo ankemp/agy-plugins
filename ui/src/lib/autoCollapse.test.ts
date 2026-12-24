@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DiffFileSummary } from '../api/types';
 import {
+  LARGE_FILE_LINE_THRESHOLD,
   LAZY_FILE_THRESHOLD,
   LAZY_LINE_THRESHOLD,
   MAX_EAGER_FILES,
@@ -23,6 +24,7 @@ function makeFile(overrides: Partial<DiffFileSummary> = {}): DiffFileSummary {
 
 describe('autoCollapse constants', () => {
   it('exports expected thresholds', () => {
+    expect(LARGE_FILE_LINE_THRESHOLD).toBe(800);
     expect(LAZY_FILE_THRESHOLD).toBe(40);
     expect(LAZY_LINE_THRESHOLD).toBe(4000);
     expect(MAX_EAGER_FILES).toBe(15);
@@ -77,6 +79,25 @@ describe('shouldAutoCollapse', () => {
     expect(shouldAutoCollapse(makeFile({ path }))).toEqual({
       collapsed: true,
       reason: 'generated',
+    });
+  });
+
+  it('collapses large files strictly above LARGE_FILE_LINE_THRESHOLD (800 vs 801)', () => {
+    expect(
+      shouldAutoCollapse(
+        makeFile({ path: 'src/medium.ts', additions: 500, deletions: 300 }),
+      ),
+    ).toEqual({
+      collapsed: false,
+    });
+
+    expect(
+      shouldAutoCollapse(
+        makeFile({ path: 'src/large.ts', additions: 500, deletions: 301 }),
+      ),
+    ).toEqual({
+      collapsed: true,
+      reason: 'large',
     });
   });
 

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type {
   BaseRefInfo,
   DiffTheme,
@@ -51,7 +52,7 @@ const LIVE_LABELS: Record<TopBarProps['liveStatus'], string> = {
   error: 'Sync error',
 };
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   repos,
   activeRepoRoot,
   onSelectRepo,
@@ -299,4 +300,4 @@ export function TopBar({
       </div>
     </header>
   );
-}
+});

@@ -7,10 +7,25 @@ import {
   type DiffFileSummary,
   type ReviewComment,
 } from '../api/types';
+import * as formatLib from '../lib/format';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
 import { DiffWorkspace, normalizeSelectedLineRange } from './DiffWorkspace';
 
 const fileDiffRenderSpy = vi.fn();
+const parsePatchFilesSpy = vi.fn();
+
+vi.mock('@pierre/diffs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@pierre/diffs')>();
+  return {
+    ...actual,
+    parsePatchFiles: (
+      ...args: Parameters<typeof actual.parsePatchFiles>
+    ) => {
+      parsePatchFilesSpy(...args);
+      return actual.parsePatchFiles(...args);
+    },
+  };
+});
 
 vi.mock('@pierre/diffs/react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@pierre/diffs/react')>();
@@ -205,6 +220,7 @@ describe('DiffWorkspace', () => {
 
   let observerInstances: Array<{
     callback: IntersectionObserverCallback;
+    options?: IntersectionObserverInit;
     observed: Element[];
     disconnect: ReturnType<typeof vi.fn>;
   }>;
@@ -217,11 +233,16 @@ describe('DiffWorkspace', () => {
 
     class MockIntersectionObserver {
       callback: IntersectionObserverCallback;
+      options?: IntersectionObserverInit;
       observed: Element[] = [];
       disconnect = vi.fn();
 
-      constructor(callback: IntersectionObserverCallback) {
+      constructor(
+        callback: IntersectionObserverCallback,
+        options?: IntersectionObserverInit,
+      ) {
         this.callback = callback;
+        this.options = options;
         observerInstances.push(this);
       }
 
@@ -252,6 +273,7 @@ describe('DiffWorkspace', () => {
       makeFile(`src/file-${i + 1}.ts`),
     );
     const onRequestPatch = vi.fn();
+    const onRequestPatches = vi.fn();
 
     await act(async () => {
       root.render(
@@ -261,6 +283,7 @@ describe('DiffWorkspace', () => {
           patchesByKey={{}}
           loadingKeys={new Set()}
           onRequestPatch={onRequestPatch}
+          onRequestPatches={onRequestPatches}
           viewStyle="split"
           theme="light"
           comments={[]}
@@ -277,23 +300,341 @@ describe('DiffWorkspace', () => {
       );
     });
 
-    expect(observerInstances.length).toBe(20);
-    const file18 = files[17];
-    const observer18 = observerInstances.find((inst) =>
-      inst.observed.some(
-        (el) => el.getAttribute('data-file-key') === getFileSelectionKey(file18),
-      ),
+    const cardObservers = observerInstances.filter(
+      (inst) => inst.options?.rootMargin === '300px 0px',
     );
-    expect(observer18).toBeDefined();
+    expect(cardObservers.length).toBe(1);
+    const loaderObserver = cardObservers[0];
+    expect(loaderObserver.observed.length).toBe(20);
+
+    const file18 = files[17];
+    const target18 = loaderObserver.observed.find(
+      (el) => el.getAttribute('data-file-key') === getFileSelectionKey(file18),
+    );
+    expect(target18).toBeDefined();
 
     await act(async () => {
-      observer18!.callback(
-        [{ isIntersecting: true, target: observer18!.observed[0] } as IntersectionObserverEntry],
-        observer18 as unknown as IntersectionObserver,
+      loaderObserver.callback(
+        [{ isIntersecting: true, target: target18! } as IntersectionObserverEntry],
+        loaderObserver as unknown as IntersectionObserver,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(onRequestPatches).toHaveBeenCalledWith([file18]);
+  });
+
+  it('memoizes CachedFileDiff when isViewed or isActive changes', async () => {
+    fileDiffRenderSpy.mockClear();
+    const file = makeFile('src/memo-viewed.ts');
+    const patchKey = getFilePatchKey('abc123', file);
+    const patch = [
+      'diff --git a/src/memo-viewed.ts b/src/memo-viewed.ts',
+      '--- a/src/memo-viewed.ts',
+      '+++ b/src/memo-viewed.ts',
+      '@@ -1 +1 @@',
+      '-const a = 0;',
+      '+const a = 1;',
+    ].join('\n');
+
+    const baseProps = {
+      baseSha: 'abc123',
+      files: [file],
+      patchesByKey: {
+        [patchKey]: {
+          path: file.path,
+          worktreePath: null,
+          patch,
+          isBinary: false,
+          truncated: false,
+        },
+      },
+      loadingKeys: new Set<string>(),
+      onRequestPatch: vi.fn(),
+      viewStyle: 'split' as const,
+      theme: 'light' as const,
+      comments: [] as ReviewComment[],
+      viewedMap: {},
+      onToggleViewed: vi.fn(),
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+      activeFileKey: null as string | null,
+      activeBrief: null,
+      contributingCommits: [],
+      onJumpToPlan: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} />);
+    });
+    expect(fileDiffRenderSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...baseProps}
+          viewedMap={{
+            [file.path]: {
+              shaOrHash: file.contentHash,
+              viewedAt: '2026-12-23T20:00:00Z',
+            },
+          }}
+        />,
+      );
+    });
+    expect(fileDiffRenderSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...baseProps}
+          activeFileKey={getFileSelectionKey(file)}
+        />,
+      );
+    });
+    expect(fileDiffRenderSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('caches parsePatchFiles results across collapse/re-expand and misses when patch text changes', async () => {
+    parsePatchFilesSpy.mockClear();
+    const file = makeFile('src/cache-parse.ts');
+    const patchKey = getFilePatchKey('abc123', file);
+    const patchV1 = [
+      'diff --git a/src/cache-parse.ts b/src/cache-parse.ts',
+      '--- a/src/cache-parse.ts',
+      '+++ b/src/cache-parse.ts',
+      '@@ -1 +1 @@',
+      '-const v = 1;',
+      '+const v = 2;',
+    ].join('\n');
+    const patchV2 = [
+      'diff --git a/src/cache-parse.ts b/src/cache-parse.ts',
+      '--- a/src/cache-parse.ts',
+      '+++ b/src/cache-parse.ts',
+      '@@ -1 +1 @@',
+      '-const v = 1;',
+      '+const v = 3;',
+    ].join('\n');
+
+    const baseProps = {
+      baseSha: 'abc123',
+      files: [file],
+      loadingKeys: new Set<string>(),
+      onRequestPatch: vi.fn(),
+      viewStyle: 'split' as const,
+      theme: 'light' as const,
+      comments: [] as ReviewComment[],
+      viewedMap: {},
+      onToggleViewed: vi.fn(),
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+      activeFileKey: null,
+      activeBrief: null,
+      contributingCommits: [],
+      onJumpToPlan: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...baseProps}
+          patchesByKey={{
+            [patchKey]: {
+              path: file.path,
+              worktreePath: null,
+              patch: patchV1,
+              isBinary: false,
+              truncated: false,
+            },
+          }}
+        />,
+      );
+    });
+    expect(parsePatchFilesSpy).toHaveBeenCalledTimes(1);
+
+    const collapseBtn = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="Collapse ${file.path}"]`,
+    );
+    expect(collapseBtn).not.toBeNull();
+    await act(async () => {
+      collapseBtn!.click();
+    });
+
+    const expandBtn = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="Expand ${file.path}"]`,
+    );
+    expect(expandBtn).not.toBeNull();
+    await act(async () => {
+      expandBtn!.click();
+    });
+    expect(parsePatchFilesSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...baseProps}
+          patchesByKey={{
+            [patchKey]: {
+              path: file.path,
+              worktreePath: null,
+              patch: patchV2,
+              isBinary: false,
+              truncated: false,
+            },
+          }}
+        />,
+      );
+    });
+    expect(parsePatchFilesSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips re-rendering untouched FileDiffCard on cloned DiffFileSummary with identical fields', async () => {
+    const statusSpy = vi.spyOn(formatLib, 'statusBadgeKey');
+    const fileA = makeFile('src/stable-a.ts');
+    const fileB = makeFile('src/stable-b.ts');
+    const baseProps = {
+      baseSha: 'abc123',
+      patchesByKey: {},
+      loadingKeys: new Set<string>(),
+      onRequestPatch: vi.fn(),
+      viewStyle: 'split' as const,
+      theme: 'light' as const,
+      comments: [] as ReviewComment[],
+      viewedMap: {},
+      onToggleViewed: vi.fn(),
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+      activeFileKey: null,
+      activeBrief: null,
+      contributingCommits: [],
+      onJumpToPlan: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} files={[fileA, fileB]} />);
+    });
+    expect(statusSpy).toHaveBeenCalledTimes(2);
+
+    const clonedA: DiffFileSummary = { ...fileA };
+    const clonedB: DiffFileSummary = { ...fileB };
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} files={[clonedA, clonedB]} />);
+    });
+    expect(statusSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-requests patch after LRU eviction sets patchResponse back to undefined', async () => {
+    const file = makeFile('src/evicted.ts');
+    const patchKey = getFilePatchKey('abc123', file);
+    const onRequestPatches = vi.fn();
+    const baseProps = {
+      baseSha: 'abc123',
+      files: [file],
+      loadingKeys: new Set<string>(),
+      onRequestPatch: vi.fn(),
+      onRequestPatches,
+      viewStyle: 'split' as const,
+      theme: 'light' as const,
+      comments: [] as ReviewComment[],
+      viewedMap: {},
+      onToggleViewed: vi.fn(),
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+      activeFileKey: null,
+      activeBrief: null,
+      contributingCommits: [],
+      onJumpToPlan: vi.fn(),
+    };
+
+    // Initially unloaded: intersects -> requests patch.
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} patchesByKey={{}} />);
+    });
+    const loaderObserver = observerInstances.find(
+      (inst) => inst.options?.rootMargin === '300px 0px',
+    )!;
+    const cardEl = loaderObserver.observed[0];
+    await act(async () => {
+      loaderObserver.callback(
+        [{ isIntersecting: true, target: cardEl } as IntersectionObserverEntry],
+        loaderObserver as unknown as IntersectionObserver,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(onRequestPatches).toHaveBeenCalledTimes(1);
+
+    // Patch arrives.
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...baseProps}
+          patchesByKey={{
+            [patchKey]: {
+              path: file.path,
+              worktreePath: null,
+              patch: 'diff --git a/src/evicted.ts b/src/evicted.ts\n--- a/src/evicted.ts\n+++ b/src/evicted.ts\n@@ -1 +1 @@\n-a\n+b',
+              isBinary: false,
+              truncated: false,
+            },
+          }}
+        />,
       );
     });
 
-    expect(onRequestPatch).toHaveBeenCalledWith(file18);
+    // Evicted back to undefined -> re-intersects and re-fetches.
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} patchesByKey={{}} />);
+    });
+    await act(async () => {
+      loaderObserver.callback(
+        [{ isIntersecting: true, target: cardEl } as IntersectionObserverEntry],
+        loaderObserver as unknown as IntersectionObserver,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(onRequestPatches).toHaveBeenCalledTimes(2);
+  });
+
+  it('auto-collapses large files and renders "Large diff" badge', async () => {
+    const largeFile = makeFile('src/huge.ts', {
+      additions: 500,
+      deletions: 350,
+    });
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="abc123"
+          files={[largeFile]}
+          patchesByKey={{}}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+        />,
+      );
+    });
+
+    const expandBtn = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="Expand ${largeFile.path}"]`,
+    );
+    expect(expandBtn).not.toBeNull();
+    expect(expandBtn?.getAttribute('aria-expanded')).toBe('false');
+    expect(container.textContent).toContain('Large diff');
   });
 
   it('renders reverted-file orphaned comments when missing from allBranchFiles and suppresses them when disabled', async () => {
