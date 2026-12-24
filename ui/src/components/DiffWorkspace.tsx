@@ -513,10 +513,15 @@ const FileDiffCard = memo(function FileDiffCard({
     () => reanchorComments(fileComments, patchText),
     [fileComments, patchText],
   );
+  const canLoadPatch = !isRaster && !isNonImageBinary;
   // Don't falsely mark line comments as orphaned before the patch has loaded.
-  const orphanedComments = patchResponse ? reanchored.orphaned : [];
-  const pendingLineCommentCount = patchResponse ? 0 : reanchored.orphaned.length;
-  const totalLineCommentCount = fileComments.length - reanchored.fileLevel.length;
+  const orphanedComments =
+    patchResponse || !canLoadPatch ? reanchored.orphaned : [];
+  const pendingLineCommentCount =
+    patchResponse || !canLoadPatch ? 0 : reanchored.orphaned.length;
+  const svgHiddenLineCommentCount = patchResponse
+    ? reanchored.anchored.length
+    : pendingLineCommentCount;
   const threadGroups = useMemo(
     () => groupAnnotationsByLine(reanchored.anchored),
     [reanchored.anchored],
@@ -800,6 +805,7 @@ const FileDiffCard = memo(function FileDiffCard({
                 }`}
                 aria-pressed={svgMode === 'preview'}
                 onClick={() => {
+                  if (!isExpanded) onToggleExpand(selectionKey, true);
                   setSvgMode('preview');
                   if (!imageDiff && !isImageLoading) {
                     onRequestImage?.(file);
@@ -815,6 +821,7 @@ const FileDiffCard = memo(function FileDiffCard({
                 }`}
                 aria-pressed={svgMode === 'code'}
                 onClick={() => {
+                  if (!isExpanded) onToggleExpand(selectionKey, true);
                   setSvgMode('code');
                   if (!patchResponse && !isLoading) {
                     onRequestPatch(file);
@@ -940,17 +947,18 @@ const FileDiffCard = memo(function FileDiffCard({
         </div>
       ) : null}
 
-      {isToggleableSvg && svgMode === 'preview' && totalLineCommentCount > 0 ? (
+      {isToggleableSvg && svgMode === 'preview' && svgHiddenLineCommentCount > 0 ? (
         <div className={styles.diffNotice}>
           <span>
-            {totalLineCommentCount} line{' '}
-            {totalLineCommentCount === 1 ? 'comment' : 'comments'} &mdash;
+            {svgHiddenLineCommentCount} line{' '}
+            {svgHiddenLineCommentCount === 1 ? 'comment' : 'comments'} &mdash;
             switch to Code to view inline.
           </span>
           <button
             type="button"
             className={styles.btn}
             onClick={() => {
+              if (!isExpanded) onToggleExpand(selectionKey, true);
               setSvgMode('code');
               if (!patchResponse && !isLoading) {
                 onRequestPatch(file);
@@ -975,13 +983,12 @@ const FileDiffCard = memo(function FileDiffCard({
           {showImagePreview ? (
             <ImageDiffViewer
               filePath={file.path}
-              status={file.status}
               viewStyle={viewStyle}
               imageDiff={imageDiff}
               isLoading={isImageLoading}
               onRetry={() => onRequestImage?.(file, { force: true })}
             />
-          ) : isNonImageBinary ? (
+          ) : isNonImageBinary || Boolean(patchResponse?.isBinary) ? (
             <div className={styles.diffNotice}>
               <span>Binary file &mdash; inline diff preview is unavailable.</span>
             </div>
@@ -1121,7 +1128,9 @@ export function DiffWorkspace({
   if (prevBaseShaRef.current !== baseSha) {
     prevBaseShaRef.current = baseSha;
     autoRequestedRef.current.clear();
+    everHadPatchRef.current.clear();
     autoRequestedImageRef.current.clear();
+    everHadImageRef.current.clear();
   }
   baseShaRef.current = baseSha;
   patchesByKeyRef.current = patchesByKey;
@@ -1167,11 +1176,29 @@ export function DiffWorkspace({
     }
   }, [baseSha, files, imageLoadingKeys, imagesByKey, loadingKeys, patchesByKey]);
 
+  const getObserveChannel = useCallback((kind: 'patch' | 'image') => {
+    if (kind === 'image') {
+      return {
+        cacheRef: imagesByKeyRef,
+        loadingRef: imageLoadingKeysRef,
+        autoRequestedRef: autoRequestedImageRef,
+        pendingBatchRef: pendingImageBatchRef,
+      };
+    }
+    return {
+      cacheRef: patchesByKeyRef,
+      loadingRef: loadingKeysRef,
+      autoRequestedRef: autoRequestedRef,
+      pendingBatchRef: pendingPatchBatchRef,
+    };
+  }, []);
+
   const flushPendingBatch = useCallback(() => {
     flushTimerRef.current = null;
-    if (pendingPatchBatchRef.current.size > 0) {
-      const batch = Array.from(pendingPatchBatchRef.current.values());
-      pendingPatchBatchRef.current.clear();
+    const patchChannel = getObserveChannel('patch');
+    if (patchChannel.pendingBatchRef.current.size > 0) {
+      const batch = Array.from(patchChannel.pendingBatchRef.current.values());
+      patchChannel.pendingBatchRef.current.clear();
       if (onRequestPatchesRef.current) {
         onRequestPatchesRef.current(batch);
       } else {
@@ -1180,9 +1207,10 @@ export function DiffWorkspace({
         }
       }
     }
-    if (pendingImageBatchRef.current.size > 0) {
-      const imgBatch = Array.from(pendingImageBatchRef.current.values());
-      pendingImageBatchRef.current.clear();
+    const imageChannel = getObserveChannel('image');
+    if (imageChannel.pendingBatchRef.current.size > 0) {
+      const imgBatch = Array.from(imageChannel.pendingBatchRef.current.values());
+      imageChannel.pendingBatchRef.current.clear();
       if (onRequestImagesRef.current) {
         onRequestImagesRef.current(imgBatch);
       } else if (onRequestImageRef.current) {
@@ -1191,7 +1219,7 @@ export function DiffWorkspace({
         }
       }
     }
-  }, []);
+  }, [getObserveChannel]);
 
   const scheduleFlush = useCallback(() => {
     if (flushTimerRef.current !== null) return;
@@ -1218,48 +1246,25 @@ export function DiffWorkspace({
           if (!file) continue;
           const patchKey = getFilePatchKey(baseShaRef.current, file);
           const kind = observedKindsRef.current.get(selectionKey) ?? 'patch';
-
-          if (kind === 'image') {
-            if (!entry.isIntersecting) {
-              if (
-                !imagesByKeyRef.current[patchKey] &&
-                !imageLoadingKeysRef.current.has(patchKey)
-              ) {
-                autoRequestedImageRef.current.delete(patchKey);
-              }
-              continue;
-            }
-            if (
-              imagesByKeyRef.current[patchKey] ||
-              imageLoadingKeysRef.current.has(patchKey) ||
-              autoRequestedImageRef.current.has(patchKey)
-            ) {
-              continue;
-            }
-            autoRequestedImageRef.current.add(patchKey);
-            pendingImageBatchRef.current.set(selectionKey, file);
-            added = true;
-            continue;
-          }
+          const channel = getObserveChannel(kind);
+          const isCached = Boolean(channel.cacheRef.current[patchKey]);
+          const isInFlight = channel.loadingRef.current.has(patchKey);
 
           if (!entry.isIntersecting) {
-            if (
-              !patchesByKeyRef.current[patchKey] &&
-              !loadingKeysRef.current.has(patchKey)
-            ) {
-              autoRequestedRef.current.delete(patchKey);
+            if (!isCached && !isInFlight) {
+              channel.autoRequestedRef.current.delete(patchKey);
             }
             continue;
           }
           if (
-            patchesByKeyRef.current[patchKey] ||
-            loadingKeysRef.current.has(patchKey) ||
-            autoRequestedRef.current.has(patchKey)
+            isCached ||
+            isInFlight ||
+            channel.autoRequestedRef.current.has(patchKey)
           ) {
             continue;
           }
-          autoRequestedRef.current.add(patchKey);
-          pendingPatchBatchRef.current.set(selectionKey, file);
+          channel.autoRequestedRef.current.add(patchKey);
+          channel.pendingBatchRef.current.set(selectionKey, file);
           added = true;
         }
         if (added) {
@@ -1288,10 +1293,20 @@ export function DiffWorkspace({
         }
         flushTimerRef.current = null;
       }
+      for (const file of pendingPatchBatchRef.current.values()) {
+        autoRequestedRef.current.delete(
+          getFilePatchKey(baseShaRef.current, file),
+        );
+      }
       pendingPatchBatchRef.current.clear();
+      for (const file of pendingImageBatchRef.current.values()) {
+        autoRequestedImageRef.current.delete(
+          getFilePatchKey(baseShaRef.current, file),
+        );
+      }
       pendingImageBatchRef.current.clear();
     };
-  }, [scheduleFlush, scrollRoot]);
+  }, [getObserveChannel, scheduleFlush, scrollRoot]);
 
   const registerObserveNode = useCallback(
     (

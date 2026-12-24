@@ -45,7 +45,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="assets/logo.png"
-          status="M"
           viewStyle="unified"
           imageDiff={undefined}
           isLoading
@@ -75,7 +74,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="assets/banner.png"
-          status="A"
           viewStyle="unified"
           imageDiff={imageDiff}
           isLoading={false}
@@ -115,7 +113,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="assets/old-icon.webp"
-          status="D"
           viewStyle="split"
           imageDiff={imageDiff}
           isLoading={false}
@@ -160,7 +157,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="assets/hero.png"
-          status="M"
           viewStyle="split"
           imageDiff={imageDiff}
           isLoading={false}
@@ -190,6 +186,10 @@ describe('ImageDiffViewer', () => {
     expect(container.textContent).toContain('1000 B');
     expect(container.textContent).toContain('1.5 KB');
     expect(container.textContent).toContain('+50%');
+    const deltaEl = Array.from(container.querySelectorAll('span')).find((el) =>
+      el.textContent?.includes('+50%'),
+    );
+    expect(deltaEl?.className).toContain('deltaIncreased');
   });
 
   it('renders interactive reveal slider in unified view with opposite clip-paths, pointer drag, and dimension-change badge', async () => {
@@ -212,7 +212,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="assets/diagram.png"
-          status="M"
           viewStyle="unified"
           imageDiff={imageDiff}
           isLoading={false}
@@ -294,6 +293,11 @@ describe('ImageDiffViewer', () => {
     await act(async () => {
       stage.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 200 }));
     });
+
+    const decreasedDeltaEl = Array.from(container.querySelectorAll('span')).find(
+      (el) => el.textContent?.includes('-50%'),
+    );
+    expect(decreasedDeltaEl?.className).toContain('deltaDecreased');
   });
 
   it('resets natural dimensions when objectUrl changes', async () => {
@@ -320,7 +324,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="a.png"
-          status="A"
           viewStyle="unified"
           imageDiff={firstDiff}
           isLoading={false}
@@ -338,7 +341,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="a.png"
-          status="A"
           viewStyle="unified"
           imageDiff={secondDiff}
           isLoading={false}
@@ -357,7 +359,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="big.png"
-          status="M"
           viewStyle="unified"
           imageDiff={{
             old: { status: 'missing' },
@@ -381,7 +382,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="lfs.png"
-          status="M"
           viewStyle="unified"
           imageDiff={{
             old: { status: 'lfs_pointer', message: 'Tracked by Git LFS' },
@@ -400,7 +400,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="photo.heic"
-          status="A"
           viewStyle="unified"
           imageDiff={{
             old: { status: 'missing' },
@@ -418,7 +417,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="broken.png"
-          status="A"
           viewStyle="unified"
           imageDiff={{
             old: { status: 'missing' },
@@ -444,7 +442,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="mixed.png"
-          status="M"
           viewStyle="unified"
           imageDiff={{
             old: { status: 'unsupported', message: 'Legacy format unsupported' },
@@ -469,7 +466,6 @@ describe('ImageDiffViewer', () => {
       root.render(
         <ImageDiffViewer
           filePath="corrupt.png"
-          status="A"
           viewStyle="unified"
           imageDiff={{
             old: { status: 'missing' },
@@ -491,5 +487,166 @@ describe('ImageDiffViewer', () => {
       corruptImg.dispatchEvent(new Event('error'));
     });
     expect(container.textContent?.toLowerCase()).toContain('decode');
+  });
+
+  it('renders unloaded fallback notice with Load image button when not loading and imageDiff is undefined', async () => {
+    const onRetry = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <ImageDiffViewer
+          filePath="assets/deferred.png"
+          viewStyle="unified"
+          imageDiff={undefined}
+          isLoading={false}
+          onRetry={onRetry}
+        />,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="image-diff-loading"]')).toBeNull();
+    expect(container.textContent).toContain('Image preview not loaded yet.');
+
+    const loadBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Load image'),
+    );
+    expect(loadBtn).toBeDefined();
+
+    await act(async () => {
+      loadBtn!.click();
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('guards releasePointerCapture on pointercancel and ends dragging on lostpointercapture or mouse move with buttons=0', async () => {
+    const imageDiff: FileImageDiffState = {
+      old: {
+        status: 'ok',
+        objectUrl: 'blob:old-ptr',
+        byteLength: 1000,
+        mimeType: 'image/png',
+      },
+      new: {
+        status: 'ok',
+        objectUrl: 'blob:new-ptr',
+        byteLength: 1000,
+        mimeType: 'image/png',
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <ImageDiffViewer
+          filePath="assets/drag.png"
+          viewStyle="unified"
+          imageDiff={imageDiff}
+          isLoading={false}
+          onRetry={vi.fn()}
+        />,
+      );
+    });
+
+    const stage = container.querySelector('[data-testid="image-diff-stage"]') as HTMLElement;
+    const slider = container.querySelector('[data-testid="image-diff-slider"]') as HTMLInputElement;
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 400,
+      bottom: 200,
+      width: 400,
+      height: 200,
+      toJSON: () => ({}),
+    });
+
+    const setPointerCapture = vi.fn();
+    const releasePointerCapture = vi.fn();
+    const hasPointerCapture = vi.fn(() => false);
+    Object.defineProperty(stage, 'setPointerCapture', {
+      configurable: true,
+      value: setPointerCapture,
+    });
+    Object.defineProperty(stage, 'releasePointerCapture', {
+      configurable: true,
+      value: releasePointerCapture,
+    });
+    Object.defineProperty(stage, 'hasPointerCapture', {
+      configurable: true,
+      value: hasPointerCapture,
+    });
+
+    // pointercancel when hasPointerCapture returns false must NOT call releasePointerCapture
+    await act(async () => {
+      stage.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, clientX: 200, button: 0 }),
+      );
+    });
+    expect(slider.value).toBe('50');
+
+    await act(async () => {
+      stage.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
+    });
+    expect(hasPointerCapture).toHaveBeenCalled();
+    expect(releasePointerCapture).not.toHaveBeenCalled();
+
+    // Drag ends after pointercancel: subsequent move does not change slider
+    await act(async () => {
+      stage.dispatchEvent(
+        new MouseEvent('pointermove', { bubbles: true, clientX: 360, buttons: 1 }),
+      );
+    });
+    expect(slider.value).toBe('50');
+
+    // lostpointercapture ends dragging
+    await act(async () => {
+      stage.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, clientX: 100, button: 0 }),
+      );
+    });
+    expect(slider.value).toBe('25');
+
+    await act(async () => {
+      stage.dispatchEvent(new Event('lostpointercapture', { bubbles: true }));
+      stage.dispatchEvent(
+        new MouseEvent('pointermove', { bubbles: true, clientX: 300, buttons: 1 }),
+      );
+    });
+    expect(slider.value).toBe('25');
+
+    // mouse pointermove with buttons === 0 ends dragging without moving slider
+    await act(async () => {
+      stage.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, clientX: 120, button: 0 }),
+      );
+    });
+    expect(slider.value).toBe('30');
+
+    await act(async () => {
+      const moveEvent = new Event('pointermove', { bubbles: true }) as Event & {
+        pointerType: string;
+        buttons: number;
+        clientX: number;
+      };
+      moveEvent.pointerType = 'mouse';
+      moveEvent.buttons = 0;
+      moveEvent.clientX = 360;
+      stage.dispatchEvent(moveEvent);
+    });
+    expect(slider.value).toBe('30');
+
+    // Subsequent mouse move with buttons === 1 should still be ignored since drag ended
+    await act(async () => {
+      const moveEvent = new Event('pointermove', { bubbles: true }) as Event & {
+        pointerType: string;
+        buttons: number;
+        clientX: number;
+      };
+      moveEvent.pointerType = 'mouse';
+      moveEvent.buttons = 1;
+      moveEvent.clientX = 360;
+      stage.dispatchEvent(moveEvent);
+    });
+    expect(slider.value).toBe('30');
   });
 });

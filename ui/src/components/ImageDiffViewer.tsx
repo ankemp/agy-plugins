@@ -1,6 +1,5 @@
 import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type {
-  DiffFileSummary,
   DiffViewStyle,
   FileImageDiffState,
   ImageSideState,
@@ -10,7 +9,6 @@ import styles from './ImageDiffViewer.module.css';
 
 export interface ImageDiffViewerProps {
   filePath: string;
-  status: DiffFileSummary['status'];
   viewStyle: DiffViewStyle;
   imageDiff: FileImageDiffState | undefined;
   isLoading: boolean;
@@ -51,7 +49,7 @@ function formatDimensions(media: SideMediaState | null): string | null {
 function formatByteDelta(
   oldBytes: number,
   newBytes: number,
-): { label: string; kind: 'added' | 'removed' | 'neutral' } {
+): { label: string; kind: 'increased' | 'decreased' | 'neutral' } {
   const diff = newBytes - oldBytes;
   if (diff === 0) {
     return { label: '0 B (0%)', kind: 'neutral' };
@@ -61,7 +59,7 @@ function formatByteDelta(
   if (oldBytes <= 0) {
     return {
       label: `${sign}${absFormatted}`,
-      kind: diff > 0 ? 'added' : 'removed',
+      kind: diff > 0 ? 'increased' : 'decreased',
     };
   }
   const pct = (diff / oldBytes) * 100;
@@ -69,7 +67,7 @@ function formatByteDelta(
     Math.abs(pct) >= 10 || Number.isInteger(pct) ? pct.toFixed(0) : pct.toFixed(1);
   return {
     label: `${sign}${absFormatted} (${diff > 0 ? '+' : ''}${pctStr}%)`,
-    kind: diff > 0 ? 'added' : 'removed',
+    kind: diff > 0 ? 'increased' : 'decreased',
   };
 }
 
@@ -120,7 +118,6 @@ function getNoticeCopy(
 
 export function ImageDiffViewer({
   filePath,
-  status: _status,
   viewStyle,
   imageDiff,
   isLoading,
@@ -131,11 +128,24 @@ export function ImageDiffViewer({
   const [newMediaState, setNewMediaState] = useState<SideMediaState | null>(null);
   const draggingRef = useRef(false);
 
-  if (isLoading || !imageDiff) {
+  if (isLoading) {
     return (
       <div className={styles.root}>
         <div className={styles.loading} data-testid="image-diff-loading">
           Loading image preview…
+        </div>
+      </div>
+    );
+  }
+
+  if (!imageDiff) {
+    return (
+      <div className={styles.root}>
+        <div className={styles.notice} role="status">
+          <p className={styles.noticeTitle}>Image preview not loaded yet.</p>
+          <button type="button" className={styles.retryBtn} onClick={onRetry}>
+            Load image
+          </button>
         </div>
       </div>
     );
@@ -199,13 +209,19 @@ export function ImageDiffViewer({
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!draggingRef.current) return;
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      draggingRef.current = false;
+      return;
+    }
     updatePercentFromClientX(e.currentTarget, e.clientX);
   };
 
   const handlePointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!draggingRef.current) return;
     draggingRef.current = false;
-    e.currentTarget.releasePointerCapture?.(e.pointerId);
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
   };
 
   const renderNoticeBlock = (side: ImageSideState, decodeError: boolean) => {
@@ -334,10 +350,10 @@ export function ImageDiffViewer({
 
   const delta = formatByteDelta(oldSide.byteLength, newSide.byteLength);
   const deltaClass =
-    delta.kind === 'added'
-      ? styles.deltaAdded
-      : delta.kind === 'removed'
-        ? styles.deltaRemoved
+    delta.kind === 'increased'
+      ? styles.deltaIncreased
+      : delta.kind === 'decreased'
+        ? styles.deltaDecreased
         : styles.deltaNeutral;
 
   const summaryStrip = (
@@ -393,6 +409,9 @@ export function ImageDiffViewer({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerEnd}
           onPointerCancel={handlePointerEnd}
+          onLostPointerCapture={() => {
+            draggingRef.current = false;
+          }}
         >
           <span className={`${styles.badge} ${styles.badgeDeleted} ${styles.floatingBadge} ${styles.floatingBadgeLeft}`}>
             Before

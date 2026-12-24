@@ -1369,4 +1369,303 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
     });
     expect(fileDiffRenderSpy.mock.calls.length).toBe(initialRenders);
   });
+
+  it('expands collapsed toggleable .svg when clicking View Code, header Code, or header Preview', async () => {
+    const deletedSvg = makeFile('assets/removed.svg', {
+      status: 'D',
+      isBinary: false,
+      additions: 0,
+      deletions: 4,
+    });
+    const onRequestPatch = vi.fn();
+    const onRequestImage = vi.fn();
+    const comments = [makeComment('dsvg-1', 'assets/removed.svg', { lineNumber: 1 })];
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [deletedSvg],
+            comments,
+            onRequestPatch,
+            onRequestImage,
+          })}
+        />,
+      );
+    });
+
+    const card = container.querySelector('section[aria-label="assets/removed.svg"]')!;
+    const expandBtn = () =>
+      card.querySelector('button[aria-expanded]') as HTMLButtonElement;
+    expect(expandBtn().getAttribute('aria-expanded')).toBe('false');
+
+    // Clicking View Code expands card, switches to Code mode, and requests patch
+    const viewCodeBtn = Array.from(card.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'View Code',
+    )!;
+    await act(async () => {
+      viewCodeBtn.click();
+    });
+    expect(expandBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(onRequestPatch).toHaveBeenCalledTimes(1);
+    expect(onRequestPatch).toHaveBeenCalledWith(deletedSvg);
+
+    const codeBtn = Array.from(card.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Code',
+    )!;
+    const previewBtn = Array.from(card.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Preview',
+    )!;
+    expect(codeBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Collapse again, then click header Preview -> expands card
+    await act(async () => {
+      expandBtn().click();
+    });
+    expect(expandBtn().getAttribute('aria-expanded')).toBe('false');
+    await act(async () => {
+      previewBtn.click();
+    });
+    expect(expandBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(previewBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(onRequestImage).toHaveBeenCalledWith(deletedSvg);
+
+    // Collapse again, then click header Code -> expands card
+    await act(async () => {
+      expandBtn().click();
+    });
+    expect(expandBtn().getAttribute('aria-expanded')).toBe('false');
+    await act(async () => {
+      codeBtn.click();
+    });
+    expect(expandBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(codeBtn.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('counts only anchored comments in SVG Preview banner once patch is loaded', async () => {
+    const svgFile = makeFile('assets/count.svg', { isBinary: false });
+    const svgKey = getFilePatchKey('base123', svgFile);
+    const svgPatch = [
+      'diff --git a/assets/count.svg b/assets/count.svg',
+      '--- a/assets/count.svg',
+      '+++ b/assets/count.svg',
+      '@@ -1 +1 @@',
+      '-<svg></svg>',
+      '+<svg viewBox="0 0 10 10"></svg>',
+    ].join('\n');
+
+    const orphanedOnly = [
+      makeComment('orphan-1', 'assets/count.svg', {
+        side: 'additions',
+        lineNumber: 99,
+        quote: 'missing line',
+      }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [svgFile],
+            imagesByKey: { [svgKey]: makeLoadedImageDiff('blob:c-old', 'blob:c-new') },
+            patchesByKey: {
+              [svgKey]: {
+                path: 'assets/count.svg',
+                worktreePath: null,
+                patch: svgPatch,
+                isBinary: false,
+                truncated: false,
+              },
+            },
+            comments: orphanedOnly,
+          })}
+        />,
+      );
+    });
+
+    const card = container.querySelector('section[aria-label="assets/count.svg"]')!;
+    expect(card.textContent).toContain('1 orphaned / modified comment');
+    expect(card.textContent).not.toContain('switch to Code to view inline');
+
+    // Now with 1 anchored + 1 orphaned comment
+    const mixed = [
+      makeComment('anchor-1', 'assets/count.svg', {
+        side: 'additions',
+        lineNumber: 1,
+        quote: '<svg viewBox="0 0 10 10"></svg>',
+      }),
+      makeComment('orphan-2', 'assets/count.svg', {
+        side: 'additions',
+        lineNumber: 99,
+        quote: 'missing line',
+      }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [svgFile],
+            imagesByKey: { [svgKey]: makeLoadedImageDiff('blob:c-old', 'blob:c-new') },
+            patchesByKey: {
+              [svgKey]: {
+                path: 'assets/count.svg',
+                worktreePath: null,
+                patch: svgPatch,
+                isBinary: false,
+                truncated: false,
+              },
+            },
+            comments: mixed,
+          })}
+        />,
+      );
+    });
+
+    expect(card.textContent).toContain('1 orphaned / modified comment');
+    expect(card.textContent).toContain(
+      '1 line comment — switch to Code to view inline',
+    );
+  });
+
+  it('surfaces line comments on binary-flagged .svg and LFS raster .png in orphanedBanner', async () => {
+    const binSvg = makeFile('assets/bin.svg', { isBinary: true, additions: 0, deletions: 0 });
+    const lfsPng = makeFile('assets/lfs.png', { isBinary: true, additions: 0, deletions: 0 });
+    const lfsKey = getFilePatchKey('base123', lfsPng);
+    const comments = [
+      makeComment('bsvg-1', 'assets/bin.svg', { lineNumber: 2 }),
+      makeComment('lpng-1', 'assets/lfs.png', { lineNumber: 4 }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [binSvg, lfsPng],
+            imagesByKey: {
+              [lfsKey]: {
+                old: { status: 'lfs_pointer', message: 'Git LFS pointer' },
+                new: { status: 'lfs_pointer', message: 'Git LFS pointer' },
+              },
+            },
+            comments,
+          })}
+        />,
+      );
+    });
+
+    const binSvgCard = container.querySelector('section[aria-label="assets/bin.svg"]')!;
+    const lfsPngCard = container.querySelector('section[aria-label="assets/lfs.png"]')!;
+
+    expect(binSvgCard.textContent).toContain('1 orphaned / modified comment');
+    expect(binSvgCard.textContent).not.toContain('load diff to anchor inline');
+
+    expect(lfsPngCard.textContent).toContain('1 orphaned / modified comment');
+    expect(lfsPngCard.textContent).not.toContain('load diff to anchor inline');
+  });
+
+  it('shows binary unavailable notice instead of CachedFileDiff when toggleable .svg patchResponse is binary', async () => {
+    fileDiffRenderSpy.mockClear();
+    const svgFile = makeFile('assets/binary-response.svg', { isBinary: false });
+    const svgKey = getFilePatchKey('base123', svgFile);
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          {...makeBaseProps({
+            files: [svgFile],
+            patchesByKey: {
+              [svgKey]: {
+                path: 'assets/binary-response.svg',
+                worktreePath: null,
+                patch: 'Binary files a/icon.svg and b/icon.svg differ\n',
+                isBinary: true,
+                truncated: false,
+              },
+            },
+          })}
+        />,
+      );
+    });
+
+    const card = container.querySelector(
+      'section[aria-label="assets/binary-response.svg"]',
+    )!;
+    const codeBtn = Array.from(card.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Code',
+    )!;
+    await act(async () => {
+      codeBtn.click();
+    });
+
+    expect(card.textContent).toContain(
+      'Binary file — inline diff preview is unavailable.',
+    );
+    expect(card.querySelector('[data-testid="mock-file-diff"]')).toBeNull();
+    expect(fileDiffRenderSpy).not.toHaveBeenCalled();
+  });
+
+  it('clears unflushed pending patch and image keys from autoRequested refs when observer cleans up', async () => {
+    vi.useFakeTimers();
+    try {
+      const codeFile = makeFile('src/pending.ts');
+      const pngFile = makeFile('assets/pending.png', {
+        isBinary: true,
+        additions: 0,
+        deletions: 0,
+      });
+      const onRequestPatches = vi.fn();
+      const onRequestImages = vi.fn();
+
+      const props = makeBaseProps({
+        files: [codeFile, pngFile],
+        onRequestPatches,
+        onRequestImages,
+      });
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...props} />);
+      });
+
+      const observer1 = observerInstances.find(
+        (inst) => inst.options?.rootMargin === '300px 0px',
+      )!;
+      const codeTarget = observer1.observed.find(
+        (el) => el.getAttribute('data-file-key') === getFileSelectionKey(codeFile),
+      )!;
+      const pngTarget = observer1.observed.find(
+        (el) => el.getAttribute('data-file-key') === getFileSelectionKey(pngFile),
+      )!;
+
+      // Queue both into pending batches without flushing timers
+      await act(async () => {
+        observer1.callback(
+          [
+            { isIntersecting: true, target: codeTarget } as IntersectionObserverEntry,
+            { isIntersecting: true, target: pngTarget } as IntersectionObserverEntry,
+          ],
+          observer1 as unknown as IntersectionObserver,
+        );
+      });
+      expect(onRequestPatches).not.toHaveBeenCalled();
+      expect(onRequestImages).not.toHaveBeenCalled();
+
+      // Unmount triggers observer cleanup: disconnects, cancels pending timer, and clears pending maps
+      await act(async () => {
+        root.unmount();
+      });
+      expect(observer1.disconnect).toHaveBeenCalled();
+
+      await act(async () => {
+        vi.runAllTimers();
+      });
+      expect(onRequestPatches).not.toHaveBeenCalled();
+      expect(onRequestImages).not.toHaveBeenCalled();
+
+      // Re-create root so afterEach cleanup succeeds cleanly
+      root = createRoot(container);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
