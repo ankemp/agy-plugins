@@ -1129,4 +1129,229 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     assert.equal(streams.length, 1, 'focus with unchanged conversation must not reopen SSE stream');
     assert.equal(streams[0].signal.aborted, false);
   });
+
+  test('focus during boot awaiting getWorkspaceUris or syncContext does not fire premature stream or duplicate context', async () => {
+    const wsDeferred = createDeferred();
+    const ctxDeferred = createDeferred();
+    const calls = [];
+    const h = createLauncherHarness({
+      getWorkspaceUris: () => wsDeferred.promise,
+    });
+    h.setFetchHandler(async (url, opts) => {
+      calls.push({ url, body: JSON.parse(opts.body || '{}') });
+      if (url === '/api/context') {
+        return ctxDeferred.promise;
+      }
+      return createMockSseResponse(opts.signal).response;
+    });
+
+    h.start();
+    await flushMicrotasks();
+
+    // Focus while getWorkspaceUris() is still pending.
+    h.window.dispatchEvent({ type: 'focus' });
+    await flushMicrotasks();
+    assert.deepEqual(calls, [], 'focus while awaiting getWorkspaceUris must not trigger /api/context or /api/launcher/stream');
+
+    wsDeferred.resolve(['file:///ws/repo']);
+    await flushMicrotasks();
+    assert.deepEqual(calls.map((c) => c.url), ['/api/context']);
+
+    // Focus while initial syncContext() is still pending.
+    h.window.dispatchEvent({ type: 'focus' });
+    await flushMicrotasks();
+    assert.deepEqual(calls.map((c) => c.url), ['/api/context'], 'focus while awaiting initial syncContext must not duplicate /api/context or open stream');
+
+    // Resolve initial syncContext() -> opens exactly one stream.
+    ctxDeferred.resolve(makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] }));
+    await flushMicrotasks();
+    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
+  });
+
+  test('onWorkspaceChange with identical workspace URIs after conversationId change immediately re-syncs context and resets etag', async () => {
+    const calls = [];
+    const streams = [];
+    const h = createLauncherHarness({
+      search: '?conversationId=conv-1&token=tok-1',
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url, opts) => {
+      const body = JSON.parse(opts.body || '{}');
+      calls.push({ url, body });
+      if (url === '/api/context') {
+        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+      }
+      if (url === '/api/launcher/stream') {
+        const ctrl = createMockSseResponse(opts.signal);
+        streams.push({ body, signal: opts.signal, ctrl });
+        return ctrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    h.start();
+    await flushMicrotasks();
+    streams[0].ctrl.pushEvent('summary', {
+      etag: 'etag-conv-1',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 2,
+      unresolvedCommentCount: 0,
+    });
+    await flushMicrotasks();
+
+    calls.length = 0;
+    h.window.sidecar.conversationId = 'conv-2';
+    // Fire onWorkspaceChange with identical URIs WITHOUT firing convCheckTimer.
+    h.triggerWorkspaceChange(['file:///ws/repo']);
+    await flushMicrotasks();
+
+    assert.equal(streams[0].signal.aborted, true, 'previous stream must abort on conversationId change');
+    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream'], 'must dispatch exactly one /api/context and one stream');
+    assert.equal(calls[0].body.conversationId, 'conv-2');
+    assert.equal(calls[1].body.conversationId, 'conv-2');
+    assert.equal(calls[1].body.lastEtag, undefined, 'etag must reset on conversationId change');
+  });
+
+  test('empty-workspace conversation switch invalidates older in-flight syncContext([]) via contextGen without deadlocking focus', async () => {
+    const staleCtxDeferred = createDeferred();
+    let ctxCalls = 0;
+    const streamCalls = [];
+    const h = createLauncherHarness({
+      search: '?conversationId=conv-1&token=tok-1',
+      getWorkspaceUris: async () => [],
+    });
+    let releaseFirst = false;
+    h.setFetchHandler(async (url, opts) => {
+      const body = JSON.parse(opts.body || '{}');
+      if (url === '/api/context') {
+        ctxCalls += 1;
+        if (ctxCalls === 2 && !releaseFirst) {
+          return staleCtxDeferred.promise;
+        }
+        return makeResponse(200, { repos: [] });
+      }
+      if (url === '/api/launcher/stream') {
+        const ctrl = createMockSseResponse(opts.signal);
+        streamCalls.push({ body, signal: opts.signal, ctrl });
+        return ctrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    h.start();
+    await flushMicrotasks();
+    assert.equal(ctxCalls, 1);
+    assert.equal(streamCalls.length, 1);
+
+    // Trigger a fresh in-flight syncContext([]) via retry.
+    h.elements.get('retry-btn').dispatchEvent({ type: 'click' });
+    await flushMicrotasks();
+    assert.equal(ctxCalls, 2);
+
+    // Switch conversation while workspaceUris is [] and syncContext([]) #2 is still in flight.
+    h.window.sidecar.conversationId = 'conv-2';
+    h.fireIntervals(1000);
+    await flushMicrotasks();
+    assert.equal(streamCalls.length, 2, 'empty-workspace conversation switch opens new stream for conv-2');
+    assert.equal(streamCalls[1].body.conversationId, 'conv-2');
+
+    // Now the stale syncContext([]) #2 settles; it MUST be ignored via contextGen AND decrement syncInFlightCount.
+    releaseFirst = true;
+    staleCtxDeferred.resolve(makeResponse(200, { repos: [{ repoRoot: '/stale/repo', name: 'stale', branch: 'old' }] }));
+    await flushMicrotasks();
+    assert.equal(streamCalls.length, 2, 'stale in-flight syncContext([]) must NOT reopen a stream with stale context');
+
+    // Drop the conv-2 stream so a subsequent focus event would try to reopen it if syncInFlightCount returned to 0.
+    streamCalls[1].ctrl.close();
+    await flushMicrotasks();
+    h.window.dispatchEvent({ type: 'focus' });
+    await flushMicrotasks();
+    assert.equal(streamCalls.length, 3, 'focus after stale syncContext settles must not be deadlocked by syncInFlightCount');
+    assert.equal(streamCalls[2].body.conversationId, 'conv-2');
+  });
+
+  test('persistent 403 from stream enforces backoff without 2x back-to-back syncContext amplification', async () => {
+    let contextCalls = 0;
+    let streamCalls = 0;
+    const h = createLauncherHarness({
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url) => {
+      if (url === '/api/context') {
+        contextCalls += 1;
+        // First context succeeds; later re-registrations keep succeeding while stream keeps returning 403.
+        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+      }
+      if (url === '/api/launcher/stream') {
+        streamCalls += 1;
+        return makeResponse(403, { error: 'Workspace not registered' });
+      }
+      return makeResponse(404, {});
+    });
+
+    h.start();
+    await flushMicrotasks();
+    // Initial boot: context #1 -> stream #1 (403) -> re-register context #2 (sets backoff=1000ms) -> stream #2 (403) -> waits 1000ms.
+    assert.equal(contextCalls, 2);
+    assert.equal(streamCalls, 2);
+
+    // Advance past 1000ms cooldown and fire reconnect timer.
+    // openSummaryStream sees !contextReady and arms backoff=2000ms BEFORE calling syncContext #3.
+    h.advanceNow(1000);
+    h.fireTimeoutMatching((t) => t.delay !== 600);
+    await flushMicrotasks();
+
+    // Must be exactly 1 re-register (context #3) and 1 stream attempt (stream #3), NOT 2x back-to-back (context #4).
+    assert.equal(contextCalls, 3, 'openSummaryStream re-registration must arm backoff before calling syncContext');
+    assert.equal(streamCalls, 3, 'persistent 403 must not trigger 2x back-to-back stream/context bursts');
+    const nextDelay = [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
+    assert.equal(nextDelay, 2000, 'next backoff cooldown must be 2000ms');
+  });
+
+  test(': keepalive refreshes lastOk so a transient disconnect after 15s of quiet streaming does not trip STALE_MS', async () => {
+    let streamCtrl = null;
+    const h = createLauncherHarness({
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url, opts) => {
+      if (url === '/api/context') {
+        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+      }
+      if (url === '/api/launcher/stream') {
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    h.start();
+    await flushMicrotasks();
+
+    streamCtrl.pushEvent('summary', {
+      etag: 'e-live-1',
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 3,
+      unresolvedCommentCount: 1,
+    });
+    await flushMicrotasks();
+
+    // Simulate 15s of quiet streaming with a keepalive comment arriving at 15s.
+    h.advanceNow(15_000);
+    streamCtrl.pushRaw(': keepalive\n\n');
+    await flushMicrotasks();
+
+    // 2s after keepalive (17s after last summary), a transient stream error occurs.
+    h.advanceNow(2_000);
+    streamCtrl.pushEvent('error', { error: 'transient reset' });
+    await flushMicrotasks();
+
+    assert.equal(
+      h.elements.get('live').classList.contains('stale'),
+      false,
+      'keepalive must refresh lastOk so transient disconnect does not immediately trip STALE_MS',
+    );
+    assert.equal(h.elements.get('live-label').textContent, 'Live');
+  });
 });

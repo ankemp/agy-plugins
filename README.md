@@ -2,7 +2,7 @@
 
 Plan- and Swarm-aware local code review board for Google Antigravity.
 
-AGY Review Board pairs a compact `AUX_PANE` launcher inside Antigravity with a full-width browser diff workspace powered by React and `@pierre/diffs` (`shiki-js`, zero WASM). It tracks accumulated branch changes, uncommitted work, Swarm waves, worker briefs, live `"share"` worktrees, plan artifacts (`implementation_plan.md`, `design_spec.md`, `walkthrough.md`), and iterative review rounds without writing any files or trailers into target Git repositories.
+AGY Review Board pairs a compact `AUX_PANE` launcher inside Antigravity with a full-width browser diff workspace powered by React and `@pierre/diffs` (`@pierre/highlights`, zero WASM). It tracks accumulated branch changes, uncommitted work, Swarm waves, worker briefs, live `"share"` worktrees, plan artifacts (`implementation_plan.md`, `design_spec.md`, `walkthrough.md`), and iterative review rounds without writing any files or trailers into target Git repositories.
 
 ## Installation
 
@@ -56,10 +56,10 @@ After installing or symlinking, reload or enable **AGY Review Board** in Antigra
   - `lib/swarm.mjs` — Strictly read-only watcher over `.system_generated/swarm/` and allowlisted brain plan artifacts.
   - `lib/state.mjs` — External JSON state, provenance index, and exported `round-N.{md,json}` artifacts stored exclusively under `ANTIGRAVITY_EXECUTABLE_DATA_DIR`.
   - `lib/agent.mjs` — Async `agentapi` client for sending review turns with cached `projectId`.
-  - `lib/router.mjs` — Authenticated `POST`-only API router (`X-Sidecar-Token`) with composite ETag polling and static asset serving for `/` and `/review`.
+  - `lib/router.mjs` — Authenticated `POST`-only API router (`X-Sidecar-Token`) with POST SSE streaming (`fs.watch` `ChangeHub`) and static asset serving for `/` and `/review`.
   - `main.mjs` — `SidecarApp` entrypoint (with standalone `127.0.0.1` HTTP server fallback for local dev/testing).
 - **Single-Writer `Stop` Hook (`hooks/record-round.mjs`, `hooks.json`):** Fail-open command hook that detects landed follow-up commits for an open round and atomically writes `round-N-result.json` for ingestion by the sidecar.
-- **Full-Width Review UI (`ui/` -> `sidecars/review/dist/`):** React + Vite + TypeScript + plain CSS / CSS Modules with `@pierre/diffs/react` (`shiki-js`, ES worker, zero `.wasm` files), quote+anchor comment re-anchoring, and `DOMPurify`-sanitized Markdown artifact rendering.
+- **Full-Width Review UI (`ui/` -> `sidecars/review/dist/`):** React + Vite + TypeScript + plain CSS / CSS Modules with `@pierre/diffs/react` (`@pierre/highlights`, ES worker, zero `.wasm` files), batched diffs, `<Virtualizer>`, quote+anchor comment re-anchoring, and `DOMPurify`-sanitized Markdown artifact rendering.
 
 ## Local Development
 

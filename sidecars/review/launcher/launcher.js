@@ -50,6 +50,8 @@
     lastConvId: '',
     lastOk: Date.now(),
     hasLoaded: false,
+    booted: false,
+    syncInFlightCount: 0,
     contextReady: false,
     contextGen: 0,
     reconnectTimer: null,
@@ -134,7 +136,7 @@
     window.addEventListener('focus', () => {
       state.windowFocused = true;
       document.documentElement.classList.remove('launcher-unfocused');
-      if (!isPaneHidden()) {
+      if (!isPaneHidden() && state.booted && state.syncInFlightCount === 0) {
         const switched = checkConversationSwitch();
         if (!switched && !state.streamAbortController) {
           void openSummaryStream();
@@ -183,7 +185,7 @@
     return json;
   }
 
-  async function readSseStream(response, { onEvent, signal }) {
+  async function readSseStream(response, { onEvent, onKeepalive, signal }) {
     if (!response.body || typeof response.body.getReader !== 'function') {
       throw new Error('SSE stream body is unavailable');
     }
@@ -198,7 +200,11 @@
       let eventType = '';
       const dataLines = [];
       for (const line of lines) {
-        if (!line || line.startsWith(':')) continue;
+        if (!line) continue;
+        if (line.startsWith(':')) {
+          onKeepalive?.();
+          continue;
+        }
         const colonIdx = line.indexOf(':');
         const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
         let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
@@ -464,6 +470,7 @@
   function resumeFromVisible() {
     state.wasHidden = false;
     startConvCheckTimer();
+    if (!state.booted || state.syncInFlightCount > 0) return;
     const switched = checkConversationSwitch();
     if (!switched && !state.streamAbortController) {
       void openSummaryStream();
@@ -496,6 +503,7 @@
     if (convId === state.lastConvId) {
       return false;
     }
+    state.contextGen += 1;
     state.lastConvId = convId;
     state.contextReady = false;
     state.etag = '';
@@ -518,14 +526,25 @@
       ? workspaceUris.filter((u) => typeof u === 'string' && u.length > 0)
       : [];
     const nextKey = normalized.join('\0');
-    if (!force && state.workspaceKey !== null && nextKey === state.workspaceKey) {
+    const convId = currentConv();
+    const convChanged = convId !== state.lastConvId;
+    if (!force && !convChanged && state.workspaceKey !== null && nextKey === state.workspaceKey) {
       return;
+    }
+
+    if (convChanged) {
+      state.lastConvId = convId;
+      state.etag = '';
+      state.selectedRepoRoot = '';
+      state.activeRepoRoot = '';
+      state.contextReady = false;
+      state.reRegisterBackoffMs = 0;
+      state.nextReRegisterAt = 0;
     }
 
     abortStream();
     clearReconnectTimer();
     const gen = ++state.contextGen;
-    const convId = currentConv();
     state.workspaceUris = normalized;
     state.workspaceKey = nextKey;
     state.lastConvId = convId;
@@ -533,6 +552,7 @@
     state.activeRepoRoot = '';
     state.etag = '';
 
+    state.syncInFlightCount += 1;
     try {
       const res = await apiPost('/api/context', {
         conversationId: convId || null,
@@ -556,6 +576,8 @@
       state.errorStreak += 1;
       handleStreamError(err);
       scheduleReconnect();
+    } finally {
+      state.syncInFlightCount = Math.max(0, state.syncInFlightCount - 1);
     }
   }
 
@@ -580,6 +602,12 @@
 
     if (!state.contextReady && state.workspaceUris.length > 0) {
       if (Date.now() >= state.nextReRegisterAt) {
+        const nextBackoff =
+          state.reRegisterBackoffMs === 0
+            ? BASE_RECONNECT_MS
+            : Math.min(state.reRegisterBackoffMs * 2, MAX_BACKOFF_MS);
+        state.reRegisterBackoffMs = nextBackoff;
+        state.nextReRegisterAt = Date.now() + nextBackoff;
         void syncContext(state.workspaceUris, true);
       } else {
         scheduleReconnect(Math.max(BASE_RECONNECT_MS, state.nextReRegisterAt - Date.now()));
@@ -638,6 +666,12 @@
 
       await readSseStream(res, {
         signal: controller?.signal,
+        onKeepalive: () => {
+          if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
+            return;
+          }
+          state.lastOk = Date.now();
+        },
         onEvent: ({ event, data }) => {
           if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
             return;
@@ -689,14 +723,7 @@
       });
 
       if (streamError) {
-        if (gen !== state.contextGen || state.streamAbortController !== controller) {
-          return;
-        }
-        state.streamAbortController = null;
-        state.errorStreak += 1;
-        handleStreamError(streamError);
-        scheduleReconnect();
-        return;
+        throw streamError;
       }
 
       if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
@@ -707,21 +734,12 @@
       state.errorStreak += 1;
       scheduleReconnect();
     } catch (err) {
-      if (streamError) {
-        if (gen !== state.contextGen || state.streamAbortController !== controller) {
-          return;
-        }
-        state.streamAbortController = null;
-        state.errorStreak += 1;
-        handleStreamError(streamError);
-        scheduleReconnect();
-        return;
-      }
-      if ((err && err.name === 'AbortError') || controller?.signal.aborted) return;
+      const effectiveErr = streamError || err;
+      if (!streamError && ((err && err.name === 'AbortError') || controller?.signal.aborted)) return;
       if (gen !== state.contextGen || state.streamAbortController !== controller) return;
 
       state.streamAbortController = null;
-      if (err && err.status === 403 && state.workspaceUris.length > 0) {
+      if (!streamError && effectiveErr && effectiveErr.status === 403 && state.workspaceUris.length > 0) {
         state.contextReady = false;
         if (Date.now() >= state.nextReRegisterAt) {
           const nextBackoff =
@@ -733,13 +751,13 @@
           void syncContext(state.workspaceUris, true);
           return;
         }
-        handleStreamError(err);
+        handleStreamError(effectiveErr);
         scheduleReconnect(Math.max(BASE_RECONNECT_MS, state.nextReRegisterAt - Date.now()));
         return;
       }
 
       state.errorStreak += 1;
-      handleStreamError(err);
+      handleStreamError(effectiveErr);
       scheduleReconnect();
     } finally {
       if (state.streamAbortController === controller) {
@@ -838,6 +856,7 @@
     }
 
     await syncContext(initialUris);
+    state.booted = true;
 
     if (typeof window.sidecar?.onWorkspaceChange === 'function') {
       window.sidecar.onWorkspaceChange((uris) => {
