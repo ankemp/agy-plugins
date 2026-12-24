@@ -175,16 +175,24 @@ export function fetchFileDiffs(
 export interface ReviewStreamHandlers {
   onSnapshot: (data: ReviewSnapshotDataResponse) => void;
   onUnchanged?: (etag: string) => void;
+  onKeepalive?: () => void;
   onOpen?: () => void;
 }
 
-function parseSseBlock(block: string): { event: string; data: string } | null {
+function parseSseBlock(
+  block: string,
+): { event: string; data: string } | { keepalive: true } | null {
   let event = 'message';
   const dataLines: string[] = [];
+  let sawComment = false;
 
   for (const rawLine of block.split('\n')) {
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    if (!line || line.startsWith(':')) continue;
+    if (!line) continue;
+    if (line.startsWith(':')) {
+      sawComment = true;
+      continue;
+    }
     const colonIdx = line.indexOf(':');
     const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
     let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
@@ -197,7 +205,9 @@ function parseSseBlock(block: string): { event: string; data: string } | null {
     }
   }
 
-  if (dataLines.length === 0) return null;
+  if (dataLines.length === 0) {
+    return sawComment ? { keepalive: true } : null;
+  }
   return { event, data: dataLines.join('\n') };
 }
 
@@ -255,10 +265,26 @@ export async function openReviewStream(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let trailingCr = false;
+
+  const appendChunkText = (chunk: string) => {
+    if (!chunk) return;
+    let normalized = trailingCr ? `\r${chunk}` : chunk;
+    trailingCr = false;
+    if (normalized.endsWith('\r')) {
+      trailingCr = true;
+      normalized = normalized.slice(0, -1);
+    }
+    buffer += normalized.replace(/\r\n/g, '\n');
+  };
 
   const dispatchBlock = (block: string) => {
     const parsed = parseSseBlock(block);
     if (!parsed) return;
+    if ('keepalive' in parsed) {
+      handlers.onKeepalive?.();
+      return;
+    }
     if (parsed.event === 'snapshot') {
       handlers.onSnapshot(JSON.parse(parsed.data) as ReviewSnapshotDataResponse);
     } else if (parsed.event === 'unchanged') {
@@ -284,7 +310,7 @@ export async function openReviewStream(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      appendChunkText(decoder.decode(value, { stream: true }));
 
       let sepIdx = buffer.indexOf('\n\n');
       while (sepIdx !== -1) {
@@ -295,10 +321,17 @@ export async function openReviewStream(
       }
     }
 
-    buffer += decoder.decode().replace(/\r\n/g, '\n');
+    appendChunkText(decoder.decode());
+    if (trailingCr) {
+      buffer += '\r';
+      trailingCr = false;
+    }
     if (buffer.trim().length > 0) {
       dispatchBlock(buffer);
     }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
   } finally {
     try {
       reader.releaseLock();

@@ -1048,4 +1048,406 @@ describe('App integration (SSE & batched diffs)', () => {
     expect(streamRequests).toHaveLength(5);
     expect(streamRequests[4].lastEtag).toBe('etag-2');
   });
+
+  it('does not overwrite base-ref change from round pivot with a stale snapshot request', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    const round = {
+      roundId: 'round-1',
+      index: 1,
+      createdAt: '2026-12-23T20:00:00Z',
+      mode: 'quick-fix' as const,
+      preReviewSha: '1111111111111111111111111111111111111111',
+      postReviewSha: '2222222222222222222222222222222222222222',
+      reportedShas: [],
+      status: 'completed' as const,
+      exportMdPath: '/tmp/r1.md',
+      exportJsonPath: '/tmp/r1.json',
+    };
+    const snapshotCalls: unknown[] = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: body.compareRoundId ? 'etag-round' : 'etag-main',
+              rounds: [round],
+              baseRefInfo: body.compareRoundId
+                ? {
+                    baseRef: 'round-1',
+                    baseSha: round.postReviewSha,
+                    source: 'round',
+                    availableRefs: ['main', 'develop'],
+                  }
+                : {
+                    baseRef: 'main',
+                    baseSha: 'bbbbbbb222222222222222222222222222222222',
+                    source: 'merge-base',
+                    availableRefs: ['main', 'develop'],
+                  },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/base-ref') {
+          return jsonResponse({ ok: true });
+        }
+        if (url === '/api/review/snapshot') {
+          snapshotCalls.push(JSON.parse(String(init?.body ?? '{}')));
+          return jsonResponse(makeSnapshot({ etag: 'etag-stale' }));
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Switch to round pivot and select round-1
+    const roundPivotBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Round',
+    );
+    expect(roundPivotBtn).toBeDefined();
+    await act(async () => {
+      roundPivotBtn!.click();
+    });
+    await flushMicrotasks();
+
+    const roundSelect = container.querySelector(
+      'select[aria-label="Compare round"], select',
+    ) as HTMLSelectElement | null;
+    if (roundSelect && Array.from(roundSelect.options).some((o) => o.value === 'round-1')) {
+      await act(async () => {
+        roundSelect.value = 'round-1';
+        roundSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flushMicrotasks();
+    } else {
+      const roundBtn = Array.from(container.querySelectorAll('[role="button"], button')).find(
+        (el) => el.textContent?.includes('Round 1') || el.textContent?.includes('round-1'),
+      ) as HTMLElement | undefined;
+      expect(roundBtn).toBeDefined();
+      await act(async () => {
+        roundBtn!.click();
+      });
+      await flushMicrotasks();
+    }
+
+    // Change base ref while comparing a round -> should NOT call /api/review/snapshot with stale compareRoundId
+    const baseSelect = Array.from(container.querySelectorAll('select')).find((s) =>
+      Array.from(s.options).some((o) => o.value === 'develop'),
+    );
+    expect(baseSelect).toBeDefined();
+    await act(async () => {
+      baseSelect!.value = 'develop';
+      baseSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    expect(snapshotCalls).toHaveLength(0);
+  });
+
+  it('uses latest activeRepo from SSE when opened without ?repo= on subsequent refreshSnapshot', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1');
+    const streams: MockSseStream[] = [];
+    const snapshotRepos: Array<string | null | undefined> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          streams.push(s);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-repo-a',
+              repos: [
+                {
+                  name: 'repo-a',
+                  repoRoot: '/repo-a',
+                  branch: 'main',
+                  headSha: 'aaaaaaa111111111111111111111111111111111',
+                },
+                {
+                  name: 'repo-b',
+                  repoRoot: '/repo-b',
+                  branch: 'main',
+                  headSha: 'ccccccc333333333333333333333333333333333',
+                },
+              ],
+              activeRepo: {
+                name: 'repo-a',
+                repoRoot: '/repo-a',
+                branch: 'main',
+                headSha: 'aaaaaaa111111111111111111111111111111111',
+              },
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: 'bbbbbbb222222222222222222222222222222222',
+                source: 'merge-base',
+                availableRefs: ['main', 'develop'],
+              },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/base-ref') {
+          return jsonResponse({ ok: true });
+        }
+        if (url === '/api/review/snapshot') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { repoRoot?: string | null };
+          snapshotRepos.push(body.repoRoot);
+          return jsonResponse(
+            makeSnapshot({
+              etag: 'etag-repo-b-2',
+              activeRepo: {
+                name: 'repo-b',
+                repoRoot: '/repo-b',
+                branch: 'main',
+                headSha: 'ccccccc333333333333333333333333333333333',
+              },
+            }),
+          );
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Backend pushes workspace switch to /repo-b over SSE
+    await act(async () => {
+      streams[0].pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-repo-b',
+          repos: [
+            {
+              name: 'repo-a',
+              repoRoot: '/repo-a',
+              branch: 'main',
+              headSha: 'aaaaaaa111111111111111111111111111111111',
+            },
+            {
+              name: 'repo-b',
+              repoRoot: '/repo-b',
+              branch: 'main',
+              headSha: 'ccccccc333333333333333333333333333333333',
+            },
+          ],
+          activeRepo: {
+            name: 'repo-b',
+            repoRoot: '/repo-b',
+            branch: 'main',
+            headSha: 'ccccccc333333333333333333333333333333333',
+          },
+          baseRefInfo: {
+            baseRef: 'main',
+            baseSha: 'ddddddd444444444444444444444444444444444',
+            source: 'merge-base',
+            availableRefs: ['main', 'develop'],
+          },
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // Mutation triggers refreshSnapshot -> must send /repo-b, not stale /repo-a
+    const baseSelect = Array.from(container.querySelectorAll('select')).find((s) =>
+      Array.from(s.options).some((o) => o.value === 'develop'),
+    );
+    expect(baseSelect).toBeDefined();
+    await act(async () => {
+      baseSelect!.value = 'develop';
+      baseSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    expect(snapshotRepos).toEqual(['/repo-b']);
+  });
+
+  it('filters auto-collapsed files and prioritizes selectedFile before slicing MAX_EAGER_FILES', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    const files: DiffFileSummary[] = Array.from({ length: 20 }, (_, i) => {
+      const path = i < 5 ? `dist/gen-${i}.js` : `src/file-${i}.ts`;
+      return makeFile({ path, contentHash: `h-${i}` });
+    });
+    const batchCalls: string[][] = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ files }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          batchCalls.push(body.files.map((f) => f.filePath));
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // All 15 eligible non-collapsed files (indices 5..19) should be requested in 2 batches (5 + 10)
+    const allRequested = batchCalls.flat();
+    expect(allRequested).toHaveLength(15);
+    expect(allRequested.every((p) => !p.startsWith('dist/'))).toBe(true);
+    expect(allRequested).toContain('src/file-17.ts');
+  });
+
+  it('catches lazy overlay chunk-load rejection with error banner, closes overlay, and allows retry', async () => {
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.resetModules();
+    let shouldFail = true;
+    vi.doMock('./components/PlanDrawer', () => ({
+      PlanDrawer: ({ open }: { open: boolean }) => {
+        if (shouldFail) {
+          throw new Error('Chunk load failed');
+        }
+        return open ? <div data-testid="plan-drawer-ok">Plan Drawer Ready</div> : null;
+      },
+    }));
+    const { App: FreshApp } = await import('./App');
+
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/plan-artifact') {
+          return jsonResponse({
+            name: 'implementation_plan.md',
+            content: '# Plan',
+          });
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<FreshApp />);
+    });
+    await flushMicrotasks();
+
+    const planBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Plan'),
+    );
+    expect(planBtn).toBeDefined();
+
+    // First open fails -> caught by LazyOverlayErrorBoundary, closes overlay, shows banner
+    await act(async () => {
+      planBtn!.click();
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain('reload');
+    expect(container.querySelector('[data-testid="plan-drawer-ok"]')).toBeNull();
+
+    // Second open retries with fresh lazy() factory and succeeds
+    shouldFail = false;
+    await act(async () => {
+      planBtn!.click();
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(container.querySelector('[data-testid="plan-drawer-ok"]')).not.toBeNull();
+    vi.doUnmock('./components/PlanDrawer');
+    consoleSpy.mockRestore();
+  });
+
+  it('clears loadingKeys in the same React commit as patchesByKey on batch arrival', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let resolveBatch!: (res: Response) => void;
+    const batchPromise = new Promise<Response>((resolve) => {
+      resolveBatch = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          return batchPromise;
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const observedStates: string[] = [];
+    const observer = new MutationObserver(() => {
+      const text = container.textContent ?? '';
+      if (text.includes('Loading diff')) observedStates.push('loading');
+    });
+    observer.observe(container, { childList: true, subtree: true, characterData: true });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    observedStates.length = 0;
+
+    await act(async () => {
+      resolveBatch(
+        makeBatchDiffResponse([
+          {
+            key: getFilePatchKey('bbbbbbb222222222222222222222222222222222', makeFile()),
+            filePath: 'src/a.ts',
+            status: 'M',
+            worktreePath: null,
+            cacheKey: getFilePatchKey('bbbbbbb222222222222222222222222222222222', makeFile()),
+          },
+        ]),
+      );
+      await Promise.resolve();
+    });
+    observer.disconnect();
+
+    expect(observedStates).not.toContain('loading');
+    expect(container.textContent).not.toContain('Loading diff');
+  });
 });

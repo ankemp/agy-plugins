@@ -68,6 +68,21 @@ export function shouldAutoCollapse(file: DiffFileSummary): AutoCollapseResult {
   return { collapsed: false };
 }
 
+export function formatAutoCollapseLabel(reason: AutoCollapseReason): string {
+  switch (reason) {
+    case 'large':
+      return 'Large diff';
+    case 'deleted':
+      return 'Deleted';
+    case 'lockfile':
+      return 'Lockfile';
+    case 'generated':
+      return 'Generated';
+    case 'binary':
+      return 'Binary';
+  }
+}
+
 export function shouldUseLazyLoading(files: DiffFileSummary[]): boolean {
   if (files.length > LAZY_FILE_THRESHOLD) {
     return true;

@@ -382,4 +382,89 @@ describe('api client auth & transport', () => {
     expect(caught).toBeInstanceOf(ApiError);
     expect((caught as ApiError).status).toBe(401);
   });
+
+  it('openReviewStream normalizes split CRLF chunks, fires onKeepalive, and cancels reader on handler throw', async () => {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'sse-tok');
+    initAuthFromUrl();
+
+    const encoder = new TextEncoder();
+    const snapPayload = { unchanged: false, etag: 'e-split', latestSeq: 5 };
+    const chunks = [
+      ': keepalive\r',
+      '\n\r\n',
+      'event: snapshot\r',
+      `\ndata: ${JSON.stringify(snapPayload)}\r`,
+      '\n\r\n',
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      ),
+    );
+
+    const onKeepalive = vi.fn();
+    const onSnapshot = vi.fn();
+    await openReviewStream(
+      {},
+      { onKeepalive, onSnapshot },
+    );
+
+    expect(onKeepalive).toHaveBeenCalledTimes(1);
+    expect(onSnapshot).toHaveBeenCalledTimes(1);
+    expect(onSnapshot).toHaveBeenCalledWith(
+      snapPayload as unknown as ReviewSnapshotDataResponse,
+    );
+
+    // Reader cancel on handler throw
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const releaseLockSpy = vi.fn();
+    let readCount = 0;
+    const mockReader = {
+      read: vi.fn(async () => {
+        if (readCount === 0) {
+          readCount += 1;
+          return {
+            done: false,
+            value: encoder.encode(
+              `event: snapshot\ndata: ${JSON.stringify(snapPayload)}\n\n`,
+            ),
+          };
+        }
+        return { done: true, value: undefined };
+      }),
+      cancel: cancelSpy,
+      releaseLock: releaseLockSpy,
+    };
+    const fakeResponse = {
+      ok: true,
+      body: { getReader: () => mockReader },
+    } as unknown as Response;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(fakeResponse));
+
+    await expect(
+      openReviewStream(
+        {},
+        {
+          onSnapshot: () => {
+            throw new Error('handler boom');
+          },
+        },
+      ),
+    ).rejects.toThrow('handler boom');
+
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(releaseLockSpy).toHaveBeenCalledTimes(1);
+  });
 });

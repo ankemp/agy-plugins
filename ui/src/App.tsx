@@ -1,4 +1,5 @@
 import {
+  Component,
   Suspense,
   lazy,
   useCallback,
@@ -6,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import {
   ApiError,
@@ -52,19 +54,52 @@ import {
 import { DiffWorkerProvider } from './lib/pierreConfig';
 import { resolveScopedView } from './lib/scope';
 
-const PlanDrawer = lazy(() =>
-  import('./components/PlanDrawer').then((m) => ({ default: m.PlanDrawer })),
-);
-const SendReviewModal = lazy(() =>
-  import('./components/SendReviewModal').then((m) => ({
-    default: m.SendReviewModal,
-  })),
-);
-const ReclassifyRoundModal = lazy(() =>
-  import('./components/ReclassifyRoundModal').then((m) => ({
-    default: m.ReclassifyRoundModal,
-  })),
-);
+function createLazyPlanDrawer() {
+  return lazy(() =>
+    import('./components/PlanDrawer').then((m) => ({ default: m.PlanDrawer })),
+  );
+}
+
+function createLazySendReviewModal() {
+  return lazy(() =>
+    import('./components/SendReviewModal').then((m) => ({
+      default: m.SendReviewModal,
+    })),
+  );
+}
+
+function createLazyReclassifyRoundModal() {
+  return lazy(() =>
+    import('./components/ReclassifyRoundModal').then((m) => ({
+      default: m.ReclassifyRoundModal,
+    })),
+  );
+}
+
+interface LazyOverlayErrorBoundaryProps {
+  onError: (error: unknown) => void;
+  children: ReactNode;
+}
+
+class LazyOverlayErrorBoundary extends Component<
+  LazyOverlayErrorBoundaryProps,
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    this.props.onError(error);
+  }
+
+  render(): ReactNode {
+    if (this.state.hasError) return null;
+    return this.props.children;
+  }
+}
 
 const STREAM_RECONNECT_BASE_MS = 1000;
 const STREAM_RECONNECT_MAX_MS = 15000;
@@ -203,6 +238,13 @@ export function App() {
   const [streamRepoRoot, setStreamRepoRoot] = useState<string | null>(
     initialAuth.repoRoot,
   );
+  const [PlanDrawerComp, setPlanDrawerComp] = useState(createLazyPlanDrawer);
+  const [SendReviewModalComp, setSendReviewModalComp] = useState(
+    createLazySendReviewModal,
+  );
+  const [ReclassifyRoundModalComp, setReclassifyRoundModalComp] = useState(
+    createLazyReclassifyRoundModal,
+  );
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<DiffTheme>(detectInitialTheme);
@@ -260,6 +302,7 @@ export function App() {
   const snapshotRef = useRef<ReviewSnapshotDataResponse | null>(null);
   const selectedFileKeyRef = useRef<string | null>(null);
   const selectedRepoRootRef = useRef<string | null>(selectedRepoRoot);
+  const streamRepoRootRef = useRef<string | null>(streamRepoRoot);
 
   const diffBatchQueueRef = useRef<QueuedDiffBatch[]>([]);
   const diffActiveBatchesRef = useRef<number>(0);
@@ -311,6 +354,10 @@ export function App() {
   useEffect(() => {
     selectedRepoRootRef.current = selectedRepoRoot;
   }, [selectedRepoRoot]);
+
+  useEffect(() => {
+    streamRepoRootRef.current = streamRepoRoot;
+  }, [streamRepoRoot]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -367,7 +414,10 @@ export function App() {
       setSnapshot(res);
       setInitialLoading(false);
 
-      if (res.activeRepo && !selectedRepoRootRef.current) {
+      if (
+        res.activeRepo &&
+        (streamRepoRootRef.current === null || !selectedRepoRootRef.current)
+      ) {
         selectedRepoRootRef.current = res.activeRepo.repoRoot;
         setSelectedRepoRoot(res.activeRepo.repoRoot);
       }
@@ -389,7 +439,10 @@ export function App() {
       const res = await fetchSnapshot(
         {
           conversationId,
-          repoRoot: selectedRepoRoot,
+          repoRoot:
+            streamRepoRootRef.current ??
+            snapshotRef.current?.activeRepo?.repoRoot ??
+            selectedRepoRoot,
           compareRoundId,
           compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
           sinceSeq: sinceSeqRef.current > 0 ? sinceSeqRef.current : undefined,
@@ -434,6 +487,9 @@ export function App() {
     const queryChanged = prevStreamSigRef.current !== streamSignature;
     prevStreamSigRef.current = streamSignature;
     if (queryChanged) {
+      requestGenRef.current += 1;
+      snapshotAbortRef.current?.abort();
+      snapshotAbortRef.current = null;
       etagRef.current = undefined;
       sinceSeqRef.current = 0;
       reconnectAttemptRef.current = 0;
@@ -507,6 +563,10 @@ export function App() {
               reconnectAttemptRef.current = 0;
               setLiveStatus('live');
             },
+            onKeepalive: () => {
+              if (cancelled || streamAbortRef.current !== controller) return;
+              lastOkRef.current = Date.now();
+            },
           },
           controller ? { signal: controller.signal } : undefined,
         );
@@ -517,6 +577,7 @@ export function App() {
       } catch (err) {
         if (isAbortError(err)) return;
         if (cancelled || streamAbortRef.current !== controller) return;
+        controller?.abort();
         streamAbortRef.current = null;
         setInitialLoading(false);
 
@@ -661,43 +722,54 @@ export function App() {
           }
           const diffs = res.diffs ?? {};
           const keysReturned = Object.keys(diffs);
-          if (keysReturned.length === 0) return;
-
-          setPatchesByKey((prev) => {
-            const next: Record<string, FileDiffResponse | undefined> = {
-              ...prev,
-              ...diffs,
-            };
-            const keys = Object.keys(next);
-            if (keys.length > MAX_PATCH_CACHE_ENTRIES) {
-              const currentSnap = snapshotRef.current;
-              const selectedKey = selectedFileKeyRef.current;
-              let selectedPatchKey: string | null = null;
-              if (currentSnap && selectedKey) {
-                for (const f of getAllSnapshotFiles(currentSnap)) {
-                  if (getFileSelectionKey(f) === selectedKey) {
-                    selectedPatchKey = getFilePatchKey(
-                      currentSnap.baseRefInfo.baseSha,
-                      f,
-                    );
-                    break;
+          if (keysReturned.length > 0) {
+            setPatchesByKey((prev) => {
+              const next: Record<string, FileDiffResponse | undefined> = {
+                ...prev,
+                ...diffs,
+              };
+              const keys = Object.keys(next);
+              if (keys.length > MAX_PATCH_CACHE_ENTRIES) {
+                const currentSnap = snapshotRef.current;
+                const selectedKey = selectedFileKeyRef.current;
+                let selectedPatchKey: string | null = null;
+                if (currentSnap && selectedKey) {
+                  for (const f of getAllSnapshotFiles(currentSnap)) {
+                    if (getFileSelectionKey(f) === selectedKey) {
+                      selectedPatchKey = getFilePatchKey(
+                        currentSnap.baseRefInfo.baseSha,
+                        f,
+                      );
+                      break;
+                    }
                   }
                 }
-              }
-              const protectedKeys = new Set<string>(keysReturned);
-              if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
+                const protectedKeys = new Set<string>(keysReturned);
+                if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
 
-              let removed = 0;
-              const toRemove = keys.length - MAX_PATCH_CACHE_ENTRIES;
-              for (const k of keys) {
-                if (removed >= toRemove) break;
-                if (protectedKeys.has(k)) continue;
-                delete next[k];
-                removed += 1;
+                let removed = 0;
+                const toRemove = keys.length - MAX_PATCH_CACHE_ENTRIES;
+                for (const k of keys) {
+                  if (removed >= toRemove) break;
+                  if (protectedKeys.has(k)) continue;
+                  delete next[k];
+                  removed += 1;
+                }
               }
+              patchesByKeyRef.current = next;
+              return next;
+            });
+          }
+          for (const item of batch.items) {
+            loadingKeysRef.current.delete(item.patchKey);
+          }
+          setLoadingKeys((prev) => {
+            let changed = false;
+            const next = new Set(prev);
+            for (const item of batch.items) {
+              if (next.delete(item.patchKey)) changed = true;
             }
-            patchesByKeyRef.current = next;
-            return next;
+            return changed ? next : prev;
           });
         })
         .catch((err) => {
@@ -705,6 +777,17 @@ export function App() {
           if (!mountedRef.current || batch.epoch !== diffEpochRef.current) {
             return;
           }
+          for (const item of batch.items) {
+            loadingKeysRef.current.delete(item.patchKey);
+          }
+          setLoadingKeys((prev) => {
+            let changed = false;
+            const next = new Set(prev);
+            for (const item of batch.items) {
+              if (next.delete(item.patchKey)) changed = true;
+            }
+            return changed ? next : prev;
+          });
           if (err instanceof ApiError && err.status === 401) {
             setAuthError(
               'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
@@ -732,16 +815,6 @@ export function App() {
           if (batch.epoch === diffEpochRef.current) {
             for (const item of batch.items) {
               loadingKeysRef.current.delete(item.patchKey);
-            }
-            if (mountedRef.current) {
-              setLoadingKeys((prev) => {
-                let changed = false;
-                const next = new Set(prev);
-                for (const item of batch.items) {
-                  if (next.delete(item.patchKey)) changed = true;
-                }
-                return changed ? next : prev;
-              });
             }
           }
           if (mountedRef.current) {
@@ -860,11 +933,21 @@ export function App() {
     if (files.length === 0) return;
     if (shouldUseLazyLoading(files)) return;
 
-    const eligible: DiffFileSummary[] = [];
-    for (const file of files.slice(0, MAX_EAGER_FILES)) {
+    const eligibleAll: DiffFileSummary[] = [];
+    const activeSelectedKey = selectedFileKeyRef.current;
+    let selectedEligible: DiffFileSummary | null = null;
+    for (const file of files) {
       if (file.isBinary || shouldAutoCollapse(file).collapsed) continue;
-      eligible.push(file);
+      if (activeSelectedKey && getFileSelectionKey(file) === activeSelectedKey) {
+        selectedEligible = file;
+      } else {
+        eligibleAll.push(file);
+      }
     }
+    const ordered = selectedEligible
+      ? [selectedEligible, ...eligibleAll]
+      : eligibleAll;
+    const eligible = ordered.slice(0, MAX_EAGER_FILES);
 
     if (eligible.length === 0) return;
     requestPatches(eligible, { prioritizeSelected: true, twoStage: true });
@@ -1039,14 +1122,16 @@ export function App() {
           setCompareRoundId(null);
           setSelectedScope({ kind: 'all' });
         }
-        await refreshSnapshot();
+        if (compareRoundId === null) {
+          await refreshSnapshot();
+        }
       } catch (err) {
         setActionError(
           err instanceof Error ? err.message : 'Failed to update base ref.',
         );
       }
     },
-    [activeRepo, pivot, refreshSnapshot],
+    [activeRepo, compareRoundId, pivot, refreshSnapshot],
   );
 
   const handleToggleViewed = useCallback(
@@ -1260,13 +1345,6 @@ export function App() {
   const handleCloseModal = useCallback(() => {
     setModalOpen(false);
   }, []);
-
-  const handleRequestPatchesCb = useCallback(
-    (files: DiffFileSummary[]) => {
-      requestPatches(files);
-    },
-    [requestPatches],
-  );
 
   // Global keyboard shortcuts: ] / [ next/prev file, v toggle viewed, p toggle plan drawer.
   const keydownStateRef = useRef({
@@ -1490,7 +1568,7 @@ export function App() {
               patchesByKey={patchesByKey}
               loadingKeys={loadingKeys}
               onRequestPatch={requestPatch}
-              onRequestPatches={handleRequestPatchesCb}
+              onRequestPatches={requestPatches}
               viewStyle={viewStyle}
               theme={theme}
               comments={snapshot.comments}
@@ -1508,47 +1586,83 @@ export function App() {
         </div>
 
         {planOpen ? (
-          <Suspense fallback={null}>
-            <PlanDrawer
-              open={planOpen}
-              onClose={handleClosePlan}
-              artifacts={snapshot.artifacts}
-              activeArtifact={activeArtifact}
-              content={activeArtifactEntry?.content ?? ''}
-              loading={planLoading}
-              error={activeArtifactError}
-              onRetry={handleRetryPlan}
-              targetAnchor={planTargetAnchor}
-              swarm={snapshot.swarm}
-              onSelectArtifact={handleSelectArtifact}
-            />
-          </Suspense>
+          <LazyOverlayErrorBoundary
+            onError={(err) => {
+              setPlanOpen(false);
+              setPlanDrawerComp(createLazyPlanDrawer);
+              setActionError(
+                err instanceof Error
+                  ? `Failed to load Plan drawer: ${err.message}. Try reopening or reload the panel.`
+                  : 'Failed to load Plan drawer. Try reopening or reload the panel.',
+              );
+            }}
+          >
+            <Suspense fallback={null}>
+              <PlanDrawerComp
+                open={planOpen}
+                onClose={handleClosePlan}
+                artifacts={snapshot.artifacts}
+                activeArtifact={activeArtifact}
+                content={activeArtifactEntry?.content ?? ''}
+                loading={planLoading}
+                error={activeArtifactError}
+                onRetry={handleRetryPlan}
+                targetAnchor={planTargetAnchor}
+                swarm={snapshot.swarm}
+                onSelectArtifact={handleSelectArtifact}
+              />
+            </Suspense>
+          </LazyOverlayErrorBoundary>
         ) : null}
 
         {modalOpen && modalMode === 'send' ? (
-          <Suspense fallback={null}>
-            <SendReviewModal
-              open
-              onClose={handleCloseModal}
-              conversationId={conversationId}
-              comments={snapshot.comments}
-              openRound={snapshot.openRound}
-              onSubmitReview={handleSubmitReview}
-            />
-          </Suspense>
+          <LazyOverlayErrorBoundary
+            onError={(err) => {
+              setModalOpen(false);
+              setSendReviewModalComp(createLazySendReviewModal);
+              setActionError(
+                err instanceof Error
+                  ? `Failed to load Send Review modal: ${err.message}. Try reopening or reload the panel.`
+                  : 'Failed to load Send Review modal. Try reopening or reload the panel.',
+              );
+            }}
+          >
+            <Suspense fallback={null}>
+              <SendReviewModalComp
+                open
+                onClose={handleCloseModal}
+                conversationId={conversationId}
+                comments={snapshot.comments}
+                openRound={snapshot.openRound}
+                onSubmitReview={handleSubmitReview}
+              />
+            </Suspense>
+          </LazyOverlayErrorBoundary>
         ) : null}
 
         {modalOpen && modalMode === 'reclassify' ? (
-          <Suspense fallback={null}>
-            <ReclassifyRoundModal
-              open
-              onClose={handleCloseModal}
-              openRound={snapshot.openRound}
-              rounds={snapshot.rounds}
-              commits={snapshot.commits}
-              onCloseOrReclassify={handleCloseOrReclassify}
-            />
-          </Suspense>
+          <LazyOverlayErrorBoundary
+            onError={(err) => {
+              setModalOpen(false);
+              setReclassifyRoundModalComp(createLazyReclassifyRoundModal);
+              setActionError(
+                err instanceof Error
+                  ? `Failed to load Reclassify Round modal: ${err.message}. Try reopening or reload the panel.`
+                  : 'Failed to load Reclassify Round modal. Try reopening or reload the panel.',
+              );
+            }}
+          >
+            <Suspense fallback={null}>
+              <ReclassifyRoundModalComp
+                open
+                onClose={handleCloseModal}
+                openRound={snapshot.openRound}
+                rounds={snapshot.rounds}
+                commits={snapshot.commits}
+                onCloseOrReclassify={handleCloseOrReclassify}
+              />
+            </Suspense>
+          </LazyOverlayErrorBoundary>
         ) : null}
       </div>
     </DiffWorkerProvider>

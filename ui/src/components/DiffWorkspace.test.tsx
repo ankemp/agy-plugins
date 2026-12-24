@@ -816,4 +816,137 @@ describe('DiffWorkspace', () => {
     expect(alert?.textContent).toContain('exactly 1 file diff');
     expect(consoleSpy).toHaveBeenCalled();
   });
+
+  it('passes .virtualizerRoot as IntersectionObserver root when mounted in DOM', async () => {
+    const file = makeFile('src/root-check.ts');
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="abc123"
+          files={[file]}
+          patchesByKey={{}}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          onRequestPatches={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+        />,
+      );
+    });
+
+    const cardObservers = observerInstances.filter(
+      (inst) => inst.options?.rootMargin === '300px 0px',
+    );
+    expect(cardObservers.length).toBe(1);
+    expect(cardObservers[0].options?.root).toBeInstanceOf(Element);
+    expect((cardObservers[0].options?.root as Element).className).toContain(
+      'virtualizerRoot',
+    );
+  });
+
+  it('does not infinite-loop failed patch in view, retries after scrolling out and back, and re-observes on contentHash change', async () => {
+    vi.useFakeTimers();
+    try {
+      const file = makeFile('src/retry.ts', { contentHash: 'hash-v1' });
+      const selectionKey = getFileSelectionKey(file);
+      const onRequestPatches = vi.fn();
+      const baseProps = {
+        baseSha: 'abc123',
+        patchesByKey: {},
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        onRequestPatches,
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        comments: [] as ReviewComment[],
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeFileKey: null,
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+      };
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} files={[file]} />);
+      });
+
+      const cardObservers = observerInstances.filter(
+        (inst) => inst.options?.rootMargin === '300px 0px',
+      );
+      expect(cardObservers.length).toBe(1);
+      const loaderObserver = cardObservers[0];
+      const target = loaderObserver.observed.find(
+        (el) => el.getAttribute('data-file-key') === selectionKey,
+      );
+      expect(target).toBeDefined();
+
+      // Enter viewport -> requests patch once
+      await act(async () => {
+        loaderObserver.callback(
+          [{ isIntersecting: true, target: target! } as IntersectionObserverEntry],
+          loaderObserver as unknown as IntersectionObserver,
+        );
+        vi.runAllTimers();
+      });
+      expect(onRequestPatches).toHaveBeenCalledTimes(1);
+
+      // Stay in viewport with patch still missing (failed/aborted) -> must NOT retry
+      await act(async () => {
+        loaderObserver.callback(
+          [{ isIntersecting: true, target: target! } as IntersectionObserverEntry],
+          loaderObserver as unknown as IntersectionObserver,
+        );
+        vi.runAllTimers();
+      });
+      expect(onRequestPatches).toHaveBeenCalledTimes(1);
+
+      // Scroll out of view and back in -> retries cleanly
+      await act(async () => {
+        loaderObserver.callback(
+          [{ isIntersecting: false, target: target! } as IntersectionObserverEntry],
+          loaderObserver as unknown as IntersectionObserver,
+        );
+        loaderObserver.callback(
+          [{ isIntersecting: true, target: target! } as IntersectionObserverEntry],
+          loaderObserver as unknown as IntersectionObserver,
+        );
+        vi.runAllTimers();
+      });
+      expect(onRequestPatches).toHaveBeenCalledTimes(2);
+
+      // Update contentHash (changes patchKey) on already-expanded unloaded card -> re-requests
+      const updatedFile = makeFile('src/retry.ts', { contentHash: 'hash-v2' });
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} files={[updatedFile]} />);
+      });
+      const updatedTarget = loaderObserver.observed.find(
+        (el) => el.getAttribute('data-file-key') === selectionKey,
+      );
+      expect(updatedTarget).toBeDefined();
+      await act(async () => {
+        loaderObserver.callback(
+          [{ isIntersecting: true, target: updatedTarget! } as IntersectionObserverEntry],
+          loaderObserver as unknown as IntersectionObserver,
+        );
+        vi.runAllTimers();
+      });
+      expect(onRequestPatches).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

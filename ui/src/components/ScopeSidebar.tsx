@@ -7,7 +7,7 @@ import {
   type RoundPoint,
   type ScopeSelection,
 } from '../api/types';
-import { shouldAutoCollapse } from '../lib/autoCollapse';
+import { formatAutoCollapseLabel, shouldAutoCollapse } from '../lib/autoCollapse';
 import { formatRoundStatus, statusBadgeKey } from '../lib/format';
 import {
   buildProvenanceGroups,
@@ -257,7 +257,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
       const commentStats = commentStatsByFile.get(file.path);
       const collapseInfo = shouldAutoCollapse(file);
       const titleParts = [file.oldPath ? `${file.oldPath} → ${file.path}` : file.path];
-      if (collapseInfo.reason) titleParts.push(`(${collapseInfo.reason})`);
+      if (collapseInfo.reason) titleParts.push(`(${formatAutoCollapseLabel(collapseInfo.reason)})`);
       if (file.workerName) titleParts.push(`worktree: ${file.workerName}`);
 
       return (

@@ -37,6 +37,7 @@ import {
   type AnnotationLineGroup,
 } from '../lib/anchor';
 import {
+  formatAutoCollapseLabel,
   shouldAutoCollapse,
   shouldUseLazyLoading,
   type AutoCollapseReason,
@@ -325,10 +326,6 @@ function areFileSummaryEqual(a: DiffFileSummary, b: DiffFileSummary): boolean {
   );
 }
 
-function formatAutoCollapseLabel(reason: AutoCollapseReason): string {
-  return reason === 'large' ? 'Large diff' : reason;
-}
-
 function areCommentArraysShallowEqual(
   prev: ReviewComment[],
   next: ReviewComment[],
@@ -496,7 +493,7 @@ const FileDiffCard = memo(function FileDiffCard({
     }
     registerObserveNode(selectionKey, el);
     return () => registerObserveNode(selectionKey, null);
-  }, [isExpanded, isLoading, patchResponse, registerObserveNode, selectionKey]);
+  }, [isExpanded, isLoading, patchKey, patchResponse, registerObserveNode, selectionKey]);
 
   const handleLineSelectionEnd = useCallback(
     (range: SelectedLineRange | null) => {
@@ -948,11 +945,24 @@ export function DiffWorkspace({
     return map;
   }, [files]);
 
+  // Reactive scroll root for shared IntersectionObserver (undefined until ref attaches).
+  const [scrollRoot, setScrollRoot] = useState<Element | null | undefined>(
+    undefined,
+  );
+  const setScrollAnchor = useCallback((el: Element | null) => {
+    if (!el) return;
+    const nextRoot = styles.virtualizerRoot
+      ? el.closest(`.${styles.virtualizerRoot}`)
+      : null;
+    setScrollRoot((prev) => (prev === nextRoot ? prev : nextRoot));
+  }, []);
+
   // Shared IntersectionObserver + 1-frame micro-batching for lazy patch loads.
   const observerRef = useRef<IntersectionObserver | null>(null);
   const observedNodesRef = useRef<Map<string, Element>>(new Map());
   const filesByKeyRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const baseShaRef = useRef(baseSha);
+  const prevBaseShaRef = useRef(baseSha);
   const patchesByKeyRef = useRef(patchesByKey);
   const loadingKeysRef = useRef(loadingKeys);
   const onRequestPatchRef = useRef(onRequestPatch);
@@ -964,6 +974,10 @@ export function DiffWorkspace({
     { kind: 'raf' | 'timeout'; id: number } | null
   >(null);
 
+  if (prevBaseShaRef.current !== baseSha) {
+    prevBaseShaRef.current = baseSha;
+    autoRequestedRef.current.clear();
+  }
   baseShaRef.current = baseSha;
   patchesByKeyRef.current = patchesByKey;
   loadingKeysRef.current = loadingKeys;
@@ -1021,17 +1035,27 @@ export function DiffWorkspace({
   }, [flushPendingBatch]);
 
   useEffect(() => {
-    if (typeof IntersectionObserver === 'undefined') return;
+    if (scrollRoot === undefined || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
     const observer = new IntersectionObserver(
       (entries) => {
         let added = false;
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
           const selectionKey = entry.target.getAttribute('data-file-key');
           if (!selectionKey) continue;
           const file = filesByKeyRef.current.get(selectionKey);
           if (!file) continue;
           const patchKey = getFilePatchKey(baseShaRef.current, file);
+          if (!entry.isIntersecting) {
+            if (
+              !patchesByKeyRef.current[patchKey] &&
+              !loadingKeysRef.current.has(patchKey)
+            ) {
+              autoRequestedRef.current.delete(patchKey);
+            }
+            continue;
+          }
           if (
             patchesByKeyRef.current[patchKey] ||
             loadingKeysRef.current.has(patchKey) ||
@@ -1047,7 +1071,7 @@ export function DiffWorkspace({
           scheduleFlush();
         }
       },
-      { rootMargin: '300px 0px' },
+      { root: scrollRoot, rootMargin: '300px 0px' },
     );
 
     observerRef.current = observer;
@@ -1071,7 +1095,7 @@ export function DiffWorkspace({
       }
       pendingBatchRef.current.clear();
     };
-  }, [scheduleFlush]);
+  }, [scheduleFlush, scrollRoot]);
 
   const registerObserveNode = useCallback(
     (selectionKey: string, node: Element | null) => {
@@ -1199,7 +1223,11 @@ export function DiffWorkspace({
       config={VIRTUALIZER_CONFIG}
     >
         {/* General Review Comments Panel */}
-        <section className={styles.panel} aria-label="General review comments">
+        <section
+          ref={setScrollAnchor}
+          className={styles.panel}
+          aria-label="General review comments"
+        >
           <div
             className={`${styles.panelHeader} ${
               showGeneralBody ? styles.panelHeaderExpanded : ''

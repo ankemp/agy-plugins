@@ -5,6 +5,7 @@ import {
   LAZY_FILE_THRESHOLD,
   LAZY_LINE_THRESHOLD,
   MAX_EAGER_FILES,
+  formatAutoCollapseLabel,
   shouldAutoCollapse,
   shouldUseLazyLoading,
 } from './autoCollapse';
@@ -138,5 +139,15 @@ describe('shouldUseLazyLoading', () => {
         makeFile({ path: 'b.ts', additions: 600, deletions: 401 }),
       ]),
     ).toBe(true);
+  });
+});
+
+describe('formatAutoCollapseLabel', () => {
+  it('formats all AutoCollapseReason values for display', () => {
+    expect(formatAutoCollapseLabel('large')).toBe('Large diff');
+    expect(formatAutoCollapseLabel('deleted')).toBe('Deleted');
+    expect(formatAutoCollapseLabel('lockfile')).toBe('Lockfile');
+    expect(formatAutoCollapseLabel('generated')).toBe('Generated');
+    expect(formatAutoCollapseLabel('binary')).toBe('Binary');
   });
 });
