@@ -192,6 +192,15 @@ export interface ReviewSnapshotRequest {
   etag?: string;
 }
 
+export interface ReviewStreamRequest {
+  conversationId?: string | null;
+  repoRoot?: string | null;
+  compareRoundId?: string | null;
+  compareRoundPoint?: RoundPoint;
+  sinceSeq?: number;
+  lastEtag?: string;
+}
+
 export interface FileDiffRequest {
   conversationId?: string | null;
   repoRoot: string;
@@ -204,12 +213,34 @@ export interface FileDiffRequest {
   worktreePath?: string | null;
 }
 
+export interface FileDiffBatchItem {
+  key: string;
+  filePath: string;
+  oldPath?: string;
+  status?: DiffFileSummary['status'];
+  worktreePath?: string | null;
+  cacheKey?: string;
+}
+
+export interface FileDiffsBatchRequest {
+  conversationId?: string | null;
+  repoRoot: string;
+  baseSha?: string | null;
+  headRef?: string;
+  includeUncommitted?: boolean;
+  files: FileDiffBatchItem[];
+}
+
 export interface FileDiffResponse {
   path: string;
   worktreePath: string | null;
   patch: string;
   isBinary: boolean;
   truncated: boolean;
+}
+
+export interface FileDiffsBatchResponse {
+  diffs: Record<string, FileDiffResponse>;
 }
 
 export interface PlanArtifactRequest {

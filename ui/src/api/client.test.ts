@@ -3,10 +3,13 @@ import {
   ApiError,
   apiPost,
   fetchFileDiff,
+  fetchFileDiffs,
   fetchSnapshot,
   initAuthFromUrl,
+  openReviewStream,
   resetAuthTokenForTests,
 } from './client';
+import type { ReviewSnapshotDataResponse } from './types';
 
 const TOKEN_STORAGE_KEY = 'agy_review_token';
 
@@ -207,5 +210,176 @@ describe('api client auth & transport', () => {
       filePath: 'src/new.ts',
       status: 'U',
     });
+  });
+
+  it('fetchFileDiffs sends batched POST /api/review/file-diffs with X-Sidecar-Token and AbortSignal', async () => {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'batch-tok');
+    initAuthFromUrl();
+
+    const controller = new AbortController();
+    const expected = {
+      diffs: {
+        'k-1': {
+          path: 'src/a.ts',
+          worktreePath: null,
+          patch: 'diff --git a/src/a.ts b/src/a.ts',
+          isBinary: false,
+          truncated: false,
+        },
+      },
+    };
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(expected), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await fetchFileDiffs(
+      {
+        conversationId: 'conv-1',
+        repoRoot: '/repo',
+        baseSha: 'base123',
+        headRef: 'HEAD',
+        includeUncommitted: true,
+        files: [
+          {
+            key: 'k-1',
+            filePath: 'src/a.ts',
+            status: 'M',
+            worktreePath: null,
+            cacheKey: 'ck-1',
+          },
+        ],
+      },
+      { signal: controller.signal },
+    );
+
+    expect(res).toEqual(expected);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/file-diffs');
+    expect(init.method).toBe('POST');
+    expect(init.signal).toBe(controller.signal);
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('batch-tok');
+    expect(JSON.parse(String(init.body))).toEqual({
+      conversationId: 'conv-1',
+      repoRoot: '/repo',
+      baseSha: 'base123',
+      headRef: 'HEAD',
+      includeUncommitted: true,
+      files: [
+        {
+          key: 'k-1',
+          filePath: 'src/a.ts',
+          status: 'M',
+          worktreePath: null,
+          cacheKey: 'ck-1',
+        },
+      ],
+    });
+  });
+
+  it('openReviewStream sends X-Sidecar-Token header, skips keepalives, parses snapshot and unchanged events', async () => {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'sse-tok');
+    initAuthFromUrl();
+
+    const encoder = new TextEncoder();
+    const snapPayload = { unchanged: false, etag: 'e-1', latestSeq: 2 };
+    const chunks = [
+      ': keepalive\n\n',
+      'event: snapshot\r\n',
+      `data: ${JSON.stringify(snapPayload)}\r\n\r\n`,
+      'event: unchanged\n',
+      'data: {"etag":"e-1","rev":2}\n\n',
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      },
+    });
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onOpen = vi.fn();
+    const onSnapshot = vi.fn();
+    const onUnchanged = vi.fn();
+    const ac = new AbortController();
+
+    await openReviewStream(
+      {
+        conversationId: 'conv-1',
+        repoRoot: '/repo',
+        compareRoundPoint: 'pre',
+        lastEtag: 'e-0',
+      },
+      { onOpen, onSnapshot, onUnchanged },
+      { signal: ac.signal },
+    );
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/stream');
+    expect(url).not.toContain('token=');
+    expect(init.method).toBe('POST');
+    expect(init.signal).toBe(ac.signal);
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('sse-tok');
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(onSnapshot).toHaveBeenCalledWith(snapPayload as unknown as ReviewSnapshotDataResponse);
+    expect(onUnchanged).toHaveBeenCalledWith('e-1');
+  });
+
+  it('openReviewStream throws on event: error and ApiError(401) on unauthorized response', async () => {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'sse-tok');
+    initAuthFromUrl();
+
+    const encoder = new TextEncoder();
+    const errorStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('event: error\ndata: {"error":"stream exploded"}\n\n'),
+        );
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(errorStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      ),
+    );
+
+    await expect(
+      openReviewStream({}, { onSnapshot: vi.fn() }),
+    ).rejects.toThrow('stream exploded');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+
+    let caught: unknown;
+    try {
+      await openReviewStream({}, { onSnapshot: vi.fn() });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(401);
   });
 });

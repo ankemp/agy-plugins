@@ -5,10 +5,14 @@ import type {
   DeleteCommentResponse,
   FileDiffRequest,
   FileDiffResponse,
+  FileDiffsBatchRequest,
+  FileDiffsBatchResponse,
   PlanArtifactRequest,
   PlanArtifactResponse,
+  ReviewSnapshotDataResponse,
   ReviewSnapshotRequest,
   ReviewSnapshotResponse,
+  ReviewStreamRequest,
   SendReviewRoundRequest,
   SendReviewRoundResponse,
   SetBaseRefRequest,
@@ -155,6 +159,153 @@ export function fetchFileDiff(
     req,
     opts,
   );
+}
+
+export function fetchFileDiffs(
+  req: FileDiffsBatchRequest,
+  opts?: ApiRequestOptions,
+): Promise<FileDiffsBatchResponse> {
+  return apiPost<FileDiffsBatchRequest, FileDiffsBatchResponse>(
+    '/api/review/file-diffs',
+    req,
+    opts,
+  );
+}
+
+export interface ReviewStreamHandlers {
+  onSnapshot: (data: ReviewSnapshotDataResponse) => void;
+  onUnchanged?: (etag: string) => void;
+  onOpen?: () => void;
+}
+
+function parseSseBlock(block: string): { event: string; data: string } | null {
+  let event = 'message';
+  const dataLines: string[] = [];
+
+  for (const rawLine of block.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line || line.startsWith(':')) continue;
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+
+    if (field === 'event') {
+      event = value;
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+  }
+
+  if (dataLines.length === 0) return null;
+  return { event, data: dataLines.join('\n') };
+}
+
+export async function openReviewStream(
+  req: ReviewStreamRequest,
+  handlers: ReviewStreamHandlers,
+  opts?: ApiRequestOptions,
+): Promise<void> {
+  const token = memoryToken ?? readStoredToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  if (token) {
+    headers['X-Sidecar-Token'] = token;
+  }
+
+  const res = await fetch('/api/review/stream', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(req),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    let serverMessage: string | null = null;
+    if (text.length > 0) {
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          'error' in parsed &&
+          typeof (parsed as { error: unknown }).error === 'string'
+        ) {
+          serverMessage = (parsed as { error: string }).error;
+        }
+      } catch {
+        serverMessage = null;
+      }
+    }
+    throw new ApiError(
+      res.status,
+      serverMessage || res.statusText || `HTTP ${res.status}`,
+    );
+  }
+
+  handlers.onOpen?.();
+
+  if (!res.body) {
+    throw new Error('SSE response missing readable body');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const dispatchBlock = (block: string) => {
+    const parsed = parseSseBlock(block);
+    if (!parsed) return;
+    if (parsed.event === 'snapshot') {
+      handlers.onSnapshot(JSON.parse(parsed.data) as ReviewSnapshotDataResponse);
+    } else if (parsed.event === 'unchanged') {
+      const payload = JSON.parse(parsed.data) as { etag?: string };
+      if (typeof payload.etag === 'string') {
+        handlers.onUnchanged?.(payload.etag);
+      }
+    } else if (parsed.event === 'error') {
+      let message = 'Review stream error';
+      try {
+        const payload = JSON.parse(parsed.data) as { error?: string };
+        if (typeof payload.error === 'string' && payload.error) {
+          message = payload.error;
+        }
+      } catch {
+        if (parsed.data) message = parsed.data;
+      }
+      throw new Error(message);
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+      let sepIdx = buffer.indexOf('\n\n');
+      while (sepIdx !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        dispatchBlock(block);
+        sepIdx = buffer.indexOf('\n\n');
+      }
+    }
+
+    buffer += decoder.decode().replace(/\r\n/g, '\n');
+    if (buffer.trim().length > 0) {
+      dispatchBlock(buffer);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore release errors
+    }
+  }
 }
 
 export function fetchPlanArtifact(

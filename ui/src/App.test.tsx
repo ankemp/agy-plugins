@@ -2,13 +2,16 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetAuthTokenForTests } from './api/client';
-import type {
-  DiffFileSummary,
-  FileDiffRequest,
-  FileDiffResponse,
-  ReviewComment,
-  ReviewSnapshotDataResponse,
-  SendReviewRoundResponse,
+import {
+  getFilePatchKey,
+  type DiffFileSummary,
+  type FileDiffBatchItem,
+  type FileDiffResponse,
+  type FileDiffsBatchRequest,
+  type ReviewComment,
+  type ReviewSnapshotDataResponse,
+  type ReviewStreamRequest,
+  type SendReviewRoundResponse,
 } from './api/types';
 import { App } from './App';
 
@@ -102,6 +105,76 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+interface MockSseStream {
+  pushEvent: (event: string, data: unknown) => void;
+  close: () => void;
+  error: (err: unknown) => void;
+  response: Response;
+  aborted: () => boolean;
+}
+
+function createMockSseStream(signal?: AbortSignal | null): MockSseStream {
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let closed = false;
+  let aborted = false;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      controller = ctrl;
+    },
+    cancel() {
+      closed = true;
+    },
+  });
+
+  if (signal) {
+    if (signal.aborted) {
+      aborted = true;
+    } else {
+      signal.addEventListener(
+        'abort',
+        () => {
+          aborted = true;
+          if (!closed) {
+            closed = true;
+            try {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+            } catch {
+              // ignore already closed
+            }
+          }
+        },
+        { once: true },
+      );
+    }
+  }
+
+  return {
+    pushEvent(event: string, data: unknown) {
+      if (closed) return;
+      controller.enqueue(
+        encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+      );
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      controller.close();
+    },
+    error(err: unknown) {
+      if (closed) return;
+      closed = true;
+      controller.error(err);
+    },
+    response: new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    }),
+    aborted: () => aborted,
+  };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -124,7 +197,23 @@ function makeSimplePatch(filePath: string, oldPath?: string): string {
   ].join('\n');
 }
 
-async function flushMicrotasks(ticks = 5): Promise<void> {
+function makeBatchDiffResponse(
+  files: FileDiffBatchItem[],
+): Response {
+  const diffs: Record<string, FileDiffResponse> = {};
+  for (const item of files) {
+    diffs[item.key] = {
+      path: item.filePath,
+      worktreePath: item.worktreePath ?? null,
+      patch: makeSimplePatch(item.filePath, item.oldPath),
+      isBinary: false,
+      truncated: false,
+    };
+  }
+  return jsonResponse({ diffs });
+}
+
+async function flushMicrotasks(ticks = 12): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {
     await act(async () => {
       await Promise.resolve();
@@ -132,7 +221,7 @@ async function flushMicrotasks(ticks = 5): Promise<void> {
   }
 }
 
-describe('App integration (Task 8)', () => {
+describe('App integration (SSE & batched diffs)', () => {
   let container: HTMLDivElement;
   let root: Root;
   let clipboardWrite: ReturnType<typeof vi.fn>;
@@ -142,6 +231,10 @@ describe('App integration (Task 8)', () => {
     resetAuthTokenForTests();
     window.sessionStorage.clear();
     window.history.replaceState({}, '', '/?conversationId=c1&repo=/repo');
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -162,23 +255,24 @@ describe('App integration (Task 8)', () => {
     resetAuthTokenForTests();
   });
 
-  it('attempts snapshot in tokenless dev mode and renders on 200; shows auth error on 401', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === '/api/review/snapshot') {
-        return jsonResponse(makeSnapshot());
-      }
-      if (url === '/api/review/file-diff') {
-        return jsonResponse({
-          path: 'src/a.ts',
-          worktreePath: null,
-          patch: makeSimplePatch('src/a.ts'),
-          isBinary: false,
-          truncated: false,
-        } satisfies FileDiffResponse);
-      }
-      return jsonResponse({}, 404);
-    });
+  it('connects to POST /api/review/stream in tokenless dev mode and shows auth error on 401 without reconnecting', async () => {
+    const streams: MockSseStream[] = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          streams.push(s);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -187,21 +281,24 @@ describe('App integration (Task 8)', () => {
     await flushMicrotasks();
 
     expect(fetchMock).toHaveBeenCalledWith(
-      '/api/review/snapshot',
+      '/api/review/stream',
       expect.objectContaining({ method: 'POST' }),
     );
     expect(container.textContent).not.toContain('Missing session token');
     expect(container.querySelector('.app-shell')).not.toBeNull();
 
-    // Now simulate 401 in a fresh mount
+    // Now simulate 401 in a fresh mount and verify reconnects halt
     await act(async () => {
       root.unmount();
     });
     root = createRoot(container);
     resetAuthTokenForTests();
     window.sessionStorage.clear();
+
+    let streamCallsOn401 = 0;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input) === '/api/review/snapshot') {
+      if (String(input) === '/api/review/stream') {
+        streamCallsOn401 += 1;
         return jsonResponse({ error: 'Unauthorized' }, 401);
       }
       return jsonResponse({}, 404);
@@ -213,9 +310,16 @@ describe('App integration (Task 8)', () => {
     await flushMicrotasks();
 
     expect(container.textContent).toContain('401');
+    expect(streamCallsOn401).toBe(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    await flushMicrotasks();
+    expect(streamCallsOn401).toBe(1);
   });
 
-  it('forwards oldPath strictly for R (not C), forwards worktreePath, and deduplicates concurrent requests', async () => {
+  it('forwards oldPath strictly for R (not C), forwards cacheKey and worktreePath, and deduplicates concurrent requests', async () => {
     const renamedFile = makeFile({
       path: 'src/new.ts',
       oldPath: 'src/old.ts',
@@ -236,14 +340,20 @@ describe('App integration (Task 8)', () => {
       workerName: 'worker-1',
     });
 
-    const diffRequests: FileDiffRequest[] = [];
-    const pendingByPath = new Map<string, ReturnType<typeof deferred<Response>>>();
+    const baseSha = 'bbbbbbb222222222222222222222222222222222';
+    const diffItems: FileDiffBatchItem[] = [];
+    const pendingBatches: Array<{
+      files: FileDiffBatchItem[];
+      def: ReturnType<typeof deferred<Response>>;
+    }> = [];
 
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url === '/api/review/snapshot') {
-          return jsonResponse(
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
             makeSnapshot({
               files: [renamedFile, copiedFile],
               worktrees: [
@@ -269,12 +379,13 @@ describe('App integration (Task 8)', () => {
               },
             }),
           );
+          return s.response;
         }
-        if (url === '/api/review/file-diff') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffRequest;
-          diffRequests.push(body);
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          diffItems.push(...body.files);
           const def = deferred<Response>();
-          pendingByPath.set(body.filePath, def);
+          pendingBatches.push({ files: body.files, def });
           return def.promise;
         }
         return jsonResponse({}, 404);
@@ -287,13 +398,15 @@ describe('App integration (Task 8)', () => {
     });
     await flushMicrotasks();
 
-    // Eager load should request R (with oldPath) and C (without oldPath)
-    const rReq = diffRequests.find((r) => r.filePath === 'src/new.ts');
-    const cReq = diffRequests.find((r) => r.filePath === 'src/copy.ts');
+    // Eager load should request R (with oldPath) and C (without oldPath) and cacheKey
+    const rReq = diffItems.find((r) => r.filePath === 'src/new.ts');
+    const cReq = diffItems.find((r) => r.filePath === 'src/copy.ts');
     expect(rReq).toBeDefined();
     expect(rReq?.oldPath).toBe('src/old.ts');
+    expect(rReq?.cacheKey).toBe(getFilePatchKey(baseSha, renamedFile));
     expect(cReq).toBeDefined();
     expect(cReq?.oldPath).toBeUndefined();
+    expect(cReq?.cacheKey).toBe(getFilePatchKey(baseSha, copiedFile));
 
     // Switch to Wave pivot and select wave-1 so live worktree file appears & auto-loads
     const waveBtn = Array.from(container.querySelectorAll('button')).find(
@@ -322,49 +435,37 @@ describe('App integration (Task 8)', () => {
     });
     await flushMicrotasks();
 
-    const wtReqs = diffRequests.filter((r) => r.filePath === 'src/wt.ts');
+    const wtReqs = diffItems.filter((r) => r.filePath === 'src/wt.ts');
     expect(wtReqs).toHaveLength(1);
     expect(wtReqs[0].worktreePath).toBe('/wt/worker-1');
 
-    // Resolve all pending diffs cleanly
+    // Resolve all pending batches cleanly
     await act(async () => {
-      for (const [filePath, def] of pendingByPath.entries()) {
-          def.resolve(
-            jsonResponse({
-              path: filePath,
-              worktreePath: filePath === 'src/wt.ts' ? '/wt/worker-1' : null,
-              patch: makeSimplePatch(filePath),
-              isBinary: false,
-              truncated: false,
-            } satisfies FileDiffResponse),
-          );
+      for (const batch of pendingBatches) {
+        batch.def.resolve(makeBatchDiffResponse(batch.files));
       }
     });
     await flushMicrotasks();
   });
 
-  it('PlanDrawer shows error without auto-retrying on poll, Retry refetches, and rapid tab switches ignore stale completion', async () => {
+  it('PlanDrawer (React.lazy) shows error without auto-retrying on pushed snapshot, Retry refetches, and rapid tab switches ignore stale completion', async () => {
     let planCallCount = 0;
     let shouldFailPlan = true;
     const planDeferred = deferred<Response>();
     const specDeferred = deferred<Response>();
-    let snapshotCount = 0;
+    let activeStream: MockSseStream | null = null;
 
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url === '/api/review/snapshot') {
-          snapshotCount += 1;
-          return jsonResponse(makeSnapshot({ etag: `etag-${snapshotCount}` }));
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent('snapshot', makeSnapshot({ etag: 'etag-1' }));
+          return activeStream.response;
         }
-        if (url === '/api/review/file-diff') {
-          return jsonResponse({
-            path: 'src/a.ts',
-            worktreePath: null,
-            patch: makeSimplePatch('src/a.ts'),
-            isBinary: false,
-            truncated: false,
-          } satisfies FileDiffResponse);
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
         }
         if (url === '/api/review/plan-artifact') {
           const body = JSON.parse(String(init?.body ?? '{}')) as { name: string };
@@ -389,7 +490,7 @@ describe('App integration (Task 8)', () => {
     });
     await flushMicrotasks();
 
-    // Open Plan drawer
+    // Open lazy-loaded Plan drawer
     const planBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Plan',
     );
@@ -397,17 +498,16 @@ describe('App integration (Task 8)', () => {
     await act(async () => {
       planBtn!.click();
     });
-    await flushMicrotasks();
+    await flushMicrotasks(25);
 
     expect(planCallCount).toBe(1);
     expect(container.textContent).toContain('Disk read error');
 
-    // Advance past a snapshot poll: must NOT auto-retry failed plan fetch
+    // Push a new snapshot over SSE: must NOT auto-retry failed plan fetch
     await act(async () => {
-      vi.advanceTimersByTime(3100);
+      activeStream!.pushEvent('snapshot', makeSnapshot({ etag: 'etag-2' }));
     });
     await flushMicrotasks();
-    expect(snapshotCount).toBeGreaterThanOrEqual(2);
     expect(planCallCount).toBe(1);
 
     // Click Retry -> starts a new pending request for implementation_plan.md
@@ -460,8 +560,7 @@ describe('App integration (Task 8)', () => {
     expect(container.textContent).toContain('Spec Heading');
   });
 
-  it('Wave pivot renders live worktrees and resets selectedScope to all when wave disappears on poll', async () => {
-    let pollStep = 0;
+  it('Wave pivot renders live worktrees and resets selectedScope to all when wave disappears on pushed snapshot', async () => {
     const wtFile = makeFile({
       path: 'src/live.ts',
       status: 'A',
@@ -469,13 +568,15 @@ describe('App integration (Task 8)', () => {
       worktreePath: '/wt/w1',
       workerName: 'worker-1',
     });
+    let activeStream: MockSseStream | null = null;
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === '/api/review/snapshot') {
-        pollStep += 1;
-        if (pollStep === 1) {
-          return jsonResponse(
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent(
+            'snapshot',
             makeSnapshot({
               etag: 'etag-wave-1',
               files: [makeFile({ path: 'src/a.ts' })],
@@ -507,27 +608,15 @@ describe('App integration (Task 8)', () => {
               },
             }),
           );
+          return activeStream.response;
         }
-        return jsonResponse(
-          makeSnapshot({
-            etag: 'etag-wave-2',
-            files: [makeFile({ path: 'src/a.ts' })],
-            worktrees: [],
-            swarm: null,
-          }),
-        );
-      }
-      if (url === '/api/review/file-diff') {
-        return jsonResponse({
-          path: 'src/a.ts',
-          worktreePath: null,
-          patch: makeSimplePatch('src/a.ts'),
-          isBinary: false,
-          truncated: false,
-        } satisfies FileDiffResponse);
-      }
-      return jsonResponse({}, 404);
-    });
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -556,9 +645,17 @@ describe('App integration (Task 8)', () => {
     // Sidebar shows live worktree file src/live.ts
     expect(container.textContent).toContain('live.ts');
 
-    // Trigger next poll where wave-ephemeral disappears
+    // Push updated snapshot where wave-ephemeral disappears
     await act(async () => {
-      vi.advanceTimersByTime(3100);
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-wave-2',
+          files: [makeFile({ path: 'src/a.ts' })],
+          worktrees: [],
+          swarm: null,
+        }),
+      );
     });
     await flushMicrotasks();
 
@@ -567,46 +664,45 @@ describe('App integration (Task 8)', () => {
     expect(container.textContent).not.toContain('No changed files in this scope.');
   });
 
-  it('Copy Markdown submits via App, copies server res.markdown, and prunes exported comment IDs', async () => {
+  it('SendReviewModal (React.lazy) Copy Markdown submits via App, copies server res.markdown, and prunes exported comment IDs', async () => {
     const serverMarkdown = '# Canonical Server Round\n\n- round-1\n- branch: feat/test';
     const comments = [makeComment({ id: 'c-1', body: 'Export me' })];
     let sendCalled = false;
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === '/api/review/snapshot') {
-        return jsonResponse(makeSnapshot({ comments }));
-      }
-      if (url === '/api/review/file-diff') {
-        return jsonResponse({
-          path: 'src/a.ts',
-          worktreePath: null,
-          patch: makeSimplePatch('src/a.ts'),
-          isBinary: false,
-          truncated: false,
-        } satisfies FileDiffResponse);
-      }
-      if (url === '/api/review/rounds/send') {
-        sendCalled = true;
-        return jsonResponse({
-          round: {
-            roundId: 'round-1',
-            index: 1,
-            createdAt: '2026-12-23T20:00:00Z',
-            mode: 'copy',
-            preReviewSha: 'aaaaaaa111111111111111111111111111111111',
-            postReviewSha: null,
-            reportedShas: [],
-            status: 'exported',
-            exportMdPath: '/tmp/round-1.md',
-            exportJsonPath: '/tmp/round-1.json',
-          },
-          markdown: serverMarkdown,
-          dispatched: false,
-        } satisfies SendReviewRoundResponse);
-      }
-      return jsonResponse({}, 404);
-    });
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/rounds/send') {
+          sendCalled = true;
+          return jsonResponse({
+            round: {
+              roundId: 'round-1',
+              index: 1,
+              createdAt: '2026-12-23T20:00:00Z',
+              mode: 'copy',
+              preReviewSha: 'aaaaaaa111111111111111111111111111111111',
+              postReviewSha: null,
+              reportedShas: [],
+              status: 'exported',
+              exportMdPath: '/tmp/round-1.md',
+              exportJsonPath: '/tmp/round-1.json',
+            },
+            markdown: serverMarkdown,
+            dispatched: false,
+          } satisfies SendReviewRoundResponse);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -621,7 +717,7 @@ describe('App integration (Task 8)', () => {
     await act(async () => {
       sendBtn!.click();
     });
-    await flushMicrotasks();
+    await flushMicrotasks(25);
 
     expect(container.textContent).toContain('1 selected');
 
@@ -639,71 +735,22 @@ describe('App integration (Task 8)', () => {
     expect(container.textContent).toContain('0 selected');
   });
 
-  it('triggers only one initial /api/review/snapshot when ?repo= is omitted', async () => {
+  it('triggers only one initial /api/review/stream when ?repo= is omitted', async () => {
     window.history.replaceState({}, '', '/?conversationId=c1');
-    let snapshotCalls = 0;
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === '/api/review/snapshot') {
-        snapshotCalls += 1;
-        return jsonResponse(makeSnapshot());
-      }
-      if (url === '/api/review/file-diff') {
-        return jsonResponse({
-          path: 'src/a.ts',
-          worktreePath: null,
-          patch: makeSimplePatch('src/a.ts'),
-          isBinary: false,
-          truncated: false,
-        } satisfies FileDiffResponse);
-      }
-      return jsonResponse({}, 404);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    await act(async () => {
-      root.render(<App />);
-    });
-    await flushMicrotasks();
-
-    expect(snapshotCalls).toBe(1);
-  });
-
-  it('caps eager file-diff concurrency at 4 and does not leak files 16-40 across polls', async () => {
-    const files = Array.from({ length: 25 }, (_, i) =>
-      makeFile({
-        path: `src/file-${i + 1}.ts`,
-        contentHash: `hash-${i + 1}`,
-      }),
-    );
-
-    let inFlight = 0;
-    let maxInFlight = 0;
-    const requestedPaths: string[] = [];
-    const pendingDiffs: Array<{
-      path: string;
-      def: ReturnType<typeof deferred<Response>>;
-    }> = [];
+    let streamCalls = 0;
 
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url === '/api/review/snapshot') {
-          return jsonResponse(makeSnapshot({ files, etag: `etag-${requestedPaths.length}` }));
+        if (url === '/api/review/stream') {
+          streamCalls += 1;
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
         }
-        if (url === '/api/review/file-diff') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffRequest;
-          requestedPaths.push(body.filePath);
-          inFlight += 1;
-          if (inFlight > maxInFlight) maxInFlight = inFlight;
-          const def = deferred<Response>();
-          pendingDiffs.push({ path: body.filePath, def });
-          try {
-            return await def.promise;
-          } finally {
-            inFlight -= 1;
-          }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
         }
         return jsonResponse({}, 404);
       },
@@ -715,70 +762,75 @@ describe('App integration (Task 8)', () => {
     });
     await flushMicrotasks();
 
-    expect(maxInFlight).toBeLessThanOrEqual(4);
-    expect(maxInFlight).toBeGreaterThan(0);
-
-    // Drain all queued/in-flight eager diffs in waves.
-    while (pendingDiffs.length > 0) {
-      const batch = pendingDiffs.splice(0, pendingDiffs.length);
-      await act(async () => {
-        for (const item of batch) {
-          item.def.resolve(
-            jsonResponse({
-              path: item.path,
-              worktreePath: null,
-              patch: makeSimplePatch(item.path),
-              isBinary: false,
-              truncated: false,
-            } satisfies FileDiffResponse),
-          );
-        }
-      });
-      await flushMicrotasks();
-    }
-
-    expect(maxInFlight).toBeLessThanOrEqual(4);
-    expect(requestedPaths.length).toBeLessThanOrEqual(15);
-
-    // Advance across another snapshot poll: files 16-25 must NOT leak into eager loading.
-    await act(async () => {
-      vi.advanceTimersByTime(3100);
-    });
-    await flushMicrotasks();
-    while (pendingDiffs.length > 0) {
-      const batch = pendingDiffs.splice(0, pendingDiffs.length);
-      await act(async () => {
-        for (const item of batch) {
-          item.def.resolve(
-            jsonResponse({
-              path: item.path,
-              worktreePath: null,
-              patch: makeSimplePatch(item.path),
-              isBinary: false,
-              truncated: false,
-            } satisfies FileDiffResponse),
-          );
-        }
-      });
-      await flushMicrotasks();
-    }
-
-    expect(requestedPaths.length).toBeLessThanOrEqual(15);
-    expect(requestedPaths.some((p) => p === 'src/file-16.ts')).toBe(false);
+    expect(streamCalls).toBe(1);
   });
 
-  it('prunes stale patchesByKey when contentHash changes and clears on repo switch', async () => {
-    let pollCount = 0;
-    const diffRequests: Array<{ repoRoot: string; filePath: string }> = [];
+  it('uses 2-stage batching (Batch 1 <= 5 files prioritizing selected, Batch 2 <= 10 files) and does not eagerly fetch files 16-40', async () => {
+    const files = Array.from({ length: 40 }, (_, i) =>
+      makeFile({
+        path: `src/file-${i + 1}.ts`,
+        contentHash: `hash-${i + 1}`,
+      }),
+    );
+
+    const batches: FileDiffBatchItem[][] = [];
+    let activeStream: MockSseStream | null = null;
 
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url === '/api/review/snapshot') {
-          const req = JSON.parse(String(init?.body ?? '{}')) as { repoRoot?: string };
-          pollCount += 1;
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent('snapshot', makeSnapshot({ files, etag: 'etag-1' }));
+          return activeStream.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          batches.push(body.files);
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(batches.length).toBe(2);
+    expect(batches[0].length).toBeLessThanOrEqual(5);
+    expect(batches[1].length).toBeLessThanOrEqual(10);
+
+    const allRequested = batches.flat().map((b) => b.filePath);
+    expect(allRequested.length).toBe(15);
+    expect(allRequested.some((p) => p === 'src/file-16.ts')).toBe(false);
+    expect(allRequested.some((p) => p === 'src/file-40.ts')).toBe(false);
+
+    // Push another snapshot: files 16-40 must NOT leak into eager loading.
+    await act(async () => {
+      activeStream!.pushEvent('snapshot', makeSnapshot({ files, etag: 'etag-2' }));
+    });
+    await flushMicrotasks();
+
+    expect(batches.flat().length).toBe(15);
+  });
+
+  it('prunes stale patchesByKey when contentHash changes on pushed snapshot and clears on repo switch', async () => {
+    const diffRequests: Array<{ repoRoot: string; filePath: string }> = [];
+    let activeStream: MockSseStream | null = null;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const req = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+          const s = createMockSseStream(init?.signal);
+          activeStream = s;
           if (req.repoRoot === '/repo-b') {
-            return jsonResponse(
+            s.pushEvent(
+              'snapshot',
               makeSnapshot({
                 etag: 'etag-b',
                 activeRepo: {
@@ -804,11 +856,13 @@ describe('App integration (Task 8)', () => {
                 files: [makeFile({ path: 'src/b.ts', contentHash: 'hash-b' })],
               }),
             );
+            return s.response;
           }
 
-          return jsonResponse(
+          s.pushEvent(
+            'snapshot',
             makeSnapshot({
-              etag: `etag-${pollCount}`,
+              etag: 'etag-1',
               repos: [
                 {
                   name: 'repo',
@@ -823,25 +877,17 @@ describe('App integration (Task 8)', () => {
                   headSha: 'ddddddd444444444444444444444444444444444',
                 },
               ],
-              files: [
-                makeFile({
-                  path: 'src/a.ts',
-                  contentHash: pollCount >= 2 ? 'hash-a-v2' : 'hash-a-v1',
-                }),
-              ],
+              files: [makeFile({ path: 'src/a.ts', contentHash: 'hash-a-v1' })],
             }),
           );
+          return s.response;
         }
-        if (url === '/api/review/file-diff') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffRequest;
-          diffRequests.push({ repoRoot: body.repoRoot, filePath: body.filePath });
-          return jsonResponse({
-            path: body.filePath,
-            worktreePath: null,
-            patch: makeSimplePatch(body.filePath),
-            isBinary: false,
-            truncated: false,
-          } satisfies FileDiffResponse);
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          for (const item of body.files) {
+            diffRequests.push({ repoRoot: body.repoRoot, filePath: item.filePath });
+          }
+          return makeBatchDiffResponse(body.files);
         }
         return jsonResponse({}, 404);
       },
@@ -854,9 +900,29 @@ describe('App integration (Task 8)', () => {
     await flushMicrotasks();
     expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(1);
 
-    // Poll #2 updates contentHash of src/a.ts -> v2; patch should re-fetch
+    // Pushed snapshot updates contentHash of src/a.ts -> v2; patch should re-fetch
     await act(async () => {
-      vi.advanceTimersByTime(3100);
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-2',
+          repos: [
+            {
+              name: 'repo',
+              repoRoot: '/repo',
+              branch: 'feat/test',
+              headSha: 'aaaaaaa111111111111111111111111111111111',
+            },
+            {
+              name: 'repo-b',
+              repoRoot: '/repo-b',
+              branch: 'main',
+              headSha: 'ddddddd444444444444444444444444444444444',
+            },
+          ],
+          files: [makeFile({ path: 'src/a.ts', contentHash: 'hash-a-v2' })],
+        }),
+      );
     });
     await flushMicrotasks();
     expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(2);
@@ -879,92 +945,107 @@ describe('App integration (Task 8)', () => {
     expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(3);
   });
 
-  it('steps up polling delay on consecutive unchanged polls and backs off exponentially on errors', async () => {
-    let snapshotCalls = 0;
-    let shouldFail = false;
+  it('SSE lifecycle: zero polling when open, closes on document.hidden and resumes with lastEtag, forwards compareRoundPoint, and backs off exponentially on disconnect', async () => {
+    const streamRequests: ReviewStreamRequest[] = [];
+    const streams: MockSseStream[] = [];
+    let shouldFailStream = false;
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === '/api/review/snapshot') {
-        snapshotCalls += 1;
-        if (shouldFail) {
-          return jsonResponse({ error: 'Server error' }, 500);
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const req = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+          streamRequests.push(req);
+          if (shouldFailStream) {
+            return jsonResponse({ error: 'Temporary failure' }, 500);
+          }
+          const s = createMockSseStream(init?.signal);
+          streams.push(s);
+          s.pushEvent('snapshot', makeSnapshot({ etag: `etag-${streams.length}` }));
+          return s.response;
         }
-        if (snapshotCalls === 1) {
-          return jsonResponse(makeSnapshot({ etag: 'etag-stable' }));
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
         }
-        return jsonResponse({ unchanged: true, etag: 'etag-stable' });
-      }
-      if (url === '/api/review/file-diff') {
-        return jsonResponse({
-          path: 'src/a.ts',
-          worktreePath: null,
-          patch: makeSimplePatch('src/a.ts'),
-          isBinary: false,
-          truncated: false,
-        } satisfies FileDiffResponse);
-      }
-      return jsonResponse({}, 404);
-    });
+        return jsonResponse({}, 404);
+      },
+    );
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
       root.render(<App />);
     });
     await flushMicrotasks();
-    expect(snapshotCalls).toBe(1);
+    expect(streamRequests).toHaveLength(1);
 
-    // First 3 unchanged polls run at 3000ms cadence
-    for (const expectedCalls of [2, 3, 4]) {
-      await act(async () => {
-        vi.advanceTimersByTime(3000);
-      });
-      await flushMicrotasks();
-      expect(snapshotCalls).toBe(expectedCalls);
-    }
+    // Zero periodic HTTP polling while SSE stream is open and idle
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(1);
 
-    // Streak is now 3 -> next delay is 6000ms (must NOT fire at 3000ms)
+    // document.hidden closes active stream; becoming visible reopens with lastEtag
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
     await act(async () => {
-      vi.advanceTimersByTime(3000);
+      document.dispatchEvent(new Event('visibilitychange'));
     });
     await flushMicrotasks();
-    expect(snapshotCalls).toBe(4);
-    await act(async () => {
-      vi.advanceTimersByTime(3000);
-    });
-    await flushMicrotasks();
-    expect(snapshotCalls).toBe(5);
+    expect(streams[0].aborted()).toBe(true);
 
-    // Trigger error backoff: 500 error -> next retry at 6000ms, then 12000ms
-    shouldFail = true;
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
     await act(async () => {
-      vi.advanceTimersByTime(6000);
+      document.dispatchEvent(new Event('visibilitychange'));
     });
     await flushMicrotasks();
-    expect(snapshotCalls).toBe(6);
+    expect(streamRequests).toHaveLength(2);
+    expect(streamRequests[1].lastEtag).toBe('etag-1');
 
-    // Error streak 1 -> 6000ms
+    // Exponential reconnect backoff on error: 1000ms -> 2000ms -> 4000ms
+    shouldFailStream = true;
     await act(async () => {
-      vi.advanceTimersByTime(3000);
+      streams[1].close();
     });
     await flushMicrotasks();
-    expect(snapshotCalls).toBe(6);
-    await act(async () => {
-      vi.advanceTimersByTime(3000);
-    });
-    await flushMicrotasks();
-    expect(snapshotCalls).toBe(7);
+    expect(streamRequests).toHaveLength(2);
 
-    // Error streak 2 -> 12000ms
+    // 1st reconnect after 1000ms
     await act(async () => {
-      vi.advanceTimersByTime(6000);
+      vi.advanceTimersByTime(999);
     });
     await flushMicrotasks();
-    expect(snapshotCalls).toBe(7);
+    expect(streamRequests).toHaveLength(2);
     await act(async () => {
-      vi.advanceTimersByTime(6000);
+      vi.advanceTimersByTime(1);
     });
     await flushMicrotasks();
-    expect(snapshotCalls).toBe(8);
+    expect(streamRequests).toHaveLength(3);
+
+    // 2nd reconnect after 2000ms
+    await act(async () => {
+      vi.advanceTimersByTime(1999);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(3);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(4);
+
+    // 3rd reconnect after 4000ms (let it succeed -> backoff resets)
+    shouldFailStream = false;
+    await act(async () => {
+      vi.advanceTimersByTime(3999);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(4);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(5);
+    expect(streamRequests[4].lastEtag).toBe('etag-2');
   });
 });

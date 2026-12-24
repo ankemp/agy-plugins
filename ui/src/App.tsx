@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -9,10 +11,11 @@ import {
   ApiError,
   addComment,
   deleteComment,
-  fetchFileDiff,
+  fetchFileDiffs,
   fetchPlanArtifact,
   fetchSnapshot,
   initAuthFromUrl,
+  openReviewStream,
   sendReviewRound,
   setBaseRef,
   setFileViewed,
@@ -25,6 +28,7 @@ import {
   type DiffFileSummary,
   type DiffTheme,
   type DiffViewStyle,
+  type FileDiffBatchItem,
   type FileDiffResponse,
   type PivotMode,
   type PlanArtifactName,
@@ -38,10 +42,7 @@ import {
   DiffWorkspace,
   type AddCommentInput,
 } from './components/DiffWorkspace';
-import { PlanDrawer } from './components/PlanDrawer';
-import { ReclassifyRoundModal } from './components/ReclassifyRoundModal';
 import { ScopeSidebar } from './components/ScopeSidebar';
-import { SendReviewModal } from './components/SendReviewModal';
 import { TopBar } from './components/TopBar';
 import {
   MAX_EAGER_FILES,
@@ -51,13 +52,26 @@ import {
 import { DiffWorkerProvider } from './lib/pierreConfig';
 import { resolveScopedView } from './lib/scope';
 
-const POLL_INTERVAL_MS = 3000;
-const IDLE_POLL_STEP1_MS = 6000;
-const IDLE_POLL_STEP2_MS = 10000;
-const UNFOCUSED_POLL_MS = 12000;
-const MAX_ERROR_BACKOFF_MS = 30000;
+const PlanDrawer = lazy(() =>
+  import('./components/PlanDrawer').then((m) => ({ default: m.PlanDrawer })),
+);
+const SendReviewModal = lazy(() =>
+  import('./components/SendReviewModal').then((m) => ({
+    default: m.SendReviewModal,
+  })),
+);
+const ReclassifyRoundModal = lazy(() =>
+  import('./components/ReclassifyRoundModal').then((m) => ({
+    default: m.ReclassifyRoundModal,
+  })),
+);
+
+const STREAM_RECONNECT_BASE_MS = 1000;
+const STREAM_RECONNECT_MAX_MS = 15000;
 const STALE_THRESHOLD_MS = 10000;
-const MAX_CONCURRENT_DIFFS = 4;
+const MAX_CONCURRENT_DIFF_BATCHES = 2;
+const INITIAL_FAST_BATCH = 5;
+const MAX_BATCH_FILES = 10;
 const MAX_PATCH_CACHE_ENTRIES = 50;
 
 function isAbortError(err: unknown): boolean {
@@ -129,10 +143,13 @@ function prunePatchesByKey(
   return next;
 }
 
-interface QueuedDiffTask {
-  patchKey: string;
-  selectionKey: string;
-  file: DiffFileSummary;
+interface QueuedDiffBatch {
+  id: number;
+  items: Array<{
+    patchKey: string;
+    selectionKey: string;
+    file: DiffFileSummary;
+  }>;
   repoRoot: string;
   baseSha: string | null;
   epoch: number;
@@ -181,6 +198,11 @@ export function App() {
   const [selectedRepoRoot, setSelectedRepoRoot] = useState<string | null>(
     initialAuth.repoRoot,
   );
+  // Only changes on explicit user repo switch so auto-hydrating selectedRepoRoot
+  // from the first snapshot does not tear down and reopen the SSE stream.
+  const [streamRepoRoot, setStreamRepoRoot] = useState<string | null>(
+    initialAuth.repoRoot,
+  );
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<DiffTheme>(detectInitialTheme);
@@ -220,46 +242,57 @@ export function App() {
   const [modalOpen, setModalOpen] = useState(false);
   const [modalMode, setModalMode] = useState<'send' | 'reclassify'>('send');
 
-  // Refs for polling stability and avoiding stale closures / race conditions.
+  // Refs for SSE stream lifecycle and avoiding stale closures / race conditions.
   const etagRef = useRef<string | undefined>(undefined);
   const sinceSeqRef = useRef<number>(0);
   const lastOkRef = useRef<number>(0);
   const requestGenRef = useRef<number>(0);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef<number>(0);
   const snapshotAbortRef = useRef<AbortController | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-  const unchangedStreakRef = useRef<number>(0);
-  const errorStreakRef = useRef<number>(0);
-  const windowFocusedRef = useRef<boolean>(true);
   const mountedRef = useRef<boolean>(true);
 
   const planReqGenRef = useRef<number>(0);
   const planInFlightNameRef = useRef<PlanArtifactName | null>(null);
-  const inFlightPollRef = useRef<boolean>(false);
   const patchesByKeyRef = useRef<Record<string, FileDiffResponse | undefined>>({});
   const loadingKeysRef = useRef<Set<string>>(new Set());
   const snapshotRef = useRef<ReviewSnapshotDataResponse | null>(null);
   const selectedFileKeyRef = useRef<string | null>(null);
+  const selectedRepoRootRef = useRef<string | null>(selectedRepoRoot);
 
-  const diffQueueRef = useRef<QueuedDiffTask[]>([]);
-  const diffActiveCountRef = useRef<number>(0);
-  const diffAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const diffBatchQueueRef = useRef<QueuedDiffBatch[]>([]);
+  const diffActiveBatchesRef = useRef<number>(0);
+  const diffBatchAbortControllersRef = useRef<Map<number, AbortController>>(
+    new Map(),
+  );
+  const diffBatchSeqRef = useRef<number>(0);
   const diffEpochRef = useRef<number>(0);
+
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
       }
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
       snapshotAbortRef.current?.abort();
       snapshotAbortRef.current = null;
-      for (const controller of diffAbortControllersRef.current.values()) {
+      for (const controller of diffBatchAbortControllersRef.current.values()) {
         controller.abort();
       }
-      diffAbortControllersRef.current.clear();
-      diffQueueRef.current = [];
+      diffBatchAbortControllersRef.current.clear();
+      diffBatchQueueRef.current = [];
     };
   }, []);
 
@@ -276,146 +309,219 @@ export function App() {
   }, [selectedFileKey]);
 
   useEffect(() => {
+    selectedRepoRootRef.current = selectedRepoRoot;
+  }, [selectedRepoRoot]);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  const querySignature = `${conversationId ?? ''}|${selectedRepoRoot ?? ''}|${compareRoundId ?? ''}|${compareRoundPoint}`;
-  const prevQuerySigRef = useRef<string>(querySignature);
+  const streamSignature = `${conversationId ?? ''}|${streamRepoRoot ?? ''}|${compareRoundId ?? ''}|${compareRoundPoint}`;
+  const prevStreamSigRef = useRef<string>(streamSignature);
 
-  const clearPollTimer = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
+  const cancelAllDiffRequests = useCallback((clearCache: boolean) => {
+    diffEpochRef.current += 1;
+    diffBatchQueueRef.current = [];
+    for (const controller of diffBatchAbortControllersRef.current.values()) {
+      controller.abort();
+    }
+    diffBatchAbortControllersRef.current.clear();
+    loadingKeysRef.current.clear();
+    setLoadingKeys(new Set());
+    if (clearCache) {
+      patchesByKeyRef.current = {};
+      setPatchesByKey({});
     }
   }, []);
 
-  const computePollDelay = useCallback((): number => {
-    if (errorStreakRef.current > 0) {
-      return Math.min(
-        MAX_ERROR_BACKOFF_MS,
-        POLL_INTERVAL_MS * 2 ** errorStreakRef.current,
-      );
-    }
-    if (!windowFocusedRef.current) {
-      return UNFOCUSED_POLL_MS;
-    }
-    if (unchangedStreakRef.current < 3) {
-      return POLL_INTERVAL_MS;
-    }
-    if (unchangedStreakRef.current < 6) {
-      return IDLE_POLL_STEP1_MS;
-    }
-    return IDLE_POLL_STEP2_MS;
-  }, []);
+  const applySnapshot = useCallback(
+    (res: ReviewSnapshotDataResponse) => {
+      if (!mountedRef.current) return;
 
-  const cancelAllDiffRequests = useCallback(
-    (clearCache: boolean) => {
-      diffEpochRef.current += 1;
-      diffQueueRef.current = [];
-      for (const controller of diffAbortControllersRef.current.values()) {
-        controller.abort();
+      lastOkRef.current = Date.now();
+      etagRef.current = res.etag;
+      reconnectAttemptRef.current = 0;
+      setLiveStatus('live');
+
+      if (res.latestSeq > sinceSeqRef.current) {
+        sinceSeqRef.current = res.latestSeq;
       }
-      diffAbortControllersRef.current.clear();
-      loadingKeysRef.current.clear();
-      setLoadingKeys(new Set());
-      if (clearCache) {
-        patchesByKeyRef.current = {};
-        setPatchesByKey({});
+
+      const prevRepoRoot = snapshotRef.current?.activeRepo?.repoRoot ?? null;
+      const nextRepoRoot = res.activeRepo?.repoRoot ?? null;
+      if (prevRepoRoot && nextRepoRoot && prevRepoRoot !== nextRepoRoot) {
+        cancelAllDiffRequests(true);
+      } else {
+        const pruned = prunePatchesByKey(
+          patchesByKeyRef.current,
+          res,
+          selectedFileKeyRef.current,
+        );
+        if (pruned !== patchesByKeyRef.current) {
+          patchesByKeyRef.current = pruned;
+          setPatchesByKey(pruned);
+        }
+      }
+
+      snapshotRef.current = res;
+      setSnapshot(res);
+      setInitialLoading(false);
+
+      if (res.activeRepo && !selectedRepoRootRef.current) {
+        selectedRepoRootRef.current = res.activeRepo.repoRoot;
+        setSelectedRepoRoot(res.activeRepo.repoRoot);
       }
     },
-    [],
+    [cancelAllDiffRequests],
   );
 
-  const scheduleNextPollRef = useRef<() => void>(() => {});
+  // One-shot refresh used immediately after local mutations (base-ref, rounds).
+  const refreshSnapshot = useCallback(async () => {
+    if (authError || !mountedRef.current) return;
+    const gen = requestGenRef.current + 1;
+    requestGenRef.current = gen;
+    snapshotAbortRef.current?.abort();
+    const controller =
+      typeof AbortController === 'function' ? new AbortController() : null;
+    snapshotAbortRef.current = controller;
 
-  const loadSnapshot = useCallback(
-    async (opts?: { force?: boolean }) => {
-      if (authError || !mountedRef.current) return;
-      if (opts?.force !== true && inFlightPollRef.current) return;
-
-      clearPollTimer();
-
-      const gen = opts?.force ? requestGenRef.current + 1 : requestGenRef.current;
-      if (opts?.force) {
-        requestGenRef.current = gen;
-        etagRef.current = undefined;
-        snapshotAbortRef.current?.abort();
+    try {
+      const res = await fetchSnapshot(
+        {
+          conversationId,
+          repoRoot: selectedRepoRoot,
+          compareRoundId,
+          compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
+          sinceSeq: sinceSeqRef.current > 0 ? sinceSeqRef.current : undefined,
+        },
+        controller ? { signal: controller.signal } : undefined,
+      );
+      if (!mountedRef.current || gen !== requestGenRef.current) return;
+      if (res.unchanged) {
+        lastOkRef.current = Date.now();
+        etagRef.current = res.etag;
+        setLiveStatus('live');
+        return;
       }
+      applySnapshot(res);
+    } catch (err) {
+      if (isAbortError(err)) return;
+      if (!mountedRef.current || gen !== requestGenRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthError(
+          'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
+        );
+        setLiveStatus('error');
+      }
+    } finally {
+      if (snapshotAbortRef.current === controller) {
+        snapshotAbortRef.current = null;
+      }
+    }
+  }, [
+    applySnapshot,
+    authError,
+    compareRoundId,
+    compareRoundPoint,
+    conversationId,
+    selectedRepoRoot,
+  ]);
+
+  // SSE stream lifecycle effect driven by streamSignature and document visibility.
+  useEffect(() => {
+    if (authError) return;
+
+    const queryChanged = prevStreamSigRef.current !== streamSignature;
+    prevStreamSigRef.current = streamSignature;
+    if (queryChanged) {
+      etagRef.current = undefined;
+      sinceSeqRef.current = 0;
+      reconnectAttemptRef.current = 0;
+      cancelAllDiffRequests(true);
+    }
+
+    let cancelled = false;
+
+    const closeStream = () => {
+      clearReconnectTimer();
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+    };
+
+    const scheduleReconnect = () => {
+      if (cancelled || !mountedRef.current || document.hidden || authError) {
+        return;
+      }
+      clearReconnectTimer();
+      const attempt = reconnectAttemptRef.current;
+      reconnectAttemptRef.current = attempt + 1;
+      const delay = Math.min(
+        STREAM_RECONNECT_MAX_MS,
+        STREAM_RECONNECT_BASE_MS * 2 ** attempt,
+      );
+      const isStale =
+        lastOkRef.current > 0 &&
+        Date.now() - lastOkRef.current > STALE_THRESHOLD_MS;
+      setLiveStatus(isStale ? 'stale' : 'syncing');
+
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (!cancelled && mountedRef.current && !document.hidden) {
+          void connectStream();
+        }
+      }, delay);
+    };
+
+    const connectStream = async () => {
+      if (cancelled || !mountedRef.current || document.hidden || authError) {
+        return;
+      }
+      closeStream();
 
       const controller =
         typeof AbortController === 'function' ? new AbortController() : null;
-      snapshotAbortRef.current = controller;
-
-      inFlightPollRef.current = true;
+      streamAbortRef.current = controller;
       if (!snapshotRef.current) {
         setLiveStatus('syncing');
       }
 
       try {
-        const res = await fetchSnapshot(
+        await openReviewStream(
           {
             conversationId,
-            repoRoot: selectedRepoRoot,
+            repoRoot: streamRepoRoot,
             compareRoundId,
             compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
             sinceSeq: sinceSeqRef.current > 0 ? sinceSeqRef.current : undefined,
-            etag: opts?.force ? undefined : etagRef.current,
+            lastEtag: etagRef.current,
+          },
+          {
+            onSnapshot: (data) => {
+              if (cancelled || streamAbortRef.current !== controller) return;
+              applySnapshot(data);
+            },
+            onUnchanged: (etag) => {
+              if (cancelled || streamAbortRef.current !== controller) return;
+              lastOkRef.current = Date.now();
+              etagRef.current = etag;
+              reconnectAttemptRef.current = 0;
+              setLiveStatus('live');
+            },
           },
           controller ? { signal: controller.signal } : undefined,
         );
 
-        if (!mountedRef.current || gen !== requestGenRef.current) return;
-        if (controller && snapshotAbortRef.current !== controller) return;
-
-        lastOkRef.current = Date.now();
-        etagRef.current = res.etag;
-        errorStreakRef.current = 0;
-        setLiveStatus('live');
-
-        if (res.unchanged) {
-          unchangedStreakRef.current += 1;
-          return;
-        }
-
-        unchangedStreakRef.current = 0;
-
-        if (res.latestSeq > sinceSeqRef.current) {
-          sinceSeqRef.current = res.latestSeq;
-        }
-
-        const prevRepoRoot = snapshotRef.current?.activeRepo?.repoRoot ?? null;
-        const nextRepoRoot = res.activeRepo?.repoRoot ?? null;
-        if (prevRepoRoot && nextRepoRoot && prevRepoRoot !== nextRepoRoot) {
-          cancelAllDiffRequests(true);
-        } else {
-          const pruned = prunePatchesByKey(
-            patchesByKeyRef.current,
-            res,
-            selectedFileKeyRef.current,
-          );
-          if (pruned !== patchesByKeyRef.current) {
-            patchesByKeyRef.current = pruned;
-            setPatchesByKey(pruned);
-          }
-        }
-
-        snapshotRef.current = res;
-        setSnapshot(res);
-        setInitialLoading(false);
-
-        if (res.activeRepo && !selectedRepoRoot) {
-          prevQuerySigRef.current = `${conversationId ?? ''}|${res.activeRepo.repoRoot}|${compareRoundId ?? ''}|${compareRoundPoint}`;
-          setSelectedRepoRoot(res.activeRepo.repoRoot);
-        }
+        if (cancelled || streamAbortRef.current !== controller) return;
+        streamAbortRef.current = null;
+        scheduleReconnect();
       } catch (err) {
         if (isAbortError(err)) return;
-        if (!mountedRef.current || gen !== requestGenRef.current) return;
-        if (controller && snapshotAbortRef.current !== controller) return;
-
-        errorStreakRef.current += 1;
+        if (cancelled || streamAbortRef.current !== controller) return;
+        streamAbortRef.current = null;
         setInitialLoading(false);
 
         if (err instanceof ApiError && err.status === 401) {
+          clearReconnectTimer();
           setAuthError(
             'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
           );
@@ -423,115 +529,47 @@ export function App() {
           return;
         }
 
-        const isStale =
-          lastOkRef.current > 0 &&
-          Date.now() - lastOkRef.current > STALE_THRESHOLD_MS;
-        setLiveStatus(isStale ? 'stale' : 'error');
         if (!snapshotRef.current) {
           setActionError(
-            err instanceof Error ? err.message : 'Failed to load review snapshot.',
+            err instanceof Error
+              ? err.message
+              : 'Failed to connect to review stream.',
           );
         }
-      } finally {
-        if (snapshotAbortRef.current === controller) {
-          snapshotAbortRef.current = null;
-        }
-        if (gen === requestGenRef.current) {
-          inFlightPollRef.current = false;
-          if (mountedRef.current && !authError && !document.hidden) {
-            scheduleNextPollRef.current();
-          }
-        }
+        scheduleReconnect();
       }
-    },
-    [
-      authError,
-      cancelAllDiffRequests,
-      clearPollTimer,
-      compareRoundId,
-      compareRoundPoint,
-      conversationId,
-      selectedRepoRoot,
-    ],
-  );
+    };
 
-  const scheduleNextPoll = useCallback(() => {
-    clearPollTimer();
-    if (!mountedRef.current || authError || document.hidden) return;
-    const delay = computePollDelay();
-    pollTimerRef.current = window.setTimeout(() => {
-      pollTimerRef.current = null;
-      if (!mountedRef.current || document.hidden) return;
-      if (
-        lastOkRef.current > 0 &&
-        Date.now() - lastOkRef.current > STALE_THRESHOLD_MS
-      ) {
-        setLiveStatus('stale');
-      }
-      void loadSnapshot();
-    }, delay);
-  }, [authError, clearPollTimer, computePollDelay, loadSnapshot]);
-
-  useEffect(() => {
-    scheduleNextPollRef.current = scheduleNextPoll;
-  }, [scheduleNextPoll]);
-
-  // Trigger immediate fresh snapshot when query parameters change, and run adaptive polling.
-  useEffect(() => {
-    if (authError) return;
-
-    const queryChanged = prevQuerySigRef.current !== querySignature;
-    prevQuerySigRef.current = querySignature;
-
-    if (queryChanged || !snapshotRef.current) {
-      if (queryChanged) {
-        cancelAllDiffRequests(true);
-      }
-      unchangedStreakRef.current = 0;
-      void loadSnapshot({ force: true });
-    } else {
-      scheduleNextPoll();
+    if (!document.hidden) {
+      void connectStream();
     }
 
     const onVisibilityChange = () => {
       if (document.hidden) {
-        clearPollTimer();
+        closeStream();
       } else {
-        unchangedStreakRef.current = 0;
-        void loadSnapshot();
+        reconnectAttemptRef.current = 0;
+        void connectStream();
       }
-    };
-
-    const onWindowBlur = () => {
-      windowFocusedRef.current = false;
-      if (!inFlightPollRef.current) {
-        scheduleNextPoll();
-      }
-    };
-
-    const onWindowFocus = () => {
-      windowFocusedRef.current = true;
-      unchangedStreakRef.current = 0;
-      void loadSnapshot();
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('blur', onWindowBlur);
-    window.addEventListener('focus', onWindowFocus);
 
     return () => {
-      clearPollTimer();
+      cancelled = true;
+      closeStream();
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('blur', onWindowBlur);
-      window.removeEventListener('focus', onWindowFocus);
     };
   }, [
+    applySnapshot,
     authError,
     cancelAllDiffRequests,
-    clearPollTimer,
-    loadSnapshot,
-    querySignature,
-    scheduleNextPoll,
+    clearReconnectTimer,
+    compareRoundId,
+    compareRoundPoint,
+    conversationId,
+    streamSignature,
+    streamRepoRoot,
   ]);
 
   // Scoped files, contributing commits, and active worker brief for current pivot.
@@ -543,7 +581,7 @@ export function App() {
     [pivot, selectedScope, snapshot],
   );
 
-  // Reset scope cleanly if the selected wave/worker/round disappears on a poll.
+  // Reset scope cleanly if the selected wave/worker/round disappears on a pushed snapshot.
   useEffect(() => {
     if (snapshot && !scopedView.isValid && selectedScope.kind !== 'all') {
       setSelectedScope({ kind: 'all' });
@@ -564,57 +602,71 @@ export function App() {
   const baseSha = snapshot?.baseRefInfo.baseSha ?? null;
   const activeRepo = snapshot?.activeRepo ?? null;
 
-  const drainDiffQueue = useCallback(() => {
+  const drainDiffBatchQueue = useCallback(() => {
     while (
-      diffActiveCountRef.current < MAX_CONCURRENT_DIFFS &&
-      diffQueueRef.current.length > 0
+      diffActiveBatchesRef.current < MAX_CONCURRENT_DIFF_BATCHES &&
+      diffBatchQueueRef.current.length > 0
     ) {
       const activeSelectedKey = selectedFileKeyRef.current;
       let nextIdx = 0;
       if (activeSelectedKey) {
-        const prioritized = diffQueueRef.current.findIndex(
-          (item) => item.selectionKey === activeSelectedKey,
+        const prioritized = diffBatchQueueRef.current.findIndex((batch) =>
+          batch.items.some((item) => item.selectionKey === activeSelectedKey),
         );
         if (prioritized >= 0) {
           nextIdx = prioritized;
         }
       }
-      const [task] = diffQueueRef.current.splice(nextIdx, 1);
-      if (!task || task.epoch !== diffEpochRef.current) {
-        loadingKeysRef.current.delete(task?.patchKey ?? '');
+      const [batch] = diffBatchQueueRef.current.splice(nextIdx, 1);
+      if (!batch || batch.epoch !== diffEpochRef.current) {
+        if (batch) {
+          for (const item of batch.items) {
+            loadingKeysRef.current.delete(item.patchKey);
+          }
+        }
         continue;
       }
 
       const controller =
         typeof AbortController === 'function' ? new AbortController() : null;
       if (controller) {
-        diffAbortControllersRef.current.set(task.patchKey, controller);
+        diffBatchAbortControllersRef.current.set(batch.id, controller);
       }
 
-      diffActiveCountRef.current += 1;
+      diffActiveBatchesRef.current += 1;
 
-      fetchFileDiff(
+      const reqFiles: FileDiffBatchItem[] = batch.items.map((item) => ({
+        key: item.patchKey,
+        filePath: item.file.path,
+        oldPath: item.file.status === 'R' ? item.file.oldPath : undefined,
+        status: item.file.status,
+        worktreePath: item.file.worktreePath ?? null,
+        cacheKey: item.patchKey,
+      }));
+
+      fetchFileDiffs(
         {
           conversationId,
-          repoRoot: task.repoRoot,
-          filePath: task.file.path,
-          oldPath: task.file.status === 'R' ? task.file.oldPath : undefined,
-          status: task.file.status,
-          baseSha: task.baseSha,
+          repoRoot: batch.repoRoot,
+          baseSha: batch.baseSha,
           headRef: 'HEAD',
           includeUncommitted: true,
-          worktreePath: task.file.worktreePath ?? null,
+          files: reqFiles,
         },
         controller ? { signal: controller.signal } : undefined,
       )
         .then((res) => {
-          if (!mountedRef.current || task.epoch !== diffEpochRef.current) {
+          if (!mountedRef.current || batch.epoch !== diffEpochRef.current) {
             return;
           }
+          const diffs = res.diffs ?? {};
+          const keysReturned = Object.keys(diffs);
+          if (keysReturned.length === 0) return;
+
           setPatchesByKey((prev) => {
             const next: Record<string, FileDiffResponse | undefined> = {
               ...prev,
-              [task.patchKey]: res,
+              ...diffs,
             };
             const keys = Object.keys(next);
             if (keys.length > MAX_PATCH_CACHE_ENTRIES) {
@@ -632,11 +684,14 @@ export function App() {
                   }
                 }
               }
+              const protectedKeys = new Set<string>(keysReturned);
+              if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
+
               let removed = 0;
               const toRemove = keys.length - MAX_PATCH_CACHE_ENTRIES;
               for (const k of keys) {
                 if (removed >= toRemove) break;
-                if (k === task.patchKey || k === selectedPatchKey) continue;
+                if (protectedKeys.has(k)) continue;
                 delete next[k];
                 removed += 1;
               }
@@ -647,7 +702,7 @@ export function App() {
         })
         .catch((err) => {
           if (isAbortError(err)) return;
-          if (!mountedRef.current || task.epoch !== diffEpochRef.current) {
+          if (!mountedRef.current || batch.epoch !== diffEpochRef.current) {
             return;
           }
           if (err instanceof ApiError && err.status === 401) {
@@ -656,97 +711,164 @@ export function App() {
             );
             return;
           }
+          const label =
+            batch.items.length === 1
+              ? batch.items[0].file.path
+              : `${batch.items.length} files`;
           setActionError(
             err instanceof Error
-              ? `Failed to load diff for ${task.file.path}: ${err.message}`
-              : `Failed to load diff for ${task.file.path}.`,
+              ? `Failed to load diff for ${label}: ${err.message}`
+              : `Failed to load diff for ${label}.`,
           );
         })
         .finally(() => {
-          diffActiveCountRef.current -= 1;
+          diffActiveBatchesRef.current -= 1;
           if (
             controller &&
-            diffAbortControllersRef.current.get(task.patchKey) === controller
+            diffBatchAbortControllersRef.current.get(batch.id) === controller
           ) {
-            diffAbortControllersRef.current.delete(task.patchKey);
+            diffBatchAbortControllersRef.current.delete(batch.id);
           }
-          if (task.epoch === diffEpochRef.current) {
-            loadingKeysRef.current.delete(task.patchKey);
+          if (batch.epoch === diffEpochRef.current) {
+            for (const item of batch.items) {
+              loadingKeysRef.current.delete(item.patchKey);
+            }
             if (mountedRef.current) {
               setLoadingKeys((prev) => {
-                if (!prev.has(task.patchKey)) return prev;
+                let changed = false;
                 const next = new Set(prev);
-                next.delete(task.patchKey);
-                return next;
+                for (const item of batch.items) {
+                  if (next.delete(item.patchKey)) changed = true;
+                }
+                return changed ? next : prev;
               });
             }
           }
           if (mountedRef.current) {
-            drainDiffQueue();
+            drainDiffBatchQueue();
           }
         });
     }
   }, [conversationId]);
 
-  const requestPatch = useCallback(
-    (file: DiffFileSummary) => {
+  const requestPatches = useCallback(
+    (files: DiffFileSummary[], opts?: { prioritizeSelected?: boolean; twoStage?: boolean }) => {
       const currentSnapshot = snapshotRef.current;
       const repo = currentSnapshot?.activeRepo;
-      if (!repo) return;
+      if (!repo || files.length === 0) return;
 
       const currentBaseSha = currentSnapshot.baseRefInfo.baseSha;
-      const patchKey = getFilePatchKey(currentBaseSha, file);
-      if (
-        patchesByKeyRef.current[patchKey] ||
-        loadingKeysRef.current.has(patchKey)
-      ) {
-        return;
+      const seen = new Set<string>();
+      const pendingItems: QueuedDiffBatch['items'] = [];
+
+      for (const file of files) {
+        if (file.isBinary) continue;
+        const patchKey = getFilePatchKey(currentBaseSha, file);
+        if (
+          seen.has(patchKey) ||
+          patchesByKeyRef.current[patchKey] ||
+          loadingKeysRef.current.has(patchKey)
+        ) {
+          continue;
+        }
+        seen.add(patchKey);
+        pendingItems.push({
+          patchKey,
+          selectionKey: getFileSelectionKey(file),
+          file,
+        });
       }
 
-      loadingKeysRef.current.add(patchKey);
+      if (pendingItems.length === 0) return;
+
+      if (opts?.prioritizeSelected && selectedFileKeyRef.current) {
+        const activeKey = selectedFileKeyRef.current;
+        const idx = pendingItems.findIndex((i) => i.selectionKey === activeKey);
+        if (idx > 0) {
+          const [picked] = pendingItems.splice(idx, 1);
+          pendingItems.unshift(picked);
+        }
+      }
+
+      for (const item of pendingItems) {
+        loadingKeysRef.current.add(item.patchKey);
+      }
       setLoadingKeys((prev) => {
-        if (prev.has(patchKey)) return prev;
         const next = new Set(prev);
-        next.add(patchKey);
-        return next;
+        let changed = false;
+        for (const item of pendingItems) {
+          if (!next.has(item.patchKey)) {
+            next.add(item.patchKey);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
 
-      const task: QueuedDiffTask = {
-        patchKey,
-        selectionKey: getFileSelectionKey(file),
-        file,
-        repoRoot: repo.repoRoot,
-        baseSha: currentBaseSha,
-        epoch: diffEpochRef.current,
-      };
-
-      if (selectedFileKeyRef.current === task.selectionKey) {
-        diffQueueRef.current.unshift(task);
+      const chunks: QueuedDiffBatch['items'][] = [];
+      if (opts?.twoStage && pendingItems.length > INITIAL_FAST_BATCH) {
+        chunks.push(pendingItems.slice(0, INITIAL_FAST_BATCH));
+        for (
+          let i = INITIAL_FAST_BATCH;
+          i < pendingItems.length;
+          i += MAX_BATCH_FILES
+        ) {
+          chunks.push(pendingItems.slice(i, i + MAX_BATCH_FILES));
+        }
       } else {
-        diffQueueRef.current.push(task);
+        for (let i = 0; i < pendingItems.length; i += MAX_BATCH_FILES) {
+          chunks.push(pendingItems.slice(i, i + MAX_BATCH_FILES));
+        }
       }
-      drainDiffQueue();
+
+      const epoch = diffEpochRef.current;
+      for (const items of chunks) {
+        diffBatchSeqRef.current += 1;
+        const batch: QueuedDiffBatch = {
+          id: diffBatchSeqRef.current,
+          items,
+          repoRoot: repo.repoRoot,
+          baseSha: currentBaseSha,
+          epoch,
+        };
+        if (
+          selectedFileKeyRef.current &&
+          items.some((item) => item.selectionKey === selectedFileKeyRef.current)
+        ) {
+          diffBatchQueueRef.current.unshift(batch);
+        } else {
+          diffBatchQueueRef.current.push(batch);
+        }
+      }
+
+      drainDiffBatchQueue();
     },
-    [drainDiffQueue],
+    [drainDiffBatchQueue],
   );
 
-  // Eagerly fetch visible non-collapsed diffs strictly within the first MAX_EAGER_FILES.
+  const requestPatch = useCallback(
+    (file: DiffFileSummary) => {
+      requestPatches([file], { prioritizeSelected: true });
+    },
+    [requestPatches],
+  );
+
+  // 2-stage batched eager load for visible non-collapsed diffs within MAX_EAGER_FILES.
   useEffect(() => {
     if (!snapshot?.activeRepo) return;
     const files = scopedView.files;
     if (files.length === 0) return;
+    if (shouldUseLazyLoading(files)) return;
 
-    if (!shouldUseLazyLoading(files)) {
-      for (const file of files.slice(0, MAX_EAGER_FILES)) {
-        if (file.isBinary || shouldAutoCollapse(file).collapsed) continue;
-        const patchKey = getFilePatchKey(baseSha, file);
-        if (patchesByKeyRef.current[patchKey] || loadingKeysRef.current.has(patchKey)) {
-          continue;
-        }
-        requestPatch(file);
-      }
+    const eligible: DiffFileSummary[] = [];
+    for (const file of files.slice(0, MAX_EAGER_FILES)) {
+      if (file.isBinary || shouldAutoCollapse(file).collapsed) continue;
+      eligible.push(file);
     }
-  }, [baseSha, requestPatch, scopedView.files, snapshot?.activeRepo]);
+
+    if (eligible.length === 0) return;
+    requestPatches(eligible, { prioritizeSelected: true, twoStage: true });
+  }, [baseSha, requestPatches, scopedView.files, snapshot?.activeRepo]);
 
   // Always ensure the explicitly selected file loads its patch.
   useEffect(() => {
@@ -835,6 +957,7 @@ export function App() {
     (repoRoot: string) => {
       cancelAllDiffRequests(true);
       setSelectedRepoRoot(repoRoot);
+      setStreamRepoRoot(repoRoot);
       setSelectedScope({ kind: 'all' });
       setSelectedFileKey(null);
       setCompareRoundId(null);
@@ -916,14 +1039,14 @@ export function App() {
           setCompareRoundId(null);
           setSelectedScope({ kind: 'all' });
         }
-        await loadSnapshot({ force: true });
+        await refreshSnapshot();
       } catch (err) {
         setActionError(
           err instanceof Error ? err.message : 'Failed to update base ref.',
         );
       }
     },
-    [activeRepo, loadSnapshot, pivot],
+    [activeRepo, pivot, refreshSnapshot],
   );
 
   const handleToggleViewed = useCallback(
@@ -1049,10 +1172,10 @@ export function App() {
             : `Created ${res.round.roundId} (${payload.mode}).`,
         );
       }
-      await loadSnapshot({ force: true });
+      await refreshSnapshot();
       return res;
     },
-    [activeRepo, conversationId, loadSnapshot],
+    [activeRepo, conversationId, refreshSnapshot],
   );
 
   const handleCloseOrReclassify = useCallback(
@@ -1081,9 +1204,9 @@ export function App() {
           ? `Closed ${res.round.roundId}.`
           : `Reclassified commits in ${res.round.roundId}.`,
       );
-      await loadSnapshot({ force: true });
+      await refreshSnapshot();
     },
-    [activeRepo, loadSnapshot],
+    [activeRepo, refreshSnapshot],
   );
 
   const handleToggleViewedCb = useCallback(
@@ -1109,6 +1232,21 @@ export function App() {
     setPlanOpen(true);
   }, []);
 
+  const handleClosePlan = useCallback(() => {
+    setPlanOpen(false);
+  }, []);
+
+  const handleRetryPlan = useCallback(() => {
+    void loadPlanArtifact(activeArtifact, true);
+  }, [activeArtifact, loadPlanArtifact]);
+
+  const handleSelectArtifact = useCallback((name: PlanArtifactName) => {
+    setPlanTargetAnchor(null);
+    planReqGenRef.current += 1;
+    planInFlightNameRef.current = null;
+    setActiveArtifact(name);
+  }, []);
+
   const handleOpenCloseRound = useCallback(() => {
     setModalMode('reclassify');
     setModalOpen(true);
@@ -1118,6 +1256,17 @@ export function App() {
     setModalMode('send');
     setModalOpen(true);
   }, []);
+
+  const handleCloseModal = useCallback(() => {
+    setModalOpen(false);
+  }, []);
+
+  const handleRequestPatchesCb = useCallback(
+    (files: DiffFileSummary[]) => {
+      requestPatches(files);
+    },
+    [requestPatches],
+  );
 
   // Global keyboard shortcuts: ] / [ next/prev file, v toggle viewed, p toggle plan drawer.
   const keydownStateRef = useRef({
@@ -1341,6 +1490,7 @@ export function App() {
               patchesByKey={patchesByKey}
               loadingKeys={loadingKeys}
               onRequestPatch={requestPatch}
+              onRequestPatches={handleRequestPatchesCb}
               viewStyle={viewStyle}
               theme={theme}
               comments={snapshot.comments}
@@ -1357,42 +1507,49 @@ export function App() {
           </main>
         </div>
 
-        <PlanDrawer
-          open={planOpen}
-          onClose={() => setPlanOpen(false)}
-          artifacts={snapshot.artifacts}
-          activeArtifact={activeArtifact}
-          content={activeArtifactEntry?.content ?? ''}
-          loading={planLoading}
-          error={activeArtifactError}
-          onRetry={() => void loadPlanArtifact(activeArtifact, true)}
-          targetAnchor={planTargetAnchor}
-          swarm={snapshot.swarm}
-          onSelectArtifact={(name) => {
-            setPlanTargetAnchor(null);
-            planReqGenRef.current += 1;
-            planInFlightNameRef.current = null;
-            setActiveArtifact(name);
-          }}
-        />
+        {planOpen ? (
+          <Suspense fallback={null}>
+            <PlanDrawer
+              open={planOpen}
+              onClose={handleClosePlan}
+              artifacts={snapshot.artifacts}
+              activeArtifact={activeArtifact}
+              content={activeArtifactEntry?.content ?? ''}
+              loading={planLoading}
+              error={activeArtifactError}
+              onRetry={handleRetryPlan}
+              targetAnchor={planTargetAnchor}
+              swarm={snapshot.swarm}
+              onSelectArtifact={handleSelectArtifact}
+            />
+          </Suspense>
+        ) : null}
 
-        <SendReviewModal
-          open={modalOpen && modalMode === 'send'}
-          onClose={() => setModalOpen(false)}
-          conversationId={conversationId}
-          comments={snapshot.comments}
-          openRound={snapshot.openRound}
-          onSubmitReview={handleSubmitReview}
-        />
+        {modalOpen && modalMode === 'send' ? (
+          <Suspense fallback={null}>
+            <SendReviewModal
+              open
+              onClose={handleCloseModal}
+              conversationId={conversationId}
+              comments={snapshot.comments}
+              openRound={snapshot.openRound}
+              onSubmitReview={handleSubmitReview}
+            />
+          </Suspense>
+        ) : null}
 
-        <ReclassifyRoundModal
-          open={modalOpen && modalMode === 'reclassify'}
-          onClose={() => setModalOpen(false)}
-          openRound={snapshot.openRound}
-          rounds={snapshot.rounds}
-          commits={snapshot.commits}
-          onCloseOrReclassify={handleCloseOrReclassify}
-        />
+        {modalOpen && modalMode === 'reclassify' ? (
+          <Suspense fallback={null}>
+            <ReclassifyRoundModal
+              open
+              onClose={handleCloseModal}
+              openRound={snapshot.openRound}
+              rounds={snapshot.rounds}
+              commits={snapshot.commits}
+              onCloseOrReclassify={handleCloseOrReclassify}
+            />
+          </Suspense>
+        ) : null}
       </div>
     </DiffWorkerProvider>
   );
