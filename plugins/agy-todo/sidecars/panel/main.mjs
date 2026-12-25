@@ -37,6 +37,7 @@ const STATIC_ROUTES = [
   { path: '/app.js', file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
   { path: '/helpers.js', file: 'helpers.js', contentType: 'application/javascript; charset=utf-8' },
   { path: '/notes-editor.js', file: 'notes-editor.js', contentType: 'application/javascript; charset=utf-8' },
+  { path: '/vendor/sidecar-ui.js', file: 'vendor/sidecar-ui.js', contentType: 'application/javascript; charset=utf-8' },
   { path: '/vendor/cm6-bundle.js', file: 'vendor/cm6-bundle.js', contentType: 'application/javascript; charset=utf-8' },
 ];
 

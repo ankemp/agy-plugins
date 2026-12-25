@@ -12,10 +12,13 @@ const {
   arrayBufferToBase64,
   shouldApplyNotesRefresh,
   haveFilesListChanged,
-  computeThemeFromColor,
   scratchpadRenderSignature,
   filePathToUri,
 } = window.AGYTodoHelpers;
+
+const sidecarUi = window.AGYSidecarUI;
+const sidecarClient =
+  typeof sidecarUi?.createSidecarClient === 'function' ? sidecarUi.createSidecarClient() : null;
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const OPEN_WITH_EDITORS = [
@@ -103,51 +106,8 @@ let filesStatusTimer = null;
 let dragDepth = 0;
 let refreshInFlight = false;
 
-function syncScheme() {
-  let theme = null;
-  const rootEl = document.documentElement;
-  if (rootEl && typeof document.createElement === 'function' && typeof getComputedStyle === 'function') {
-    const probe = document.createElement('span');
-    probe.style.color = 'var(--background, #f7f7f8)';
-    probe.style.position = 'absolute';
-    probe.style.visibility = 'hidden';
-    probe.style.pointerEvents = 'none';
-    rootEl.appendChild(probe);
-    try {
-      theme = computeThemeFromColor(getComputedStyle(probe).color);
-    } finally {
-      probe.remove();
-    }
-  }
-  if (!theme) {
-    const prefersDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    theme = prefersDark ? 'dark' : 'light';
-  }
-  if (rootEl && rootEl.dataset) {
-    rootEl.dataset.theme = theme;
-  }
-  return theme;
-}
-
-syncScheme();
-
-if (typeof MutationObserver === 'function' && document.documentElement) {
-  const themeObserver = new MutationObserver(() => {
-    syncScheme();
-  });
-  themeObserver.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['style'],
-  });
-}
-
-if (typeof window.matchMedia === 'function') {
-  const darkMql = window.matchMedia('(prefers-color-scheme: dark)');
-  if (darkMql && typeof darkMql.addEventListener === 'function') {
-    darkMql.addEventListener('change', () => {
-      syncScheme();
-    });
-  }
+if (typeof sidecarUi?.observeHostTheme === 'function') {
+  sidecarUi.observeHostTheme();
 }
 
 function setViewState(view) {
@@ -222,8 +182,9 @@ function workspaceOptionLabel(uri) {
 }
 
 async function sidecarRequest(url, options = {}) {
-  const fetcher = window.sidecar?.fetch || window.fetch.bind(window);
-  const res = await fetcher(url, options);
+  const res = sidecarClient
+    ? await sidecarClient.fetch(url, options)
+    : await (window.sidecar?.fetch || window.fetch.bind(window))(url, options);
   const text = await res.text();
   let data = null;
   if (text) {

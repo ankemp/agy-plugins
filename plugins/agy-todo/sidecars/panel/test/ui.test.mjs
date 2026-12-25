@@ -3,11 +3,27 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { computeThemeFromColor } from '@agy/sidecar-ui';
 
 import vm from 'node:vm';
 
 const panelDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const publicDir = join(panelDir, 'public');
+const builtSidecarUiPath = join(
+  panelDir,
+  '..',
+  '..',
+  '..',
+  '..',
+  'dist',
+  'plugins',
+  'agy-todo',
+  'sidecars',
+  'panel',
+  'public',
+  'vendor',
+  'sidecar-ui.js',
+);
 
 const loadHelpers = vm.runInThisContext(
   `(function (window, globalThis) {\n${readFileSync(join(publicDir, 'helpers.js'), 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
@@ -26,7 +42,6 @@ const {
   arrayBufferToBase64,
   shouldApplyNotesRefresh,
   haveFilesListChanged,
-  computeThemeFromColor,
   scratchpadRenderSignature,
   filePathToUri,
 } = loadHelpers(helpersTarget, helpersTarget);
@@ -155,18 +170,35 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   assert.equal(headHtml.indexOf('<script '), headHtml.indexOf('<script src="/preload.js"></script>'));
 
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/styles\.css"\s*\/?>/);
+  assert.match(html, /<script\s+src="\/vendor\/sidecar-ui\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/vendor\/cm6-bundle\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/helpers\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/notes-editor\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/app\.js"><\/script>/);
   assert.doesNotMatch(html, /type="module"/);
 
+  const preloadIdx = html.indexOf('<script src="/preload.js"></script>');
+  const sidecarUiIdx = html.indexOf('<script src="/vendor/sidecar-ui.js"></script>');
   const cmIdx = html.indexOf('<script src="/vendor/cm6-bundle.js"></script>');
   const helpersIdx = html.indexOf('<script src="/helpers.js"></script>');
   const notesEdIdx = html.indexOf('<script src="/notes-editor.js"></script>');
   const appIdx = html.indexOf('<script src="/app.js"></script>');
-  assert.ok(cmIdx !== -1 && helpersIdx !== -1 && notesEdIdx !== -1 && appIdx !== -1);
-  assert.ok(cmIdx < helpersIdx && helpersIdx < notesEdIdx && notesEdIdx < appIdx, 'Classic scripts must load in dependency order before app.js');
+  assert.ok(
+    preloadIdx !== -1 &&
+      sidecarUiIdx !== -1 &&
+      cmIdx !== -1 &&
+      helpersIdx !== -1 &&
+      notesEdIdx !== -1 &&
+      appIdx !== -1,
+  );
+  assert.ok(
+    preloadIdx < sidecarUiIdx &&
+      sidecarUiIdx < cmIdx &&
+      cmIdx < helpersIdx &&
+      helpersIdx < notesEdIdx &&
+      notesEdIdx < appIdx,
+    'Classic scripts must load in dependency order after preload.js and before app.js',
+  );
 
   // Required landmarks and controls
   assert.match(html, /id="empty-state"/);
@@ -525,11 +557,16 @@ test('public/index.html loads Hub fonts, starts on skeleton loader, and includes
   assert.match(html, /id="files-tab-global"[^>]*aria-controls="files-list"[^>]*tabindex="-1"/);
 });
 
-test('public/app.js wires theme sync, diffed polling, native file preview, toast, view states, and keyboard a11y', () => {
+test('public/app.js wires @agy/sidecar-ui theme sync, diffed polling, native file preview, toast, view states, and keyboard a11y', () => {
   const appJs = readFileSync(join(publicDir, 'app.js'), 'utf8');
+  const helpersJs = readFileSync(join(publicDir, 'helpers.js'), 'utf8');
 
-  assert.ok(appJs.includes('computeThemeFromColor'), 'Expected app.js to wire computeThemeFromColor');
-  assert.ok(appJs.includes('MutationObserver'), 'Expected app.js to observe :root style changes');
+  assert.ok(appJs.includes('AGYSidecarUI'), 'Expected app.js to use bundled AGYSidecarUI');
+  assert.ok(appJs.includes('observeHostTheme'), 'Expected app.js to delegate theme observation to observeHostTheme()');
+  assert.ok(appJs.includes('createSidecarClient'), 'Expected app.js to delegate fetch to createSidecarClient()');
+  assert.doesNotMatch(appJs, /function\s+syncScheme\b/, 'app.js must not define local syncScheme');
+  assert.doesNotMatch(appJs, /\bMutationObserver\b/, 'app.js must not define local theme MutationObserver');
+  assert.doesNotMatch(helpersJs, /function\s+computeThemeFromColor\b/, 'helpers.js must not duplicate computeThemeFromColor');
   assert.ok(appJs.includes('scratchpadRenderSignature'), 'Expected app.js to use scratchpadRenderSignature');
   assert.ok(appJs.includes('filePathToUri'), 'Expected app.js to use filePathToUri');
   assert.match(appJs, /toggleAuxPane\s*\(\s*\{\s*tabType:\s*['"]fileView['"]\s*,\s*uri\s*\}/);
@@ -872,6 +909,7 @@ function createMockDomSandbox({
     Element: MockElement,
     URL,
     URLSearchParams,
+    Headers,
     MutationObserver: MockMutationObserver,
     getComputedStyle: () => ({ color: currentBgColor }),
     queueMicrotask,
@@ -906,6 +944,9 @@ function createMockDomSandbox({
   win.AGYTodoHelpers = loadHelpers(win, win);
 
   const context = vm.createContext(sandbox);
+  const sidecarUiJs = readFileSync(builtSidecarUiPath, 'utf8');
+  vm.runInContext(sidecarUiJs, context, { filename: 'vendor/sidecar-ui.js' });
+  win.AGYSidecarUI = sandbox.AGYSidecarUI;
   if (withNotesEditor) {
     const notesEditorJs = readFileSync(join(publicDir, 'notes-editor.js'), 'utf8');
     vm.runInContext(notesEditorJs, context, { filename: 'public/notes-editor.js' });

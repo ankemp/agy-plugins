@@ -7,8 +7,9 @@
   const MAX_BACKOFF_MS = 30000;
   const CONV_CHECK_MS = 1000;
 
-  const params = new URLSearchParams(window.location.search);
-  const currentConv = () => window.sidecar?.conversationId || params.get('conversationId') || '';
+  const sidecarUi = window.AGYSidecarUI;
+  const sidecarClient = sidecarUi.createSidecarClient();
+  const currentConv = () => sidecarClient.conversationId;
 
   const el = {
     app: document.getElementById('app'),
@@ -67,33 +68,12 @@
     opening: false,
   };
 
-  function syncScheme() {
-    const probe = document.createElement('span');
-    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f7f7f8)';
-    document.documentElement.appendChild(probe);
-    const computed = getComputedStyle(probe).color;
-    probe.remove();
-
-    const nums = (computed.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length < 3) return;
-    const scale = computed.startsWith('color(') ? 1 : 255;
-    const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const theme = lum < 0.5 ? 'dark' : 'light';
-    if (document.documentElement.dataset.theme !== theme) {
-      document.documentElement.dataset.theme = theme;
-    }
-  }
-
   function isPaneHidden() {
     return document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
   }
 
   function initObservers() {
-    syncScheme();
-    new MutationObserver(() => {
-      syncScheme();
-    }).observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+    sidecarUi.observeHostTheme();
 
     if (typeof ResizeObserver === 'function' && el.header && el.app) {
       const updateHeaderHeight = () => {
@@ -145,30 +125,14 @@
     });
   }
 
-  function buildFetchHeaders() {
-    const hasSidecarFetch = typeof window.sidecar?.fetch === 'function';
-    const headers = { 'Content-Type': 'application/json' };
-    if (!hasSidecarFetch) {
-      const token = params.get('token');
-      if (token) {
-        headers['X-Sidecar-Token'] = token;
-      }
-    }
-    return {
-      fetchImpl: hasSidecarFetch ? window.sidecar.fetch.bind(window.sidecar) : fetch,
-      headers,
-    };
-  }
-
   async function apiPost(route, payload, opts = {}) {
-    const { fetchImpl, headers } = buildFetchHeaders();
     const fetchOpts = {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     };
-    const res = await fetchImpl(route, fetchOpts);
+    const res = await sidecarClient.fetch(route, fetchOpts);
     const text = await res.text();
     let json = null;
     try {
@@ -629,7 +593,6 @@
     let hadLoaded = state.hasLoaded;
     let streamError = null;
 
-    const { fetchImpl, headers } = buildFetchHeaders();
     const payload = {
       conversationId: convId || null,
       ...(state.selectedRepoRoot ? { repoRoot: state.selectedRepoRoot } : {}),
@@ -637,9 +600,9 @@
     };
 
     try {
-      const res = await fetchImpl('/api/launcher/stream', {
+      const res = await sidecarClient.fetch('/api/launcher/stream', {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         ...(controller ? { signal: controller.signal } : {}),
       });

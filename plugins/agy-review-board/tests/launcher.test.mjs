@@ -14,7 +14,11 @@ import { createReviewRouter } from '../sidecars/review/lib/router.mjs';
 import { createStandaloneServer } from '../sidecars/review/main.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LAUNCHER_DIR = path.resolve(__dirname, '../sidecars/review/launcher');
+const SOURCE_LAUNCHER_DIR = path.resolve(__dirname, '../sidecars/review/launcher');
+const LAUNCHER_DIR = path.resolve(
+  __dirname,
+  '../../../dist/plugins/agy-review-board/sidecars/review/launcher',
+);
 
 describe('static AUX_PANE launcher', () => {
   const UI_TOKEN = 'launcher-test-token';
@@ -53,10 +57,11 @@ describe('static AUX_PANE launcher', () => {
     }
   });
 
-  test('serves /, /launcher.css, and /launcher.js with expected MIME types', async () => {
-    const [htmlRes, cssRes, jsRes] = await Promise.all([
+  test('serves /, /launcher.css, /sidecar-ui.js, and /launcher.js with expected MIME types', async () => {
+    const [htmlRes, cssRes, uiRes, jsRes] = await Promise.all([
       fetch(`${baseUrl}/`),
       fetch(`${baseUrl}/launcher.css`),
+      fetch(`${baseUrl}/sidecar-ui.js`),
       fetch(`${baseUrl}/launcher.js`),
     ]);
 
@@ -66,21 +71,27 @@ describe('static AUX_PANE launcher', () => {
     assert.equal(cssRes.status, 200);
     assert.match(cssRes.headers.get('content-type') || '', /text\/css/i);
 
+    assert.equal(uiRes.status, 200);
+    assert.match(uiRes.headers.get('content-type') || '', /application\/javascript/i);
+
     assert.equal(jsRes.status, 200);
     assert.match(jsRes.headers.get('content-type') || '', /application\/javascript/i);
   });
 
-  test('index.html loads classic /preload.js before launcher.js and includes skeleton/header hooks', async () => {
+  test('index.html loads classic /preload.js before sidecar-ui.js and launcher.js and includes skeleton/header hooks', async () => {
     const res = await fetch(`${baseUrl}/`);
     assert.equal(res.status, 200);
     const html = await res.text();
 
     const preloadIdx = html.indexOf('<script src="/preload.js"></script>');
+    const sidecarUiIdx = html.indexOf('sidecar-ui.js');
     const launcherIdx = html.indexOf('launcher.js');
 
     assert.notEqual(preloadIdx, -1, 'expected classic <script src="/preload.js"></script>');
+    assert.notEqual(sidecarUiIdx, -1, 'expected sidecar-ui.js script tag');
     assert.notEqual(launcherIdx, -1, 'expected launcher.js script tag');
-    assert.ok(preloadIdx < launcherIdx, 'preload.js must load before launcher.js');
+    assert.ok(preloadIdx < sidecarUiIdx, 'preload.js must load before sidecar-ui.js');
+    assert.ok(sidecarUiIdx < launcherIdx, 'sidecar-ui.js must load before launcher.js');
     assert.doesNotMatch(
       html,
       /<script[^>]*type=["']module["'][^>]*src=["']\/preload\.js["']/i,
@@ -92,10 +103,14 @@ describe('static AUX_PANE launcher', () => {
     assert.match(html, /Open Review in Browser/);
   });
 
-  test('launcher.css defines host tokens, dark theme, !important body overrides, and reduced motion', async () => {
+  test('launcher.css defines host tokens via @agy/sidecar-ui, dark theme, !important body overrides, and reduced motion', async () => {
     const res = await fetch(`${baseUrl}/launcher.css`);
     assert.equal(res.status, 200);
     const css = await res.text();
+    const sourceCss = fs.readFileSync(path.join(SOURCE_LAUNCHER_DIR, 'launcher.css'), 'utf8');
+
+    assert.doesNotMatch(sourceCss, /--ui-bg\s*:/, 'source launcher.css must not redefine --ui-bg');
+    assert.doesNotMatch(sourceCss, /:root\[data-theme="dark"\]/, 'source launcher.css must not redefine :root[data-theme="dark"]');
 
     assert.match(css, /--ui-bg\s*:\s*var\(--background/);
     assert.match(css, /--ui-error\s*:\s*var\(--error/);
@@ -107,7 +122,7 @@ describe('static AUX_PANE launcher', () => {
     assert.match(css, /\.live\.stale/);
   });
 
-  test('launcher.js uses safe DOM APIs, POST SSE stream endpoint, and 0x0-aware disconnect', async () => {
+  test('launcher.js uses safe DOM APIs, POST SSE stream endpoint, @agy/sidecar-ui, and 0x0-aware disconnect', async () => {
     const res = await fetch(`${baseUrl}/launcher.js`);
     assert.equal(res.status, 200);
     const js = await res.text();
@@ -117,10 +132,14 @@ describe('static AUX_PANE launcher', () => {
     assert.match(js, /\/api\/launcher\/stream/);
     assert.doesNotMatch(js, /\/api\/launcher\/summary/, 'launcher.js must not poll /api/launcher/summary');
     assert.doesNotMatch(js, /\?token=/, 'launcher.js must not pass tokens in URL query params');
-    assert.match(js, /X-Sidecar-Token/);
+    assert.match(js, /AGYSidecarUI/);
+    assert.match(js, /observeHostTheme/);
+    assert.match(js, /createSidecarClient/);
+    assert.doesNotMatch(js, /function\s+syncScheme\b/, 'launcher.js must not define local syncScheme');
+    assert.doesNotMatch(js, /\bMutationObserver\b/, 'launcher.js must not define local theme MutationObserver');
+    assert.doesNotMatch(js, /function\s+buildFetchHeaders\b/, 'launcher.js must not define local buildFetchHeaders');
     assert.match(js, /\/api\/launcher\/open-url/);
     assert.match(js, /openExternal/);
-    assert.match(js, /syncScheme/);
     assert.match(js, /ResizeObserver/);
     assert.match(js, /window\.innerWidth\s*===\s*0/);
     assert.match(js, /window\.innerHeight\s*===\s*0/);
@@ -357,6 +376,7 @@ function createLauncherHarness({
   onWorkspaceChange = null,
   openExternal = null,
 } = {}) {
+  const sidecarUiCode = fs.readFileSync(path.join(LAUNCHER_DIR, 'sidecar-ui.js'), 'utf8');
   const launcherCode = fs.readFileSync(path.join(LAUNCHER_DIR, 'launcher.js'), 'utf8');
   const elements = new Map();
   const ids = [
@@ -421,6 +441,7 @@ function createLauncherHarness({
     innerWidth,
     innerHeight,
     sidecar,
+    fetch: (url, opts) => fetchHandler(url, opts),
     openCalls: [],
     open(url, target, features) {
       const popup = {
@@ -453,6 +474,7 @@ function createLauncherHarness({
     window: windowObj,
     document,
     URLSearchParams,
+    Headers,
     Date: FakeDate,
     MutationObserver: class {
       observe() {}
@@ -537,7 +559,10 @@ function createLauncherHarness({
       if (workspaceHandler) workspaceHandler(uris);
     },
     start() {
-      vm.runInNewContext(launcherCode, sandbox, { filename: 'launcher.js' });
+      const ctx = vm.createContext(sandbox);
+      vm.runInContext(sidecarUiCode, ctx, { filename: 'sidecar-ui.js' });
+      windowObj.AGYSidecarUI = sandbox.AGYSidecarUI;
+      vm.runInContext(launcherCode, ctx, { filename: 'launcher.js' });
     },
   };
 }
@@ -567,7 +592,11 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     await flushMicrotasks();
 
     assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
-    assert.equal(calls[1].headers['X-Sidecar-Token'], 'secret-tok');
+    const streamToken =
+      calls[1].headers instanceof Headers
+        ? calls[1].headers.get('X-Sidecar-Token')
+        : calls[1].headers['X-Sidecar-Token'];
+    assert.equal(streamToken, 'secret-tok');
     assert.equal(calls[1].body.conversationId, 'conv-1');
     assert.equal(calls[1].body.repoRoot, '/ws/repo');
     assert.equal(calls[1].body.lastEtag, undefined);

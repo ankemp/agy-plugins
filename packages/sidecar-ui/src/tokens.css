@@ -2,17 +2,22 @@
 :root {
   color-scheme: light;
 
+  /* Surfaces */
   --ui-bg: var(--background, #f7f7f8);
   --ui-card: var(--card, #ffffff);
   --ui-card-fg: var(--card-foreground, var(--ui-fg));
   --ui-secondary: var(--secondary, #e6e7e9);
   --ui-secondary-fg: var(--secondary-foreground, #3d4348);
   --ui-muted: var(--muted, #eff0f1);
+
+  /* Text */
   --ui-fg: var(--foreground, #1d1f21);
   --ui-fg-2: var(--secondary-foreground, #3d4348);
   --ui-fg-muted: var(--muted-foreground, #5d676f);
   --ui-fg-faint: var(--placeholder, #9da5ab);
   --ui-code-fg: var(--code-foreground, inherit);
+
+  /* Lines & accents */
   --ui-border: var(--border, rgba(0, 0, 0, 0.08));
   --ui-card-border: var(--card-border, rgba(0, 0, 0, 0.1));
   --ui-primary: var(--primary, #007acc);
@@ -22,17 +27,34 @@
   --ui-error: var(--error, #cb3d3d);
   --ui-ring: var(--ring, color-mix(in srgb, var(--ui-primary) 70%, transparent));
 
+  /* Fixed status hues (no host tokens exist for success/warning) */
   --ui-success: #63984f;
   --ui-warning: #bca136;
 
-  --ui-hover: rgba(0, 0, 0, 0.045);
-  --ui-press: rgba(0, 0, 0, 0.08);
-  --ui-line: color-mix(in srgb, var(--ui-fg) 10%, transparent);
-  --ui-fill: color-mix(in srgb, var(--ui-fg) 4%, transparent);
-  --ui-field: color-mix(in srgb, var(--ui-fg) 2.5%, var(--ui-card));
+  /* Derived interactive tones */
+  --ui-hover: color-mix(in srgb, var(--ui-fg) 5%, transparent);
+  --ui-press: color-mix(in srgb, var(--ui-fg) 9%, transparent);
+  --ui-line: color-mix(in srgb, var(--ui-fg) 8%, transparent);
+  --ui-fill: color-mix(in srgb, var(--ui-fg) 6%, transparent);
+  --ui-field: color-mix(in srgb, var(--ui-fg) 4.5%, transparent);
 
-  --ui-font: var(--font-family, "Google Sans Flex", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  --ui-mono: var(--editor-font-family, "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, monospace);
+  /* Type scale */
+  --ui-font: var(--font-family, "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+  --ui-mono: var(--editor-font-family, "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace);
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+
+  /* Radii */
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+  --r-xl: 10px;
+  --r-2xl: 12px;
+
+  /* Motion */
+  --shimmer-ms: 1900ms;
 }
 
 :root[data-theme="dark"] {
@@ -40,14 +62,39 @@
 
   --ui-success: #7aae66;
   --ui-warning: #cab43e;
-  --ui-hover: rgba(255, 255, 255, 0.06);
-  --ui-press: rgba(255, 255, 255, 0.1);
-  --ui-fill: color-mix(in srgb, var(--ui-fg) 6%, transparent);
-  --ui-field: color-mix(in srgb, var(--ui-fg) 4%, var(--ui-card));
+  --ui-hover: color-mix(in srgb, var(--ui-fg) 6%, transparent);
+  --ui-press: color-mix(in srgb, var(--ui-fg) 11%, transparent);
+  --ui-fill: color-mix(in srgb, var(--ui-fg) 8%, transparent);
+  --ui-field: color-mix(in srgb, var(--ui-fg) 6.5%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --ui-bg: var(--background, #111318);
+    --ui-card: var(--card, #181b22);
+    --ui-secondary: var(--secondary, #232732);
+    --ui-secondary-fg: var(--secondary-foreground, #c7cdd6);
+    --ui-muted: var(--muted, #1d212b);
+    --ui-fg: var(--foreground, #e5e7eb);
+    --ui-fg-2: var(--secondary-foreground, #c7cdd6);
+    --ui-fg-muted: var(--muted-foreground, #94a3b8);
+    --ui-fg-faint: var(--placeholder, #64748b);
+    --ui-border: var(--border, rgba(255, 255, 255, 0.09));
+    --ui-card-border: var(--card-border, rgba(255, 255, 255, 0.12));
+    --ui-primary: var(--primary, #3b82f6);
+    --ui-error: var(--error, #f87171);
+    --ui-success: #7aae66;
+    --ui-warning: #cab43e;
+    --ui-hover: color-mix(in srgb, var(--ui-fg) 6%, transparent);
+    --ui-press: color-mix(in srgb, var(--ui-fg) 11%, transparent);
+    --ui-fill: color-mix(in srgb, var(--ui-fg) 8%, transparent);
+    --ui-field: color-mix(in srgb, var(--ui-fg) 6.5%, transparent);
+  }
 }
 
 body {
-  background-color: var(--ui-bg) !important;
+  background: var(--ui-bg) !important;
   color: var(--ui-fg) !important;
   font-family: var(--ui-font) !important;
 }

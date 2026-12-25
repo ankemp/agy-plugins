@@ -1,40 +1,89 @@
 /**
- * Compute 'dark' or 'light' theme from any computed CSS RGB/color() string.
- * @param {string} computedColor
+ * Compute 'dark' or 'light' theme from any computed CSS RGB/color(srgb) string.
+ * Returns `null` for invalid or transparent (`alpha <= 0`) values.
+ * @param {unknown} computedColor
  * @returns {'dark' | 'light' | null}
  */
 export function computeThemeFromColor(computedColor) {
   if (typeof computedColor !== 'string') return null;
-  const nums = (computedColor.match(/[\d.]+/g) || []).map(Number);
-  if (nums.length < 3 || nums.slice(0, 3).some((n) => !Number.isFinite(n))) {
+  const trimmed = computedColor.trim();
+  if (!trimmed) return null;
+
+  const srgbMatch = trimmed.match(/^color\(\s*srgb\s+([^)]+)\)$/i);
+  const rgbMatch = !srgbMatch ? trimmed.match(/^rgba?\(\s*([^)]+)\s*\)$/i) : null;
+  if (!srgbMatch && !rgbMatch) return null;
+
+  const body = (srgbMatch ? srgbMatch[1] : rgbMatch[1]).trim();
+  const nums = (body.match(/[-+]?(?:\d*\.\d+|\d+)(?:e[-+]?\d+)?/gi) || []).map(Number);
+  if (nums.length < 3 || nums.slice(0, 4).some((n) => !Number.isFinite(n))) {
     return null;
   }
-  const scale = computedColor.startsWith('color(') ? 1 : 255;
-  const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
+  if (nums.length >= 4 && nums[3] <= 0) {
+    return null;
+  }
+
+  const scale = srgbMatch ? 1 : 255;
+  const r = nums[0] / scale;
+  const g = nums[1] / scale;
+  const b = nums[2] / scale;
   const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   return lum < 0.5 ? 'dark' : 'light';
 }
 
 /**
+ * Resolve a CSS color expression via a hidden `<span>` probe attached to `:root`.
+ * @param {string} cssColorValue
+ * @returns {string | null}
+ */
+function probeColor(cssColorValue) {
+  if (
+    typeof document === 'undefined' ||
+    !document.documentElement ||
+    typeof document.createElement !== 'function' ||
+    typeof getComputedStyle !== 'function'
+  ) {
+    return null;
+  }
+  const probe = document.createElement('span');
+  probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;color:${cssColorValue}`;
+  document.documentElement.appendChild(probe);
+  try {
+    return getComputedStyle(probe).color;
+  } finally {
+    probe.remove();
+  }
+}
+
+/**
  * Probe `--background` luminance on `:root` and set `data-theme="dark"|"light"`.
+ * Probes `--background` without an opaque fallback first so unset/transparent host
+ * tokens fall through to `window.matchMedia('(prefers-color-scheme: dark)')` when
+ * `useMatchMedia` is enabled, using `fallbackColor` only when `matchMedia` is
+ * disabled or unavailable.
  * @param {{ fallbackColor?: string, useMatchMedia?: boolean }} [options]
  * @returns {'dark' | 'light'}
  */
 export function syncScheme({ fallbackColor = '#f7f7f8', useMatchMedia = true } = {}) {
-  const probe = document.createElement('span');
-  probe.style.cssText = `position:absolute;visibility:hidden;color:var(--background, ${fallbackColor})`;
-  document.documentElement.appendChild(probe);
-  const computed = getComputedStyle(probe).color;
-  probe.remove();
-
+  const computed = probeColor('var(--background, transparent)');
   let theme = computeThemeFromColor(computed);
-  if (!theme && useMatchMedia && typeof window.matchMedia === 'function') {
+
+  if (
+    !theme &&
+    useMatchMedia &&
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function'
+  ) {
     theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  if (!theme && fallbackColor) {
+    theme = computeThemeFromColor(fallbackColor) || computeThemeFromColor(probeColor(fallbackColor));
   }
   theme = theme || 'light';
 
-  if (document.documentElement.dataset.theme !== theme) {
-    document.documentElement.dataset.theme = theme;
+  if (typeof document !== 'undefined' && document.documentElement?.dataset) {
+    if (document.documentElement.dataset.theme !== theme) {
+      document.documentElement.dataset.theme = theme;
+    }
   }
   return theme;
 }
@@ -46,21 +95,28 @@ export function syncScheme({ fallbackColor = '#f7f7f8', useMatchMedia = true } =
  */
 export function observeHostTheme(options = {}) {
   syncScheme(options);
-  const observer = new MutationObserver(() => syncScheme(options));
-  observer.observe(document.documentElement, {
+  const observer =
+    typeof MutationObserver === 'function' &&
+    typeof document !== 'undefined' &&
+    document.documentElement
+      ? new MutationObserver(() => syncScheme(options))
+      : null;
+  observer?.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['style'],
   });
 
   const mql =
-    options.useMatchMedia !== false && typeof window.matchMedia === 'function'
+    options.useMatchMedia !== false &&
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-color-scheme: dark)')
       : null;
   const onMediaChange = () => syncScheme(options);
   mql?.addEventListener?.('change', onMediaChange);
 
   return () => {
-    observer.disconnect();
+    observer?.disconnect();
     mql?.removeEventListener?.('change', onMediaChange);
   };
 }
@@ -88,7 +144,11 @@ export function createSidecarClient() {
       if (token && !headers.has('X-Sidecar-Token')) {
         headers.set('X-Sidecar-Token', token);
       }
-      return window.fetch(url, { ...options, headers });
+      const fetchFn =
+        typeof window !== 'undefined' && typeof window.fetch === 'function'
+          ? window.fetch.bind(window)
+          : fetch;
+      return fetchFn(url, { ...options, headers });
     },
     getWorkspaceUris() {
       if (typeof sidecar?.getWorkspaceUris === 'function') {

@@ -12,6 +12,7 @@ assertValidPluginBundle(outDir, {
     'sidecars/panel/sidecar.json',
     'sidecars/panel/public/index.html',
     'sidecars/panel/public/styles.css',
+    'sidecars/panel/public/vendor/sidecar-ui.js',
     'sidecars/panel/public/vendor/cm6-bundle.js',
     'mcp/server.mjs',
     'skills/todo/SKILL.md',
