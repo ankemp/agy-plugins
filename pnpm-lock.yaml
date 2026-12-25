@@ -40,6 +40,9 @@ importers:
       '@agy/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
+      '@agy/sidecar-server':
+        specifier: workspace:*
+        version: link:../../packages/sidecar-server
       '@modelcontextprotocol/ext-apps':
         specifier: ^1.0.0
         version: 1.7.5(@modelcontextprotocol/sdk@1.32.3(supports-color@7.2.0)(zod@3.25.76))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@3.25.76)

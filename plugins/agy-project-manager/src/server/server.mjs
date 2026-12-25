@@ -55,7 +55,7 @@ function validationError(message) {
   };
 }
 
-function formatSummaryText(summary) {
+export function formatSummaryText(summary) {
   const archivedSuffix =
     (summary.archivedConversationCount ?? 0) > 0
       ? `, ${summary.archivedConversationCount} archived chats`
