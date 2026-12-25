@@ -7,7 +7,8 @@ interface WorktreeItem {
   branch: string;
   state: WorktreeState;
   detail: string;
-  actionLabel: string;
+  actionLabel?: string;
+  consequence?: string;
 }
 
 interface PurgePreset {
@@ -22,8 +23,7 @@ const WORKTREES: readonly WorktreeItem[] = [
     id: 'main',
     branch: 'main',
     state: 'clean',
-    detail: '0 uncommitted files',
-    actionLabel: 'Inspect',
+    detail: 'No uncommitted changes',
   },
   {
     id: 'feat/site-copy',
@@ -31,6 +31,7 @@ const WORKTREES: readonly WorktreeItem[] = [
     state: 'dirty',
     detail: '3 modified files',
     actionLabel: 'Delete',
+    consequence: 'This sample worktree has 3 modified files that would be lost.',
   },
   {
     id: 'fix/diff-scroll',
@@ -38,6 +39,7 @@ const WORKTREES: readonly WorktreeItem[] = [
     state: 'unpushed',
     detail: '2 commits ahead of origin',
     actionLabel: 'Delete',
+    consequence: 'This sample worktree is 2 commits ahead of origin and has unpushed commits.',
   },
   {
     id: 'chore/old-spike',
@@ -45,6 +47,7 @@ const WORKTREES: readonly WorktreeItem[] = [
     state: 'missing',
     detail: 'Directory missing on disk',
     actionLabel: 'Prune',
+    consequence: 'This sample worktree directory is missing on disk, so pruning removes its stale git entry.',
   },
 ];
 
@@ -94,9 +97,9 @@ function renderWorktreeRows(items: readonly WorktreeItem[]): string {
           <div class="pm-row-end">
             <span class="pm-state pm-state-${item.state}">${item.state}</span>
             ${
-              item.state === 'clean'
+              item.state === 'clean' || !item.actionLabel
                 ? '<span class="pm-safe-label">Active</span>'
-                : `<button type="button" class="pm-action-btn" data-pm-delete="${item.id}">${item.actionLabel}</button>`
+                : `<button type="button" class="pm-action-btn" data-pm-delete="${item.id}" aria-label="${item.actionLabel} ${item.branch} worktree">${item.actionLabel}</button>`
             }
           </div>
         </li>
@@ -127,18 +130,18 @@ export function renderProjectManagerMarkup(): string {
           <button type="button" class="wb-seg-btn" data-pm-filter="all" aria-pressed="true">All</button>
           <button type="button" class="wb-seg-btn" data-pm-filter="cleanup" aria-pressed="false">Needs cleanup</button>
         </div>
-        <span class="wb-num pm-summary" data-pm-summary>4 worktrees · 3 need cleanup</span>
+        <span class="wb-num pm-summary" data-pm-summary>4 sample worktrees · 3 need cleanup</span>
       </div>
 
       <div class="pm-grid">
         <div class="pm-worktrees-wrap">
           <ul class="pm-worktree-list" data-pm-worktree-list>${renderWorktreeRows(WORKTREES)}</ul>
-          <div class="pm-guard" data-pm-guard role="region" aria-label="Human confirmation safety guard" hidden>
-            <p class="pm-guard-title" data-pm-guard-title>Confirm cleanup</p>
-            <p class="pm-guard-body" data-pm-guard-body>Agent MCP tools stay strictly read-only. Destructive removal runs only through app-only controls after explicit human confirmation.</p>
+          <div class="pm-guard" data-pm-guard role="region" aria-label="Cleanup confirmation" hidden>
+            <p class="pm-guard-title" data-pm-guard-title>Confirm sample cleanup</p>
+            <p class="pm-guard-body" data-pm-guard-body>Agent MCP tools stay read-only; cleanup only runs from app-only controls after you confirm.</p>
             <div class="pm-guard-actions">
               <button type="button" class="pm-guard-cancel" data-pm-guard-cancel>Cancel</button>
-              <button type="button" class="pm-guard-confirm" data-pm-guard-confirm>Simulate safe confirm</button>
+              <button type="button" class="pm-guard-confirm" data-pm-guard-confirm>Confirm sample cleanup</button>
             </div>
           </div>
           <p class="pm-status-note" data-pm-status-note role="status" aria-live="polite" hidden></p>
@@ -146,7 +149,7 @@ export function renderProjectManagerMarkup(): string {
 
         <div class="pm-purge">
           <p class="pm-purge-title">Archived chat cleanup</p>
-          <p class="pm-purge-desc">Preview disk space reclaimed by age cutoff before running app-only purge.</p>
+          <p class="pm-purge-desc">Sample disk space estimates by age cutoff before you run an app-only purge.</p>
           <div class="wb-segmented pm-age-controls" role="group" aria-label="Archived chat age cutoff">
             ${presetButtons}
           </div>
@@ -157,7 +160,7 @@ export function renderProjectManagerMarkup(): string {
             </div>
             <div class="pm-metric">
               <span class="wb-num pm-metric-value" data-pm-purge-size>${initialPurge.sizeMb}</span>
-              <span class="pm-metric-label">Recoverable storage</span>
+              <span class="pm-metric-label">Estimated recoverable storage</span>
             </div>
           </div>
         </div>
@@ -209,8 +212,8 @@ export function mountProjectManagerDemo(panel: HTMLElement): () => void {
         const needsCleanup = WORKTREES.filter((item) => item.state !== 'clean').length;
         summaryEl.textContent =
           filter === 'cleanup'
-            ? `${visible.length} need cleanup`
-            : `${visible.length} worktrees · ${needsCleanup} need cleanup`;
+            ? `${visible.length} sample worktrees need cleanup`
+            : `${visible.length} sample worktrees · ${needsCleanup} need cleanup`;
       }
       hideGuard();
     };
@@ -230,15 +233,19 @@ export function mountProjectManagerDemo(panel: HTMLElement): () => void {
       }
       const targetId = deleteBtn.getAttribute('data-pm-delete');
       const item = WORKTREES.find((wt) => wt.id === targetId);
-      if (!item) {
+      if (!item || !item.actionLabel) {
         return;
       }
       selectedWorktree = item;
       if (guardTitleEl) {
-        guardTitleEl.textContent = `Confirm ${item.actionLabel.toLowerCase()} for ${item.branch}`;
+        guardTitleEl.textContent = `${item.actionLabel} ${item.branch}?`;
       }
       if (guardBodyEl) {
-        guardBodyEl.textContent = `State: ${item.state} (${item.detail}). Agent MCP tools stay read-only. Destructive cleanup runs only through app-only UI actions after human confirmation.`;
+        const consequence = item.consequence ? `${item.consequence} ` : '';
+        guardBodyEl.textContent = `${consequence}Agent MCP tools stay read-only; cleanup only runs from app-only controls after you confirm.`;
+      }
+      if (guardConfirmBtn) {
+        guardConfirmBtn.textContent = `Confirm sample ${item.actionLabel.toLowerCase()}`;
       }
       if (guardEl) {
         guardEl.hidden = false;
@@ -264,7 +271,7 @@ export function mountProjectManagerDemo(panel: HTMLElement): () => void {
       const label = selectedWorktree?.branch ?? 'worktree';
       hideGuard();
       if (statusNoteEl) {
-        statusNoteEl.textContent = `Preview complete: ${label} was not removed on disk.`;
+        statusNoteEl.textContent = `Preview only: this demo does not remove ${label} or change local files.`;
         statusNoteEl.hidden = false;
       }
     };

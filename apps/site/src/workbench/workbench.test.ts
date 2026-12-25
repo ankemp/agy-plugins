@@ -172,6 +172,14 @@ describe('interactive hero workbench', () => {
     expect(guard?.textContent?.toLowerCase()).toContain('app');
     expect(guard?.textContent?.toLowerCase()).toContain('read-only');
 
+    const confirmBtn = host.querySelector<HTMLButtonElement>('[data-pm-guard-confirm]');
+    expect(confirmBtn?.textContent).toBe('Confirm sample delete');
+    confirmBtn?.click();
+
+    const statusNote = host.querySelector<HTMLElement>('[data-pm-status-note]');
+    expect(statusNote?.hidden).toBe(false);
+    expect(statusNote?.textContent).toContain('Preview only:');
+
     const countEl = host.querySelector<HTMLElement>('[data-pm-purge-count]');
     const sizeEl = host.querySelector<HTMLElement>('[data-pm-purge-size]');
     const seenMetrics = new Set<string>();

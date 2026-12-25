@@ -16,14 +16,14 @@ interface ShelfFile {
 }
 
 const QUICK_LINKS = [
-  { label: 'Design spec', href: '#architecture' },
-  { label: 'Release notes', href: '#install' },
+  { label: 'How they are built', href: '#architecture' },
+  { label: 'Install and verify', href: '#install' },
 ] as const;
 
 const INITIAL_TASKS: readonly TodoTask[] = [
   { id: 0, text: 'Verify light and dark screenshot swap under /agy-plugins/', done: false },
-  { id: 1, text: 'Confirm SHA-256 copy live region announces status', done: false },
-  { id: 2, text: 'Keep sidecar data unified outside target git repos', done: true },
+  { id: 1, text: 'Confirm the SHA-256 copy button announces status', done: false },
+  { id: 2, text: 'Store scratchpad notes outside target git repos', done: true },
 ];
 
 const SHELF_FILES: Record<ShelfScope, readonly ShelfFile[]> = {
@@ -45,7 +45,7 @@ function formatCounter(tasks: readonly TodoTask[]): string {
 
 function buildMarkdownSource(tasks: readonly TodoTask[]): string {
   const lines = [
-    '# Landing page scratchpad',
+    '# Sample project scratchpad',
     '',
     '## Quick links',
     ...QUICK_LINKS.map((link) => `- [${link.label}](${link.href})`),
@@ -69,6 +69,7 @@ function renderShelfRows(files: readonly ShelfFile[]): string {
             type="button"
             class="td-attach-btn"
             data-td-attach="${file.attachPath}"
+            aria-label="Copy ${file.attachPath}"
           >Attach</button>
         </li>
       `,
@@ -110,7 +111,7 @@ export function renderTodoMarkup(): string {
       <div class="td-grid">
         <div class="td-editor">
           <div class="td-preview-pane" data-td-view="preview">
-            <p class="td-doc-title">Landing page scratchpad</p>
+            <p class="td-doc-title">Sample project scratchpad</p>
             <div class="td-links-strip" aria-label="Quick links">
               ${linksHtml}
             </div>
@@ -124,13 +125,13 @@ export function renderTodoMarkup(): string {
         <div class="td-shelf">
           <div class="td-shelf-head">
             <span class="td-shelf-title">Files shelf</span>
-            <div class="wb-segmented" role="group" aria-label="File shelf scope">
+            <div class="wb-segmented" role="group" aria-label="Files shelf scope">
               <button type="button" class="wb-seg-btn" data-td-scope="project" aria-pressed="true">Project</button>
               <button type="button" class="wb-seg-btn" data-td-scope="global" aria-pressed="false">Global</button>
             </div>
           </div>
           <ul class="td-file-list" data-td-file-list>${renderShelfRows(SHELF_FILES.project)}</ul>
-          <p class="td-attach-feedback" data-td-attach-feedback role="status" aria-live="polite">Select Attach to copy an @path reference for chat.</p>
+          <p class="td-attach-feedback" data-td-attach-feedback role="status" aria-live="polite">Select Attach to copy a sample @path reference.</p>
         </div>
       </div>
     </div>
@@ -226,6 +227,8 @@ export function mountTodoDemo(panel: HTMLElement): () => void {
   }
 
   if (fileListEl) {
+    let attachToken = 0;
+    let active = true;
     const onFileClick = (event: Event): void => {
       const rawTarget = event.target;
       if (!(rawTarget instanceof Element)) {
@@ -239,13 +242,24 @@ export function mountTodoDemo(panel: HTMLElement): () => void {
       if (!attachPath) {
         return;
       }
+      const currentToken = ++attachToken;
       if (feedbackEl) {
-        feedbackEl.textContent = `Prepared ${attachPath} for chat attach`;
+        feedbackEl.textContent = `Selected ${attachPath} for chat.`;
       }
-      void copyText(attachPath);
+      void copyText(attachPath).then((ok) => {
+        if (!active || currentToken !== attachToken || !feedbackEl) {
+          return;
+        }
+        feedbackEl.textContent = ok
+          ? `Copied ${attachPath}.`
+          : `Could not copy ${attachPath}. Copy it manually.`;
+      });
     };
     fileListEl.addEventListener('click', onFileClick);
-    cleanups.push(() => fileListEl.removeEventListener('click', onFileClick));
+    cleanups.push(() => {
+      active = false;
+      fileListEl.removeEventListener('click', onFileClick);
+    });
   }
 
   return () => {

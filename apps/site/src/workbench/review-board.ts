@@ -17,48 +17,48 @@ interface PivotView {
 const PIVOT_VIEWS: Record<ReviewPivot, PivotView> = {
   all: {
     label: 'All',
-    summary: '5 files changed across active branch (+84 / -19)',
+    summary: 'Sample branch: 5 files changed (+84 / -19)',
     files: [
       { path: 'src/lib/theme.ts', delta: '+28 / -4', note: 'Swap screenshots on toggle' },
-      { path: 'src/lib/catalog.ts', delta: '+22 / -3', note: 'Canonical plugin ordering' },
-      { path: 'src/styles/tokens.css', delta: '+14 / -6', note: 'Contrast-tuned ink ramp' },
-      { path: 'assets/header-after.svg', delta: 'image', note: 'Alignment pass ready' },
-      { path: 'src/workbench/index.ts', delta: '+20 / -6', note: 'ARIA tab keyboard nav' },
+      { path: 'src/lib/catalog.ts', delta: '+22 / -3', note: 'Plugin display order' },
+      { path: 'src/styles/tokens.css', delta: '+14 / -6', note: 'Contrast-tuned text tokens' },
+      { path: 'assets/header-after.svg', delta: 'image', note: 'Header alignment fix' },
+      { path: 'src/workbench/index.ts', delta: '+20 / -6', note: 'Tab keyboard navigation' },
     ],
   },
   wave: {
     label: 'Wave',
     summary: 'Wave 2: 3 files isolated from scaffold commits (+50 / -10)',
     files: [
-      { path: 'src/lib/theme.ts', delta: '+28 / -4', note: 'Wave 2 theme sync' },
-      { path: 'src/lib/catalog.ts', delta: '+22 / -3', note: 'Wave 2 catalog helpers' },
-      { path: 'src/styles/tokens.css', delta: '+14 / -6', note: 'Wave 2 token pass' },
+      { path: 'src/lib/theme.ts', delta: '+28 / -4', note: 'Theme sync updates' },
+      { path: 'src/lib/catalog.ts', delta: '+22 / -3', note: 'Catalog sorting helpers' },
+      { path: 'src/styles/tokens.css', delta: '+14 / -6', note: 'Color token contrast updates' },
     ],
   },
   worker: {
     label: 'Worker',
-    summary: 'Worker workbench-core: 2 modules in progress (+48 / -10)',
+    summary: 'Worker workbench-core: 2 files in progress (+48 / -10)',
     files: [
-      { path: 'src/workbench/index.ts', delta: '+20 / -6', note: 'Tablist & mount lifecycle' },
-      { path: 'src/lib/theme.ts', delta: '+28 / -4', note: 'Storage error boundary' },
+      { path: 'src/workbench/index.ts', delta: '+20 / -6', note: 'Tab switching and mount cleanup' },
+      { path: 'src/lib/theme.ts', delta: '+28 / -4', note: 'Safe localStorage fallback' },
     ],
   },
   provenance: {
     label: 'Provenance',
-    summary: 'Plan Task 3 linked: 4 files trace back to design_spec.md',
+    summary: 'Plan Task 3: 4 files linked to design_spec.md',
     files: [
-      { path: 'src/lib/catalog.ts', delta: 'spec §1', note: 'Marketplace precedence' },
+      { path: 'src/lib/catalog.ts', delta: 'spec §1', note: 'Marketplace sort order' },
       { path: 'src/lib/theme.ts', delta: 'spec §2', note: 'Light-first theme toggle' },
-      { path: 'src/workbench/index.ts', delta: 'spec §3', note: 'Keyboard ARIA tablist' },
-      { path: 'assets/header-after.svg', delta: 'spec §2', note: 'Zero overlap at 390px' },
+      { path: 'src/workbench/index.ts', delta: 'spec §3', note: 'Keyboard tab navigation' },
+      { path: 'assets/header-after.svg', delta: 'spec §2', note: 'No overlap at 390px' },
     ],
   },
   round: {
     label: 'Round',
-    summary: 'Round 2 delta: 2 files touched since Stop hook review (+16 / -4)',
+    summary: 'Round 2: 2 files changed since the Stop hook review (+16 / -4)',
     files: [
-      { path: 'src/styles/tokens.css', delta: '+10 / -2', note: 'Dark muted contrast fix' },
-      { path: 'assets/header-after.svg', delta: '+6 / -2', note: 'Divider baseline aligned' },
+      { path: 'src/styles/tokens.css', delta: '+10 / -2', note: 'Muted text contrast in dark mode' },
+      { path: 'assets/header-after.svg', delta: '+6 / -2', note: 'Aligned divider baseline' },
     ],
   },
 };
@@ -66,11 +66,11 @@ const PIVOT_VIEWS: Record<ReviewPivot, PivotView> = {
 const HANDOFF_PREVIEWS: Record<HandoffMode, { label: string; text: string }> = {
   'quick-fix': {
     label: 'Quick Fix',
-    text: 'Anchored to src/styles/tokens.css:14. Sends one targeted Stop hook round to tighten muted ink contrast in dark mode without altering the plan.',
+    text: 'Sample comment at src/styles/tokens.css:14. Runs one Stop hook review round to tighten muted text contrast in dark mode without changing the plan.',
   },
   'plan-followup': {
     label: 'Plan Follow-up',
-    text: 'Routes this comment into the next plan task: track theme-matched screenshot dimension checks alongside mobile header wrapping in Task 6 QA.',
+    text: 'Adds this sample comment to the next plan task: verify screenshot dimensions and mobile header wrapping in Task 6 QA.',
   },
 };
 
@@ -105,7 +105,7 @@ function renderRevealComparisonSvg(variant: 'before' | 'after'): string {
   const barY = isAfter ? 44 : 52;
   const cardShift = isAfter ? 0 : 12;
   const ruleColor = isAfter ? '#14b8a6' : '#f59e0b';
-  const labelText = isAfter ? 'After: aligned baseline' : 'Before: shifted nav row';
+  const labelText = isAfter ? 'After: aligned header baseline' : 'Before: misaligned header row';
 
   return `
     <svg class="rb-reveal-svg" viewBox="0 0 640 168" role="img" aria-label="${labelText}">
@@ -167,7 +167,7 @@ export function renderReviewBoardMarkup(): string {
               <span class="rb-diff-path">src/lib/theme.ts</span>
               <span class="wb-num rb-diff-meta" data-rb-layout-label>Split diff</span>
             </div>
-            <div class="rb-diff-body" aria-label="Simulated code diff preview">
+            <div class="rb-diff-body" aria-label="Sample code diff">
               <div class="rb-diff-col rb-diff-before">
                 <div class="rb-code-line rb-line-del"><span class="rb-ln">18</span><code>const next = saved || 'system';</code></div>
                 <div class="rb-code-line rb-line-ctx"><span class="rb-ln">19</span><code>root.dataset.theme = next;</code></div>

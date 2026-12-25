@@ -20,15 +20,16 @@ interface PluginCopy {
 const PLUGIN_COPY: Record<string, PluginCopy> = {
   'agy-review-board': {
     sectionId: 'review-board',
-    heading: 'Review every diff with plan context',
+    heading: 'Review agent diffs alongside your plan',
     summary:
-      'Pair a compact AUX_PANE launcher with a full-width /review diff workspace built for multi-wave agent changes.',
-    screenshotAlt: 'AGY Review Board showing split code diffs, scope pivots, and inline comment controls.',
+      "Open a compact launcher in Antigravity's side pane (AUX_PANE) and inspect multi-wave changes in a full-width /review browser workspace.",
+    screenshotAlt:
+      'AGY Review Board workspace showing a file tree, split CSS and TypeScript diffs, five scope pivot tabs, and an inline review comment with Resolve, Edit, and Delete controls.',
     capabilities: [
-      '5 scope pivots (All, Wave, Worker, Provenance, Round) to isolate diffs fast',
-      'Zero-WASM @pierre/diffs virtualization with smart auto-collapse on large files',
-      'Image and SVG reveal slider plus quote and context comment re-anchoring',
-      'Plan and Spec drawer with Jump to Plan links and Stop hook closed-loop review rounds',
+      'Isolate changes across 5 scope pivots (All, Wave, Worker, Provenance, and Round).',
+      'Render long diffs through zero-WASM @pierre/diffs virtualization, with auto-collapse on large files.',
+      'Compare changed images and SVGs with a reveal slider, and re-anchor comments by quoted text and surrounding context when edits shift line numbers.',
+      'Open the Plan and Spec drawer via Jump to Plan links, and send feedback into closed-loop review rounds through the Stop hook when an agent finishes a turn.',
     ],
     visualPosition: 'right',
   },
@@ -36,13 +37,14 @@ const PLUGIN_COPY: Record<string, PluginCopy> = {
     sectionId: 'todo',
     heading: 'Keep project notes beside your editor',
     summary:
-      'A personal per-project scratchpad sidecar that keeps links, checklists, and Markdown notes one click from chat.',
-    screenshotAlt: 'AGY Todo scratchpad sidecar showing quick links, checklist items, files shelf, and live Markdown notes.',
+      'Store per-project links, checklists, and Markdown notes in the AUX_PANE side pane, ready to reference in chat without touching your repo.',
+    screenshotAlt:
+      'AGY Todo pane showing quick links; a 4-item checklist; a Project and Global files shelf with Attach, Copy, and Open buttons; and a live-preview Markdown scratchpad.',
     capabilities: [
-      'Obsidian-style CodeMirror 6 live-preview Markdown editor inside the AUX_PANE',
-      '9 MCP tools over stdio plus the /todo slash skill for structured agent updates',
-      'Quick links strip, interactive todos checklist, and Project or Global files shelf with @path chat attach',
-      'Automatic worktree unification that stores notes outside target git repositories',
+      'Write notes in a CodeMirror 6 live-preview Markdown editor inside the AUX_PANE side pane.',
+      'Let agents read and update your scratchpad through 9 MCP tools over stdio and the /todo skill.',
+      'Pin bookmarks in a quick links strip, check off todos, and attach files from the Project and Global shelf to chat as @path references.',
+      'Share one scratchpad across branches of a repo with worktree unification, storing all notes outside target git repositories.',
     ],
     visualPosition: 'left',
   },
@@ -50,13 +52,14 @@ const PLUGIN_COPY: Record<string, PluginCopy> = {
     sectionId: 'project-manager',
     heading: 'Clean up worktrees without agent guesswork',
     summary:
-      'Inspect every Antigravity project, git worktree, orphan, and archived conversation from a single MCP App surface.',
-    screenshotAlt: 'AGY Project Manager showing multi-repo cards, worktree states, and orphan cleanup summary.',
+      'Inspect Antigravity projects, git worktrees, disk cruft, and archived conversations in one panel, then confirm every removal yourself.',
+    screenshotAlt:
+      'Project Manager panel showing three project cards with clean, dirty, unpushed, and missing worktree states; Delete, Prune, and Purge archived actions; and a collapsed Orphans and Disk Cruft bar.',
     capabilities: [
-      'Strict read-only agent MCP boundary with destructive cleanup locked to app-only confirmation',
-      '7 git worktree states across repos with tiered delete and prune safety plus unmerged-branch -D recovery',
-      'Orphan and disk cruft cleanup alongside archived conversation purging by age cutoff',
-      'Single-file MCP App in the global sidebar and aux_pane backed by a 7-tool stdio server',
+      'Limit agents to read-only MCP tools while locking destructive cleanup to app-only confirmations in the UI.',
+      'Inspect 7 git worktree states across repos with tiered delete and prune safeguards, including -D recovery for unmerged branches.',
+      'Clear orphaned worktrees and leftover disk cruft, and purge archived conversations older than a chosen age cutoff.',
+      "Run as a single-file MCP App in Antigravity's global sidebar and aux_pane side pane, backed by a 7-tool stdio server.",
     ],
     visualPosition: 'right',
   },
@@ -204,7 +207,7 @@ function renderPluginSection(
 
               <div class="cli-block">
                 <div class="cli-head">
-                  <span class="cli-title">Install via CLI</span>
+                  <span class="cli-title">Install with the agy CLI</span>
                   <button
                     type="button"
                     class="btn-cli-copy"
@@ -235,7 +238,7 @@ function renderPluginSection(
               />
             </div>
             <figcaption class="stage-caption">
-              Seeded preview capture of ${escapeHtml(plugin.displayName)}. Toggle Light or Dark in the header to switch captures.
+              Sample data in ${escapeHtml(plugin.displayName)}. Use the header theme toggle to compare light and dark views.
             </figcaption>
           </figure>
         </div>
@@ -346,12 +349,12 @@ export function renderPage(
           <div class="hero-backdrop" aria-hidden="true"></div>
           <div class="container hero-inner">
             <div class="hero-copy">
-              <h1 id="hero-heading">Local tools built for real agent workflows</h1>
+              <h1 id="hero-heading">Local plugins for Google Antigravity</h1>
               <p class="hero-subtitle">
-                Review diffs, track project notes, and clean up worktrees inside Antigravity. Everything stays local, verified with SHA-256, and free of repo clutter.
+                Review diffs, keep project notes, and clean up worktrees without adding files to your git repos. Every release comes with a SHA-256 checksum.
               </p>
               <div class="hero-cta-wrap">
-                <a class="btn-primary" href="#install">Download releases</a>
+                <a class="btn-primary" href="#install">Install plugins</a>
               </div>
             </div>
 
@@ -368,7 +371,7 @@ export function renderPage(
             <div class="section-intro">
               <h2 id="heading-install">Install and verify</h2>
               <p>
-                Requires the <code class="mono">agy</code> CLI and Node <code class="mono tabular-nums">&gt;=22.20.0</code>. Each release zip places <code class="mono">plugin.json</code> at the archive root, so extract into a dedicated directory before running <code class="mono">agy plugin install</code>.
+                You need the <code class="mono">agy</code> CLI and Node <code class="mono tabular-nums">&gt;=22.20.0</code>. Each release zip puts <code class="mono">plugin.json</code> at the archive root, so extract it into a dedicated directory before running <code class="mono">agy plugin install</code>.
               </p>
             </div>
 
@@ -378,9 +381,9 @@ export function renderPage(
                   <tr>
                     <th scope="col">Plugin</th>
                     <th scope="col">Version</th>
-                    <th scope="col">Release archive</th>
-                    <th scope="col">SHA-256 checksum</th>
-                    <th scope="col">Install</th>
+                    <th scope="col">Release zip</th>
+                    <th scope="col">SHA-256</th>
+                    <th scope="col">Install steps</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -394,35 +397,35 @@ export function renderPage(
         <section class="architecture-section" id="architecture" aria-labelledby="heading-architecture">
           <div class="container">
             <div class="section-intro">
-              <h2 id="heading-architecture">Engineering principles</h2>
+              <h2 id="heading-architecture">How the plugins are built</h2>
               <p>
-                All three plugins share one Nx monorepo and common runtime libraries so packaging, theming, and storage behave consistently across tools.
+                All three plugins live in one Nx monorepo and follow the same packaging and storage rules.
               </p>
             </div>
 
             <div class="principles-grid">
               <div class="principle-item">
-                <h3>Zero repo clutter</h3>
+                <h3>Plugin data stays outside git repos</h3>
                 <p>
-                  Scratchpads, review comments, and cached state live outside target git repositories so your working trees stay clean.
+                  Notes and review comments live outside your target git repositories, so plugin state never dirties a working tree.
                 </p>
               </div>
               <div class="principle-item">
-                <h3>Host-native theming</h3>
+                <h3>Antigravity light and dark themes</h3>
                 <p>
-                  Sidecar panes and app surfaces follow Antigravity light and dark tokens with high-contrast text and full keyboard support.
+                  Sidecar panes and the MCP App read Antigravity's light and dark host tokens at runtime, while the browser diff view includes its own light and dark toggle.
                 </p>
               </div>
               <div class="principle-item">
                 <h3>Self-contained bundles</h3>
                 <p>
-                  Release zips ship without <code class="mono">node_modules</code> trees and pass automated <code class="mono">agy plugin validate</code> checks before release.
+                  Every release zip bundles its dependencies with zero <code class="mono">node_modules</code> directories and passes automated <code class="mono">agy plugin validate</code> checks before publishing.
                 </p>
               </div>
             </div>
 
             <p class="monorepo-note">
-              Built in <a class="inline-link" href="${escapeHtml(catalog.repositoryUrl)}" target="_blank" rel="noreferrer">ankemp/agy-plugins</a> on shared workspace packages:
+              Source code lives in <a class="inline-link" href="${escapeHtml(catalog.repositoryUrl)}" target="_blank" rel="noreferrer">ankemp/agy-plugins</a> and builds on five shared workspace packages:
               <code class="mono">@agy/plugin-build</code>,
               <code class="mono">@agy/plugin-utils</code>,
               <code class="mono">@agy/sidecar-server</code>,
@@ -437,7 +440,7 @@ export function renderPage(
         <div class="container footer-inner">
           <div class="footer-brand-group">
             <span class="site-brand footer-brand">agy-plugins</span>
-            <p class="footer-note">Open-source plugins for Google Antigravity, hydrated directly from marketplace metadata.</p>
+            <p class="footer-note">Local plugins for Google Antigravity. Release metadata and SHA-256 checksums come from marketplace.json at build time.</p>
           </div>
           <nav class="footer-links" aria-label="Footer">
             <a href="${escapeHtml(catalog.repositoryUrl)}" target="_blank" rel="noreferrer">GitHub repository</a>
