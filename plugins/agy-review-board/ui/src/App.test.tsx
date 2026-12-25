@@ -516,7 +516,12 @@ describe('App integration (SSE & batched diffs)', () => {
     await act(async () => {
       planBtn!.click();
     });
-    await flushMicrotasks(25);
+    const planDeadline = Date.now() + 2000;
+    while (!container.textContent?.includes('Disk read error') && Date.now() < planDeadline) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
 
     expect(planCallCount).toBe(1);
     expect(container.textContent).toContain('Disk read error');
@@ -735,7 +740,12 @@ describe('App integration (SSE & batched diffs)', () => {
     await act(async () => {
       sendBtn!.click();
     });
-    await flushMicrotasks(25);
+    const sendDeadline = Date.now() + 2000;
+    while (!container.textContent?.includes('1 selected') && Date.now() < sendDeadline) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
 
     expect(container.textContent).toContain('1 selected');
 
