@@ -14,6 +14,7 @@ assertValidPluginBundle(outDir, {
     'sidecars/review/sidecar.json',
     'sidecars/review/launcher/index.html',
     'sidecars/review/launcher/launcher.css',
+    'sidecars/review/launcher/sidecar-ui.js',
     'sidecars/review/dist/index.html',
   ],
   strict: true,

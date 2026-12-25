@@ -339,44 +339,6 @@
   }
 
   /**
-   * Classifies a computed CSS color string (`rgb(...)`, `rgba(...)`, or `color(srgb ...)`)
-   * as `'dark'` or `'light'` by relative luminance, returning `null` if invalid or transparent.
-   * @param {unknown} cssColor
-   * @returns {'dark' | 'light' | null}
-   */
-  function computeThemeFromColor(cssColor) {
-    if (typeof cssColor !== 'string') {
-      return null;
-    }
-    const trimmed = cssColor.trim();
-    if (!trimmed) {
-      return null;
-    }
-
-    const srgbMatch = trimmed.match(/^color\(\s*srgb\s+([^)]+)\)$/i);
-    const rgbMatch = !srgbMatch ? trimmed.match(/^rgba?\(\s*([^)]+)\s*\)$/i) : null;
-    if (!srgbMatch && !rgbMatch) {
-      return null;
-    }
-
-    const body = (srgbMatch ? srgbMatch[1] : rgbMatch[1]).trim();
-    const nums = (body.match(/[-+]?(?:\d*\.\d+|\d+)(?:e[-+]?\d+)?/gi) || []).map(Number);
-    if (nums.length < 3 || nums.slice(0, 4).some((n) => !Number.isFinite(n))) {
-      return null;
-    }
-    if (nums.length >= 4 && nums[3] <= 0) {
-      return null;
-    }
-
-    const scale = srgbMatch ? 1 : 255;
-    const r = nums[0] / scale;
-    const g = nums[1] / scale;
-    const b = nums[2] / scale;
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    return lum < 0.5 ? 'dark' : 'light';
-  }
-
-  /**
    * Builds a deterministic render signature over header identity, links, and todos
    * (explicitly excluding `notes` and `updatedAt`) so polling skips redundant DOM re-renders.
    * @param {unknown} scratchpad
@@ -446,7 +408,6 @@
     arrayBufferToBase64,
     shouldApplyNotesRefresh,
     haveFilesListChanged,
-    computeThemeFromColor,
     scratchpadRenderSignature,
     filePathToUri,
   };

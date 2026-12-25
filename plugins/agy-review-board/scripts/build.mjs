@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  bundleBrowserEntry,
   bundleNodeEntry,
   cleanDir,
   copyFiltered,
 } from '@agy/plugin-build';
-import { TOKENS_CSS_PATH } from '@agy/sidecar-ui';
+import { CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(pluginRoot, '../..');
@@ -41,6 +42,15 @@ export async function build() {
     bundleNodeEntry({
       entryPoint: path.join(pluginRoot, 'hooks/record-round.mjs'),
       outfile: path.join(outDir, 'hooks/record-round.mjs'),
+    }),
+    bundleBrowserEntry({
+      entryPoint: CLIENT_ENTRY_PATH,
+      outfile: path.join(outDir, 'sidecars/review/launcher/sidecar-ui.js'),
+      format: 'iife',
+      globalName: 'AGYSidecarUI',
+      target: ['es2020'],
+      minify: true,
+      banner: '/* Built @agy/sidecar-ui client bundle for AGY Review Board launcher. */',
     }),
   ]);
 

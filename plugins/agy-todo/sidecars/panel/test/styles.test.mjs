@@ -1,15 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const STYLES_PATH = join(__dirname, '..', 'public', 'styles.css');
+const SOURCE_STYLES_PATH = join(__dirname, '..', 'public', 'styles.css');
+const BUILT_STYLES_PATH = join(
+  __dirname,
+  '..',
+  '..',
+  '..',
+  '..',
+  '..',
+  'dist',
+  'plugins',
+  'agy-todo',
+  'sidecars',
+  'panel',
+  'public',
+  'styles.css',
+);
+
+function readSourceStyles() {
+  return readFileSync(SOURCE_STYLES_PATH, 'utf8');
+}
 
 function readStyles() {
-  return readFileSync(STYLES_PATH, 'utf8');
+  if (existsSync(BUILT_STYLES_PATH)) {
+    return readFileSync(BUILT_STYLES_PATH, 'utf8');
+  }
+  return `${readFileSync(TOKENS_CSS_PATH, 'utf8')}\n${readSourceStyles()}`;
 }
+
+test('source styles.css delegates host tokens and dark-mode overrides to @agy/sidecar-ui', () => {
+  const sourceCss = readSourceStyles();
+
+  assert.doesNotMatch(sourceCss, /--ui-bg\s*:/, 'source styles.css must not redefine --ui-bg');
+  assert.doesNotMatch(sourceCss, /--ui-fg\s*:/, 'source styles.css must not redefine --ui-fg');
+  assert.doesNotMatch(sourceCss, /--ui-hover\s*:/, 'source styles.css must not redefine --ui-hover');
+  assert.doesNotMatch(sourceCss, /--ui-press\s*:/, 'source styles.css must not redefine --ui-press');
+  assert.doesNotMatch(sourceCss, /:root\[data-theme="dark"\]/, 'source styles.css must not redefine :root[data-theme="dark"]');
+  assert.doesNotMatch(sourceCss, /@media\s*\(prefers-color-scheme:\s*dark\)/, 'source styles.css must not duplicate OS dark fallback');
+});
 
 test('styles.css binds all 20 AGY host tokens and avoids --destructive', () => {
   const css = readStyles();

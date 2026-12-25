@@ -526,6 +526,7 @@ export function createReviewRouter({
     const launcherEntries = [
       { route: '/', file: 'index.html', contentType: 'text/html; charset=utf-8' },
       { route: '/launcher.css', file: 'launcher.css', contentType: 'text/css; charset=utf-8' },
+      { route: '/sidecar-ui.js', file: 'sidecar-ui.js', contentType: 'application/javascript; charset=utf-8' },
       { route: '/launcher.js', file: 'launcher.js', contentType: 'application/javascript; charset=utf-8' },
     ];
     for (const item of launcherEntries) {

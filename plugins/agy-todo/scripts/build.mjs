@@ -7,7 +7,7 @@ import {
   cleanDir,
   copyFiltered,
 } from '@agy/plugin-build';
-import { TOKENS_CSS_PATH } from '@agy/sidecar-ui';
+import { CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(pluginRoot, '../..');
@@ -25,6 +25,15 @@ export async function build() {
     bundleNodeEntry({
       entryPoint: path.join(pluginRoot, 'mcp/server.mjs'),
       outfile: path.join(outDir, 'mcp/server.mjs'),
+    }),
+    bundleBrowserEntry({
+      entryPoint: CLIENT_ENTRY_PATH,
+      outfile: path.join(outDir, 'sidecars/panel/public/vendor/sidecar-ui.js'),
+      format: 'iife',
+      globalName: 'AGYSidecarUI',
+      target: ['es2020'],
+      minify: true,
+      banner: '/* Built @agy/sidecar-ui client bundle for AGY Todo. */',
     }),
     bundleBrowserEntry({
       entryPoint: path.join(pluginRoot, 'scripts/cm6-entry.mjs'),
