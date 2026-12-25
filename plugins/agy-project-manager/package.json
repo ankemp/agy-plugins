@@ -3,18 +3,25 @@
   "version": "0.2.1",
   "private": true,
   "type": "module",
-  "description": "Global Antigravity MCP App plugin for inspecting projects and cleanly deleting environments, git worktrees, and cruft.",
+  "description": "MCP server and MCP App UI for inspecting and cleaning up Antigravity projects, environments, git worktrees, and cruft.",
+  "engines": {
+    "node": ">=22.20.0"
+  },
   "scripts": {
-    "build:ui": "node scripts/build-ui.mjs",
+    "build": "node scripts/build.mjs",
     "test": "node --test test/*.test.mjs",
+    "validate": "node scripts/validate.mjs",
+    "dev": "node scripts/build.mjs --watch",
     "start": "node src/server/index.mjs"
   },
-  "dependencies": {
+  "devDependencies": {
+    "@agy/mcp-app": "workspace:*",
+    "@agy/plugin-build": "workspace:*",
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "zod": "^3.24.0"
   },
-  "devDependencies": {
-    "esbuild": "^0.25.0"
+  "nx": {
+    "tags": ["type:plugin"]
   }
 }

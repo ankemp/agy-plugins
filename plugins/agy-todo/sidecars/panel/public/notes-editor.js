@@ -80,6 +80,13 @@
           var path = require('path');
           var vm = require('vm');
           var bundlePath = path.join(__dirname, 'vendor', 'cm6-bundle.js');
+          if (!fs.existsSync(bundlePath)) {
+            bundlePath = path.join(
+              __dirname,
+              '..', '..', '..', '..', '..',
+              'dist', 'plugins', 'agy-todo', 'sidecars', 'panel', 'public', 'vendor', 'cm6-bundle.js',
+            );
+          }
           var code = fs.readFileSync(bundlePath, 'utf8');
           var sandbox = { window: {}, globalThis: null, self: null, console: console };
           sandbox.globalThis = sandbox;

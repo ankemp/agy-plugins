@@ -9,11 +9,11 @@ import {
   renameSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeBufferAtomic, writeJsonAtomic } from '@agy/plugin-utils';
 
 import { NotFoundError, ValidationError, resolveProject, withFileLock } from './store.mjs';
 
@@ -74,28 +74,6 @@ export function resolveUniqueFileName(dirPath, desiredName) {
     }
     counter += 1;
   }
-}
-
-function writeBufferAtomic(filePath, buffer) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
-  try {
-    writeFileSync(tmpPath, buffer);
-    renameSync(tmpPath, filePath);
-  } catch (error) {
-    try {
-      if (existsSync(tmpPath)) {
-        unlinkSync(tmpPath);
-      }
-    } catch {
-      // Best-effort temp cleanup.
-    }
-    throw error;
-  }
-}
-
-function writeJsonAtomic(filePath, data) {
-  writeBufferAtomic(filePath, Buffer.from(`${JSON.stringify(data, null, 2)}\n`, 'utf8'));
 }
 
 function quarantineCorruptFile(filePath, baseName) {

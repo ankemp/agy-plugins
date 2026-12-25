@@ -32,11 +32,13 @@ function hasBrainDir(candidate) {
   }
 }
 
+import { isWithinRoot as sharedIsWithinRoot, tryRealpath as sharedTryRealpath } from '@agy/plugin-utils';
+
 function isWithinRoot(realTarget, realRoot) {
   if (realRoot === path.sep) {
     return realTarget.startsWith(path.sep);
   }
-  return realTarget === realRoot || realTarget.startsWith(realRoot + path.sep);
+  return sharedIsWithinRoot(realTarget, realRoot);
 }
 
 function resolveRealTarget(targetPath, depth = 0) {
@@ -84,11 +86,7 @@ export function tryRealpath(candidate) {
   if (typeof candidate !== 'string' || candidate.length === 0 || candidate.includes('\0')) {
     return null;
   }
-  try {
-    return fs.realpathSync(candidate);
-  } catch {
-    return null;
-  }
+  return sharedTryRealpath(candidate, null);
 }
 
 function resolveCanonicalBrainConvDir(appDataDir, conversationId) {

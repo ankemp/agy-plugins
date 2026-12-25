@@ -1,8 +1,14 @@
-import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import {
+  APP_MIME_TYPE,
+  APP_ONLY_META,
+  createEntrypointMeta,
+  registerSingleFileUiResource,
+} from '@agy/mcp-app';
 import { getDefaultConfigPaths } from '../core/paths.mjs';
 import {
   getFullState,
@@ -13,27 +19,17 @@ import {
   purgeArchivedConversations,
 } from '../core/operations.mjs';
 
+export { APP_MIME_TYPE };
 export const APP_RESOURCE_URI = 'ui://project-manager/app.html';
-export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
-const DEFAULT_APP_HTML_PATH = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  '../../dist/app.html',
-);
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const BUNDLED_APP_HTML_PATH = path.resolve(SERVER_DIR, '../ui/app.html');
+const LEGACY_APP_HTML_PATH = path.resolve(SERVER_DIR, '../../dist/app.html');
 
-const APP_ONLY_META = {
-  ui: { visibility: ['app'] },
-};
-
-const OPEN_MANAGER_META = {
-  ui: { resourceUri: APP_RESOURCE_URI },
-  'com.google.antigravity/ui': {
-    entrypoints: [
-      { type: 'aux_pane', title: 'Projects' },
-      { type: 'global', title: 'Projects' },
-    ],
-  },
-};
+const OPEN_MANAGER_META = createEntrypointMeta(APP_RESOURCE_URI, [
+  { type: 'aux_pane', title: 'Projects' },
+  { type: 'global', title: 'Projects' },
+]);
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
@@ -72,7 +68,9 @@ function formatSummaryText(summary) {
 }
 
 function resolveAppHtmlPath(options) {
-  return options?.appHtmlPath || process.env.PROJECT_MANAGER_APP_HTML || DEFAULT_APP_HTML_PATH;
+  if (options?.appHtmlPath) return options.appHtmlPath;
+  if (process.env.PROJECT_MANAGER_APP_HTML) return process.env.PROJECT_MANAGER_APP_HTML;
+  return existsSync(BUNDLED_APP_HTML_PATH) ? BUNDLED_APP_HTML_PATH : LEGACY_APP_HTML_PATH;
 }
 
 async function handleDeleteEnvironmentTool(config, args) {
@@ -250,30 +248,14 @@ export function createMcpServer(options = {}) {
     version: '0.2.1',
   });
 
-  server.registerResource(
-    'project-manager-app',
-    APP_RESOURCE_URI,
-    {
-      title: 'AGY Project Manager',
-      description: 'Interactive UI for inspecting AGY projects, environments, worktrees, and cruft.',
-      mimeType: APP_MIME_TYPE,
-      _meta: { ui: { prefersBorder: false } },
-    },
-    async (uri) => {
-      const htmlPath = resolveAppHtmlPath(options);
-      const html = await fs.readFile(htmlPath, 'utf8');
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: APP_MIME_TYPE,
-            text: html,
-            _meta: { ui: { prefersBorder: false } },
-          },
-        ],
-      };
-    },
-  );
+  registerSingleFileUiResource(server, {
+    name: 'project-manager-app',
+    uri: APP_RESOURCE_URI,
+    title: 'AGY Project Manager',
+    description: 'Interactive UI for inspecting AGY projects, environments, worktrees, and cruft.',
+    resolveHtmlPath: () => resolveAppHtmlPath(options),
+    prefersBorder: false,
+  });
 
   server.registerTool(
     'open_project_manager',

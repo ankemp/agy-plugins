@@ -1,0 +1,21 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { assertValidPluginBundle } from '@agy/plugin-build';
+
+const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = path.resolve(pluginRoot, '../..');
+const outDir = path.join(repoRoot, 'dist', 'plugins', 'agy-todo');
+
+assertValidPluginBundle(outDir, {
+  requiredFiles: [
+    'sidecars/panel/main.mjs',
+    'sidecars/panel/sidecar.json',
+    'sidecars/panel/public/index.html',
+    'sidecars/panel/public/styles.css',
+    'sidecars/panel/public/vendor/cm6-bundle.js',
+    'mcp/server.mjs',
+    'skills/todo/SKILL.md',
+  ],
+  requirePluginRootInMcp: true,
+  strict: true,
+});

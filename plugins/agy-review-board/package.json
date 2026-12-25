@@ -1,0 +1,40 @@
+{
+  "name": "agy-review-board",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Plan- and Swarm-aware local code review board with a compact AUX_PANE launcher and a full-width browser diff workspace.",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit -p ui/tsconfig.json",
+    "test": "node --test tests/*.test.mjs && vitest run --root ui",
+    "validate": "node scripts/validate.mjs",
+    "dev": "node scripts/build.mjs --watch"
+  },
+  "devDependencies": {
+    "@agy/plugin-build": "workspace:*",
+    "@agy/plugin-utils": "workspace:*",
+    "@agy/sidecar-server": "workspace:*",
+    "@agy/sidecar-ui": "workspace:*",
+    "@pierre/diffs": "1.7.3",
+    "@pierre/highlights": "0.7.0",
+    "@types/dompurify": "3.2.0",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "dompurify": "3.5.2",
+    "jsdom": "^26.0.0",
+    "marked": "18.4.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  },
+  "nx": {
+    "tags": ["type:plugin"]
+  }
+}

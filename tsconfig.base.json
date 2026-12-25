@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "paths": {
+      "@agy/plugin-build": ["./packages/plugin-build/src/index.mjs"],
+      "@agy/plugin-utils": ["./packages/plugin-utils/src/index.mjs"],
+      "@agy/sidecar-server": ["./packages/sidecar-server/src/index.mjs"],
+      "@agy/sidecar-ui": ["./packages/sidecar-ui/src/index.mjs"],
+      "@agy/mcp-app": ["./packages/mcp-app/src/index.mjs"]
+    }
+  }
+}

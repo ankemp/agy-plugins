@@ -1,0 +1,385 @@
+import { timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+export const DEFAULT_THEME_PRESETS = {
+  light: {
+    '--background': '#f7f7f8',
+    '--card': '#ffffff',
+    '--card-foreground': '#1d1f21',
+    '--secondary': '#e6e7e9',
+    '--secondary-foreground': '#3d4348',
+    '--muted': '#eff0f1',
+    '--muted-foreground': '#5d676f',
+    '--foreground': '#1d1f21',
+    '--placeholder': '#9da5ab',
+    '--code-foreground': '#1d1f21',
+    '--border': 'rgba(0, 0, 0, 0.08)',
+    '--card-border': 'rgba(0, 0, 0, 0.1)',
+    '--primary': '#007acc',
+    '--primary-foreground': '#ffffff',
+    '--accent': 'rgba(29, 31, 33, 0.06)',
+    '--accent-foreground': '#1d1f21',
+    '--error': '#cb3d3d',
+    '--ring': 'rgba(0, 122, 204, 0.7)',
+  },
+  dark: {
+    '--background': '#141517',
+    '--card': '#1c1e22',
+    '--card-foreground': '#eceef0',
+    '--secondary': '#272a30',
+    '--secondary-foreground': '#c7ccd1',
+    '--muted': '#202328',
+    '--muted-foreground': '#9199a1',
+    '--foreground': '#eceef0',
+    '--placeholder': '#636b73',
+    '--code-foreground': '#eceef0',
+    '--border': 'rgba(255, 255, 255, 0.08)',
+    '--card-border': 'rgba(255, 255, 255, 0.1)',
+    '--primary': '#4aa3f0',
+    '--primary-foreground': '#0d1117',
+    '--accent': 'rgba(255, 255, 255, 0.07)',
+    '--accent-foreground': '#eceef0',
+    '--error': '#e06c75',
+    '--ring': 'rgba(74, 163, 240, 0.7)',
+  },
+};
+
+/**
+ * Return true when Antigravity sidecar runtime env vars are all present.
+ * @param {NodeJS.ProcessEnv} [env=process.env]
+ */
+export function hasSidecarEnv(env = process.env) {
+  return Boolean(
+    env.ANTIGRAVITY_LS_ADDRESS &&
+      env.ANTIGRAVITY_CSRF_TOKEN &&
+      env.ANTIGRAVITY_SIDECAR_WEB_PORT,
+  );
+}
+
+/**
+ * Return true when the current ESM module is executed directly by Node.
+ * @param {string} importMetaUrl
+ * @param {string | undefined} [argv1=process.argv[1]]
+ */
+export function isDirectExecution(importMetaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  try {
+    return importMetaUrl === pathToFileURL(fs.realpathSync(argv1)).href;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve a MIME content-type header from a file path extension.
+ * @param {string} filePath
+ * @returns {string}
+ */
+export function getMimeType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_TYPES[ext] ?? 'application/octet-stream';
+}
+
+/**
+ * Constant-time check for `X-Sidecar-Token` header or `?token=` query param.
+ * Returns true if `expectedToken` is empty/unset.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {URL} url
+ * @param {string} expectedToken
+ */
+export function isTokenValid(req, url, expectedToken) {
+  if (!expectedToken) return true;
+  const rawHeader = req.headers['x-sidecar-token'];
+  const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+  const candidate = String(headerVal || url.searchParams.get('token') || '');
+  const a = Buffer.from(candidate, 'utf8');
+  const b = Buffer.from(expectedToken, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * Read an HTTP request body up to `maxBytes` bytes.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {{ maxBytes?: number }} [options]
+ * @returns {Promise<string>}
+ */
+export function readRequestBody(req, { maxBytes = 10 * 1024 * 1024 } = {}) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let failed = false;
+
+    req.on('data', (chunk) => {
+      if (failed) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        failed = true;
+        const err = new Error(`Request body exceeds ${maxBytes} bytes`);
+        err.statusCode = 413;
+        req.resume?.();
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (failed) return;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', (err) => {
+      if (failed) return;
+      failed = true;
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Generate a standalone `/preload.js` shim implementing `window.sidecar` for browser dev mode.
+ * @param {{ token?: string, themePresets?: typeof DEFAULT_THEME_PRESETS }} [options]
+ * @returns {string}
+ */
+export function createMockPreloadScript({
+  token = '',
+  themePresets = DEFAULT_THEME_PRESETS,
+  includeUi = true,
+  includeAuth = true,
+} = {}) {
+  const tokenJson = JSON.stringify(token);
+  const presetsJson = JSON.stringify(themePresets);
+  return `(() => {
+  const PRESETS = ${presetsJson};
+  const DEFAULT_TOKEN = ${tokenJson};
+
+  function applyCssVars(vars) {
+    if (!vars || typeof vars !== 'object') return;
+    const root = document.documentElement;
+    for (const [k, v] of Object.entries(vars)) {
+      if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string') {
+        root.style.setProperty(k, v);
+      }
+    }
+  }
+
+  function applyTheme(name) {
+    applyCssVars(PRESETS[name === 'dark' ? 'dark' : 'light'] || PRESETS.light);
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const initialTheme = (params.get('theme') || '').toLowerCase();
+  if (initialTheme === 'dark' || initialTheme === 'light') {
+    applyTheme(initialTheme);
+  }
+  window.addEventListener('message', (event) => {
+    const data = event?.data;
+    if (data?.type !== 'theme-change') return;
+    if (data.payload?.cssVariables) {
+      applyCssVars(data.payload.cssVariables);
+    } else if (data.theme) {
+      applyTheme(data.theme);
+    }
+  });
+
+  function readWorkspaces() {
+    const p = new URLSearchParams(window.location.search);
+    const list = [...p.getAll('workspace'), ...p.getAll('workspaceUri')];
+    return list.filter(Boolean);
+  }
+
+  const listeners = new Set();
+  window.addEventListener('popstate', () => {
+    const uris = readWorkspaces();
+    for (const cb of listeners) cb(uris);
+  });
+
+  window.sidecar = {
+    get conversationId() {
+      return new URLSearchParams(window.location.search).get('conversationId') || '';
+    },
+    fetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      if (options.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      const activeToken =
+        new URLSearchParams(window.location.search).get('token') || DEFAULT_TOKEN;
+      if (activeToken && !headers.has('X-Sidecar-Token')) {
+        headers.set('X-Sidecar-Token', activeToken);
+      }
+      return window.fetch(url, { ...options, headers });
+    },
+    getWorkspaceUris() {
+      return Promise.resolve(readWorkspaces());
+    },
+    onWorkspaceChange(cb) {
+      if (typeof cb === 'function') listeners.add(cb);
+      return () => listeners.delete(cb);
+    },${
+      includeUi
+        ? `
+    ui: {
+      openExternal(url) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      },
+    },`
+        : ''
+    }${
+      includeAuth
+        ? `
+    auth: {},`
+        : ''
+    }
+  };
+})();
+`;
+}
+
+/**
+ * Send a response with optional pre-gzipped buffer or dynamic gzip for compressible bodies.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {import('node:http').ServerResponse} res
+ * @param {{
+ *   statusCode?: number,
+ *   headers?: Record<string, string>,
+ *   body: Buffer | string,
+ *   gzipBody?: Buffer | null,
+ *   minGzipBytes?: number,
+ * }} desc
+ */
+export function sendGzippableResponse(
+  req,
+  res,
+  { statusCode = 200, headers = {}, body, gzipBody = null, minGzipBytes = 4096 },
+) {
+  const outHeaders = { ...headers };
+  const rawBuf = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8');
+  const acceptGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+  const contentType = String(outHeaders['Content-Type'] || outHeaders['content-type'] || '');
+  const isCompressible =
+    contentType.startsWith('application/json') ||
+    contentType.startsWith('text/') ||
+    contentType.startsWith('application/javascript') ||
+    contentType.startsWith('image/svg+xml');
+
+  let payload = rawBuf;
+  if (acceptGzip && gzipBody) {
+    payload = gzipBody;
+    outHeaders['Content-Encoding'] = 'gzip';
+    appendVary(outHeaders, 'Accept-Encoding');
+  } else if (acceptGzip && isCompressible && rawBuf.length >= minGzipBytes) {
+    payload = zlib.gzipSync(rawBuf);
+    outHeaders['Content-Encoding'] = 'gzip';
+    appendVary(outHeaders, 'Accept-Encoding');
+  }
+
+  outHeaders['Content-Length'] = String(payload.length);
+  res.writeHead(statusCode, outHeaders);
+  res.end(payload);
+}
+
+function appendVary(headers, value) {
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === 'vary') || 'Vary';
+  const existing = headers[key];
+  if (!existing) {
+    headers[key] = value;
+  } else if (!existing.toLowerCase().includes(value.toLowerCase())) {
+    headers[key] = `${existing}, ${value}`;
+  }
+}
+
+/**
+ * Replace an `http.Server`'s request listeners with `handler` (passing unmatched routes
+ * to `fallbackHandler`, e.g. `sidecar_sdk`'s handler for `/preload.js` & `/_sidecar/*`).
+ * Also hooks `server.close` so `onClose` runs before draining sockets.
+ */
+export function attachHttpRouter(server, { handler, fallbackHandler, onClose }) {
+  const existing = server.listeners('request');
+  const resolvedFallback = fallbackHandler ?? existing[0] ?? null;
+  server.removeAllListeners('request');
+  server.on('request', (req, res) => {
+    handler(req, res, resolvedFallback);
+  });
+
+  if (typeof onClose === 'function') {
+    const origClose = server.close.bind(server);
+    let closed = false;
+    server.close = (cb) => {
+      if (!closed) {
+        closed = true;
+        try {
+          onClose();
+        } catch {
+          // ignore close errors
+        }
+      }
+      return origClose(cb);
+    };
+  }
+  return server;
+}
+
+/**
+ * Initialize an SSE response stream with unref'd keepalive pings.
+ * @param {import('node:http').ServerResponse} res
+ * @param {{ keepaliveMs?: number }} [options]
+ */
+export function initSseStream(res, { keepaliveMs = 20_000 } = {}) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.flushHeaders?.();
+
+  let ended = false;
+  const keepalive = setInterval(() => {
+    if (ended || res.writableEnded || res.destroyed) return;
+    res.write(': keepalive\n\n');
+  }, keepaliveMs);
+  keepalive.unref?.();
+
+  return {
+    send(event, data, id) {
+      if (ended || res.writableEnded || res.destroyed) return;
+      if (id !== undefined && id !== null) res.write(`id: ${id}\n`);
+      if (event) res.write(`event: ${event}\n`);
+      const serialized = typeof data === 'string' ? data : JSON.stringify(data);
+      res.write(`data: ${serialized}\n\n`);
+    },
+    comment(text) {
+      if (ended || res.writableEnded || res.destroyed) return;
+      res.write(`: ${text}\n\n`);
+    },
+    close() {
+      if (ended) return;
+      ended = true;
+      clearInterval(keepalive);
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    },
+  };
+}

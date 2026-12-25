@@ -1,7 +1,13 @@
 import { createServer } from 'node:http';
-import { readFileSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  createMockPreloadScript,
+  hasSidecarEnv,
+  isDirectExecution,
+  readRequestBody as readSharedRequestBody,
+} from '@agy/sidecar-server';
 
 import { NotFoundError, ValidationError, createStore } from './store.mjs';
 import { createFileStore } from './files-store.mjs';
@@ -10,7 +16,12 @@ import { openFileInEditor } from './editor.mjs';
 const BIND_HOST = '127.0.0.1';
 const DEFAULT_STANDALONE_PORT = 4810;
 const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
-const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), 'public');
+const PANEL_DIR = dirname(fileURLToPath(import.meta.url));
+const LOCAL_PUBLIC_DIR = join(PANEL_DIR, 'public');
+const BUILT_PUBLIC_DIR = join(PANEL_DIR, '../../../../dist/plugins/agy-todo/sidecars/panel/public');
+const PUBLIC_DIR = existsSync(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'))
+  ? LOCAL_PUBLIC_DIR
+  : BUILT_PUBLIC_DIR;
 
 class PayloadTooLargeError extends Error {
   constructor(message = `Request body exceeds ${MAX_REQUEST_BODY_BYTES} byte limit`) {
@@ -29,8 +40,10 @@ const STATIC_ROUTES = [
   { path: '/vendor/cm6-bundle.js', file: 'vendor/cm6-bundle.js', contentType: 'application/javascript; charset=utf-8' },
 ];
 
-const STANDALONE_PRELOAD_JS = `(() => {
-  const THEME_PRESETS = {
+const STANDALONE_PRELOAD_JS = createMockPreloadScript({
+  includeUi: false,
+  includeAuth: false,
+  themePresets: {
     light: {
       '--background': '#f7f7f8',
       '--foreground': '#1d1f21',
@@ -67,72 +80,8 @@ const STANDALONE_PRELOAD_JS = `(() => {
       '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
       '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
     },
-  };
-
-  function applyCssVars(vars) {
-    if (!vars || typeof vars !== 'object') return;
-    const root = typeof document !== 'undefined' ? document.documentElement : null;
-    if (!root || !root.style) return;
-    for (const [key, value] of Object.entries(vars)) {
-      if (typeof key === 'string' && key.startsWith('--') && typeof value === 'string') {
-        root.style.setProperty(key, value);
-      }
-    }
-  }
-
-  function readParams() {
-    return new URLSearchParams(window.location.search);
-  }
-
-  function readWorkspaces() {
-    const params = readParams();
-    return [...params.getAll('workspace'), ...params.getAll('workspaceUri')].filter(Boolean);
-  }
-
-  const initialTheme = (readParams().get('theme') || '').toLowerCase();
-  if (initialTheme === 'dark' || initialTheme === 'light') {
-    applyCssVars(THEME_PRESETS[initialTheme]);
-  }
-
-  window.addEventListener('message', (event) => {
-    const data = event && event.data;
-    if (data && data.type === 'theme-change' && data.payload && data.payload.cssVariables) {
-      applyCssVars(data.payload.cssVariables);
-    }
-  });
-
-  const listeners = new Set();
-  window.addEventListener('popstate', () => {
-    const uris = readWorkspaces();
-    for (const listener of listeners) {
-      try {
-        listener([...uris]);
-      } catch (err) {
-        console.error('workspace-change listener failed:', err);
-      }
-    }
-  });
-  window.sidecar = {
-    get conversationId() {
-      return readParams().get('conversationId') || '';
-    },
-    fetch(url, options = {}) {
-      const headers = new Headers(options.headers || {});
-      if (options.body && !headers.has('Content-Type')) {
-        headers.set('Content-Type', 'application/json');
-      }
-      return window.fetch(url, { ...options, headers });
-    },
-    async getWorkspaceUris() {
-      return readWorkspaces();
-    },
-    onWorkspaceChange(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-  };
-})();
-`;
+  },
+});
 
 function readPublicAsset(filename) {
   return readFileSync(join(PUBLIC_DIR, filename), 'utf8');
@@ -342,64 +291,15 @@ async function loadSidecarSdk(explicitSdk) {
   }
 }
 
-function hasSidecarEnv() {
-  return Boolean(
-    process.env.ANTIGRAVITY_LS_ADDRESS &&
-      process.env.ANTIGRAVITY_CSRF_TOKEN &&
-      process.env.ANTIGRAVITY_SIDECAR_WEB_PORT,
-  );
-}
-
-function readRequestBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
-  return new Promise((resolveBody, rejectBody) => {
-    const chunks = [];
-    let totalBytes = 0;
-    let settled = false;
-
-    const cleanup = () => {
-      req.off('data', onData);
-      req.off('end', onEnd);
-      req.off('error', onError);
-    };
-
-    const onData = (chunk) => {
-      if (settled) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
-      totalBytes += buf.length;
-      if (totalBytes > maxBytes) {
-        settled = true;
-        cleanup();
-        if (typeof req.resume === 'function') {
-          req.resume();
-        }
-        rejectBody(
-          new PayloadTooLargeError(
-            `Request body exceeds ${maxBytes} byte limit`,
-          ),
-        );
-        return;
-      }
-      chunks.push(buf);
-    };
-
-    const onEnd = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolveBody(Buffer.concat(chunks, totalBytes).toString('utf8'));
-    };
-
-    const onError = (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      rejectBody(err);
-    };
-
-    req.on('data', onData);
-    req.on('end', onEnd);
-    req.on('error', onError);
-  });
+async function readRequestBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
+  try {
+    return await readSharedRequestBody(req, { maxBytes });
+  } catch (err) {
+    if (err?.statusCode === 413) {
+      throw new PayloadTooLargeError(err.message);
+    }
+    throw err;
+  }
 }
 
 function startStandaloneServer(store, port, fileStore, editorRunner) {
@@ -570,17 +470,7 @@ export async function startServer(options = {}) {
   return startStandaloneServer(store, port, fileStore, editorRunner);
 }
 
-function isDirectExecution() {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
-  } catch {
-    return import.meta.url === pathToFileURL(resolve(entry)).href;
-  }
-}
-
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   startServer()
     .then(({ mode, port }) => {
       if (mode === 'standalone') {

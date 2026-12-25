@@ -31,7 +31,7 @@ export default defineConfig({
     format: 'es',
   },
   build: {
-    outDir: '../sidecars/review/dist',
+    outDir: '../../../dist/plugins/agy-review-board/sidecars/review/dist',
     emptyOutDir: true,
   },
   server: {

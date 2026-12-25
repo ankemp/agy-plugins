@@ -1,22 +1,23 @@
-import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync,
   existsSync,
-  fstatSync,
-  mkdirSync,
-  openSync,
   readFileSync,
-  realpathSync,
   renameSync,
   statSync,
-  unlinkSync,
-  writeFileSync,
+  mkdirSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import {
+  resolveGitRepoRoot,
+  sha256Prefix,
+  tryRealpath,
+  withFileLock,
+  workspaceUriToPath,
+  writeJsonAtomic,
+} from '@agy/plugin-utils';
+
+export { withFileLock };
 
 export class ValidationError extends Error {
   constructor(message) {
@@ -35,11 +36,7 @@ export class NotFoundError extends Error {
 }
 
 function safeRealpath(targetPath) {
-  try {
-    return realpathSync(targetPath);
-  } catch {
-    return resolve(targetPath);
-  }
+  return tryRealpath(targetPath, resolve(targetPath));
 }
 
 function isLocalHostname(host) {
@@ -127,17 +124,13 @@ export function resolveProject(workspaceInput) {
 
   const raw = workspaceInput.trim();
   let fsPath;
-
-  if (/^file:/i.test(raw)) {
-    try {
-      fsPath = fileURLToPath(raw);
-    } catch {
+  try {
+    fsPath = workspaceUriToPath(raw);
+  } catch {
+    if (/^file:/i.test(raw)) {
       throw new ValidationError('Invalid file:// workspace URI');
     }
-  } else if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(raw) && !/^[a-zA-Z]:[\\/]/.test(raw)) {
     throw new ValidationError('Unsupported workspace URI scheme');
-  } else {
-    fsPath = raw;
   }
 
   let dir = safeRealpath(fsPath);
@@ -149,31 +142,8 @@ export function resolveProject(workspaceInput) {
     // Keep resolved path if stat fails.
   }
 
-  let canonicalPath = dir;
-  try {
-    const gitOut = execFileSync(
-      'git',
-      ['-C', dir, 'rev-parse', '--show-toplevel', '--git-common-dir'],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    const lines = gitOut.replace(/\r?\n$/, '').split(/\r?\n/);
-    const showToplevel = lines[0];
-    const gitCommonDir = lines[1];
-    if (showToplevel && gitCommonDir) {
-      const absToplevel = resolve(dir, showToplevel);
-      const absCommonDir = resolve(dir, gitCommonDir);
-      const repoRoot =
-        basename(absCommonDir) === '.git' ? dirname(absCommonDir) : absToplevel;
-      canonicalPath = safeRealpath(repoRoot);
-    }
-  } catch {
-    // Not a git repository (or directory does not exist yet); keep dir.
-  }
-
-  const projectKey = createHash('sha256')
-    .update(canonicalPath)
-    .digest('hex')
-    .slice(0, 16);
+  const canonicalPath = resolveGitRepoRoot(dir) || dir;
+  const projectKey = sha256Prefix(canonicalPath, 16);
   const displayName = basename(canonicalPath) || canonicalPath;
 
   return { projectKey, canonicalPath, displayName };
@@ -217,13 +187,6 @@ function normalizeScratchpad(raw, project) {
   };
 }
 
-function writeJsonAtomic(filePath, data) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  renameSync(tmpPath, filePath);
-}
-
 function quarantineCorruptFile(filePath, baseName) {
   const dir = dirname(filePath);
   const ts = Date.now();
@@ -239,77 +202,6 @@ function requireNonEmptyString(value, fieldName) {
     throw new ValidationError(`${fieldName} is required`);
   }
   return value.trim();
-}
-
-/**
- * Execute `fn` while holding an exclusive advisory lockfile at `lockPath`.
- */
-export async function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
-  mkdirSync(dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + timeoutMs;
-  let fd;
-
-  while (true) {
-    try {
-      fd = openSync(lockPath, 'wx');
-      break;
-    } catch (error) {
-      if (!error || error.code !== 'EEXIST') {
-        throw error;
-      }
-
-      // Evict stale locks left behind by crashed processes.
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > staleMs) {
-          try {
-            unlinkSync(lockPath);
-          } catch (unlinkErr) {
-            if (unlinkErr && unlinkErr.code !== 'ENOENT') {
-              throw unlinkErr;
-            }
-          }
-          continue;
-        }
-      } catch (statErr) {
-        if (statErr && statErr.code === 'ENOENT') {
-          continue;
-        }
-        throw statErr;
-      }
-
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for lock: ${lockPath}`);
-      }
-
-      await delay(10 + Math.floor(Math.random() * 15));
-    }
-  }
-
-  try {
-    return await fn();
-  } finally {
-    let ownsLock = true;
-    try {
-      const fdStat = fstatSync(fd);
-      const pathStat = statSync(lockPath);
-      ownsLock = fdStat.ino === pathStat.ino;
-    } catch {
-      ownsLock = false;
-    }
-    try {
-      closeSync(fd);
-    } catch {
-      // Best-effort fd close.
-    }
-    if (ownsLock) {
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // Best-effort lock cleanup.
-      }
-    }
-  }
 }
 
 /**

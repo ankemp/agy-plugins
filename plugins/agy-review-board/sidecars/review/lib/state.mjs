@@ -1,6 +1,6 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeTextAtomic } from '@agy/plugin-utils';
 import { normalizeRepoKey } from './env.mjs';
 
 const RESULT_FILE_RE = /^round-(\d+)-result\.json$/;
@@ -61,20 +61,7 @@ function pruneStaleOpenRounds(openRounds, nowMs = Date.now()) {
 }
 
 function atomicWriteFile(dest, content) {
-  const dir = path.dirname(dest);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `${path.basename(dest)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
-  try {
-    fs.writeFileSync(tmp, content, 'utf8');
-    fs.renameSync(tmp, dest);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // Ignore cleanup errors after write/rename failure.
-    }
-    throw err;
-  }
+  writeTextAtomic(dest, content);
 }
 
 function atomicWriteJson(dest, value) {

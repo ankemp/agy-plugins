@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
-const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
+const panelDir = join(dirname(fileURLToPath(import.meta.url)), '..');
+const publicDir = join(panelDir, 'public');
+const builtVendorBundle = join(panelDir, '../../../../dist/plugins/agy-todo/sidecars/panel/public/vendor/cm6-bundle.js');
+const vendorBundlePath = existsSync(builtVendorBundle)
+  ? builtVendorBundle
+  : join(publicDir, 'vendor', 'cm6-bundle.js');
 const require = createRequire(import.meta.url);
 
 const UNSAFE_HTML_SINK_RE = /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b|document\.write\b/;
@@ -42,7 +47,7 @@ const REQUIRED_CM6_EXPORTS = [
 ];
 
 function loadVendorBundle() {
-  const code = readFileSync(join(publicDir, 'vendor', 'cm6-bundle.js'), 'utf8');
+  const code = readFileSync(vendorBundlePath, 'utf8');
   // Verify valid classic script syntax
   new vm.Script(code, { filename: 'public/vendor/cm6-bundle.js' });
   const ctx = { window: {}, globalThis: null, self: null, console };
@@ -109,7 +114,7 @@ function createMarkdownState(cm, doc, anchor = 0, head = anchor) {
 }
 
 function loadEditorWithCmInContext() {
-  const cmCode = readFileSync(join(publicDir, 'vendor', 'cm6-bundle.js'), 'utf8');
+  const cmCode = readFileSync(vendorBundlePath, 'utf8');
   const edCode = readFileSync(join(publicDir, 'notes-editor.js'), 'utf8');
   const ctx = { window: {}, globalThis: null, self: null, console, URL };
   ctx.globalThis = ctx;
@@ -1048,7 +1053,7 @@ function createDomHarness({ withCreateRange = false } = {}) {
 
 function loadEditorWithDomEnv({ withCreateRange = false, storage = null } = {}) {
   const { doc, win, MiniElement } = createDomHarness({ withCreateRange });
-  const cmCode = readFileSync(join(publicDir, 'vendor', 'cm6-bundle.js'), 'utf8');
+  const cmCode = readFileSync(vendorBundlePath, 'utf8');
   const edCode = readFileSync(join(publicDir, 'notes-editor.js'), 'utf8');
   const ctx = {
     window: win,

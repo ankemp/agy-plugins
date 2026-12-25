@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeJsonAtomic } from '@agy/plugin-utils';
 
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 const GIT_TIMEOUT_MS = 5_000;
@@ -121,23 +121,7 @@ function derivePluginDirName() {
 }
 
 function atomicWriteJson(dest, value) {
-  const dir = path.dirname(dest);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = path.join(
-    dir,
-    `${path.basename(dest)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
-  );
-  try {
-    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmp, dest);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // Ignore cleanup errors after write/rename failure.
-    }
-    throw err;
-  }
+  writeJsonAtomic(dest, value);
 }
 
 async function main() {

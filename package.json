@@ -1,0 +1,24 @@
+{
+  "name": "agy-plugins",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@11.10.0",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "build": "nx run-many -t build",
+    "test": "nx run-many -t test",
+    "typecheck": "nx run-many -t typecheck",
+    "validate": "nx run-many -t validate && agy plugin validate --strict ./marketplace.json",
+    "plugins:link": "node scripts/link-plugins.mjs",
+    "plugins:zip": "node scripts/zip-plugins.mjs",
+    "check": "pnpm nx run-many -t typecheck,build,test,validate && agy plugin validate --strict ./marketplace.json"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "nx": "^22.0.0",
+    "typescript": "7.1.2"
+  }
+}

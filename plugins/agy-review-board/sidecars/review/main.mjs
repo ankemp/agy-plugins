@@ -1,8 +1,15 @@
 import crypto from 'node:crypto';
 import { createServer } from 'node:http';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import {
+  attachHttpRouter,
+  createMockPreloadScript,
+  hasSidecarEnv as hasHostSidecarEnv,
+  isDirectExecution,
+  isTokenValid,
+  sendGzippableResponse,
+} from '@agy/sidecar-server';
 
 import * as env from './lib/env.mjs';
 import * as git from './lib/git.mjs';
@@ -17,89 +24,17 @@ const MIN_JSON_GZIP_BYTES = 4096;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function buildMockPreloadJs(uiToken = '') {
-  const tokenLiteral = JSON.stringify(uiToken);
-  return `(() => {
-  const params = new URLSearchParams(window.location.search);
-  const embeddedToken = ${tokenLiteral};
-  const activeToken = params.get('token') || embeddedToken || '';
-  const listeners = new Set();
-  window.sidecar = {
-    conversationId: params.get('conversationId') || '',
-    async fetch(url, options = {}) {
-      const headers = new Headers(options.headers || {});
-      if (activeToken && !headers.has('X-Sidecar-Token')) {
-        headers.set('X-Sidecar-Token', activeToken);
-      }
-      headers.set('Content-Type', 'application/json');
-      return fetch(url, { ...options, headers });
-    },
-    async getWorkspaceUris() {
-      return [];
-    },
-    onWorkspaceChange(cb) {
-      listeners.add(cb);
-      return () => listeners.delete(cb);
-    },
-    ui: {
-      openExternal(url) {
-        window.open(url, '_blank', 'noopener,noreferrer');
-      },
-      toggleConversation() {},
-      toggleAuxPane() {},
-      addArtifactComment() {},
-    },
-    auth: {
-      requestCredentialRefresh() {},
-    },
-  };
-})();
-`;
-}
-
-function isTokenValid(req, url, uiToken) {
-  if (!uiToken) return true;
-  const rawProvided = req.headers['x-sidecar-token'] || url.searchParams.get('token') || '';
-  const provided = Array.isArray(rawProvided) ? rawProvided[0] || '' : String(rawProvided);
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(String(uiToken), 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-function acceptsGzip(req) {
-  if (!req || !req.headers) return false;
-  const header = String(req.headers['accept-encoding'] || '');
-  return /\bgzip\b/i.test(header);
+  return createMockPreloadScript({ token: uiToken, includeUi: true, includeAuth: true });
 }
 
 function sendDescriptor(res, desc, req) {
-  const status = desc.status || 200;
-  const headers = { 'Content-Type': desc.contentType, ...(desc.headers || {}) };
-  const canGzip = acceptsGzip(req);
-
-  if (canGzip && desc.gzipBody) {
-    headers['Content-Encoding'] = 'gzip';
-    headers.Vary = headers.Vary ? `${headers.Vary}, Accept-Encoding` : 'Accept-Encoding';
-    res.writeHead(status, headers);
-    res.end(desc.gzipBody);
-    return;
-  }
-
-  const rawBuf = Buffer.isBuffer(desc.body)
-    ? desc.body
-    : Buffer.from(String(desc.body ?? ''), 'utf8');
-  const isJson = typeof desc.contentType === 'string' && desc.contentType.includes('application/json');
-  if (canGzip && isJson && rawBuf.length >= MIN_JSON_GZIP_BYTES) {
-    const gz = zlib.gzipSync(rawBuf);
-    headers['Content-Encoding'] = 'gzip';
-    headers.Vary = headers.Vary ? `${headers.Vary}, Accept-Encoding` : 'Accept-Encoding';
-    res.writeHead(status, headers);
-    res.end(gz);
-    return;
-  }
-
-  res.writeHead(status, headers);
-  res.end(rawBuf);
+  sendGzippableResponse(req, res, {
+    statusCode: desc.status || 200,
+    headers: { 'Content-Type': desc.contentType, ...(desc.headers || {}) },
+    body: Buffer.isBuffer(desc.body) ? desc.body : Buffer.from(String(desc.body ?? ''), 'utf8'),
+    gzipBody: desc.gzipBody || null,
+    minGzipBytes: MIN_JSON_GZIP_BYTES,
+  });
 }
 
 function readJsonRequestBody(req, res, url, onReady) {
@@ -175,19 +110,10 @@ function readJsonRequestBody(req, res, url, onReady) {
  * }} options
  */
 export function attachRouterHttpHandler(server, { router, uiToken = '', fallbackHandler }) {
-  const originalClose = typeof server.close === 'function' ? server.close.bind(server) : null;
-  if (originalClose) {
-    server.close = (cb) => {
-      try {
-        router.close?.();
-      } catch {
-        // Ignore teardown errors so server.close still proceeds.
-      }
-      return originalClose(cb);
-    };
-  }
-
-  server.on('request', (req, res) => {
+  return attachHttpRouter(server, {
+    fallbackHandler,
+    onClose: () => router.close?.(),
+    handler: (req, res, resolvedFallback) => {
     const hostPort = server.address?.()?.port ?? 0;
     const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
     const pathname = url.pathname;
@@ -307,13 +233,14 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
     }
 
     // 6. Delegate everything else (e.g. /preload.js, /_sidecar/*) to fallback.
-    if (typeof fallbackHandler === 'function') {
-      fallbackHandler(req, res);
+    if (typeof resolvedFallback === 'function') {
+      resolvedFallback(req, res);
       return;
     }
 
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
+  },
   });
 }
 
@@ -394,11 +321,7 @@ async function startMain() {
   const launcherDir = path.join(__dirname, 'launcher');
   const distDir = path.join(__dirname, 'dist');
 
-  const hasSidecarEnv = Boolean(
-    process.env.ANTIGRAVITY_SIDECAR_WEB_PORT &&
-      process.env.ANTIGRAVITY_LS_ADDRESS &&
-      process.env.ANTIGRAVITY_CSRF_TOKEN,
-  );
+  const hasSidecarEnv = hasHostSidecarEnv(process.env);
 
   if (hasSidecarEnv) {
     const { SidecarApp } = await import('sidecar_sdk');
@@ -460,11 +383,7 @@ async function startMain() {
   console.log(`[review-sidecar] standalone listening on http://${BIND_HOST}:${boundPort}`);
 }
 
-const isMainModule =
-  typeof process.argv[1] === 'string' &&
-  import.meta.url === pathToFileURL(env.tryRealpath(process.argv[1]) ?? path.resolve(process.argv[1])).href;
-
-if (isMainModule) {
+if (isDirectExecution(import.meta.url)) {
   startMain().catch((err) => {
     console.error('[review-sidecar] failed to start:', err);
     process.exit(1);
