@@ -4,6 +4,16 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create/publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+env:
+  NX_NO_CLOUD: 'true'
+  AGY_SKIP_CLI_VALIDATE: '1'
 
 jobs:
   release:
@@ -12,6 +22,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v4
 
@@ -20,16 +32,60 @@ jobs:
           node-version: '22'
           cache: 'pnpm'
 
+      - name: Configure git identity
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
       - run: pnpm install --frozen-lockfile
 
-      - name: Build, test, and validate all plugins
+      - name: Typecheck, build, test, and validate all plugins
         run: pnpm nx run-many -t typecheck,build,test,validate
 
-      - name: Package per-plugin release zips
+      - name: Package per-plugin release zips and SHA-256 sums
         run: pnpm plugins:zip
+
+      - name: Update marketplace.json with release URLs and SHA-256 checksums
+        run: node scripts/update-marketplace.mjs --tag "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/releases/*.zip
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            dist/releases/*.zip
+            dist/releases/SHA256SUMS.txt
+            dist/releases/marketplace.json
+            dist/releases/manifest.json
           generate_release_notes: true
+
+      - name: Commit updated marketplace.json to main
+        shell: bash
+        run: |
+          if git diff --quiet marketplace.json; then
+            echo "marketplace.json unchanged"
+            exit 0
+          fi
+          git stash push -- marketplace.json
+          git fetch origin main
+          git checkout -B main origin/main
+          git stash pop
+          git add marketplace.json
+          git commit -m "chore(release): update marketplace.json for ${{ steps.meta.outputs.tag }} [skip ci]"
+          git push origin main

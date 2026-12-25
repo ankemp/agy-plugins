@@ -14,6 +14,7 @@
     "validate": "nx run-many -t validate && agy plugin validate --strict ./marketplace.json",
     "plugins:link": "node scripts/link-plugins.mjs",
     "plugins:zip": "node scripts/zip-plugins.mjs",
+    "marketplace:update": "node scripts/update-marketplace.mjs",
     "check": "pnpm nx run-many -t typecheck,build,test,validate && agy plugin validate --strict ./marketplace.json"
   },
   "devDependencies": {

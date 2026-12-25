@@ -58,3 +58,18 @@ Download and unpack a plugin archive from GitHub Releases (each archive has `plu
 ```bash
 agy plugin install ./<unpacked-plugin-dir>
 ```
+
+### Cutting a Release
+
+Push a semver tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or run the **Release** workflow manually via `workflow_dispatch`. GitHub Actions will:
+
+1. Typecheck, build, test, and bundle-validate all 3 plugins.
+2. Package `dist/releases/<name>-v<version>.zip`, `SHA256SUMS.txt`, and `manifest.json`.
+3. Update `marketplace.json` with the exact release download URLs and `sha256` digests.
+4. Publish the GitHub Release assets and commit the updated `marketplace.json` back to `main` (`[skip ci]`).
+
+Validate the published catalog anytime with:
+
+```bash
+agy plugin validate ./marketplace.json
+```

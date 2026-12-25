@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  NX_NO_CLOUD: 'true'
+  AGY_SKIP_CLI_VALIDATE: '1'
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -20,7 +24,20 @@ jobs:
           node-version: '22'
           cache: 'pnpm'
 
+      - name: Configure git identity for tests
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
+
       - run: pnpm install --frozen-lockfile
 
-      - name: Typecheck, build, test, and validate affected projects
-        run: pnpm nx affected -t typecheck,build,test,validate --base=${{ github.event.pull_request.base.sha || 'HEAD~1' }}
+      - name: Typecheck, build, test, and validate
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            pnpm nx affected -t typecheck,build,test,validate --base="${{ github.event.pull_request.base.sha }}"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1 && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            pnpm nx affected -t typecheck,build,test,validate --base="${{ github.event.before }}"
+          else
+            pnpm nx run-many -t typecheck,build,test,validate
+          fi

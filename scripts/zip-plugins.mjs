@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,9 @@ const plugins = requested.length > 0 ? requested : DEFAULT_PLUGINS;
 
 fs.mkdirSync(outDir, { recursive: true });
 
+const manifestEntries = [];
+const checksumLines = [];
+
 for (const name of plugins) {
   const pluginDir = path.join(distPluginsDir, name);
   const manifestPath = path.join(pluginDir, 'plugin.json');
@@ -25,7 +29,8 @@ for (const name of plugins) {
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const version = manifest.version || '0.0.0';
-  const zipPath = path.join(outDir, `${name}-v${version}.zip`);
+  const file = `${name}-v${version}.zip`;
+  const zipPath = path.join(outDir, file);
 
   fs.rmSync(zipPath, { force: true });
   // Zip contents of pluginDir so plugin.json sits at the archive root.
@@ -39,6 +44,33 @@ for (const name of plugins) {
   if (res.status !== 0) {
     throw new Error(`zip failed for ${name} with exit code ${res.status}`);
   }
-  const sizeKb = (fs.statSync(zipPath).size / 1024).toFixed(1);
-  console.log(`packaged ${path.relative(repoRoot, zipPath)} (${sizeKb} KiB)`);
+
+  const buf = fs.readFileSync(zipPath);
+  const sha256 = createHash('sha256').update(buf).digest('hex');
+  manifestEntries.push({
+    name: manifest.name || name,
+    displayName: manifest.displayName || manifest.name || name,
+    version,
+    description: manifest.description || '',
+    file,
+    bytes: buf.length,
+    sha256,
+  });
+  checksumLines.push(`${sha256}  ${file}`);
+  console.log(
+    `packaged ${path.relative(repoRoot, zipPath)} (${(buf.length / 1024).toFixed(1)} KiB, sha256: ${sha256.slice(0, 12)}...)`,
+  );
 }
+
+fs.writeFileSync(
+  path.join(outDir, 'manifest.json'),
+  `${JSON.stringify({ plugins: manifestEntries }, null, 2)}\n`,
+  'utf8',
+);
+fs.writeFileSync(
+  path.join(outDir, 'SHA256SUMS.txt'),
+  `${checksumLines.join('\n')}\n`,
+  'utf8',
+);
+console.log(`wrote ${path.relative(repoRoot, path.join(outDir, 'manifest.json'))}`);
+console.log(`wrote ${path.relative(repoRoot, path.join(outDir, 'SHA256SUMS.txt'))}`);

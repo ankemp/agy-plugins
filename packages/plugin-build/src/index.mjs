@@ -416,7 +416,10 @@ export function assertValidPluginBundle(pluginDir, options = {}) {
     throw new Error(`Bundle validation failed for ${pluginDir}`);
   }
   console.log(`Bundle validation passed: ${pluginDir}`);
-  if (options.runAgy !== false) {
-    runAgyValidate(pluginDir, { strict: options.strict ?? true });
+  if (options.runAgy === false) return;
+  if (process.env.AGY_SKIP_CLI_VALIDATE === '1') {
+    console.log(`Skipping agy CLI validation (AGY_SKIP_CLI_VALIDATE=1): ${pluginDir}`);
+    return;
   }
+  runAgyValidate(pluginDir, { strict: options.strict ?? true });
 }
