@@ -521,7 +521,7 @@ describe('file blob & image diff client', () => {
     expect(result.byteLength).toBe(4);
     expect(result.blob.size).toBe(4);
     expect(result.blob.type).toBe('image/png');
-    expect(typeof result.blob.arrayBuffer).toBe('function');
+    expect(result.blob.constructor?.name).toBe('Blob');
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('/api/review/file-blob');

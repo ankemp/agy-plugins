@@ -513,15 +513,11 @@ describe('App integration (SSE & batched diffs)', () => {
       (b) => b.textContent?.trim() === 'Plan',
     );
     expect(planBtn).toBeDefined();
+    await import('./components/PlanDrawer');
     await act(async () => {
       planBtn!.click();
     });
-    const planDeadline = Date.now() + 2000;
-    while (!container.textContent?.includes('Disk read error') && Date.now() < planDeadline) {
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 10));
-      });
-    }
+    await flushMicrotasks(25);
 
     expect(planCallCount).toBe(1);
     expect(container.textContent).toContain('Disk read error');
@@ -737,15 +733,11 @@ describe('App integration (SSE & batched diffs)', () => {
       b.textContent?.includes('Send Review'),
     );
     expect(sendBtn).toBeDefined();
+    await import('./components/SendReviewModal');
     await act(async () => {
       sendBtn!.click();
     });
-    const sendDeadline = Date.now() + 2000;
-    while (!container.textContent?.includes('1 selected') && Date.now() < sendDeadline) {
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 10));
-      });
-    }
+    await flushMicrotasks(25);
 
     expect(container.textContent).toContain('1 selected');
 
