@@ -8,7 +8,7 @@
       "name": "agy-project-manager",
       "source": {
         "url": "https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-project-manager-v0.2.1.zip",
-        "sha256": "c5f60f7ccdfdfc7305ce12d2f3e4d7b37e475bdd82d758f9a951f12e7c73ec9f"
+        "sha256": "81a478930b24eda43d6db4fc65750bd43774000fe2f243a8e376e32403ae714b"
       },
       "description": "Inspect Antigravity projects and cleanly delete environments, git worktrees, local branches, orphans, and disk cruft.",
       "version": "0.2.1"
@@ -17,7 +17,7 @@
       "name": "agy-todo",
       "source": {
         "url": "https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-todo-v1.0.0.zip",
-        "sha256": "18ccef68507a31ed9a5c5023ad1c07371416a8a021d497d3dcdf36a9c8041452"
+        "sha256": "904cdc80bd8126d3076bb568f1cdf521240c37ee0f32cad5d9cfe4d7858c21a9"
       },
       "description": "Personal per-project scratchpad sidecar for quick links, todo lists, and notes.",
       "version": "1.0.0"
@@ -26,7 +26,7 @@
       "name": "agy-review-board",
       "source": {
         "url": "https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-review-board-v0.4.0.zip",
-        "sha256": "fd152f873f0a1cc7005d2315df8ed41bd65072955dc2467d4848d68369e2b947"
+        "sha256": "9fd87effc55862b57bec8de81cea7a01eeb36c532148f07aadde5830d47ec3a0"
       },
       "description": "Plan- and Swarm-aware local code review board with a compact AUX_PANE launcher and a full-width browser diff workspace.",
       "version": "0.4.0"
