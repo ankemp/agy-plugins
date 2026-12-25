@@ -87,6 +87,13 @@ async function handleDeleteEnvironmentTool(config, args) {
     const text = res.deleted
       ? `Force deleted branch "${args.branch}".`
       : res.message || `Failed to force delete branch "${args.branch}".`;
+    if (res.errorCode === 'UNREGISTERED_REPO') {
+      return {
+        isError: true,
+        content: [{ type: 'text', text }],
+        structuredContent: { ok: false, ...res },
+      };
+    }
     return toolResult(text, { ok: res.deleted, ...res });
   }
 
