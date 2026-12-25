@@ -123,7 +123,7 @@ function renderRevealComparisonSvg(variant: 'before' | 'after'): string {
       <rect x="${54 + cardShift}" y="114" width="196" height="6" rx="3" fill="#64748b" />
       <rect x="${342 - cardShift}" y="100" width="128" height="8" rx="3" fill="#334155" />
       <rect x="${342 - cardShift}" y="114" width="176" height="6" rx="3" fill="#64748b" />
-      <text x="38" y="144" font-family="JetBrains Mono, monospace" font-size="11" fill="${isAfter ? '#0f766e' : '#9a3412'}">${labelText}</text>
+      <text x="38" y="143" font-family="JetBrains Mono, monospace" font-size="13" fill="${isAfter ? '#0f766e' : '#9a3412'}">${labelText}</text>
     </svg>
   `;
 }
@@ -170,12 +170,12 @@ export function renderReviewBoardMarkup(): string {
             <div class="rb-diff-body" aria-label="Simulated code diff preview">
               <div class="rb-diff-col rb-diff-before">
                 <div class="rb-code-line rb-line-del"><span class="rb-ln">18</span><code>const next = saved || 'system';</code></div>
-                <div class="rb-code-line rb-line-ctx"><span class="rb-ln">19</span><code>doc.documentElement.dataset.theme = next;</code></div>
-                <div class="rb-code-line rb-line-del"><span class="rb-ln">20</span><code>// screenshot keeps light src</code></div>
+                <div class="rb-code-line rb-line-ctx"><span class="rb-ln">19</span><code>root.dataset.theme = next;</code></div>
+                <div class="rb-code-line rb-line-del"><span class="rb-ln">20</span><code>// keeps stale light src</code></div>
               </div>
               <div class="rb-diff-col rb-diff-after">
-                <div class="rb-code-line rb-line-add"><span class="rb-ln">18</span><code>const next = saved === 'dark' ? 'dark' : 'light';</code></div>
-                <div class="rb-code-line rb-line-ctx"><span class="rb-ln">19</span><code>doc.documentElement.dataset.theme = next;</code></div>
+                <div class="rb-code-line rb-line-add"><span class="rb-ln">18</span><code>const next = saved ?? 'light';</code></div>
+                <div class="rb-code-line rb-line-ctx"><span class="rb-ln">19</span><code>root.dataset.theme = next;</code></div>
                 <div class="rb-code-line rb-line-add"><span class="rb-ln">20</span><code>swapScreenshots(doc, next);</code></div>
               </div>
             </div>

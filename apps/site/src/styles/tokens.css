@@ -13,7 +13,7 @@
 
   --border: #d5dce4;
   --border-subtle: #e4e9ef;
-  --header-scrolled: rgba(246, 247, 249, 0.88);
+  --header-scrolled: rgba(246, 247, 249, 0.96);
 
   --code-bg: #111827;
   --code-surface: #182233;
@@ -71,7 +71,7 @@
 
   --border: #253142;
   --border-subtle: #1c2635;
-  --header-scrolled: rgba(12, 17, 24, 0.88);
+  --header-scrolled: rgba(12, 17, 24, 0.96);
 
   --code-bg: #080c12;
   --code-surface: #101722;
