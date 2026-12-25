@@ -23,8 +23,7 @@ function rmTempDir(dir) {
 
 function delay(ms) {
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 
