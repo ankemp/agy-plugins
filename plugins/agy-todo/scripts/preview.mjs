@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDirectExecution } from '@agy/sidecar-server';
+import { isDirectExecution, runPreviewCli } from '@agy/sidecar-server';
 
 import { startServer } from '../sidecars/panel/main.mjs';
 import { createStore } from '../sidecars/panel/store.mjs';
@@ -90,43 +90,6 @@ async function seedPreviewData({ dataDir, workspaceDir }) {
   });
 }
 
-function parsePort(argv, env = process.env) {
-  let rawPort;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--port') {
-      rawPort = argv[i + 1];
-      if (rawPort === undefined || rawPort === '') {
-        throw new Error('Missing value for --port');
-      }
-      i += 1;
-    } else if (arg.startsWith('--port=')) {
-      rawPort = arg.slice('--port='.length);
-      if (rawPort === '') {
-        throw new Error('Missing value for --port');
-      }
-    }
-  }
-
-  if (rawPort === undefined && env.PORT !== undefined && env.PORT !== '') {
-    rawPort = env.PORT;
-  }
-
-  if (rawPort === undefined) {
-    return DEFAULT_PORT;
-  }
-
-  if (!/^\d+$/.test(rawPort)) {
-    throw new Error(`Invalid port: "${rawPort}". Expected an integer between 0 and 65535.`);
-  }
-
-  const parsed = Number(rawPort);
-  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-    throw new Error(`Invalid port: "${rawPort}". Expected an integer between 0 and 65535.`);
-  }
-  return parsed;
-}
-
 /**
  * Start a seeded standalone preview server for agy-todo on 127.0.0.1.
  *
@@ -203,30 +166,13 @@ export async function startPreview({
 }
 
 if (isDirectExecution(import.meta.url)) {
-  let port;
-  try {
-    port = parsePort(process.argv.slice(2), process.env);
-  } catch (err) {
-    console.error(`[agy-todo:preview] ${err.message}`);
-    process.exit(1);
-  }
-
-  try {
-    const preview = await startPreview({ port });
-    console.log(`[agy-todo:preview] Light: ${preview.lightUrl}`);
-    console.log(`[agy-todo:preview] Dark:  ${preview.darkUrl}`);
-
-    let shuttingDown = false;
-    const shutdown = () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      preview.close().finally(() => process.exit(0));
-    };
-
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-  } catch (err) {
-    console.error('[agy-todo:preview] Failed to start preview:', err);
-    process.exit(1);
-  }
+  await runPreviewCli({
+    label: 'agy-todo:preview',
+    defaultPort: DEFAULT_PORT,
+    startPreview,
+    printUrls: (preview, logger) => {
+      logger.log(`[agy-todo:preview] Light: ${preview.lightUrl}`);
+      logger.log(`[agy-todo:preview] Dark:  ${preview.darkUrl}`);
+    },
+  });
 }
