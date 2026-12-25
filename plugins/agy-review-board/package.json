@@ -13,7 +13,8 @@
     "test": "node --test tests/*.test.mjs && vitest run --root ui",
     "validate": "node scripts/validate.mjs",
     "release": "node ../../scripts/release-plugin.mjs",
-    "dev": "node scripts/build.mjs --watch"
+    "dev": "node scripts/build.mjs --watch",
+    "preview": "node scripts/preview.mjs"
   },
   "devDependencies": {
     "@agy/plugin-build": "workspace:*",
