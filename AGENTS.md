@@ -6,8 +6,10 @@ Governing invariants, boundaries, and verification protocols for local Antigravi
 
 ## 1. Monorepo Architecture & Surface Boundaries
 
-All code is Node ESM (`"type": "module"`, Node `>=22.20.0`). Nx orchestrates targets across two workspace roots:
+All code is Node ESM (`"type": "module"`, Node `>=22.20.0`). Nx orchestrates targets across three workspace roots:
 
+- **`apps/*` (public web surfaces):**
+  - `@agy/site` — public GitHub Pages landing page, built into `dist/site/`.
 - **`packages/*` (shared libraries):**
   - `@agy/plugin-build` — esbuild Node/browser/inline-HTML bundlers, filtered copy helpers, strict bundle validator, and `agy plugin validate` runner.
   - `@agy/plugin-utils` — atomic file/JSON writes, advisory locks, `file://` URI decoding, git repo root canonicalization, SHA-256 keys, and path containment checks.

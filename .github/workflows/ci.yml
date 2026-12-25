@@ -41,3 +41,34 @@ jobs:
           else
             pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
           fi
+
+      - name: Verify @agy/site on external catalog or logo changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              BASE="$PR_BASE_SHA"
+            fi
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            BASE="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE="HEAD~1"
+          fi
+
+          if [ -z "$BASE" ]; then
+            echo "No diff base available (initial push); verifying @agy/site"
+            pnpm nx run-many -p @agy/site -t typecheck,build,test,validate --output-style=stream
+          else
+            CHANGED="$(git diff --name-only "$BASE" HEAD)"
+            if printf '%s\n' "$CHANGED" | grep -Eq '^marketplace\.json$|^plugins/[^/]+/plugin\.json$|^plugins/[^/]+/assets/logo\.svg$'; then
+              echo "Catalog or logo change detected against $BASE; verifying @agy/site"
+              pnpm nx run-many -p @agy/site -t typecheck,build,test,validate --output-style=stream
+            else
+              echo "No external catalog or logo changes detected against $BASE"
+            fi
+          fi
