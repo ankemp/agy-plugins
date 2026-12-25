@@ -10,7 +10,8 @@
       "!{projectRoot}/**/*.test.*",
       "!{projectRoot}/**/test/**/*",
       "!{projectRoot}/**/tests/**/*",
-      "!{projectRoot}/README.md"
+      "!{projectRoot}/README.md",
+      "!{projectRoot}/scripts/preview.*"
     ],
     "sharedGlobals": [
       "{workspaceRoot}/pnpm-workspace.yaml",
@@ -62,6 +63,12 @@
       ]
     },
     "release": {
+      "cache": false
+    },
+    "preview": {
+      "dependsOn": [
+        "build"
+      ],
       "cache": false
     }
   },
