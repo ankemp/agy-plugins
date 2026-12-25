@@ -35,9 +35,9 @@ jobs:
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            pnpm nx affected -t typecheck,build,test,validate --base="${{ github.event.pull_request.base.sha }}"
+            pnpm nx affected -t typecheck,build,test,validate --output-style=stream --base="${{ github.event.pull_request.base.sha }}"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1 && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            pnpm nx affected -t typecheck,build,test,validate --base="${{ github.event.before }}"
+            pnpm nx affected -t typecheck,build,test,validate --output-style=stream --base="${{ github.event.before }}"
           else
-            pnpm nx run-many -t typecheck,build,test,validate
+            pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
           fi

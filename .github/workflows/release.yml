@@ -55,7 +55,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Typecheck, build, test, and validate all plugins
-        run: pnpm nx run-many -t typecheck,build,test,validate
+        run: pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
 
       - name: Package per-plugin release zips and SHA-256 sums
         run: pnpm plugins:zip
