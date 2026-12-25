@@ -103,16 +103,19 @@ export function getMimeType(filePath) {
 
 /**
  * Constant-time check for `X-Sidecar-Token` header or `?token=` query param.
- * Returns true if `expectedToken` is empty/unset.
+ * Fails closed and returns `false` if `expectedToken` is missing, empty, or not a string.
  * @param {import('node:http').IncomingMessage} req
  * @param {URL} url
  * @param {string} expectedToken
+ * @returns {boolean}
  */
 export function isTokenValid(req, url, expectedToken) {
-  if (!expectedToken) return true;
-  const rawHeader = req.headers['x-sidecar-token'];
+  if (typeof expectedToken !== 'string' || expectedToken.length === 0) {
+    return false;
+  }
+  const rawHeader = req?.headers?.['x-sidecar-token'];
   const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-  const candidate = String(headerVal || url.searchParams.get('token') || '');
+  const candidate = String(headerVal || url?.searchParams?.get('token') || '');
   const a = Buffer.from(candidate, 'utf8');
   const b = Buffer.from(expectedToken, 'utf8');
   if (a.length !== b.length) return false;

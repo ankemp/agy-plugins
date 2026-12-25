@@ -278,6 +278,63 @@ describe('review router and standalone server', () => {
     assert.equal(getRes.status, 405);
   });
 
+  test('fails closed when uiToken is missing or empty in attachRouterHttpHandler, createStandaloneServer, and host startup', async () => {
+    const dummyRouter = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+
+    for (const invalidToken of [undefined, '', null, 123]) {
+      const mockServer = http.createServer();
+      assert.throws(
+        () => mainModule.attachRouterHttpHandler(mockServer, { router: dummyRouter, uiToken: invalidToken }),
+        /non-empty uiToken/i,
+      );
+      await assert.rejects(
+        () => createStandaloneServer({ router: dummyRouter, uiToken: invalidToken, port: 0 }),
+        /non-empty uiToken/i,
+      );
+    }
+
+    await assert.rejects(
+      () => createStandaloneServer({ router: dummyRouter, port: 0 }),
+      /non-empty uiToken/i,
+    );
+
+    const mainPath = path.resolve(process.cwd(), 'sidecars/review/main.mjs');
+    for (const emptyEnvToken of ['', undefined]) {
+      const childEnv = {
+        ...process.env,
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+        ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+        ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
+        ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+        ANTIGRAVITY_DATA_DIR: dataDir,
+      };
+      if (emptyEnvToken === undefined) {
+        delete childEnv.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+      } else {
+        childEnv.ANTIGRAVITY_SIDECAR_UI_TOKEN = emptyEnvToken;
+      }
+      const res = spawnSync(process.execPath, [mainPath], {
+        env: childEnv,
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+      assert.notEqual(res.status, 0);
+      assert.match(`${res.stdout}\n${res.stderr}`, /ANTIGRAVITY_SIDECAR_UI_TOKEN/);
+    }
+  });
+
   test('registers context, returns summary, and generates open-url with live ephemeral port', async () => {
     const ctxRes = await postJson(
       baseUrl,

@@ -23,7 +23,13 @@ const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-function buildMockPreloadJs(uiToken = '') {
+function assertNonEmptyUiToken(uiToken, caller) {
+  if (typeof uiToken !== 'string' || uiToken.length === 0) {
+    throw new Error(`${caller} requires a non-empty uiToken`);
+  }
+}
+
+function buildMockPreloadJs(uiToken) {
   return createMockPreloadScript({ token: uiToken, includeUi: true, includeAuth: true });
 }
 
@@ -105,11 +111,12 @@ function readJsonRequestBody(req, res, url, onReady) {
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
  *   },
- *   uiToken?: string,
+ *   uiToken: string,
  *   fallbackHandler?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void,
  * }} options
  */
-export function attachRouterHttpHandler(server, { router, uiToken = '', fallbackHandler }) {
+export function attachRouterHttpHandler(server, { router, uiToken, fallbackHandler }) {
+  assertNonEmptyUiToken(uiToken, 'attachRouterHttpHandler');
   return attachHttpRouter(server, {
     fallbackHandler,
     onClose: () => router.close?.(),
@@ -255,12 +262,13 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
  *   },
- *   uiToken?: string,
+ *   uiToken: string,
  *   port?: number,
  * }} options
  * @returns {Promise<import('node:http').Server>}
  */
-export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
+export async function createStandaloneServer({ router, uiToken, port = 0 }) {
+  assertNonEmptyUiToken(uiToken, 'createStandaloneServer');
   const mockPreloadJs = buildMockPreloadJs(uiToken);
   const server = createServer();
 
@@ -324,9 +332,14 @@ async function startMain() {
   const hasSidecarEnv = hasHostSidecarEnv(process.env);
 
   if (hasSidecarEnv) {
+    const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+    if (typeof uiToken !== 'string' || uiToken.length === 0) {
+      throw new Error(
+        'ANTIGRAVITY_SIDECAR_UI_TOKEN must be set to a non-empty string in host sidecar mode',
+      );
+    }
     const { SidecarApp } = await import('sidecar_sdk');
     const app = new SidecarApp();
-    const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
     let boundPort = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
 
