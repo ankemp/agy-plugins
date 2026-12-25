@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDirectExecution } from '@agy/sidecar-server';
+import { isDirectExecution, runPreviewCli } from '@agy/sidecar-server';
 
 import { createStandaloneServer } from '../sidecars/review/main.mjs';
 import { createReviewRouter } from '../sidecars/review/lib/router.mjs';
@@ -208,43 +208,6 @@ function seedPreviewState({ dataDir, canonicalRepoDir, headSha }) {
   return state;
 }
 
-function parsePort(argv, processEnv = process.env) {
-  let rawPort;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--port') {
-      rawPort = argv[i + 1];
-      if (rawPort === undefined || rawPort === '') {
-        throw new Error('Missing value for --port');
-      }
-      i += 1;
-    } else if (arg.startsWith('--port=')) {
-      rawPort = arg.slice('--port='.length);
-      if (rawPort === '') {
-        throw new Error('Missing value for --port');
-      }
-    }
-  }
-
-  if (rawPort === undefined && processEnv.PORT !== undefined && processEnv.PORT !== '') {
-    rawPort = processEnv.PORT;
-  }
-
-  if (rawPort === undefined) {
-    return DEFAULT_PORT;
-  }
-
-  if (!/^\d+$/.test(rawPort)) {
-    throw new Error(`Invalid port: "${rawPort}". Expected an integer between 0 and 65535.`);
-  }
-
-  const parsed = Number(rawPort);
-  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-    throw new Error(`Invalid port: "${rawPort}". Expected an integer between 0 and 65535.`);
-  }
-  return parsed;
-}
-
 /**
  * Start a seeded standalone preview server for agy-review-board on 127.0.0.1.
  *
@@ -262,12 +225,33 @@ export async function startPreview({
 } = {}) {
   assertBuiltBundle();
 
+  const ownsTempRoot = !tempRoot;
   const root = tempRoot || fs.mkdtempSync(path.join(os.tmpdir(), 'agy-review-board-preview-'));
   const repoDir = path.join(root, 'sample-repo');
   const dataDir = path.join(root, 'data');
 
   let router = null;
   let server = null;
+
+  const teardown = async () => {
+    try {
+      try {
+        router?.close?.();
+      } catch {
+        // ignore router close errors during teardown
+      }
+      if (server) {
+        await new Promise((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections?.();
+        });
+      }
+    } finally {
+      if (ownsTempRoot && !keepTempDir) {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  };
 
   try {
     const { headSha, canonicalRepoDir } = seedSampleRepo(repoDir);
@@ -294,32 +278,14 @@ export async function startPreview({
 
     const encodedToken = encodeURIComponent(uiToken);
     const encodedRepo = encodeURIComponent(canonicalRepoDir);
-    const launcherLightUrl = `http://${BIND_HOST}:${boundPort}/?theme=light&token=${encodedToken}`;
-    const launcherDarkUrl = `http://${BIND_HOST}:${boundPort}/?theme=dark&token=${encodedToken}`;
+    const launcherLightUrl = `http://${BIND_HOST}:${boundPort}/?theme=light&workspace=${encodedRepo}&token=${encodedToken}`;
+    const launcherDarkUrl = `http://${BIND_HOST}:${boundPort}/?theme=dark&workspace=${encodedRepo}&token=${encodedToken}`;
     const reviewUrl = `http://${BIND_HOST}:${boundPort}/review?repo=${encodedRepo}&token=${encodedToken}`;
 
     let closePromise = null;
     const close = () => {
       if (!closePromise) {
-        closePromise = (async () => {
-          try {
-            try {
-              router?.close?.();
-            } catch {
-              // ignore router close errors during teardown
-            }
-            if (server) {
-              await new Promise((resolve) => {
-                server.close(() => resolve());
-                server.closeAllConnections?.();
-              });
-            }
-          } finally {
-            if (!keepTempDir) {
-              fs.rmSync(root, { recursive: true, force: true });
-            }
-          }
-        })();
+        closePromise = teardown();
       }
       return closePromise;
     };
@@ -335,50 +301,20 @@ export async function startPreview({
       close,
     };
   } catch (err) {
-    try {
-      router?.close?.();
-    } catch {
-      // ignore
-    }
-    if (server) {
-      await new Promise((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections?.();
-      });
-    }
-    if (!keepTempDir && !tempRoot) {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    await teardown();
     throw err;
   }
 }
 
 if (isDirectExecution(import.meta.url)) {
-  let port;
-  try {
-    port = parsePort(process.argv.slice(2), process.env);
-  } catch (err) {
-    console.error(`[agy-review-board:preview] ${err.message}`);
-    process.exit(1);
-  }
-
-  try {
-    const preview = await startPreview({ port });
-    console.log(`[agy-review-board:preview] Launcher (Light): ${preview.launcherLightUrl}`);
-    console.log(`[agy-review-board:preview] Launcher (Dark):  ${preview.launcherDarkUrl}`);
-    console.log(`[agy-review-board:preview] Review SPA:       ${preview.reviewUrl}`);
-
-    let shuttingDown = false;
-    const shutdown = () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      preview.close().finally(() => process.exit(0));
-    };
-
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-  } catch (err) {
-    console.error('[agy-review-board:preview] Failed to start preview:', err);
-    process.exit(1);
-  }
+  await runPreviewCli({
+    label: 'agy-review-board:preview',
+    defaultPort: DEFAULT_PORT,
+    startPreview,
+    printUrls: (preview, logger) => {
+      logger.log(`[agy-review-board:preview] Launcher (Light): ${preview.launcherLightUrl}`);
+      logger.log(`[agy-review-board:preview] Launcher (Dark):  ${preview.launcherDarkUrl}`);
+      logger.log(`[agy-review-board:preview] Review SPA:       ${preview.reviewUrl}`);
+    },
+  });
 }

@@ -80,6 +80,6 @@ Always open the **exact seeded URLs printed to stdout** by `preview.mjs` (`agy-t
 | Plugin & Surface | Command | Port | URL / Theme-Switching Mechanism | Required Viewports |
 | :--- | :--- | :--- | :--- | :--- |
 | `agy-todo` (`AUX_PANE`) | `pnpm nx run agy-todo:preview` | `4810` | Printed `Light:` (`/?theme=light&workspace=...`) and `Dark:` (`/?theme=dark&workspace=...`) URLs | `360×800`, `900×800` |
-| `agy-review-board` launcher (`AUX_PANE`) | `pnpm nx run agy-review-board:preview` | `4173` | Printed `Launcher (Light):` (`/?theme=light&token=...`) and `Launcher (Dark):` (`/?theme=dark&token=...`) URLs (workspace seeded in `context.json`) | `360×800`, `900×800` |
+| `agy-review-board` launcher (`AUX_PANE`) | `pnpm nx run agy-review-board:preview` | `4173` | Printed `Launcher (Light):` (`/?theme=light&workspace=...&token=...`) and `Launcher (Dark):` (`/?theme=dark&workspace=...&token=...`) URLs | `360×800`, `900×800` |
 | `agy-review-board` SPA (`/review`) | `pnpm nx run agy-review-board:preview` | `4173` | Printed `Review SPA:` (`/review?repo=...&token=...`); switch theme via browser `prefers-color-scheme` emulation or TopBar theme toggle button (`/review` does not read `?theme=`) | `1280×800` |
 | `agy-project-manager` MCP App | `pnpm nx run agy-project-manager:preview` | `4820` | Printed `Light:` (`/?theme=light`) and `Dark:` (`/?theme=dark`) mock-host URLs | `1280×800` |
