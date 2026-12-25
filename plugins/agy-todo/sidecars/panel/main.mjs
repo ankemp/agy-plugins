@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -6,6 +7,7 @@ import {
   createMockPreloadScript,
   hasSidecarEnv,
   isDirectExecution,
+  isTokenValid,
   readRequestBody as readSharedRequestBody,
 } from '@agy/sidecar-server';
 
@@ -41,48 +43,44 @@ const STATIC_ROUTES = [
   { path: '/vendor/cm6-bundle.js', file: 'vendor/cm6-bundle.js', contentType: 'application/javascript; charset=utf-8' },
 ];
 
-const STANDALONE_PRELOAD_JS = createMockPreloadScript({
-  includeUi: false,
-  includeAuth: false,
-  themePresets: {
-    light: {
-      '--background': '#f7f7f8',
-      '--foreground': '#1d1f21',
-      '--card': '#ffffff',
-      '--card-border': 'rgba(0, 0, 0, 0.10)',
-      '--border': 'rgba(0, 0, 0, 0.08)',
-      '--primary': '#007acc',
-      '--primary-foreground': '#ffffff',
-      '--secondary': '#e6e7e9',
-      '--secondary-foreground': '#3d4348',
-      '--muted': '#eff0f1',
-      '--muted-foreground': '#5d676f',
-      '--placeholder': '#9da5ab',
-      '--error': '#cb3d3d',
-      '--ring': 'rgba(0, 122, 204, 0.70)',
-      '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-      '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-    },
-    dark: {
-      '--background': '#111318',
-      '--foreground': '#e5e7eb',
-      '--card': '#181b22',
-      '--card-border': 'rgba(255, 255, 255, 0.10)',
-      '--border': 'rgba(255, 255, 255, 0.08)',
-      '--primary': '#3b9eff',
-      '--primary-foreground': '#0b1017',
-      '--secondary': '#232732',
-      '--secondary-foreground': '#c7ccd4',
-      '--muted': '#1c2029',
-      '--muted-foreground': '#949ba6',
-      '--placeholder': '#69707d',
-      '--error': '#ef6461',
-      '--ring': 'rgba(59, 158, 255, 0.70)',
-      '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-      '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-    },
+const STANDALONE_THEME_PRESETS = {
+  light: {
+    '--background': '#f7f7f8',
+    '--foreground': '#1d1f21',
+    '--card': '#ffffff',
+    '--card-border': 'rgba(0, 0, 0, 0.10)',
+    '--border': 'rgba(0, 0, 0, 0.08)',
+    '--primary': '#007acc',
+    '--primary-foreground': '#ffffff',
+    '--secondary': '#e6e7e9',
+    '--secondary-foreground': '#3d4348',
+    '--muted': '#eff0f1',
+    '--muted-foreground': '#5d676f',
+    '--placeholder': '#9da5ab',
+    '--error': '#cb3d3d',
+    '--ring': 'rgba(0, 122, 204, 0.70)',
+    '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+    '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
   },
-});
+  dark: {
+    '--background': '#111318',
+    '--foreground': '#e5e7eb',
+    '--card': '#181b22',
+    '--card-border': 'rgba(255, 255, 255, 0.10)',
+    '--border': 'rgba(255, 255, 255, 0.08)',
+    '--primary': '#3b9eff',
+    '--primary-foreground': '#0b1017',
+    '--secondary': '#232732',
+    '--secondary-foreground': '#c7ccd4',
+    '--muted': '#1c2029',
+    '--muted-foreground': '#949ba6',
+    '--placeholder': '#69707d',
+    '--error': '#ef6461',
+    '--ring': 'rgba(59, 158, 255, 0.70)',
+    '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+    '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+  },
+};
 
 function readPublicAsset(filename) {
   return readFileSync(join(PUBLIC_DIR, filename), 'utf8');
@@ -235,8 +233,10 @@ export function createApiRoutes(
         if (d.editor !== undefined && typeof d.editor !== 'string') {
           throw new ValidationError('editor must be a string');
         }
-        if (d.customCommand !== undefined && typeof d.customCommand !== 'string') {
-          throw new ValidationError('customCommand must be a string');
+        if (d.customCommand !== undefined) {
+          throw new ValidationError(
+            'customCommand override is not allowed; configure customEditorCommand in settings',
+          );
         }
 
         const filePath = await fileStore.resolveManagedFilePath({
@@ -246,14 +246,14 @@ export function createApiRoutes(
         });
 
         let editor = typeof d.editor === 'string' ? d.editor.trim() : '';
-        let customCommand = typeof d.customCommand === 'string' ? d.customCommand : '';
+        let customCommand = '';
 
-        if (!editor || (editor === 'custom' && !customCommand)) {
+        if (!editor || editor === 'custom') {
           const settings = await fileStore.getSettings();
           if (!editor) {
             editor = settings.defaultEditor;
           }
-          if (!customCommand) {
+          if (editor === 'custom') {
             customCommand = settings.customEditorCommand;
           }
         }
@@ -303,21 +303,71 @@ async function readRequestBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
   }
 }
 
-function startStandaloneServer(store, port, fileStore, editorRunner) {
+function isAllowedHostAndOrigin(req, boundPort) {
+  const rawHost = req.headers.host;
+  if (typeof rawHost !== 'string') {
+    return false;
+  }
+  const host = rawHost.trim().toLowerCase();
+  const allowedHosts = new Set([
+    `${BIND_HOST}:${boundPort}`,
+    `localhost:${boundPort}`,
+  ]);
+  if (!allowedHosts.has(host)) {
+    return false;
+  }
+
+  const rawOrigin = req.headers.origin;
+  if (rawOrigin !== undefined) {
+    if (typeof rawOrigin !== 'string') {
+      return false;
+    }
+    const origin = rawOrigin.trim().toLowerCase();
+    if (origin !== `http://${host}`) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function hasJsonContentType(req) {
+  const raw = req.headers['content-type'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const mediaType = value.split(';', 1)[0].trim().toLowerCase();
+  return mediaType === 'application/json';
+}
+
+function startStandaloneServer(store, port, fileStore, editorRunner, uiToken) {
+  const sessionToken =
+    uiToken ||
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+    randomBytes(16).toString('hex');
+  const standalonePreloadJs = createMockPreloadScript({
+    token: sessionToken,
+    includeUi: false,
+    includeAuth: false,
+    themePresets: STANDALONE_THEME_PRESETS,
+  });
+
   const staticHandlers = new Map();
   for (const route of STATIC_ROUTES) {
     staticHandlers.set(route.path, () =>
       buildResponse(null, 200, route.contentType, readPublicAsset(route.file)),
     );
   }
-  staticHandlers.set('/preload.js', () =>
-    buildResponse(
-      null,
-      200,
-      'application/javascript; charset=utf-8',
-      STANDALONE_PRELOAD_JS,
-    ),
-  );
+  staticHandlers.set('/preload.js', () => ({
+    status: 200,
+    contentType: 'application/javascript; charset=utf-8',
+    headers: {
+      'Cache-Control': 'no-store',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+    },
+    body: standalonePreloadJs,
+  }));
 
   const apiHandlers = new Map();
   for (const route of createApiRoutes(store, null, fileStore, editorRunner)) {
@@ -329,13 +379,32 @@ function startStandaloneServer(store, port, fileStore, editorRunner) {
 
   const server = createServer(async (req, res) => {
     try {
-      const url = new URL(req.url || '/', `http://${BIND_HOST}`);
+      const addr = server.address();
+      const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+      const url = new URL(req.url || '/', `http://${BIND_HOST}:${boundPort}`);
 
       if (req.method === 'GET' && staticHandlers.has(url.pathname)) {
         const result = staticHandlers.get(url.pathname)();
-        res.writeHead(result.status, { 'Content-Type': result.contentType });
+        res.writeHead(result.status, {
+          'Content-Type': result.contentType,
+          ...(result.headers || {}),
+        });
         res.end(result.body);
         return;
+      }
+
+      if (url.pathname.startsWith('/api/')) {
+        if (!isAllowedHostAndOrigin(req, boundPort)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden' }));
+          return;
+        }
+
+        if (!isTokenValid(req, url, sessionToken)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
       }
 
       if (apiHandlers.has(url.pathname)) {
@@ -343,6 +412,16 @@ function startStandaloneServer(store, port, fileStore, editorRunner) {
         if (!methodMap.has(req.method)) {
           res.writeHead(405, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+          return;
+        }
+
+        const contentLength = Number(req.headers['content-length']);
+        const hasDeclaredBody =
+          (Number.isFinite(contentLength) && contentLength > 0) ||
+          Boolean(req.headers['transfer-encoding']);
+        if (req.method === 'POST' && hasDeclaredBody && !hasJsonContentType(req)) {
+          res.writeHead(415, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unsupported Media Type' }));
           return;
         }
 
@@ -367,6 +446,11 @@ function startStandaloneServer(store, port, fileStore, editorRunner) {
           throw err;
         }
         if (rawBody.trim() !== '') {
+          if (req.method === 'POST' && !hasJsonContentType(req)) {
+            res.writeHead(415, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Unsupported Media Type' }));
+            return;
+          }
           let parsed;
           try {
             parsed = JSON.parse(rawBody);
@@ -405,6 +489,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner) {
       resolveServer({
         mode: 'standalone',
         port: addr && typeof addr === 'object' ? addr.port : port,
+        uiToken: sessionToken,
         server,
         close: () =>
           new Promise((resolveClose) => {
@@ -468,15 +553,20 @@ export async function startServer(options = {}) {
       ? Number(process.env.PORT)
       : DEFAULT_STANDALONE_PORT);
 
-  return startStandaloneServer(store, port, fileStore, editorRunner);
+  const uiToken =
+    options.uiToken ||
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+    randomBytes(16).toString('hex');
+
+  return startStandaloneServer(store, port, fileStore, editorRunner, uiToken);
 }
 
 if (isDirectExecution(import.meta.url)) {
   startServer()
-    .then(({ mode, port }) => {
+    .then(({ mode, port, uiToken }) => {
       if (mode === 'standalone') {
         console.log(
-          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}`,
+          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}/?token=${uiToken}`,
         );
       }
     })
