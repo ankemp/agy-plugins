@@ -383,3 +383,100 @@ export function initSseStream(res, { keepaliveMs = 20_000 } = {}) {
     },
   };
 }
+
+/**
+ * Parse a preview server port (`0..65535`) from CLI args or `env.PORT`.
+ * Supports `--port <n>` and `--port=<n>`, falling back to `defaultPort`.
+ * @param {string[]} argv
+ * @param {number} defaultPort
+ * @param {NodeJS.ProcessEnv} [env=process.env]
+ * @returns {number}
+ */
+export function parsePreviewPort(argv, defaultPort, env = process.env) {
+  let raw;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--port') {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('--')) {
+        throw new Error('Missing value for --port');
+      }
+      raw = next;
+      i += 1;
+    } else if (arg.startsWith('--port=')) {
+      raw = arg.slice('--port='.length);
+    }
+  }
+
+  if (raw === undefined) {
+    const envPort = env?.PORT;
+    if (envPort !== undefined && String(envPort).trim() !== '') {
+      raw = envPort;
+    } else {
+      raw = defaultPort;
+    }
+  }
+
+  const normalized = String(raw).trim();
+  if (!/^\d+$/.test(normalized)) {
+    throw new Error(`Invalid port "${raw}": expected an integer between 0 and 65535`);
+  }
+  const port = Number(normalized);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid port "${raw}": expected an integer between 0 and 65535`);
+  }
+  return port;
+}
+
+/**
+ * Run a preview CLI lifecycle: parse port, start preview, print URLs, and handle shutdown.
+ * @param {{
+ *   label: string,
+ *   defaultPort: number,
+ *   startPreview: (opts: { port: number }) => Promise<{ close: () => Promise<unknown> | unknown }>,
+ *   printUrls: (preview: any, logger: Pick<Console, 'log' | 'error'>) => void,
+ *   argv?: string[],
+ *   env?: NodeJS.ProcessEnv,
+ *   proc?: Pick<NodeJS.Process, 'once' | 'exit'>,
+ *   logger?: Pick<Console, 'log' | 'error'>,
+ * }} options
+ * @returns {Promise<void>}
+ */
+export async function runPreviewCli({
+  label,
+  defaultPort,
+  startPreview,
+  printUrls,
+  argv = process.argv.slice(2),
+  env = process.env,
+  proc = process,
+  logger = console,
+}) {
+  try {
+    const port = parsePreviewPort(argv, defaultPort, env);
+    const preview = await startPreview({ port });
+    printUrls(preview, logger);
+
+    let closing = false;
+    const shutdown = () => {
+      if (closing) return;
+      closing = true;
+      let closePromise;
+      try {
+        closePromise = Promise.resolve(preview.close());
+      } catch {
+        closePromise = Promise.resolve();
+      }
+      closePromise.then(
+        () => proc.exit(0),
+        () => proc.exit(0),
+      );
+    };
+
+    proc.once('SIGINT', shutdown);
+    proc.once('SIGTERM', shutdown);
+  } catch (err) {
+    logger.error(`[${label}] ${err?.message || err}`);
+    proc.exit(1);
+  }
+}
