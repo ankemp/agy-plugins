@@ -31,6 +31,9 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Test workflow files
+        run: node --test scripts/workflows.test.mjs
+
       - name: Typecheck, build, test, and validate
         shell: bash
         run: |
