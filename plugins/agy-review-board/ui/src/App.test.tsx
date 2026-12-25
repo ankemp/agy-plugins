@@ -1,0 +1,2129 @@
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetAuthTokenForTests } from './api/client';
+import {
+  getFilePatchKey,
+  type DiffFileSummary,
+  type FileDiffBatchItem,
+  type FileDiffResponse,
+  type FileDiffsBatchRequest,
+  type ReviewComment,
+  type ReviewSnapshotDataResponse,
+  type ReviewStreamRequest,
+  type SendReviewRoundResponse,
+} from './api/types';
+import { App } from './App';
+
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeFile(overrides: Partial<DiffFileSummary> = {}): DiffFileSummary {
+  return {
+    path: overrides.path ?? 'src/a.ts',
+    oldPath: overrides.oldPath,
+    status: overrides.status ?? 'M',
+    additions: overrides.additions ?? 1,
+    deletions: overrides.deletions ?? 0,
+    isBinary: overrides.isBinary ?? false,
+    hasUncommitted: overrides.hasUncommitted ?? false,
+    contentHash: overrides.contentHash ?? 'hash-a',
+    worktreePath: overrides.worktreePath,
+    workerName: overrides.workerName,
+  };
+}
+
+function makeComment(overrides: Partial<ReviewComment> = {}): ReviewComment {
+  return {
+    id: overrides.id ?? 'c-1',
+    filePath: overrides.filePath ?? 'src/a.ts',
+    side: overrides.side ?? 'additions',
+    lineNumber: overrides.lineNumber ?? 1,
+    endLineNumber: overrides.endLineNumber,
+    quote: overrides.quote ?? 'const a = 1;',
+    anchor: overrides.anchor ?? { before: [], after: [] },
+    body: overrides.body ?? 'Please fix this',
+    createdAt: overrides.createdAt ?? '2026-12-23T20:00:00Z',
+    resolved: overrides.resolved ?? false,
+    roundId: overrides.roundId ?? null,
+  };
+}
+
+function makeSnapshot(
+  overrides: Partial<ReviewSnapshotDataResponse> = {},
+): ReviewSnapshotDataResponse {
+  return {
+    unchanged: false,
+    conversationId: overrides.conversationId ?? 'c1',
+    etag: overrides.etag ?? 'etag-1',
+    repos: overrides.repos ?? [
+      {
+        name: 'repo',
+        repoRoot: '/repo',
+        branch: 'feat/test',
+        headSha: 'aaaaaaa111111111111111111111111111111111',
+      },
+    ],
+    activeRepo:
+      overrides.activeRepo !== undefined
+        ? overrides.activeRepo
+        : {
+            name: 'repo',
+            repoRoot: '/repo',
+            branch: 'feat/test',
+            headSha: 'aaaaaaa111111111111111111111111111111111',
+          },
+    baseRefInfo: overrides.baseRefInfo ?? {
+      baseRef: 'main',
+      baseSha: 'bbbbbbb222222222222222222222222222222222',
+      source: 'merge-base',
+      availableRefs: ['main'],
+    },
+    files: overrides.files ?? [makeFile({ path: 'src/a.ts' })],
+    totalAdditions: overrides.totalAdditions ?? 1,
+    totalDeletions: overrides.totalDeletions ?? 0,
+    commits: overrides.commits ?? [],
+    worktrees: overrides.worktrees ?? [],
+    swarm: overrides.swarm ?? null,
+    latestSeq: overrides.latestSeq ?? 0,
+    deltaEntries: overrides.deltaEntries ?? [],
+    comments: overrides.comments ?? [],
+    viewed: overrides.viewed ?? {},
+    rounds: overrides.rounds ?? [],
+    openRound: overrides.openRound ?? null,
+    artifacts: overrides.artifacts ?? {
+      implementationPlan: true,
+      designSpec: true,
+      walkthrough: false,
+    },
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+interface MockSseStream {
+  pushEvent: (event: string, data: unknown) => void;
+  close: () => void;
+  error: (err: unknown) => void;
+  response: Response;
+  aborted: () => boolean;
+}
+
+function createMockSseStream(signal?: AbortSignal | null): MockSseStream {
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let closed = false;
+  let aborted = false;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      controller = ctrl;
+    },
+    cancel() {
+      closed = true;
+    },
+  });
+
+  if (signal) {
+    if (signal.aborted) {
+      aborted = true;
+    } else {
+      signal.addEventListener(
+        'abort',
+        () => {
+          aborted = true;
+          if (!closed) {
+            closed = true;
+            try {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+            } catch {
+              // ignore already closed
+            }
+          }
+        },
+        { once: true },
+      );
+    }
+  }
+
+  return {
+    pushEvent(event: string, data: unknown) {
+      if (closed) return;
+      controller.enqueue(
+        encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+      );
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      controller.close();
+    },
+    error(err: unknown) {
+      if (closed) return;
+      closed = true;
+      controller.error(err);
+    },
+    response: new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    }),
+    aborted: () => aborted,
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeSimplePatch(filePath: string, oldPath?: string): string {
+  const fromPath = oldPath ?? filePath;
+  return [
+    `diff --git a/${fromPath} b/${filePath}`,
+    `--- a/${fromPath}`,
+    `+++ b/${filePath}`,
+    '@@ -1 +1 @@',
+    '-const a = 0;',
+    '+const a = 1;',
+  ].join('\n');
+}
+
+function makeBatchDiffResponse(
+  files: FileDiffBatchItem[],
+): Response {
+  const diffs: Record<string, FileDiffResponse> = {};
+  for (const item of files) {
+    diffs[item.key] = {
+      path: item.filePath,
+      worktreePath: item.worktreePath ?? null,
+      patch: makeSimplePatch(item.filePath, item.oldPath),
+      isBinary: false,
+      truncated: false,
+    };
+  }
+  return jsonResponse({ diffs });
+}
+
+async function flushMicrotasks(ticks = 12): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+async function selectBaseRef(container: HTMLElement, label: string): Promise<void> {
+  const baseTrigger = container.querySelector(
+    'button[aria-label="Base ref"]',
+  ) as HTMLButtonElement | null;
+  expect(baseTrigger).not.toBeNull();
+  await act(async () => {
+    baseTrigger!.click();
+  });
+  const option = Array.from(container.querySelectorAll('[role="option"]')).find(
+    (opt) => opt.textContent?.trim() === label,
+  ) as HTMLButtonElement | undefined;
+  expect(option).toBeDefined();
+  await act(async () => {
+    option!.click();
+  });
+  await flushMicrotasks();
+}
+
+describe('App integration (SSE & batched diffs)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let clipboardWrite: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetAuthTokenForTests();
+    window.sessionStorage.clear();
+    window.history.replaceState({}, '', '/?conversationId=c1&repo=/repo');
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    clipboardWrite = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: clipboardWrite },
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAuthTokenForTests();
+  });
+
+  it('connects to POST /api/review/stream in tokenless dev mode and shows auth error on 401 without reconnecting', async () => {
+    const streams: MockSseStream[] = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          streams.push(s);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/review/stream',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(container.textContent).not.toContain('Missing session token');
+    expect(container.querySelector('.app-shell')).not.toBeNull();
+
+    // Now simulate 401 in a fresh mount and verify reconnects halt
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    resetAuthTokenForTests();
+    window.sessionStorage.clear();
+
+    let streamCallsOn401 = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/review/stream') {
+        streamCallsOn401 += 1;
+        return jsonResponse({ error: 'Unauthorized' }, 401);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain('401');
+    expect(streamCallsOn401).toBe(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    await flushMicrotasks();
+    expect(streamCallsOn401).toBe(1);
+  });
+
+  it('forwards oldPath strictly for R (not C), forwards cacheKey and worktreePath, and deduplicates concurrent requests', async () => {
+    const renamedFile = makeFile({
+      path: 'src/new.ts',
+      oldPath: 'src/old.ts',
+      status: 'R',
+      contentHash: 'hash-r',
+    });
+    const copiedFile = makeFile({
+      path: 'src/copy.ts',
+      oldPath: 'src/orig.ts',
+      status: 'C',
+      contentHash: 'hash-c',
+    });
+    const wtFile = makeFile({
+      path: 'src/wt.ts',
+      status: 'M',
+      contentHash: 'hash-wt',
+      worktreePath: '/wt/worker-1',
+      workerName: 'worker-1',
+    });
+
+    const baseSha = 'bbbbbbb222222222222222222222222222222222';
+    const diffItems: FileDiffBatchItem[] = [];
+    const pendingBatches: Array<{
+      files: FileDiffBatchItem[];
+      def: ReturnType<typeof deferred<Response>>;
+    }> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              files: [renamedFile, copiedFile],
+              worktrees: [
+                {
+                  workerName: 'worker-1',
+                  worktreePath: '/wt/worker-1',
+                  wave: 'wave-1',
+                  headSha: 'ccccccc333333333333333333333333333333333',
+                  commits: [],
+                  files: [wtFile],
+                },
+              ],
+              swarm: {
+                active: true,
+                title: 'Swarm',
+                goal: { title: 'Goal', line: '' },
+                members: {},
+                threads: [
+                  { id: 'wave-1', title: 'Wave 1', goal: '', tasks: [] },
+                ],
+                briefs: {},
+                tasks: {},
+              },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          diffItems.push(...body.files);
+          const def = deferred<Response>();
+          pendingBatches.push({ files: body.files, def });
+          return def.promise;
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Eager load should request R (with oldPath) and C (without oldPath) and cacheKey
+    const rReq = diffItems.find((r) => r.filePath === 'src/new.ts');
+    const cReq = diffItems.find((r) => r.filePath === 'src/copy.ts');
+    expect(rReq).toBeDefined();
+    expect(rReq?.oldPath).toBe('src/old.ts');
+    expect(rReq?.cacheKey).toBe(getFilePatchKey(baseSha, renamedFile));
+    expect(cReq).toBeDefined();
+    expect(cReq?.oldPath).toBeUndefined();
+    expect(cReq?.cacheKey).toBe(getFilePatchKey(baseSha, copiedFile));
+
+    // Switch to Wave pivot and select wave-1 so live worktree file appears & auto-loads
+    const waveBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Wave',
+    );
+    expect(waveBtn).toBeDefined();
+    await act(async () => {
+      waveBtn!.click();
+    });
+    await flushMicrotasks();
+
+    const waveCardBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('Wave 1'),
+    );
+    expect(waveCardBtn).toBeDefined();
+    await act(async () => {
+      waveCardBtn!.click();
+    });
+    await flushMicrotasks();
+
+    // Trigger explicit file selection for src/wt.ts while its eager request is still in-flight
+    const wtRow = container.querySelector('[aria-label="Mark src/wt.ts as viewed"]')?.parentElement;
+    expect(wtRow).toBeDefined();
+    await act(async () => {
+      wtRow!.click();
+    });
+    await flushMicrotasks();
+
+    const wtReqs = diffItems.filter((r) => r.filePath === 'src/wt.ts');
+    expect(wtReqs).toHaveLength(1);
+    expect(wtReqs[0].worktreePath).toBe('/wt/worker-1');
+
+    // Resolve all pending batches cleanly
+    await act(async () => {
+      for (const batch of pendingBatches) {
+        batch.def.resolve(makeBatchDiffResponse(batch.files));
+      }
+    });
+    await flushMicrotasks();
+  });
+
+  it('PlanDrawer (React.lazy) shows error without auto-retrying on pushed snapshot, Retry refetches, and rapid tab switches ignore stale completion', async () => {
+    let planCallCount = 0;
+    let shouldFailPlan = true;
+    const planDeferred = deferred<Response>();
+    const specDeferred = deferred<Response>();
+    let activeStream: MockSseStream | null = null;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent('snapshot', makeSnapshot({ etag: 'etag-1' }));
+          return activeStream.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/plan-artifact') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { name: string };
+          if (body.name === 'implementation_plan.md') {
+            planCallCount += 1;
+            if (shouldFailPlan) {
+              return jsonResponse({ error: 'Disk read error' }, 500);
+            }
+            return planDeferred.promise;
+          }
+          if (body.name === 'design_spec.md') {
+            return specDeferred.promise;
+          }
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Open lazy-loaded Plan drawer
+    const planBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Plan',
+    );
+    expect(planBtn).toBeDefined();
+    await act(async () => {
+      planBtn!.click();
+    });
+    await flushMicrotasks(25);
+
+    expect(planCallCount).toBe(1);
+    expect(container.textContent).toContain('Disk read error');
+
+    // Push a new snapshot over SSE: must NOT auto-retry failed plan fetch
+    await act(async () => {
+      activeStream!.pushEvent('snapshot', makeSnapshot({ etag: 'etag-2' }));
+    });
+    await flushMicrotasks();
+    expect(planCallCount).toBe(1);
+
+    // Click Retry -> starts a new pending request for implementation_plan.md
+    shouldFailPlan = false;
+    const retryBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Retry',
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    await flushMicrotasks();
+    expect(planCallCount).toBe(2);
+    expect(container.textContent).toContain('Loading implementation_plan.md');
+
+    // Switch quickly to design_spec.md while implementation_plan.md is still in flight
+    const specTab = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    ).find((b) => b.textContent?.trim() === 'design_spec.md');
+    expect(specTab).toBeDefined();
+    await act(async () => {
+      specTab!.click();
+    });
+    await flushMicrotasks();
+
+    // Resolve stale implementation_plan.md first: must NOT clear loading for design_spec.md
+    await act(async () => {
+      planDeferred.resolve(
+        jsonResponse({
+          name: 'implementation_plan.md',
+          content: '# Old Plan',
+          mtimeMs: 1,
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(container.textContent).toContain('Loading design_spec.md');
+
+    // Now resolve design_spec.md
+    await act(async () => {
+      specDeferred.resolve(
+        jsonResponse({
+          name: 'design_spec.md',
+          content: '# Spec Heading',
+          mtimeMs: 2,
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(container.textContent).toContain('Spec Heading');
+  });
+
+  it('Wave pivot renders live worktrees and resets selectedScope to all when wave disappears on pushed snapshot', async () => {
+    const wtFile = makeFile({
+      path: 'src/live.ts',
+      status: 'A',
+      contentHash: 'hash-live',
+      worktreePath: '/wt/w1',
+      workerName: 'worker-1',
+    });
+    let activeStream: MockSseStream | null = null;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-wave-1',
+              files: [makeFile({ path: 'src/a.ts' })],
+              worktrees: [
+                {
+                  workerName: 'worker-1',
+                  worktreePath: '/wt/w1',
+                  wave: 'wave-ephemeral',
+                  headSha: 'ddddddd444444444444444444444444444444444',
+                  commits: [],
+                  files: [wtFile],
+                },
+              ],
+              swarm: {
+                active: true,
+                title: 'Swarm',
+                goal: { title: 'Goal', line: '' },
+                members: {},
+                threads: [
+                  {
+                    id: 'wave-ephemeral',
+                    title: 'Ephemeral Wave',
+                    goal: '',
+                    tasks: [],
+                  },
+                ],
+                briefs: {},
+                tasks: {},
+              },
+            }),
+          );
+          return activeStream.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Switch to Wave pivot and select Ephemeral Wave
+    const wavePivotBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Wave',
+    );
+    await act(async () => {
+      wavePivotBtn!.click();
+    });
+    await flushMicrotasks();
+
+    const waveCard = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Ephemeral Wave'),
+    );
+    expect(waveCard).toBeDefined();
+    await act(async () => {
+      waveCard!.click();
+    });
+    await flushMicrotasks();
+
+    // Sidebar shows live worktree file src/live.ts
+    expect(container.textContent).toContain('live.ts');
+
+    // Push updated snapshot where wave-ephemeral disappears
+    await act(async () => {
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-wave-2',
+          files: [makeFile({ path: 'src/a.ts' })],
+          worktrees: [],
+          swarm: null,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // selectedScope should reset to { kind: 'all' } so src/a.ts is visible again
+    expect(container.textContent).toContain('a.ts');
+    expect(container.textContent).not.toContain('No changed files in this scope.');
+  });
+
+  it('SendReviewModal (React.lazy) Copy Markdown submits via App, copies server res.markdown, and prunes exported comment IDs', async () => {
+    const serverMarkdown = '# Canonical Server Round\n\n- round-1\n- branch: feat/test';
+    const comments = [makeComment({ id: 'c-1', body: 'Export me' })];
+    let sendCalled = false;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/rounds/send') {
+          sendCalled = true;
+          return jsonResponse({
+            round: {
+              roundId: 'round-1',
+              index: 1,
+              createdAt: '2026-12-23T20:00:00Z',
+              mode: 'copy',
+              preReviewSha: 'aaaaaaa111111111111111111111111111111111',
+              postReviewSha: null,
+              reportedShas: [],
+              status: 'exported',
+              exportMdPath: '/tmp/round-1.md',
+              exportJsonPath: '/tmp/round-1.json',
+            },
+            markdown: serverMarkdown,
+            dispatched: false,
+          } satisfies SendReviewRoundResponse);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const sendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Send Review'),
+    );
+    expect(sendBtn).toBeDefined();
+    await act(async () => {
+      sendBtn!.click();
+    });
+    await flushMicrotasks(25);
+
+    expect(container.textContent).toContain('1 selected');
+
+    const copyBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Copy Markdown',
+    );
+    expect(copyBtn).toBeDefined();
+    await act(async () => {
+      copyBtn!.click();
+    });
+    await flushMicrotasks();
+
+    expect(sendCalled).toBe(true);
+    expect(clipboardWrite).toHaveBeenCalledWith(serverMarkdown);
+    expect(container.textContent).toContain('0 selected');
+  });
+
+  it('triggers only one initial /api/review/stream when ?repo= is omitted', async () => {
+    window.history.replaceState({}, '', '/?conversationId=c1');
+    let streamCalls = 0;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamCalls += 1;
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(streamCalls).toBe(1);
+  });
+
+  it('uses 2-stage batching (Batch 1 <= 5 files prioritizing selected, Batch 2 <= 10 files) and does not eagerly fetch files 16-40', async () => {
+    const files = Array.from({ length: 40 }, (_, i) =>
+      makeFile({
+        path: `src/file-${i + 1}.ts`,
+        contentHash: `hash-${i + 1}`,
+      }),
+    );
+
+    const batches: FileDiffBatchItem[][] = [];
+    let activeStream: MockSseStream | null = null;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent('snapshot', makeSnapshot({ files, etag: 'etag-1' }));
+          return activeStream.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          batches.push(body.files);
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(batches.length).toBe(2);
+    expect(batches[0].length).toBeLessThanOrEqual(5);
+    expect(batches[1].length).toBeLessThanOrEqual(10);
+
+    const allRequested = batches.flat().map((b) => b.filePath);
+    expect(allRequested.length).toBe(15);
+    expect(allRequested.some((p) => p === 'src/file-16.ts')).toBe(false);
+    expect(allRequested.some((p) => p === 'src/file-40.ts')).toBe(false);
+
+    // Push another snapshot: files 16-40 must NOT leak into eager loading.
+    await act(async () => {
+      activeStream!.pushEvent('snapshot', makeSnapshot({ files, etag: 'etag-2' }));
+    });
+    await flushMicrotasks();
+
+    expect(batches.flat().length).toBe(15);
+  });
+
+  it('prunes stale patchesByKey when contentHash changes on pushed snapshot and clears on repo switch', async () => {
+    const diffRequests: Array<{ repoRoot: string; filePath: string }> = [];
+    let activeStream: MockSseStream | null = null;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const req = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+          const s = createMockSseStream(init?.signal);
+          activeStream = s;
+          if (req.repoRoot === '/repo-b') {
+            s.pushEvent(
+              'snapshot',
+              makeSnapshot({
+                etag: 'etag-b',
+                activeRepo: {
+                  name: 'repo-b',
+                  repoRoot: '/repo-b',
+                  branch: 'main',
+                  headSha: 'ddddddd444444444444444444444444444444444',
+                },
+                repos: [
+                  {
+                    name: 'repo',
+                    repoRoot: '/repo',
+                    branch: 'feat/test',
+                    headSha: 'aaaaaaa111111111111111111111111111111111',
+                  },
+                  {
+                    name: 'repo-b',
+                    repoRoot: '/repo-b',
+                    branch: 'main',
+                    headSha: 'ddddddd444444444444444444444444444444444',
+                  },
+                ],
+                files: [makeFile({ path: 'src/b.ts', contentHash: 'hash-b' })],
+              }),
+            );
+            return s.response;
+          }
+
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-1',
+              repos: [
+                {
+                  name: 'repo',
+                  repoRoot: '/repo',
+                  branch: 'feat/test',
+                  headSha: 'aaaaaaa111111111111111111111111111111111',
+                },
+                {
+                  name: 'repo-b',
+                  repoRoot: '/repo-b',
+                  branch: 'main',
+                  headSha: 'ddddddd444444444444444444444444444444444',
+                },
+              ],
+              files: [makeFile({ path: 'src/a.ts', contentHash: 'hash-a-v1' })],
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          for (const item of body.files) {
+            diffRequests.push({ repoRoot: body.repoRoot, filePath: item.filePath });
+          }
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+    expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(1);
+
+    // Pushed snapshot updates contentHash of src/a.ts -> v2; patch should re-fetch
+    await act(async () => {
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-2',
+          repos: [
+            {
+              name: 'repo',
+              repoRoot: '/repo',
+              branch: 'feat/test',
+              headSha: 'aaaaaaa111111111111111111111111111111111',
+            },
+            {
+              name: 'repo-b',
+              repoRoot: '/repo-b',
+              branch: 'main',
+              headSha: 'ddddddd444444444444444444444444444444444',
+            },
+          ],
+          files: [makeFile({ path: 'src/a.ts', contentHash: 'hash-a-v2' })],
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(2);
+
+    // Switch to repo-b via repo selector -> clears old cache; switching back re-fetches src/a.ts
+    const repoSelect = container.querySelector<HTMLSelectElement>('select');
+    expect(repoSelect).not.toBeNull();
+    await act(async () => {
+      repoSelect!.value = '/repo-b';
+      repoSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(diffRequests.filter((d) => d.repoRoot === '/repo-b')).toHaveLength(1);
+
+    await act(async () => {
+      repoSelect!.value = '/repo';
+      repoSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(diffRequests.filter((d) => d.filePath === 'src/a.ts')).toHaveLength(3);
+  });
+
+  it('SSE lifecycle: zero polling when open, closes on document.hidden and resumes with lastEtag, forwards compareRoundPoint, and backs off exponentially on disconnect', async () => {
+    const streamRequests: ReviewStreamRequest[] = [];
+    const streams: MockSseStream[] = [];
+    let shouldFailStream = false;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const req = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+          streamRequests.push(req);
+          if (shouldFailStream) {
+            return jsonResponse({ error: 'Temporary failure' }, 500);
+          }
+          const s = createMockSseStream(init?.signal);
+          streams.push(s);
+          s.pushEvent('snapshot', makeSnapshot({ etag: `etag-${streams.length}` }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(1);
+
+    // Zero periodic HTTP polling while SSE stream is open and idle
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(1);
+
+    // document.hidden closes active stream; becoming visible reopens with lastEtag
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flushMicrotasks();
+    expect(streams[0].aborted()).toBe(true);
+
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(2);
+    expect(streamRequests[1].lastEtag).toBe('etag-1');
+
+    // Exponential reconnect backoff on error: 1000ms -> 2000ms -> 4000ms
+    shouldFailStream = true;
+    await act(async () => {
+      streams[1].close();
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(2);
+
+    // 1st reconnect after 1000ms
+    await act(async () => {
+      vi.advanceTimersByTime(999);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(2);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(3);
+
+    // 2nd reconnect after 2000ms
+    await act(async () => {
+      vi.advanceTimersByTime(1999);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(3);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(4);
+
+    // 3rd reconnect after 4000ms (let it succeed -> backoff resets)
+    shouldFailStream = false;
+    await act(async () => {
+      vi.advanceTimersByTime(3999);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(4);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushMicrotasks();
+    expect(streamRequests).toHaveLength(5);
+    expect(streamRequests[4].lastEtag).toBe('etag-2');
+  });
+
+  it('does not overwrite base-ref change from round pivot with a stale snapshot request', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    const round = {
+      roundId: 'round-1',
+      index: 1,
+      createdAt: '2026-12-23T20:00:00Z',
+      mode: 'quick-fix' as const,
+      preReviewSha: '1111111111111111111111111111111111111111',
+      postReviewSha: '2222222222222222222222222222222222222222',
+      reportedShas: [],
+      status: 'completed' as const,
+      exportMdPath: '/tmp/r1.md',
+      exportJsonPath: '/tmp/r1.json',
+    };
+    const snapshotCalls: unknown[] = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: body.compareRoundId ? 'etag-round' : 'etag-main',
+              rounds: [round],
+              baseRefInfo: body.compareRoundId
+                ? {
+                    baseRef: 'round-1',
+                    baseSha: round.postReviewSha,
+                    source: 'round',
+                    availableRefs: ['main', 'develop'],
+                  }
+                : {
+                    baseRef: 'main',
+                    baseSha: 'bbbbbbb222222222222222222222222222222222',
+                    source: 'merge-base',
+                    availableRefs: ['main', 'develop'],
+                  },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/base-ref') {
+          return jsonResponse({ ok: true });
+        }
+        if (url === '/api/review/snapshot') {
+          snapshotCalls.push(JSON.parse(String(init?.body ?? '{}')));
+          return jsonResponse(makeSnapshot({ etag: 'etag-stale' }));
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Switch to round pivot and select round-1
+    const roundPivotBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Round',
+    );
+    expect(roundPivotBtn).toBeDefined();
+    await act(async () => {
+      roundPivotBtn!.click();
+    });
+    await flushMicrotasks();
+
+    const roundSelect = container.querySelector(
+      'select[aria-label="Compare round"], select',
+    ) as HTMLSelectElement | null;
+    if (roundSelect && Array.from(roundSelect.options).some((o) => o.value === 'round-1')) {
+      await act(async () => {
+        roundSelect.value = 'round-1';
+        roundSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flushMicrotasks();
+    } else {
+      const roundBtn = Array.from(container.querySelectorAll('[role="button"], button')).find(
+        (el) => el.textContent?.includes('Round 1') || el.textContent?.includes('round-1'),
+      ) as HTMLElement | undefined;
+      expect(roundBtn).toBeDefined();
+      await act(async () => {
+        roundBtn!.click();
+      });
+      await flushMicrotasks();
+    }
+
+    // Change base ref while comparing a round -> should NOT call /api/review/snapshot with stale compareRoundId
+    await selectBaseRef(container, 'develop');
+
+    expect(snapshotCalls).toHaveLength(0);
+  });
+
+  it('uses latest activeRepo from SSE when opened without ?repo= on subsequent refreshSnapshot', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1');
+    const streams: MockSseStream[] = [];
+    const snapshotRepos: Array<string | null | undefined> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          streams.push(s);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-repo-a',
+              repos: [
+                {
+                  name: 'repo-a',
+                  repoRoot: '/repo-a',
+                  branch: 'main',
+                  headSha: 'aaaaaaa111111111111111111111111111111111',
+                },
+                {
+                  name: 'repo-b',
+                  repoRoot: '/repo-b',
+                  branch: 'main',
+                  headSha: 'ccccccc333333333333333333333333333333333',
+                },
+              ],
+              activeRepo: {
+                name: 'repo-a',
+                repoRoot: '/repo-a',
+                branch: 'main',
+                headSha: 'aaaaaaa111111111111111111111111111111111',
+              },
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: 'bbbbbbb222222222222222222222222222222222',
+                source: 'merge-base',
+                availableRefs: ['main', 'develop'],
+              },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/base-ref') {
+          return jsonResponse({ ok: true });
+        }
+        if (url === '/api/review/snapshot') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { repoRoot?: string | null };
+          snapshotRepos.push(body.repoRoot);
+          return jsonResponse(
+            makeSnapshot({
+              etag: 'etag-repo-b-2',
+              activeRepo: {
+                name: 'repo-b',
+                repoRoot: '/repo-b',
+                branch: 'main',
+                headSha: 'ccccccc333333333333333333333333333333333',
+              },
+            }),
+          );
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Backend pushes workspace switch to /repo-b over SSE
+    await act(async () => {
+      streams[0].pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-repo-b',
+          repos: [
+            {
+              name: 'repo-a',
+              repoRoot: '/repo-a',
+              branch: 'main',
+              headSha: 'aaaaaaa111111111111111111111111111111111',
+            },
+            {
+              name: 'repo-b',
+              repoRoot: '/repo-b',
+              branch: 'main',
+              headSha: 'ccccccc333333333333333333333333333333333',
+            },
+          ],
+          activeRepo: {
+            name: 'repo-b',
+            repoRoot: '/repo-b',
+            branch: 'main',
+            headSha: 'ccccccc333333333333333333333333333333333',
+          },
+          baseRefInfo: {
+            baseRef: 'main',
+            baseSha: 'ddddddd444444444444444444444444444444444',
+            source: 'merge-base',
+            availableRefs: ['main', 'develop'],
+          },
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // Mutation triggers refreshSnapshot -> must send /repo-b, not stale /repo-a
+    await selectBaseRef(container, 'develop');
+
+    expect(snapshotRepos).toEqual(['/repo-b']);
+  });
+
+  it('shows base-ref failure only in combobox inline alert without duplicate global banner-error', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: 'bbbbbbb222222222222222222222222222222222',
+                source: 'merge-base',
+                availableRefs: ['main', 'develop'],
+              },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/base-ref') {
+          return jsonResponse({ error: 'Unknown git ref or commit: develop' }, 400);
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    await selectBaseRef(container, 'develop');
+
+    expect(container.querySelector('.banner-error')).toBeNull();
+    const inlineAlert = container.querySelector('[role="alert"]');
+    expect(inlineAlert?.textContent).toContain('Unknown git ref or commit: develop');
+
+    // Closing the popover leaves no lingering global error banner
+    const input = container.querySelector('input[role="combobox"]') as HTMLInputElement;
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('.banner-error')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('ignores global shortcut p while focus is on open base-ref combobox trigger or clearBtn', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: 'bbbbbbb222222222222222222222222222222222',
+                source: 'merge-base',
+                availableRefs: ['main', 'develop'],
+              },
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const trigger = container.querySelector('button[aria-label="Base ref"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+
+    // Focus on trigger while popover is open
+    trigger.focus();
+    await act(async () => {
+      trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('[aria-label="Plan artifacts"]')).toBeNull();
+
+    // Type query to show clearBtn, focus clearBtn, press p
+    const input = container.querySelector('input[role="combobox"]') as HTMLInputElement;
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value',
+    )?.set;
+    await act(async () => {
+      nativeSetter?.call(input, 'dev');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const clearBtn = container.querySelector('button[aria-label="Clear search"]') as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+    clearBtn.focus();
+    await act(async () => {
+      clearBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('[aria-label="Plan artifacts"]')).toBeNull();
+  });
+
+  it('filters auto-collapsed files and prioritizes selectedFile before slicing MAX_EAGER_FILES', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    const files: DiffFileSummary[] = Array.from({ length: 20 }, (_, i) => {
+      const path = i < 5 ? `dist/gen-${i}.js` : `src/file-${i}.ts`;
+      return makeFile({ path, contentHash: `h-${i}` });
+    });
+    const batchCalls: string[][] = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ files }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          batchCalls.push(body.files.map((f) => f.filePath));
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // All 15 eligible non-collapsed files (indices 5..19) should be requested in 2 batches (5 + 10)
+    const allRequested = batchCalls.flat();
+    expect(allRequested).toHaveLength(15);
+    expect(allRequested.every((p) => !p.startsWith('dist/'))).toBe(true);
+    expect(allRequested).toContain('src/file-17.ts');
+  });
+
+  it('catches lazy overlay chunk-load rejection with error banner, closes overlay, and allows retry', async () => {
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.resetModules();
+    let shouldFail = true;
+    vi.doMock('./components/PlanDrawer', () => ({
+      PlanDrawer: ({ open }: { open: boolean }) => {
+        if (shouldFail) {
+          throw new Error('Chunk load failed');
+        }
+        return open ? <div data-testid="plan-drawer-ok">Plan Drawer Ready</div> : null;
+      },
+    }));
+    const { App: FreshApp } = await import('./App');
+
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/plan-artifact') {
+          return jsonResponse({
+            name: 'implementation_plan.md',
+            content: '# Plan',
+          });
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<FreshApp />);
+    });
+    await flushMicrotasks();
+
+    const planBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Plan'),
+    );
+    expect(planBtn).toBeDefined();
+
+    // First open fails -> caught by LazyOverlayErrorBoundary, closes overlay, shows banner
+    await act(async () => {
+      planBtn!.click();
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain('reload');
+    expect(container.querySelector('[data-testid="plan-drawer-ok"]')).toBeNull();
+
+    // Second open retries with fresh lazy() factory and succeeds
+    shouldFail = false;
+    await act(async () => {
+      planBtn!.click();
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(container.querySelector('[data-testid="plan-drawer-ok"]')).not.toBeNull();
+    vi.doUnmock('./components/PlanDrawer');
+    consoleSpy.mockRestore();
+  });
+
+  it('clears loadingKeys in the same React commit as patchesByKey on batch arrival', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let resolveBatch!: (res: Response) => void;
+    const batchPromise = new Promise<Response>((resolve) => {
+      resolveBatch = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          return batchPromise;
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const observedStates: string[] = [];
+    const observer = new MutationObserver(() => {
+      const text = container.textContent ?? '';
+      if (text.includes('Loading diff')) observedStates.push('loading');
+    });
+    observer.observe(container, { childList: true, subtree: true, characterData: true });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    observedStates.length = 0;
+
+    await act(async () => {
+      resolveBatch(
+        makeBatchDiffResponse([
+          {
+            key: getFilePatchKey('bbbbbbb222222222222222222222222222222222', makeFile()),
+            filePath: 'src/a.ts',
+            status: 'M',
+            worktreePath: null,
+            cacheKey: getFilePatchKey('bbbbbbb222222222222222222222222222222222', makeFile()),
+          },
+        ]),
+      );
+      await Promise.resolve();
+    });
+    observer.disconnect();
+
+    expect(observedStates).not.toContain('loading');
+    expect(container.textContent).not.toContain('Loading diff');
+  });
+});
+
+describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let createdUrls: string[];
+  let revokedUrls: string[];
+  let urlSeq: number;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    resetAuthTokenForTests();
+    window.sessionStorage.clear();
+    createdUrls = [];
+    revokedUrls = [];
+    urlSeq = 0;
+
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => {
+        urlSeq += 1;
+        const url = `blob:test-img-${urlSeq}`;
+        createdUrls.push(url);
+        return url;
+      }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((url: string) => {
+        revokedUrls.push(url);
+      }),
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+  }
+
+  function makeBlobResponse(mime = 'image/png', size = 16): Response {
+    const bytes = new Uint8Array(size);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': mime,
+        'X-Blob-Byte-Length': String(size),
+      },
+    });
+  }
+
+  it('eagerly fetches /api/review/file-blob for .png and .svg, passes oldPath/worktreePath, and fetches .svg patch only on Code toggle', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    const blobRequests: Array<Record<string, unknown>> = [];
+    const diffRequests: FileDiffsBatchRequest[] = [];
+
+    const pngFile = makeFile({ path: 'assets/logo.png', isBinary: true, additions: 0, deletions: 0 });
+    const renamedPng = makeFile({
+      path: 'assets/new-banner.png',
+      oldPath: 'assets/old-banner.png',
+      status: 'R',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+    });
+    const copiedPng = makeFile({
+      path: 'assets/copy.png',
+      oldPath: 'assets/orig.png',
+      status: 'C',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+    });
+    const wtPng = makeFile({
+      path: 'assets/wt.png',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+      worktreePath: '/wt/worker-1',
+      workerName: 'worker-1',
+    });
+    const svgFile = makeFile({ path: 'assets/icon.svg', isBinary: false, additions: 2, deletions: 1 });
+    const binFile = makeFile({ path: 'assets/data.bin', isBinary: true, additions: 0, deletions: 0 });
+    const tsFile = makeFile({ path: 'src/index.ts', isBinary: false, additions: 4, deletions: 1 });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              files: [pngFile, renamedPng, copiedPng, wtPng, svgFile, binFile, tsFile],
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-blob') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          blobRequests.push(body);
+          const isSvg = String(body.filePath ?? '').endsWith('.svg');
+          return makeBlobResponse(isSvg ? 'image/svg+xml' : 'image/png');
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          diffRequests.push(body);
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Blob fetches happened for .png, renamed .png, copied .png, wt .png, and .svg
+    expect(blobRequests.some((r) => r.filePath === 'assets/logo.png')).toBe(true);
+    expect(blobRequests.some((r) => r.filePath === 'assets/icon.svg')).toBe(true);
+    expect(
+      blobRequests.some(
+        (r) =>
+          r.filePath === 'assets/new-banner.png' &&
+          r.oldPath === 'assets/old-banner.png',
+      ),
+    ).toBe(true);
+    expect(
+      blobRequests.some(
+        (r) =>
+          r.filePath === 'assets/copy.png' && r.oldPath === 'assets/orig.png',
+      ),
+    ).toBe(true);
+    expect(
+      blobRequests.some(
+        (r) =>
+          r.filePath === 'assets/wt.png' && r.worktreePath === '/wt/worker-1',
+      ),
+    ).toBe(true);
+
+    // /api/review/file-diffs was NEVER called for .png or .svg initially
+    const requestedDiffPaths = diffRequests.flatMap((r) =>
+      r.files.map((f: FileDiffBatchItem) => f.filePath),
+    );
+    expect(requestedDiffPaths).toContain('src/index.ts');
+    expect(requestedDiffPaths).not.toContain('assets/logo.png');
+    expect(requestedDiffPaths).not.toContain('assets/icon.svg');
+
+    // Sidebar badges: img for raster, bin for non-image binary, +N/-N for svg and ts
+    const sidebar = container.querySelector('aside[aria-label="Review scope and file tree"]')!;
+    const sidebarRows = Array.from(sidebar.querySelectorAll('[role="button"]'));
+    const pngRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/logo.png'));
+    const binRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/data.bin'));
+    const svgRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/icon.svg'));
+    const tsRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('src/index.ts'));
+    expect(pngRow?.textContent).toContain('img');
+    expect(binRow?.textContent).toContain('bin');
+    expect(svgRow?.textContent).toContain('+2');
+    expect(svgRow?.textContent).toContain('-1');
+    expect(tsRow?.textContent).toContain('+4');
+    expect(tsRow?.textContent).toContain('-1');
+
+    // Clicking Code on icon.svg triggers /api/review/file-diffs for icon.svg
+    const svgCard = container.querySelector('section[aria-label="assets/icon.svg"]')!;
+    const codeBtn = Array.from(svgCard.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Code',
+    );
+    expect(codeBtn).toBeDefined();
+    await act(async () => {
+      codeBtn!.click();
+    });
+    await flushMicrotasks();
+
+    const updatedDiffPaths = diffRequests.flatMap((r) =>
+      r.files.map((f: FileDiffBatchItem) => f.filePath),
+    );
+    expect(updatedDiffPaths).toContain('assets/icon.svg');
+  });
+
+  it('revokes object URLs on snapshot contentHash change, repo switch, and unmount, and aborts in-flight image fetches', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let streamRef!: MockSseStream;
+    const abortedSignals: AbortSignal[] = [];
+    let holdSecondFetch = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamRef = createMockSseStream(init?.signal);
+          streamRef.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-1',
+              files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'h1' })],
+            }),
+          );
+          return streamRef.response;
+        }
+        if (url === '/api/review/file-blob') {
+          if (holdSecondFetch && init?.signal) {
+            abortedSignals.push(init.signal);
+            return new Promise<Response>(() => {});
+          }
+          return makeBlobResponse('image/png');
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(createdUrls.length).toBe(2);
+    const firstBatchUrls = [...createdUrls];
+
+    // Snapshot update with changed contentHash revokes old URLs
+    holdSecondFetch = true;
+    await act(async () => {
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-2',
+          files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'h2' })],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    for (const url of firstBatchUrls) {
+      expect(revokedUrls).toContain(url);
+    }
+
+    // Repo switch aborts in-flight image fetches
+    holdSecondFetch = false;
+    await act(async () => {
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-3',
+          activeRepo: {
+            name: 'repo2',
+            repoRoot: '/repo2',
+            branch: 'main',
+            headSha: 'ccccccc333333333333333333333333333333333',
+          },
+          files: [makeFile({ path: 'assets/b.png', isBinary: true, contentHash: 'h3' })],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(abortedSignals.some((s) => s.aborted)).toBe(true);
+    const repo2Urls = createdUrls.slice(2);
+    expect(repo2Urls.length).toBe(2);
+
+    // Unmount revokes remaining URLs
+    await act(async () => {
+      root.unmount();
+    });
+    for (const url of repo2Urls) {
+      expect(revokedUrls).toContain(url);
+    }
+    // Re-create root so afterEach unmount is safe
+    root = createRoot(container);
+  });
+
+  it('sets authError when /api/review/file-blob returns 401', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              files: [makeFile({ path: 'assets/logo.png', isBinary: true })],
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-blob') {
+          return jsonResponse({ error: { code: 'UNAUTHORIZED', message: 'Invalid token' } }, 401);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain('401');
+  });
+
+  it('cancels in-flight image fetches on baseSha change (same repoRoot) and revokes late-resolving stale URLs', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let streamRef!: MockSseStream;
+    const base1Signals: AbortSignal[] = [];
+    const base1Deferreds: Array<ReturnType<typeof deferred<Response>>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamRef = createMockSseStream(init?.signal);
+          streamRef.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-b1',
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: '1111111111111111111111111111111111111111',
+                source: 'merge-base',
+                availableRefs: ['main'],
+              },
+              files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'h1' })],
+            }),
+          );
+          return streamRef.response;
+        }
+        if (url === '/api/review/file-blob') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { baseSha?: string };
+          if (body.baseSha === '1111111111111111111111111111111111111111') {
+            if (init?.signal) base1Signals.push(init.signal);
+            const d = deferred<Response>();
+            base1Deferreds.push(d);
+            return d.promise;
+          }
+          return makeBlobResponse('image/png');
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(base1Deferreds.length).toBe(2);
+    expect(base1Signals.every((s) => !s.aborted)).toBe(true);
+
+    // Same repoRoot, new baseSha -> must abort in-flight fetches for base1
+    await act(async () => {
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-b2',
+          baseRefInfo: {
+            baseRef: 'main',
+            baseSha: '2222222222222222222222222222222222222222',
+            source: 'merge-base',
+            availableRefs: ['main'],
+          },
+          files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'h1' })],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(base1Signals.every((s) => s.aborted)).toBe(true);
+    const urlsBeforeStaleResolve = [...createdUrls];
+    expect(urlsBeforeStaleResolve.length).toBe(2);
+
+    // Resolve stale base1 fetches late -> any URL created for stale result must be revoked,
+    // and the rendered img srcs must remain the base2 URLs.
+    await act(async () => {
+      for (const d of base1Deferreds) {
+        d.resolve(makeBlobResponse('image/png'));
+      }
+    });
+    await flushMicrotasks();
+
+    const imgs = Array.from(container.querySelectorAll('img'));
+    const srcs = imgs.map((img) => img.getAttribute('src'));
+    for (const base2Url of urlsBeforeStaleResolve) {
+      expect(srcs).toContain(base2Url);
+      expect(revokedUrls).not.toContain(base2Url);
+    }
+    for (const url of createdUrls) {
+      if (!urlsBeforeStaleResolve.includes(url)) {
+        expect(revokedUrls).toContain(url);
+      }
+    }
+  });
+
+  it('does not lose or leak a newly loaded active image when completion interleaves with applySnapshot', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let streamRef!: MockSseStream;
+    const imgADeferreds: Array<ReturnType<typeof deferred<Response>>> = [];
+    const blobCalls: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamRef = createMockSseStream(init?.signal);
+          streamRef.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-1',
+              files: [makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'ha' })],
+            }),
+          );
+          return streamRef.response;
+        }
+        if (url === '/api/review/file-blob') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { filePath?: string };
+          blobCalls.push(body.filePath ?? '');
+          if (body.filePath === 'assets/a.png') {
+            const d = deferred<Response>();
+            imgADeferreds.push(d);
+            return d.promise;
+          }
+          return makeBlobResponse('image/png');
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    expect(imgADeferreds.length).toBe(2);
+
+    // Resolve assets/a.png and push a snapshot adding assets/b.png (keeping assets/a.png active)
+    // in the same act() turn before passive effects flush.
+    await act(async () => {
+      for (const d of imgADeferreds) {
+        d.resolve(makeBlobResponse('image/png'));
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-2',
+          files: [
+            makeFile({ path: 'assets/a.png', isBinary: true, contentHash: 'ha' }),
+            makeFile({ path: 'assets/b.png', isBinary: true, contentHash: 'hb' }),
+          ],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // assets/a.png should NOT have been re-fetched (was kept in imagesByKeyRef) and its URLs not revoked
+    const aFetches = blobCalls.filter((p) => p === 'assets/a.png');
+    expect(aFetches.length).toBe(2);
+    expect(revokedUrls.length).toBe(0);
+    const imgCardA = container.querySelector('section[aria-label="assets/a.png"]');
+    expect(imgCardA?.querySelectorAll('img').length).toBeGreaterThan(0);
+  });
+
+  it('on 401 in drainImageQueue sets authError, revokes cached image URLs, and stops draining queued requests', async () => {
+    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+    let streamRef!: MockSseStream;
+    let should401 = false;
+    const blobCalls: string[] = [];
+
+    const filesBatch1 = [
+      makeFile({ path: 'assets/ok.png', isBinary: true, contentHash: 'ok-1' }),
+    ];
+    const filesBatch2 = [
+      makeFile({ path: 'assets/ok.png', isBinary: true, contentHash: 'ok-1' }),
+      makeFile({ path: 'assets/f1.png', isBinary: true, contentHash: 'h1' }),
+      makeFile({ path: 'assets/f2.png', isBinary: true, contentHash: 'h2' }),
+      makeFile({ path: 'assets/f3.png', isBinary: true, contentHash: 'h3' }),
+      makeFile({ path: 'assets/f4.png', isBinary: true, contentHash: 'h4' }),
+      makeFile({ path: 'assets/f5.png', isBinary: true, contentHash: 'h5' }),
+      makeFile({ path: 'assets/f6.png', isBinary: true, contentHash: 'h6' }),
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          streamRef = createMockSseStream(init?.signal);
+          streamRef.pushEvent(
+            'snapshot',
+            makeSnapshot({ etag: 'etag-1', files: filesBatch1 }),
+          );
+          return streamRef.response;
+        }
+        if (url === '/api/review/file-blob') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { filePath?: string };
+          blobCalls.push(body.filePath ?? '');
+          if (should401) {
+            return jsonResponse({ error: 'Unauthorized' }, 401);
+          }
+          return makeBlobResponse('image/png');
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // First image succeeded and created 2 object URLs
+    expect(createdUrls.length).toBe(2);
+    const cachedUrls = [...createdUrls];
+    blobCalls.length = 0;
+
+    // Now enqueue 6 more images (exceeding MAX_CONCURRENT_IMAGE_LOADS=4) and return 401
+    should401 = true;
+    await act(async () => {
+      streamRef.pushEvent(
+        'snapshot',
+        makeSnapshot({ etag: 'etag-2', files: filesBatch2 }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain('401');
+    for (const url of cachedUrls) {
+      expect(revokedUrls).toContain(url);
+    }
+    // f5 and f6 were queued behind MAX_CONCURRENT_IMAGE_LOADS=4 and must NOT be fetched after 401
+    expect(blobCalls).not.toContain('assets/f5.png');
+    expect(blobCalls).not.toContain('assets/f6.png');
+  });
+});

@@ -1,0 +1,6 @@
+ui/node_modules/
+.DS_Store
+*.log
+.vitest/
+# Note: sidecars/review/dist/ is intentionally NOT ignored and is committed
+# so `agy plugin install` requires zero build steps.

@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "AGY Review Board",
+  "description": "Plan- and Swarm-aware local code review board with a compact AUX_PANE launcher.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "AGY Review Board",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "AGY Review Board"
+      }
+    ]
+  }
+}

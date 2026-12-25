@@ -1,0 +1,13 @@
+{
+  "name": "agy-review-board",
+  "displayName": "AGY Review Board",
+  "version": "0.4.0",
+  "description": "Plan- and Swarm-aware local code review board with a compact AUX_PANE launcher and a full-width browser diff workspace.",
+  "author": "ankemp",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the review board for the active branch and summarize pending changes",
+    "Review changes grouped by Swarm wave and check against implementation_plan.md",
+    "Inspect uncommitted changes and live worker worktrees before landing"
+  ]
+}

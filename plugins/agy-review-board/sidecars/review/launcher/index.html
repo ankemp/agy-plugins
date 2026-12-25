@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script src="/preload.js"></script>
+  <title>AGY Review Board</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" media="print" onload="this.media='all'"
+    href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,opsz,slnt,wdth,wght@0..100,6..144,-10..0,92..100,100..1000&family=Google+Sans+Code:ital,wght@0,300..800;1,300..800&display=swap">
+  <link rel="stylesheet" href="/launcher.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <div id="loading" class="loading" aria-live="polite" aria-busy="true">
+      <div class="skel-header">
+        <span class="skel" style="width:128px;height:18px"></span>
+        <span class="skel" style="width:48px;height:14px"></span>
+      </div>
+      <div class="skel-card">
+        <div class="skel-row">
+          <span class="skel" style="width:52%;height:14px"></span>
+          <span class="skel" style="width:64px;height:20px;border-radius:999px"></span>
+        </div>
+        <div class="skel-row">
+          <span class="skel" style="width:36%;height:12px"></span>
+          <span class="skel" style="width:36%;height:12px"></span>
+        </div>
+      </div>
+      <span class="skel" style="width:100%;height:36px;margin-top:12px;border-radius:8px"></span>
+      <p class="loading-caption">Connecting…</p>
+    </div>
+
+    <div id="shell" class="shell hidden">
+      <header id="header" class="header">
+        <div class="header-row">
+          <h1 class="pane-title">Review Board</h1>
+          <div id="live" class="live" role="status" aria-live="polite" title="Live streaming active">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-label">Live</span>
+          </div>
+        </div>
+      </header>
+
+      <main class="main">
+        <div id="error-banner" class="callout callout-error hidden" role="alert">
+          <svg class="icon callout-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.25"></circle>
+            <path d="M8 5v3.5"></path>
+            <circle class="fill" cx="8" cy="11" r="0.85"></circle>
+          </svg>
+          <div class="callout-content">
+            <p id="error-message" class="callout-text">Unable to reach review server.</p>
+          </div>
+          <button id="retry-btn" type="button" class="ghost-btn sm">Retry</button>
+        </div>
+
+        <section id="empty-view" class="empty-view hidden" aria-label="No repository detected">
+          <div class="empty-card">
+            <svg class="icon empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="6" cy="6" r="2.25"></circle>
+              <circle cx="18" cy="6" r="2.25"></circle>
+              <circle cx="6" cy="18" r="2.25"></circle>
+              <path d="M6 8.25v7.5"></path>
+              <path d="M18 8.25c0 4.5-6 3-12 7.5"></path>
+            </svg>
+            <h2 class="empty-title">No Git repository</h2>
+            <p class="empty-body">Open a workspace folder containing a Git repository to start reviewing changes.</p>
+            <button id="empty-retry-btn" type="button" class="btn-secondary">Check again</button>
+          </div>
+        </section>
+
+        <section id="active-view" class="active-view hidden" aria-label="Active review summary">
+          <div class="status-card">
+            <div class="card-head">
+              <div class="repo-slot">
+                <span id="repo-name" class="repo-name"></span>
+                <label id="repo-select-wrap" class="select sm hidden" title="Switch active repository">
+                  <select id="repo-select" aria-label="Active repository"></select>
+                </label>
+              </div>
+              <span id="branch-pill" class="branch-pill mono"></span>
+            </div>
+
+            <p id="swarm-title" class="swarm-title hidden"></p>
+
+            <div class="metrics">
+              <div class="metric">
+                <span id="changed-count" class="metric-value">0</span>
+                <span id="changed-label" class="metric-label">changed files</span>
+              </div>
+              <div class="metric-divider" aria-hidden="true"></div>
+              <div class="metric">
+                <span id="comment-count" class="metric-value">0</span>
+                <span id="comment-label" class="metric-label">unresolved</span>
+              </div>
+            </div>
+
+            <div id="badges-row" class="badges-row hidden">
+              <span id="swarm-pill" class="pill pill-primary hidden">
+                <span class="pill-dot" aria-hidden="true"></span>
+                <span id="swarm-pill-text"></span>
+              </span>
+              <span id="round-badge" class="pill pill-warning hidden"></span>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="open-btn" type="button" class="btn-primary">
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M9.5 2.75h3.75V6.5"></path>
+                <path d="M13 3L7.25 8.75"></path>
+                <path d="M12.25 9.25v3a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-7.5a1 1 0 0 1 1-1h3"></path>
+              </svg>
+              <span id="open-btn-label">Open Review in Browser</span>
+            </button>
+            <p id="action-error" class="action-error hidden" role="alert"></p>
+            <p class="action-hint">Opens the full-width diff reviewer on local loopback.</p>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <script src="/launcher.js" defer></script>
+</body>
+</html>
