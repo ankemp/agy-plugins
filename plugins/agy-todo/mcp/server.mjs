@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import { extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import manifest from '../plugin.json' with { type: 'json' };
 import {
   DEFAULT_MAX_READ_BYTES,
   DEFAULT_MAX_READ_LINES,
@@ -13,7 +14,7 @@ import { ValidationError, createStore } from '../sidecars/panel/store.mjs';
 const PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = {
   name: 'agy-todo',
-  version: '1.0.0',
+  version: manifest.version,
 };
 
 const TOOLS = [

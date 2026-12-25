@@ -6,15 +6,41 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const pluginsSourceDir = path.join(repoRoot, 'plugins');
 const distPluginsDir = path.join(repoRoot, 'dist', 'plugins');
 const outDir = path.join(repoRoot, 'dist', 'releases');
 
-const DEFAULT_PLUGINS = ['agy-project-manager', 'agy-todo', 'agy-review-board'];
+function discoverPlugins() {
+  if (!fs.existsSync(pluginsSourceDir)) return [];
+  return fs
+    .readdirSync(pluginsSourceDir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isDirectory() && fs.existsSync(path.join(pluginsSourceDir, entry.name, 'plugin.json')),
+    )
+    .map((entry) => entry.name)
+    .sort();
+}
 
+const knownPlugins = discoverPlugins();
 const args = process.argv.slice(2);
 const requested = args.filter((a) => !a.startsWith('--'));
-const plugins = requested.length > 0 ? requested : DEFAULT_PLUGINS;
+const plugins = requested.length > 0 ? requested : knownPlugins;
 
+if (plugins.length === 0) {
+  console.error('No plugins found under plugins/*/plugin.json');
+  process.exit(1);
+}
+
+for (const name of plugins) {
+  if (!knownPlugins.includes(name)) {
+    console.error(`Unknown plugin "${name}". Available plugins: ${knownPlugins.join(', ')}`);
+    process.exit(1);
+  }
+}
+
+// Clear stale release outputs so dist/releases/ only contains artifacts for this packaging run.
+fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
 
 const manifestEntries = [];
@@ -32,7 +58,6 @@ for (const name of plugins) {
   const file = `${name}-v${version}.zip`;
   const zipPath = path.join(outDir, file);
 
-  fs.rmSync(zipPath, { force: true });
   // Zip contents of pluginDir so plugin.json sits at the archive root.
   const res = spawnSync('zip', ['-r', '-q', zipPath, '.', '-x', '*.DS_Store'], {
     cwd: pluginDir,

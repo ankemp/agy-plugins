@@ -11,6 +11,7 @@
     "build": "node scripts/build.mjs",
     "test": "node --test sidecars/panel/test/*.test.mjs",
     "validate": "node scripts/validate.mjs",
+    "release": "node ../../scripts/release-plugin.mjs",
     "dev": "node scripts/build.mjs --watch"
   },
   "devDependencies": {

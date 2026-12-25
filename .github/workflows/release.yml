@@ -3,17 +3,22 @@ name: Release
 on:
   push:
     tags:
+      - 'agy-*-v*'
       - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create/publish (e.g. v0.1.0)'
+        description: 'Release tag to create/publish (e.g. agy-todo-v1.0.1 or v0.1.0)'
         required: true
         type: string
 
 env:
   NX_NO_CLOUD: 'true'
   AGY_SKIP_CLI_VALIDATE: '1'
+
+concurrency:
+  group: release-marketplace
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -37,7 +42,7 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Resolve release tag
+      - name: Resolve release target
         id: meta
         shell: bash
         run: |
@@ -46,22 +51,55 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag: $TAG" >&2
+
+          if [[ "$TAG" =~ ^([a-z0-9-]+)-v([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?)$ ]] && [ -f "plugins/${BASH_REMATCH[1]}/plugin.json" ]; then
+            PLUGIN="${BASH_REMATCH[1]}"
+            VERSION="${BASH_REMATCH[2]}"
+            MANIFEST_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('plugins/${PLUGIN}/plugin.json', 'utf8')).version")
+            if [ "$MANIFEST_VERSION" != "$VERSION" ]; then
+              echo "Tag version ($VERSION) does not match plugins/${PLUGIN}/plugin.json ($MANIFEST_VERSION)" >&2
+              exit 1
+            fi
+            echo "mode=plugin" >> "$GITHUB_OUTPUT"
+            echo "plugin=$PLUGIN" >> "$GITHUB_OUTPUT"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "mode=all" >> "$GITHUB_OUTPUT"
+            echo "plugin=" >> "$GITHUB_OUTPUT"
+            echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "Invalid release tag: $TAG (expected <plugin>-vX.Y.Z or vX.Y.Z)" >&2
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Typecheck, build, test, and validate all plugins
-        run: pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
+      - name: Typecheck, build, test, and validate plugin(s)
+        shell: bash
+        run: |
+          if [ "${{ steps.meta.outputs.mode }}" = "plugin" ]; then
+            pnpm nx run-many -p "${{ steps.meta.outputs.plugin }}" -t typecheck,build,test,validate --output-style=stream
+          else
+            pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
+          fi
 
-      - name: Package per-plugin release zips and SHA-256 sums
-        run: pnpm plugins:zip
+      - name: Package plugin release zip(s) and SHA-256 sums
+        shell: bash
+        run: |
+          if [ "${{ steps.meta.outputs.mode }}" = "plugin" ]; then
+            pnpm plugins:zip "${{ steps.meta.outputs.plugin }}"
+          else
+            pnpm plugins:zip
+          fi
 
-      - name: Update marketplace.json with release URLs and SHA-256 checksums
-        run: node scripts/update-marketplace.mjs --tag "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}"
+      - name: Merge release entry into latest marketplace.json
+        shell: bash
+        run: |
+          git fetch origin main
+          git checkout origin/main -- marketplace.json
+          node scripts/update-marketplace.mjs --tag "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -78,14 +116,13 @@ jobs:
       - name: Commit updated marketplace.json to main
         shell: bash
         run: |
+          git fetch origin main
+          git checkout -B main origin/main
+          cp dist/releases/marketplace.json marketplace.json
           if git diff --quiet marketplace.json; then
             echo "marketplace.json unchanged"
             exit 0
           fi
-          git stash push -- marketplace.json
-          git fetch origin main
-          git checkout -B main origin/main
-          git stash pop
           git add marketplace.json
           git commit -m "chore(release): update marketplace.json for ${{ steps.meta.outputs.tag }} [skip ci]"
           git push origin main

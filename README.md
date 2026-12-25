@@ -61,14 +61,26 @@ agy plugin install ./<unpacked-plugin-dir>
 
 ### Cutting a Release
 
-Push a semver tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or run the **Release** workflow manually via `workflow_dispatch`. GitHub Actions will:
+Each plugin defines an Nx `release` target (`scripts/release-plugin.mjs`) that bumps its version files, runs `typecheck`, `build`, `test`, `validate`, and `plugins:zip`, commits, cuts an annotated `<plugin>-v<version>` tag, and pushes to `origin`:
 
-1. Typecheck, build, test, and bundle-validate all 3 plugins.
-2. Package `dist/releases/<name>-v<version>.zip`, `SHA256SUMS.txt`, and `manifest.json`.
-3. Update `marketplace.json` with the exact release download URLs and `sha256` digests.
-4. Publish the GitHub Release assets and commit the updated `marketplace.json` back to `main` (`[skip ci]`).
+```bash
+# Release a single plugin (explicit semver or patch|minor|major)
+pnpm nx run agy-todo:release -- --version=1.0.1
+pnpm nx run agy-todo:release -- --version=patch --dry-run
 
-Validate the published catalog anytime with:
+# Inspect plugins affected since a tag or release them sequentially
+pnpm nx show projects --affected --base=v0.1.0 --head=HEAD --projects='plugins/*'
+pnpm nx affected -t release --base=v0.1.0 --parallel=1 -- --version=patch
+```
+
+Pushing `<plugin>-v<version>` (or running the **Release** workflow via `workflow_dispatch`) triggers GitHub Actions to:
+
+1. Typecheck, build, test, and bundle-validate the targeted plugin.
+2. Package `dist/releases/<plugin>-v<version>.zip`, `SHA256SUMS.txt`, and `manifest.json`.
+3. Merge the updated plugin entry into `marketplace.json` without clobbering untouched plugins.
+4. Publish the GitHub Release assets and commit the merged `marketplace.json` back to `main` (`[skip ci]`).
+
+Validate the published catalog anytime after pulling `main`:
 
 ```bash
 agy plugin validate ./marketplace.json

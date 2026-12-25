@@ -9,6 +9,7 @@ import {
   createEntrypointMeta,
   registerSingleFileUiResource,
 } from '@agy/mcp-app';
+import manifest from '../../plugin.json' with { type: 'json' };
 import { getDefaultConfigPaths } from '../core/paths.mjs';
 import {
   getFullState,
@@ -245,7 +246,7 @@ export function createMcpServer(options = {}) {
 
   const server = new McpServer({
     name: 'agy-project-manager',
-    version: '0.2.1',
+    version: manifest.version,
   });
 
   registerSingleFileUiResource(server, {

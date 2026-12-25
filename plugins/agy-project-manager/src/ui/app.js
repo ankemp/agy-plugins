@@ -1,3 +1,4 @@
+import manifest from '../../plugin.json' with { type: 'json' };
 import {
   App,
   applyDocumentTheme,
@@ -11,7 +12,7 @@ import {
   countArchivedOlderThan,
 } from './project-view-utils.mjs';
 
-const app = new App({ name: 'AGY Project Manager', version: '0.2.1' }, {});
+const app = new App({ name: 'AGY Project Manager', version: manifest.version }, {});
 
 const state = {
   loading: true,

@@ -60,6 +60,9 @@
         "production",
         "^production"
       ]
+    },
+    "release": {
+      "cache": false
     }
   },
   "analytics": false
