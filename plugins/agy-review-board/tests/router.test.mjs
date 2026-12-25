@@ -2997,7 +2997,7 @@ describe('review router and standalone server', () => {
     const reqEmitter = new EventEmitter();
     reqEmitter.url = '/api/check-abort';
     reqEmitter.method = 'POST';
-    reqEmitter.headers = { 'x-sidecar-token': UI_TOKEN };
+    reqEmitter.headers = { 'x-sidecar-token': UI_TOKEN, 'content-type': 'application/json' };
     reqEmitter.destroy = () => {};
 
     const resEmitter = new EventEmitter();
@@ -3685,5 +3685,213 @@ describe('image blob route, magic-byte sniffing, and LFS detection', () => {
     });
     assert.equal(historicalDir.status, 200);
     assert.deepEqual(historicalDir.buffer, PNG_BYTES);
+  });
+});
+
+describe('standalone preload token isolation and API CSRF hardening', () => {
+  const UI_TOKEN = 'csrf-hardening-token-98765';
+  let server;
+  let baseUrl;
+  let port;
+  let receivedBodies = [];
+
+  before(async () => {
+    const router = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async (data) => {
+            receivedBodies.push(data);
+            return {
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ ok: true, received: data }),
+            };
+          },
+        ],
+      ]),
+    };
+    server = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    port = server.address().port;
+    baseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  after(async () => {
+    if (server) {
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test('GET /preload.js sets CORP: same-origin and nosniff, and rejects cross-site or cross-origin requests with 403', async () => {
+    const okRes = await fetch(`${baseUrl}/preload.js`, {
+      headers: { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(okRes.headers.get('x-content-type-options'), 'nosniff');
+    const preloadBody = await okRes.text();
+    assert.match(preloadBody, /window\.sidecar/);
+
+    const crossSiteRes = await fetch(`${baseUrl}/preload.js`, {
+      headers: {
+        Origin: 'https://example.invalid',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Dest': 'script',
+      },
+    });
+    assert.equal(crossSiteRes.status, 403);
+    assert.equal(crossSiteRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.doesNotMatch(await crossSiteRes.text(), new RegExp(UI_TOKEN));
+
+    const sameSiteOtherPortRes = await fetch(`${baseUrl}/preload.js`, {
+      headers: {
+        Origin: `http://127.0.0.1:${port + 1}`,
+        'Sec-Fetch-Site': 'same-site',
+      },
+    });
+    assert.equal(sameSiteOtherPortRes.status, 403);
+    assert.doesNotMatch(await sameSiteOtherPortRes.text(), new RegExp(UI_TOKEN));
+
+    const badOriginOnlyRes = await fetch(`${baseUrl}/preload.js`, {
+      headers: { Origin: 'https://example.invalid' },
+    });
+    assert.equal(badOriginOnlyRes.status, 403);
+  });
+
+  test('preload window.sidecar.fetch attaches X-Sidecar-Token only to same-origin URLs', async () => {
+    const { default: vm } = await import('node:vm');
+    const preloadRes = await fetch(`${baseUrl}/preload.js`);
+    assert.equal(preloadRes.status, 200);
+    const script = await preloadRes.text();
+
+    const fetchCalls = [];
+    const windowObj = {
+      location: { href: `${baseUrl}/review/`, origin: baseUrl, search: '' },
+      addEventListener() {},
+      fetch(url, options = {}) {
+        fetchCalls.push({ url, headers: new Headers(options.headers || {}) });
+        return Promise.resolve({ ok: true });
+      },
+      open() {},
+    };
+    const context = vm.createContext({
+      window: windowObj,
+      document: { documentElement: { style: { setProperty() {} } } },
+      Headers,
+      URL,
+      URLSearchParams,
+      Request,
+    });
+    vm.runInContext(script, context);
+
+    await windowObj.sidecar.fetch('/api/context', { method: 'POST', body: '{}' });
+    await windowObj.sidecar.fetch('https://example.invalid/exfil', { method: 'POST', body: '{}' });
+
+    assert.equal(fetchCalls[0].headers.get('X-Sidecar-Token'), UI_TOKEN);
+    assert.equal(fetchCalls[1].headers.get('X-Sidecar-Token'), null);
+  });
+
+  test('rejects cross-site simple POST with text/plain and ?token=, enforces header-only token, and requires application/json for non-empty bodies', async () => {
+    receivedBodies = [];
+
+    // 1. Cross-site simple POST with text/plain and ?token= -> 403
+    const csrfRes = await fetch(`${baseUrl}/api/context?token=${encodeURIComponent(UI_TOKEN)}`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://example.invalid',
+        'Sec-Fetch-Site': 'cross-site',
+        'Content-Type': 'text/plain',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(csrfRes.status, 403);
+
+    // 2. Cross-origin Origin header even with valid X-Sidecar-Token and application/json -> 403
+    const badOriginRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://example.invalid',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(badOriginRes.status, 403);
+
+    // 3. Origin: null -> 403
+    const nullOriginRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: 'null',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(nullOriginRes.status, 403);
+
+    // 4. Query-string ?token= without X-Sidecar-Token header -> 401
+    const queryTokenRes = await fetch(`${baseUrl}/api/context?token=${encodeURIComponent(UI_TOKEN)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(queryTokenRes.status, 401);
+
+    // 5. Non-empty body with Content-Type: text/plain or missing Content-Type -> 415
+    const textPlainRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'text/plain',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(textPlainRes.status, 415);
+
+    const missingContentTypeRes = await new Promise((resolve, reject) => {
+      const payload = Buffer.from(JSON.stringify({ workspaceUris: [] }), 'utf8');
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: '/api/context',
+          method: 'POST',
+          headers: {
+            'X-Sidecar-Token': UI_TOKEN,
+            'Content-Length': payload.length,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode }));
+        },
+      );
+      req.on('error', reject);
+      req.end(payload);
+    });
+    assert.equal(missingContentTypeRes.status, 415);
+
+    // 6. Empty-body POST without Content-Type -> 200
+    const emptyBodyRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': UI_TOKEN },
+    });
+    assert.equal(emptyBodyRes.status, 200);
+
+    // 7. Same-origin POST with X-Sidecar-Token and application/json; charset=utf-8 -> 200
+    const validRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: baseUrl,
+        'Sec-Fetch-Site': 'same-origin',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify({ workspaceUris: ['file:///repo'] }),
+    });
+    assert.equal(validRes.status, 200);
+    assert.equal(receivedBodies.length, 2);
   });
 });
