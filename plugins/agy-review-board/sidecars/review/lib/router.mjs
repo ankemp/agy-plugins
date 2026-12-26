@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { isWithinRoot, writeJsonAtomic } from '@agy/plugin-utils';
 
 import { createChangeHub } from './watcher.mjs';
 
@@ -228,11 +229,6 @@ function sha256Hex(parts) {
   return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-function isWithinDir(realTarget, realDir) {
-  if (realDir === path.sep) return realTarget.startsWith(path.sep);
-  return realTarget === realDir || realTarget.startsWith(realDir + path.sep);
-}
-
 function isCompressibleMime(contentType) {
   return typeof contentType === 'string' && COMPRESSIBLE_MIME_RE.test(contentType);
 }
@@ -310,7 +306,7 @@ function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       const realFullPath = tryRealpathFn(fullPath);
-      if (!realFullPath || !isWithinDir(realFullPath, realDistDir)) continue;
+      if (!realFullPath || !isWithinRoot(realFullPath, realDistDir)) continue;
 
       let stat;
       try {
@@ -696,11 +692,7 @@ export function createReviewRouter({
       lastContextKey,
       workspacesByConv: Object.fromEntries(workspacesByConv.entries()),
     };
-    const dir = path.dirname(contextPath);
-    fs.mkdirSync(dir, { recursive: true });
-    const tmpPath = `${contextPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(serialized, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmpPath, contextPath);
+    writeJsonAtomic(contextPath, serialized);
   }
 
   hydrateContext();
