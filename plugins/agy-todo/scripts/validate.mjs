@@ -1,8 +1,7 @@
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { assertValidPluginBundle } from '@agy/plugin-build';
 
-const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const pluginRoot = path.resolve(import.meta.dirname, '..');
 const repoRoot = path.resolve(pluginRoot, '../..');
 const outDir = path.join(repoRoot, 'dist', 'plugins', 'agy-todo');
 

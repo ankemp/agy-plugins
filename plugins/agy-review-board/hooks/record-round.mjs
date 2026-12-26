@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { writeJsonAtomic } from '@agy/plugin-utils';
 
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
@@ -116,12 +115,8 @@ function derivePluginDirName() {
   const pluginRoot =
     process.env.PLUGIN_ROOT && process.env.PLUGIN_ROOT.trim().length > 0
       ? process.env.PLUGIN_ROOT.trim()
-      : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+      : path.resolve(import.meta.dirname, '..');
   return path.basename(pluginRoot);
-}
-
-function atomicWriteJson(dest, value) {
-  writeJsonAtomic(dest, value);
 }
 
 async function main() {
@@ -283,7 +278,7 @@ async function main() {
         outcome: 'awaiting_reply',
         recordedAt: new Date().toISOString(),
       };
-      atomicWriteJson(openRound.resultPath, awaitingPayload);
+      writeJsonAtomic(openRound.resultPath, awaitingPayload);
       return;
     }
 
@@ -298,7 +293,7 @@ async function main() {
       recordedAt: new Date().toISOString(),
     };
 
-    atomicWriteJson(openRound.resultPath, resultPayload);
+    writeJsonAtomic(openRound.resultPath, resultPayload);
   } catch {
     // Fail open on any error so agent execution is never blocked.
   } finally {

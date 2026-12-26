@@ -140,11 +140,20 @@ export async function safeLstat(targetPath) {
   }
 }
 
-async function mapPool(items, limit, fn) {
+/**
+ * Run an async worker function over items with bounded concurrency.
+ * @template T
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<void>} fn
+ * @returns {Promise<void>}
+ */
+export async function mapPool(items, limit, fn) {
   if (items.length === 0) {
     return;
   }
-  const workerCount = Math.min(limit, items.length);
+  const normalizedLimit = Number.isInteger(limit) && limit > 0 ? limit : 1;
+  const workerCount = Math.min(normalizedLimit, items.length);
   let nextIdx = 0;
   await Promise.all(
     Array.from({ length: workerCount }, async () => {

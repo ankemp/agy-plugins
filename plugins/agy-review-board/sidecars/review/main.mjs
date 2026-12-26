@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
 import { createServer } from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   attachHttpRouter,
   createMockPreloadScript,
   hasSidecarEnv as hasHostSidecarEnv,
   isDirectExecution,
   isTokenValid,
+  readRequestBody,
   sendGzippableResponse,
 } from '@agy/sidecar-server';
 
@@ -16,12 +16,12 @@ import * as git from './lib/git.mjs';
 import { createSwarmWatcher } from './lib/swarm.mjs';
 import { createStateStore } from './lib/state.mjs';
 import { createAgentClient } from './lib/agent.mjs';
-import { createReviewRouter } from './lib/router.mjs';
+import { createReviewRouter, errorToResponse } from './lib/router.mjs';
 
 const BIND_HOST = '127.0.0.1';
 const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = import.meta.dirname;
 
 function getSingleHeader(req, name) {
   const raw = req.headers?.[name];
@@ -46,10 +46,6 @@ function isAllowedLoopbackOrigin(origin, port) {
   }
 }
 
-function buildMockPreloadJs(uiToken = '') {
-  return createMockPreloadScript({ token: uiToken, includeUi: true, includeAuth: true });
-}
-
 function sendDescriptor(res, desc, req) {
   sendGzippableResponse(req, res, {
     statusCode: desc.status || 200,
@@ -60,64 +56,49 @@ function sendDescriptor(res, desc, req) {
   });
 }
 
-function readJsonRequestBody(req, res, url, onReady) {
-  const chunks = [];
-  let totalBytes = 0;
-  let aborted = false;
-
-  req.on('error', () => {
-    if (aborted) return;
-    aborted = true;
-    if (!res.headersSent) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Request stream error' }));
-    }
-  });
-
-  req.on('data', (chunk) => {
-    if (aborted) return;
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    totalBytes += buf.length;
-    if (totalBytes > MAX_REQUEST_BODY_BYTES) {
-      aborted = true;
+async function readJsonRequestBody(req, res, url, onReady) {
+  let body;
+  try {
+    body = await readRequestBody(req, { maxBytes: MAX_REQUEST_BODY_BYTES });
+  } catch (err) {
+    if (res.headersSent) return;
+    if (err?.statusCode === 413) {
       res.writeHead(413, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Payload too large' }));
       req.destroy();
       return;
     }
-    chunks.push(buf);
-  });
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Request stream error' }));
+    return;
+  }
 
-  req.on('end', () => {
-    if (aborted) return;
-    const body = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
-    const data = {};
-    for (const [key, value] of url.searchParams.entries()) {
-      if (key.toLowerCase() !== 'token') {
-        data[key] = value;
-      }
+  const data = {};
+  for (const [key, value] of url.searchParams.entries()) {
+    if (key.toLowerCase() !== 'token') {
+      data[key] = value;
     }
-    if (body.length > 0) {
-      const contentType = getSingleHeader(req, 'content-type').toLowerCase();
-      const mediaType = contentType.split(';')[0].trim();
-      if (mediaType !== 'application/json') {
-        res.writeHead(415, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Unsupported Media Type: expected application/json' }));
-        return;
-      }
-      try {
-        const parsed = JSON.parse(body);
-        if (parsed && typeof parsed === 'object') {
-          Object.assign(data, parsed);
-        }
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Invalid JSON body' }));
-        return;
-      }
+  }
+  if (body.length > 0) {
+    const contentType = getSingleHeader(req, 'content-type').toLowerCase();
+    const mediaType = contentType.split(';')[0].trim();
+    if (mediaType !== 'application/json') {
+      res.writeHead(415, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unsupported Media Type: expected application/json' }));
+      return;
     }
-    onReady(data);
-  });
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object') {
+        Object.assign(data, parsed);
+      }
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+      return;
+    }
+  }
+  onReady(data);
 }
 
 /**
@@ -200,39 +181,15 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
           }
 
           if (isStreamRoute) {
-            let streamStarted = false;
-            const startStream = () => {
-              if (streamStarted || res.headersSent) return;
-              streamStarted = true;
-              res.writeHead(200, {
-                'Content-Type': 'text/event-stream; charset=utf-8',
-                'Cache-Control': 'no-cache, no-transform',
-                Connection: 'keep-alive',
-                'X-Accel-Buffering': 'no',
-              });
-              res.flushHeaders();
-            };
             try {
               await router.streamRoutes.get(pathname)(data, {
                 req,
                 res,
                 signal: controller.signal,
-                startStream,
               });
             } catch (err) {
               if (!res.headersSent) {
-                const status =
-                  typeof err?.status === 'number'
-                    ? err.status
-                    : err?.code === 'INVALID_REF' || err?.code === 'EINVAL'
-                      ? 400
-                      : err?.code === 'EACCES_PATH'
-                        ? 403
-                        : err?.code === 'ENOENT'
-                          ? 404
-                          : 500;
-                res.writeHead(status, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
+                sendDescriptor(res, errorToResponse(err), req);
               } else if (!res.writableEnded) {
                 res.end();
               }
@@ -305,7 +262,11 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
  * @returns {Promise<import('node:http').Server>}
  */
 export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
-  const mockPreloadJs = buildMockPreloadJs(uiToken);
+  const mockPreloadJs = createMockPreloadScript({
+    token: uiToken,
+    includeUi: true,
+    includeAuth: true,
+  });
   const server = createServer();
 
   attachRouterHttpHandler(server, {
@@ -405,12 +366,9 @@ async function startMain() {
     });
 
     const server = await app.run();
-    const [sdkHandler] = server.listeners('request');
-    server.removeAllListeners('request');
     attachRouterHttpHandler(server, {
       router,
       uiToken,
-      fallbackHandler: sdkHandler,
     });
     const actualPort = server?.address?.()?.port;
     if (typeof actualPort === 'number') {

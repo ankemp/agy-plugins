@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeTextAtomic } from '@agy/plugin-utils';
+import { writeJsonAtomic, writeTextAtomic } from '@agy/plugin-utils';
 import { normalizeRepoKey } from './env.mjs';
 
 const RESULT_FILE_RE = /^round-(\d+)-result\.json$/;
@@ -59,14 +59,6 @@ function pruneStaleOpenRounds(openRounds, nowMs = Date.now()) {
     pruned[convId] = entry;
   }
   return pruned;
-}
-
-function atomicWriteFile(dest, content) {
-  writeTextAtomic(dest, content);
-}
-
-function atomicWriteJson(dest, value) {
-  atomicWriteFile(dest, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function readJsonOrNull(filePath) {
@@ -297,7 +289,7 @@ export function createStateStore(dataDir) {
   }
 
   function writeJsonCached(dest, value) {
-    atomicWriteJson(dest, value);
+    writeJsonAtomic(dest, value);
     invalidateWrite(dest);
   }
 
@@ -857,7 +849,7 @@ export function createStateStore(dataDir) {
         generalNote,
       });
 
-      atomicWriteJson(exportJsonPath, {
+      writeJsonAtomic(exportJsonPath, {
         round,
         conversationId,
         repoRoot,
@@ -865,7 +857,7 @@ export function createStateStore(dataDir) {
         generalNote: typeof generalNote === 'string' ? generalNote : '',
         comments: selectedComments,
       });
-      atomicWriteFile(exportMdPath, markdown);
+      writeTextAtomic(exportMdPath, markdown);
 
       state.rounds.push(round);
       writeJsonCached(paths.statePath, state);

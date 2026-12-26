@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { after, before, describe, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import * as env from '../sidecars/review/lib/env.mjs';
 import * as git from '../sidecars/review/lib/git.mjs';
@@ -13,7 +12,7 @@ import { createStateStore } from '../sidecars/review/lib/state.mjs';
 import { createReviewRouter } from '../sidecars/review/lib/router.mjs';
 import { createStandaloneServer } from '../sidecars/review/main.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = import.meta.dirname;
 const SOURCE_LAUNCHER_DIR = path.resolve(__dirname, '../sidecars/review/launcher');
 const LAUNCHER_DIR = path.resolve(
   __dirname,
