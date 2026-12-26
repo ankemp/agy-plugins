@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { inspectWorktree } from './git-worktree.mjs';
+import { inspectWorktree, createRepoPathIndex, isRepoPathIndex } from './git-worktree.mjs';
 
 export const IGNORED_WORKTREE_ENTRIES = new Set(['.DS_Store', '.pnpm-store']);
 export const BACKUP_FILE_RE = /\.json\.bak\.[^/\\]+$/;
@@ -111,6 +111,7 @@ async function scanBackupFiles(
  *   worktreesDir: string,
  *   referencedWorktreePaths?: Set<string>,
  *   projectRepos?: Array<{ fsPath: string | null, defaultBranch: string | null }>,
+ *   repoPathIndex?: Awaited<ReturnType<typeof createRepoPathIndex>> | null,
  *   concurrency?: number,
  *   includeDetails?: boolean,
  *   inspectWorktreeFn?: typeof inspectWorktree,
@@ -132,6 +133,7 @@ export async function scanCruft({
   worktreesDir,
   referencedWorktreePaths = new Set(),
   projectRepos = [],
+  repoPathIndex = null,
   concurrency = DEFAULT_SCAN_CONCURRENCY,
   includeDetails = true,
   inspectWorktreeFn = inspectWorktree,
@@ -239,11 +241,22 @@ export async function scanCruft({
     };
   }
 
+  const resolvedRepoPathIndex =
+    worktreeCandidates.length > 0
+      ? isRepoPathIndex(repoPathIndex)
+        ? repoPathIndex
+        : await createRepoPathIndex(projectRepos)
+      : null;
+
   const unreferencedWorktrees = await mapWithConcurrency(
     worktreeCandidates,
     limit,
     async ({ repoDirName, envDirName, envPath }) => {
-      const status = await inspectWorktreeFn(envPath, { worktreesDir, projectRepos });
+      const status = await inspectWorktreeFn(envPath, {
+        worktreesDir,
+        projectRepos,
+        repoPathIndex: resolvedRepoPathIndex,
+      });
       return {
         ...status,
         repoDirName,

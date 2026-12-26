@@ -543,3 +543,130 @@ test('UI initial hydration controller hydrates from ontoolresult without invokin
     assert.equal(fallbackCalls, 0);
   }
 });
+
+test('getFullState and direct scanCruft scale fs.realpath linearly O(R + W) instead of quadratically O(W * R)', async () => {
+  async function measureScale(repoCount, worktreeCount) {
+    const sb = await createTestSandbox();
+    try {
+      // Seed one unregistered git repo and attach `worktreeCount` unreferenced worktrees to it
+      // (worst case for linear scan: none of the R registered repos match).
+      const unreg = await createGitRepoWithWorktree(sb, 'unreg-bench', 'wt-00', {
+        withRemote: false,
+      });
+      for (let i = 1; i < worktreeCount; i += 1) {
+        const wtName = `wt-${String(i).padStart(2, '0')}`;
+        const wtPath = path.join(sb.worktreesDir, 'unreg-bench', wtName);
+        await execFile('git', [
+          '-C',
+          unreg.repoPath,
+          'worktree',
+          'add',
+          '--detach',
+          wtPath,
+          'HEAD',
+        ]);
+      }
+
+      // Register `repoCount` distinct project repos across project JSON files
+      const projectRepos = [];
+      for (let r = 0; r < repoCount; r += 1) {
+        const repoDir = path.join(sb.reposDir, `reg-repo-${String(r).padStart(2, '0')}`);
+        await fs.mkdir(repoDir, { recursive: true });
+        projectRepos.push({ fsPath: repoDir, defaultBranch: 'main' });
+        await writeProjectJson(sb.projectsDir, `p-${String(r).padStart(2, '0')}.json`, {
+          id: `p-${r}`,
+          name: `Project ${r}`,
+          projectResources: {
+            resources: [
+              { gitFolder: { folderUri: pathToFileUri(repoDir), defaultBranch: 'main' } },
+            ],
+          },
+          environments: { environments: [] },
+        });
+      }
+
+      async function countRealpathCalls(fn) {
+        let count = 0;
+        const repoRealpaths = [];
+        const origRealpath = fs.realpath;
+        fs.realpath = async function patchedRealpath(targetPath, ...rest) {
+          count += 1;
+          if (typeof targetPath === 'string' && targetPath.startsWith(sb.reposDir)) {
+            repoRealpaths.push(targetPath);
+          }
+          return origRealpath.call(this, targetPath, ...rest);
+        };
+        try {
+          const result = await fn();
+          return { count, repoRealpaths, result };
+        } finally {
+          fs.realpath = origRealpath;
+        }
+      }
+
+      const fullStateRun = await countRealpathCalls(() =>
+        getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }),
+      );
+      assert.equal(fullStateRun.result.cruft.unreferencedWorktrees.length, worktreeCount);
+
+      const directCruftRun = await countRealpathCalls(() =>
+        scanCruft({
+          projectsDir: sb.projectsDir,
+          worktreesDir: sb.worktreesDir,
+          projectRepos,
+        }),
+      );
+      assert.equal(directCruftRun.result.unreferencedWorktrees.length, worktreeCount);
+
+      const listProjectsRun = await countRealpathCalls(() =>
+        getFullState(
+          { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
+          { includeCruftDetails: false },
+        ),
+      );
+      assert.equal(listProjectsRun.result.summary.cruftCount, worktreeCount);
+
+      return {
+        fullStateCalls: fullStateRun.count,
+        directCruftCalls: directCruftRun.count,
+        listProjectsRepoCalls: listProjectsRun.repoRealpaths.length,
+      };
+    } finally {
+      await sb.cleanup();
+    }
+  }
+
+  const small = await measureScale(10, 20);
+  const large = await measureScale(30, 60);
+
+  // Expected O(R + 2W): at (10, 20) -> 50; at (30, 60) -> 150 (vs quadratic 240 -> 1,920)
+  assert.ok(
+    small.fullStateCalls <= 10 + 2 * 20 + 5,
+    `expected O(R + W) realpath calls at (10, 20), got ${small.fullStateCalls}`,
+  );
+  assert.ok(
+    large.fullStateCalls <= 30 + 2 * 60 + 5,
+    `expected O(R + W) realpath calls at (30, 60), got ${large.fullStateCalls}`,
+  );
+  assert.ok(
+    large.fullStateCalls / small.fullStateCalls <= 3.5,
+    `expected linear ~3x scaling for getFullState realpath calls, got ${small.fullStateCalls} -> ${large.fullStateCalls}`,
+  );
+
+  assert.ok(
+    small.directCruftCalls <= 10 + 2 * 20 + 5,
+    `expected O(R + W) realpath calls in direct scanCruft at (10, 20), got ${small.directCruftCalls}`,
+  );
+  assert.ok(
+    large.directCruftCalls <= 30 + 2 * 60 + 5,
+    `expected O(R + W) realpath calls in direct scanCruft at (30, 60), got ${large.directCruftCalls}`,
+  );
+  assert.ok(
+    large.directCruftCalls / small.directCruftCalls <= 3.5,
+    `expected linear ~3x scaling for direct scanCruft realpath calls, got ${small.directCruftCalls} -> ${large.directCruftCalls}`,
+  );
+
+  // includeCruftDetails: false (list_projects) must not index repos for skipped cruft scans
+  assert.equal(small.listProjectsRepoCalls, 0);
+  assert.equal(large.listProjectsRepoCalls, 0);
+});
