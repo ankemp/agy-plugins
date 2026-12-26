@@ -2,23 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeTextAtomic } from '@agy/plugin-utils';
 import { normalizeRepoKey } from './env.mjs';
+import { lruSet } from './lru.mjs';
 
 const RESULT_FILE_RE = /^round-(\d+)-result\.json$/;
 const OPEN_MODES = new Set(['quick-fix', 'plan']);
 const MAX_STATE_CACHE = 64;
 const OPEN_ROUND_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
-
-function lruSet(map, key, value, maxSize) {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= maxSize) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) {
-      map.delete(oldest);
-    }
-  }
-  map.set(key, value);
-}
 
 function fileStatKey(filePath) {
   try {

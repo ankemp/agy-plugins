@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
+import { lruGet, lruSet } from './lru.mjs';
 import { createChangeHub } from './watcher.mjs';
 
 const ALLOWED_PLAN_ARTIFACTS = new Set([
@@ -407,17 +408,6 @@ const MAX_CONVERSATION_CONTEXTS = 20;
 const MAX_WORKTREE_CACHE_ENTRIES = 32;
 const MAX_PROVENANCE_CACHE_ENTRIES = 64;
 
-function lruSet(map, key, value, maxSize) {
-  if (map.has(key)) {
-    map.delete(key);
-  }
-  map.set(key, value);
-  while (map.size > maxSize) {
-    const oldest = map.keys().next().value;
-    map.delete(oldest);
-  }
-}
-
 function createAbortError() {
   const err = new Error('The operation was aborted');
   err.name = 'AbortError';
@@ -587,14 +577,6 @@ export function createReviewRouter({
     repoEpoch.set(repoRoot, (repoEpoch.get(repoRoot) ?? 0) + 1);
     evictRepoGitCaches(repoRoot);
   });
-
-  function lruGet(map, key) {
-    if (!map.has(key)) return undefined;
-    const val = map.get(key);
-    map.delete(key);
-    map.set(key, val);
-    return val;
-  }
 
   async function resolveBaseRefCached(repoRoot, branch, headSha, opts, useGitCache) {
     if (!useGitCache || !hub.hasActiveWatch(repoRoot)) {
