@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const __dirname = import.meta.dirname;
 const SOURCE_STYLES_PATH = join(__dirname, '..', 'public', 'styles.css');
 const BUILT_STYLES_PATH = join(
   __dirname,

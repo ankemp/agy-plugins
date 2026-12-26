@@ -2,11 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import vm from 'node:vm';
 
-const panelDir = join(dirname(fileURLToPath(import.meta.url)), '..');
+const panelDir = join(import.meta.dirname, '..');
 const publicDir = join(panelDir, 'public');
 const builtVendorBundle = join(panelDir, '../../../../dist/plugins/agy-todo/sidecars/panel/public/vendor/cm6-bundle.js');
 const vendorBundlePath = existsSync(builtVendorBundle)

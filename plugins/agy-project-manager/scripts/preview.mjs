@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { isDirectExecution, readRequestBody, runPreviewCli } from '@agy/sidecar-server';
 
 import { formatSummaryText } from '../src/server/server.mjs';
@@ -24,7 +23,7 @@ const UNIT_MS = {
 const MAX_RPC_BODY_BYTES = 1_048_576;
 const DEFAULT_PROTOCOL_VERSION = '2026-01-26';
 
-const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const REPO_ROOT = path.resolve(PLUGIN_ROOT, '../..');
 const DEFAULT_APP_HTML_PATH = path.join(REPO_ROOT, 'dist/plugins/agy-project-manager/ui/app.html');
 

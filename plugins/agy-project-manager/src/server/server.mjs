@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
@@ -23,7 +22,7 @@ import {
 export { APP_MIME_TYPE };
 export const APP_RESOURCE_URI = 'ui://project-manager/app.html';
 
-const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_DIR = import.meta.dirname;
 const BUNDLED_APP_HTML_PATH = path.resolve(SERVER_DIR, '../ui/app.html');
 const LEGACY_APP_HTML_PATH = path.resolve(SERVER_DIR, '../../dist/app.html');
 

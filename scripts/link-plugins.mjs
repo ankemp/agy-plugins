@@ -2,9 +2,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = path.resolve(import.meta.dirname, '..');
 const distPluginsDir = path.join(repoRoot, 'dist', 'plugins');
 const targetRoot = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 
