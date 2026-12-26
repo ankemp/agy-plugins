@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import {
   HOST_THEME_VARS,
@@ -11,7 +10,7 @@ import {
   startPreview,
 } from '../scripts/preview.mjs';
 
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const TEST_DIR = import.meta.dirname;
 const REPO_ROOT = path.resolve(TEST_DIR, '../../..');
 const BUILT_APP_HTML_PATH = path.join(REPO_ROOT, 'dist/plugins/agy-project-manager/ui/app.html');
 

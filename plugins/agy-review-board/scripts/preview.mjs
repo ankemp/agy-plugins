@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { isDirectExecution, runPreviewCli } from '@agy/sidecar-server';
 
 import { createStandaloneServer } from '../sidecars/review/main.mjs';
@@ -14,7 +13,7 @@ import * as git from '../sidecars/review/lib/git.mjs';
 
 const DEFAULT_PORT = 4173;
 const BIND_HOST = '127.0.0.1';
-const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const REPO_ROOT = path.resolve(PLUGIN_ROOT, '../..');
 const DIST_ROOT = path.join(REPO_ROOT, 'dist/plugins/agy-review-board/sidecars/review');
 const DIST_DIR = path.join(DIST_ROOT, 'dist');

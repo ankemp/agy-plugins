@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { writeJsonAtomic } from '@agy/plugin-utils';
 
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
@@ -116,7 +115,7 @@ function derivePluginDirName() {
   const pluginRoot =
     process.env.PLUGIN_ROOT && process.env.PLUGIN_ROOT.trim().length > 0
       ? process.env.PLUGIN_ROOT.trim()
-      : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+      : path.resolve(import.meta.dirname, '..');
   return path.basename(pluginRoot);
 }
 

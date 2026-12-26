@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
-const panelDir = join(dirname(fileURLToPath(import.meta.url)), '..');
+const panelDir = join(import.meta.dirname, '..');
 const pluginRoot = join(panelDir, '..', '..');
 
 const ALLOWED_PLUGIN_KEYS = new Set([

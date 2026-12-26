@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import { createServer } from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   attachHttpRouter,
   createMockPreloadScript,
@@ -21,7 +20,7 @@ import { createReviewRouter } from './lib/router.mjs';
 const BIND_HOST = '127.0.0.1';
 const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = import.meta.dirname;
 
 function buildMockPreloadJs(uiToken = '') {
   return createMockPreloadScript({ token: uiToken, includeUi: true, includeAuth: true });

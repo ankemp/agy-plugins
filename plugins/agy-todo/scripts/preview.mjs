@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { isDirectExecution, runPreviewCli } from '@agy/sidecar-server';
 
 import { startServer } from '../sidecars/panel/main.mjs';
@@ -10,7 +9,7 @@ import { createFileStore } from '../sidecars/panel/files-store.mjs';
 
 const DEFAULT_PORT = 4810;
 const BIND_HOST = '127.0.0.1';
-const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const REPO_ROOT = path.resolve(PLUGIN_ROOT, '../..');
 const BUILT_PUBLIC_DIR = path.join(REPO_ROOT, 'dist/plugins/agy-todo/sidecars/panel/public');
 

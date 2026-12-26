@@ -1,7 +1,6 @@
 import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import {
   createMockPreloadScript,
   hasSidecarEnv,
@@ -16,7 +15,7 @@ import { openFileInEditor } from './editor.mjs';
 const BIND_HOST = '127.0.0.1';
 const DEFAULT_STANDALONE_PORT = 4810;
 const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
-const PANEL_DIR = dirname(fileURLToPath(import.meta.url));
+const PANEL_DIR = import.meta.dirname;
 const LOCAL_PUBLIC_DIR = join(PANEL_DIR, 'public');
 const BUILT_PUBLIC_DIR = join(PANEL_DIR, '../../../../dist/plugins/agy-todo/sidecars/panel/public');
 const PUBLIC_DIR = existsSync(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'))
