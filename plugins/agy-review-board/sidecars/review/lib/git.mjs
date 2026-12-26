@@ -2164,9 +2164,11 @@ export async function getWorktreeChanges(worktreePath, baseSha, workerName, opts
   }
 
   try {
-    // Confirm the worktree is still valid before querying commits/diffs
-    await runGit(realWtPath, ['rev-parse', '--show-toplevel'], { signal: opts.signal });
-    const headSha = await resolveCommitOrNull(realWtPath, 'HEAD', { signal: opts.signal });
+    // Confirm the worktree is still valid and resolve HEAD concurrently before querying commits/diffs
+    const [, headSha] = await Promise.all([
+      runGit(realWtPath, ['rev-parse', '--show-toplevel'], { signal: opts.signal }),
+      resolveCommitOrNull(realWtPath, 'HEAD', { signal: opts.signal }),
+    ]);
     const [rawCommits, summary] = await Promise.all([
       listCommits(realWtPath, baseSha, 'HEAD', { headSha, signal: opts.signal }),
       getBranchDiffSummary(realWtPath, baseSha, 'HEAD', {
