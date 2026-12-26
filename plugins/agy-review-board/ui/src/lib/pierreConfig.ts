@@ -95,7 +95,6 @@ export function buildBaseDiffOptions<LAnnotation = undefined, Caret = undefined>
 const POOL_OPTIONS = {
   workerFactory: () => new DiffsWorker(),
   poolSize: 1,
-  mainThreadMaxCharacters: 50_000,
 };
 
 const HIGHLIGHTER_OPTIONS = {
