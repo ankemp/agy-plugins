@@ -326,3 +326,20 @@ test('styles.css styles Kanban full-bleed track, lanes, cards, drawer, modal, an
     'Expected horizontal scroll containment on .todos-board-track',
   );
 });
+
+test('styles.css defines loading caption, live/stale warning indicator, and export modal reusing modal primitives', () => {
+  const css = readStyles();
+
+  const requiredDriftSelectors = ['.loading-caption', '.live', '.live.stale', '.export-modal'];
+
+  for (const sel of requiredDriftSelectors) {
+    assert.ok(css.includes(sel), `Expected styles.css to include ${sel}`);
+  }
+
+  assert.match(
+    css,
+    /\.live\.stale\s*\{[^}]*var\(--ui-warning\)/,
+    'Expected .live.stale to use var(--ui-warning)',
+  );
+  assert.match(css, /\.empty-card\s*\{/, 'Expected .empty-card selector to remain preserved');
+});

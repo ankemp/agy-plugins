@@ -23,6 +23,9 @@
     typeof sidecarUi?.createSidecarClient === 'function' ? sidecarUi.createSidecarClient() : null;
 
   const MAX_FILE_BYTES = 10 * 1024 * 1024;
+  const POLL_ACTIVE_MS = 1500;
+  const POLL_EMPTY_MS = 3000;
+  const POLL_HIDDEN_MS = 60000;
   const OPEN_WITH_EDITORS = [
     { id: 'subl', label: 'Sublime Text' },
     { id: 'code', label: 'VS Code' },
@@ -35,6 +38,8 @@
   const emptyStateEl = document.getElementById('empty-state');
   const appShellEl = document.getElementById('app-shell');
   const appHeaderEl = document.getElementById('app-header');
+  const liveStatusEl = document.getElementById('live-status');
+  const liveStatusTextEl = document.getElementById('live-status-text');
   const statusDotEl = document.getElementById('status-dot');
   const projectNameEl = document.getElementById('project-name');
   const workspaceSelectWrapEl = document.getElementById('workspace-select-wrap');
@@ -122,6 +127,86 @@
   let filesStatusTimer = null;
   let dragDepth = 0;
   let refreshInFlight = false;
+  let lastOkAt = Date.now();
+  let pollTimer = null;
+  let resizeRafId = null;
+  let resizeFallbackTimer = null;
+  let exportModalCleanup = null;
+
+  function isHidden() {
+    return Boolean(document.hidden || window.innerWidth === 0 || window.innerHeight === 0);
+  }
+
+  let wasHidden = isHidden();
+
+  function isScratchpadActive() {
+    if (!scratchpad) return false;
+    const hasTodos = Array.isArray(scratchpad.todos) && scratchpad.todos.length > 0;
+    const hasLinks = Array.isArray(scratchpad.links) && scratchpad.links.length > 0;
+    const hasFiles = Array.isArray(filesList) && filesList.length > 0;
+    const hasNotes = typeof scratchpad.notes === 'string' && scratchpad.notes.trim().length > 0;
+    return hasTodos || hasLinks || hasFiles || hasNotes;
+  }
+
+  function getVisiblePollMs() {
+    return isScratchpadActive() ? POLL_ACTIVE_MS : POLL_EMPTY_MS;
+  }
+
+  function getPollDelayMs() {
+    return isHidden() ? POLL_HIDDEN_MS : getVisiblePollMs();
+  }
+
+  function setLiveStale(stale) {
+    if (liveStatusEl) {
+      liveStatusEl.classList.toggle('stale', Boolean(stale));
+    }
+    if (liveStatusTextEl) {
+      liveStatusTextEl.hidden = !stale;
+    }
+  }
+
+  function evaluateStaleState() {
+    if (isHidden()) {
+      return;
+    }
+    const thresholdMs = getVisiblePollMs() * 4;
+    setLiveStale(Date.now() - lastOkAt > thresholdMs);
+  }
+
+  function scheduleNextPoll() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      void runPollTick();
+    }, getPollDelayMs());
+  }
+
+  async function runPollTick() {
+    await refreshActiveWorkspace();
+    scheduleNextPoll();
+  }
+
+  function handleVisibilityWake() {
+    const hiddenNow = isHidden();
+    const wokeFromHidden = wasHidden && !hiddenNow;
+    wasHidden = hiddenNow;
+    if (hiddenNow) {
+      scheduleNextPoll();
+      return;
+    }
+    if (wokeFromHidden) {
+      lastOkAt = Date.now();
+      setLiveStale(false);
+      void refreshActiveWorkspace().finally(() => {
+        scheduleNextPoll();
+      });
+      return;
+    }
+    scheduleNextPoll();
+  }
 
   if (typeof sidecarUi?.observeHostTheme === 'function') {
     sidecarUi.observeHostTheme();
@@ -809,14 +894,209 @@
   }
 
   async function copyTextToClipboard(text) {
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall back to hidden textarea + execCommand below
+      }
+    }
+    if (typeof document.execCommand !== 'function' || !document.body) {
       return false;
     }
+    const textarea = document.createElement('textarea');
+    textarea.value = String(text ?? '');
+    textarea.setAttribute('readonly', '');
+    textarea.setAttribute('aria-hidden', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    const previousFocus = document.activeElement;
+    document.body.appendChild(textarea);
     try {
-      await navigator.clipboard.writeText(text);
-      return true;
+      if (typeof textarea.focus === 'function') {
+        textarea.focus();
+      }
+      if (typeof textarea.select === 'function') {
+        textarea.select();
+      }
+      if (typeof textarea.setSelectionRange === 'function') {
+        textarea.setSelectionRange(0, textarea.value.length);
+      }
+      return Boolean(document.execCommand('copy'));
     } catch {
       return false;
+    } finally {
+      textarea.remove();
+      if (
+        previousFocus &&
+        previousFocus.isConnected !== false &&
+        typeof previousFocus.focus === 'function'
+      ) {
+        previousFocus.focus();
+      }
+    }
+  }
+
+  function closeExportModal() {
+    if (typeof exportModalCleanup === 'function') {
+      const cleanup = exportModalCleanup;
+      exportModalCleanup = null;
+      cleanup();
+    }
+  }
+
+  function openExportModal(markdown, safeBase) {
+    closeExportModal();
+    if (!document.body) {
+      return;
+    }
+    const restoreFocusTo = document.activeElement;
+    const backdropEl = document.createElement('div');
+    backdropEl.className = 'kanban-modal-backdrop';
+
+    const modalEl = document.createElement('div');
+    modalEl.className = 'kanban-modal export-modal';
+    modalEl.setAttribute('role', 'dialog');
+    modalEl.setAttribute('aria-modal', 'true');
+    modalEl.setAttribute('aria-labelledby', 'export-modal-title');
+
+    const headerEl = document.createElement('div');
+    headerEl.className = 'kanban-modal-header';
+    const titleEl = document.createElement('h2');
+    titleEl.id = 'export-modal-title';
+    titleEl.className = 'kanban-modal-title';
+    titleEl.textContent = 'Export Markdown';
+    const closeIconBtn = document.createElement('button');
+    closeIconBtn.type = 'button';
+    closeIconBtn.className = 'icon-btn';
+    closeIconBtn.setAttribute('aria-label', 'Close export dialog');
+    closeIconBtn.textContent = '×';
+    headerEl.appendChild(titleEl);
+    headerEl.appendChild(closeIconBtn);
+
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'kanban-modal-body';
+    const hintEl = document.createElement('p');
+    hintEl.className = 'export-modal-hint';
+    hintEl.textContent =
+      'Clipboard access was blocked. Copy the Markdown below or download it in a new tab.';
+    const textareaEl = document.createElement('textarea');
+    textareaEl.className = 'export-modal-textarea';
+    textareaEl.value = markdown;
+    textareaEl.setAttribute('readonly', '');
+    textareaEl.setAttribute('aria-label', 'Exported Markdown');
+    bodyEl.appendChild(hintEl);
+    bodyEl.appendChild(textareaEl);
+
+    const footerEl = document.createElement('div');
+    footerEl.className = 'kanban-modal-footer';
+    const spacerEl = document.createElement('span');
+    spacerEl.className = 'spacer';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'btn btn-ghost btn-xs';
+    closeBtn.textContent = 'Close';
+    const downloadBtn = document.createElement('button');
+    downloadBtn.type = 'button';
+    downloadBtn.className = 'btn btn-primary btn-xs';
+    downloadBtn.textContent = 'Download .md';
+    footerEl.appendChild(spacerEl);
+    footerEl.appendChild(closeBtn);
+    footerEl.appendChild(downloadBtn);
+
+    modalEl.appendChild(headerEl);
+    modalEl.appendChild(bodyEl);
+    modalEl.appendChild(footerEl);
+    backdropEl.appendChild(modalEl);
+    document.body.appendChild(backdropEl);
+
+    let closed = false;
+    function onKeyDown(event) {
+      if (event && event.key === 'Escape') {
+        if (typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        if (typeof event.stopPropagation === 'function') {
+          event.stopPropagation();
+        }
+        closeExportModal();
+      }
+    }
+
+    exportModalCleanup = () => {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onKeyDown, true);
+      backdropEl.remove();
+      const target =
+        restoreFocusTo && restoreFocusTo.isConnected !== false ? restoreFocusTo : exportBtnEl;
+      if (target && typeof target.focus === 'function') {
+        target.focus();
+      }
+    };
+
+    closeIconBtn.addEventListener('click', closeExportModal);
+    closeBtn.addEventListener('click', closeExportModal);
+    backdropEl.addEventListener('click', (event) => {
+      if (event && event.target === backdropEl) {
+        closeExportModal();
+      }
+    });
+    document.addEventListener('keydown', onKeyDown, true);
+
+    downloadBtn.addEventListener('click', () => {
+      const popup = typeof window.open === 'function' ? window.open('', '_blank') : null;
+      if (!popup) {
+        showToast('Popup blocked — copy the Markdown from the dialog.');
+        return;
+      }
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const filename = `${safeBase}-scratchpad.md`;
+      let revoked = false;
+      const revoke = () => {
+        if (revoked) return;
+        revoked = true;
+        URL.revokeObjectURL(blobUrl);
+      };
+      if (typeof popup.addEventListener === 'function') {
+        popup.addEventListener('pagehide', revoke, { once: true });
+      }
+      let triggered = false;
+      try {
+        const popupDoc = popup.document;
+        if (popupDoc && typeof popupDoc.createElement === 'function' && popupDoc.body) {
+          const link = popupDoc.createElement('a');
+          link.href = blobUrl;
+          link.download = filename;
+          popupDoc.body.appendChild(link);
+          if (typeof link.click === 'function') {
+            link.click();
+          }
+          link.remove();
+          triggered = true;
+        }
+      } catch {
+        triggered = false;
+      }
+      if (!triggered && popup.location) {
+        try {
+          popup.location.href = blobUrl;
+        } catch {
+          // ignore inaccessible popup location
+        }
+      }
+      showToast('Opened download in a new tab');
+    });
+
+    if (typeof textareaEl.focus === 'function') {
+      textareaEl.focus();
+    }
+    if (typeof textareaEl.select === 'function') {
+      textareaEl.select();
     }
   }
 
@@ -1440,6 +1720,7 @@
       renderTodos();
       lastRenderedScratchpadSig = scratchpadRenderSignature(scratchpad);
       setStatus('saved', 'Saved');
+      scheduleNextPoll();
     } catch (err) {
       if (targetUri === activeWorkspaceUri) {
         setStatus('error', 'Error');
@@ -1533,7 +1814,10 @@
       notesEditor.setDisabled(false);
       renderAll({ resetHistory: true });
       lastRenderedScratchpadSig = scratchpadRenderSignature(scratchpad);
+      lastOkAt = Date.now();
+      setLiveStale(false);
       setStatus('saved', 'Saved');
+      scheduleNextPoll();
     } catch (err) {
       if (seq !== loadSeq || nextUri !== activeWorkspaceUri) return;
       console.error('Failed to load scratchpad:', err);
@@ -1552,6 +1836,8 @@
     const targetScope = activeFilesScope;
     const startLoadSeq = loadSeq;
     const startFilesLoadSeq = filesLoadSeq;
+    let anySucceeded = false;
+    let anyFailed = false;
 
     try {
       const params = new URLSearchParams({ scope: targetScope });
@@ -1561,6 +1847,7 @@
 
       try {
         const filesData = await sidecarRequest(`/api/files?${params.toString()}`);
+        anySucceeded = true;
         if (
           targetScope === activeFilesScope &&
           startFilesLoadSeq === filesLoadSeq &&
@@ -1573,6 +1860,7 @@
           }
         }
       } catch (err) {
+        anyFailed = true;
         console.error('Failed to refresh files:', err);
       }
 
@@ -1581,6 +1869,7 @@
           const nextScratchpad = await sidecarRequest(
             `/api/scratchpad?workspaceUri=${encodeURIComponent(targetUri)}`,
           );
+          anySucceeded = true;
           if (targetUri === activeWorkspaceUri && startLoadSeq === loadSeq && nextScratchpad) {
             const nextSig = scratchpadRenderSignature(nextScratchpad);
             scratchpad = nextScratchpad;
@@ -1606,7 +1895,17 @@
             }
           }
         } catch (err) {
+          anyFailed = true;
           console.error('Failed to refresh scratchpad:', err);
+        }
+      }
+
+      if (!isHidden()) {
+        if (!anyFailed && anySucceeded) {
+          lastOkAt = Date.now();
+          setLiveStale(false);
+        } else if (anyFailed) {
+          evaluateStaleState();
         }
       }
     } finally {
@@ -2123,26 +2422,58 @@
   );
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
+    if (document.hidden || document.visibilityState === 'hidden') {
       void autosaver.flush().catch((err) => {
         console.error('Failed to flush notes on visibilitychange:', err);
       });
-    } else if (document.visibilityState === 'visible') {
-      void refreshActiveWorkspace();
+    }
+    handleVisibilityWake();
+  });
+
+  window.addEventListener('resize', () => {
+    if (resizeRafId !== null || resizeFallbackTimer !== null) {
+      return;
+    }
+    const run = () => {
+      resizeRafId = null;
+      resizeFallbackTimer = null;
+      handleVisibilityWake();
+    };
+    const raf =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame
+        : typeof window.requestAnimationFrame === 'function'
+          ? window.requestAnimationFrame.bind(window)
+          : null;
+    if (raf) {
+      resizeRafId = raf(run);
+    } else {
+      resizeFallbackTimer = setTimeout(run, 16);
     }
   });
 
   window.addEventListener('focus', () => {
-    void refreshActiveWorkspace();
+    void refreshActiveWorkspace().finally(() => {
+      scheduleNextPoll();
+    });
   });
 
-  setInterval(() => {
-    if (document.visibilityState === 'visible') {
-      void refreshActiveWorkspace();
-    }
-  }, 3000);
+  scheduleNextPoll();
 
   window.addEventListener('beforeunload', () => {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(resizeRafId);
+      resizeRafId = null;
+    }
+    if (resizeFallbackTimer !== null) {
+      clearTimeout(resizeFallbackTimer);
+      resizeFallbackTimer = null;
+    }
+    closeExportModal();
     void autosaver.flush();
   });
 
@@ -2158,30 +2489,15 @@
         .replace(/[^a-zA-Z0-9._-]+/g, '-')
         .replace(/^-+|-+$/g, '') || 'scratchpad';
 
-    let copied = false;
-    if (navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(markdown);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-    }
-
+    const copied = await copyTextToClipboard(markdown);
     if (!copied) {
-      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.download = `${safeBase}-scratchpad.md`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      openExportModal(markdown, safeBase);
+      showToast('Clipboard unavailable — copy or download Markdown');
+      return;
     }
 
-    exportBtnEl.textContent = copied ? 'Copied!' : 'Downloaded';
-    showToast(copied ? 'Copied Markdown to clipboard' : 'Downloaded scratchpad Markdown');
+    exportBtnEl.textContent = 'Copied!';
+    showToast('Copied Markdown to clipboard');
     if (exportResetTimer) {
       clearTimeout(exportResetTimer);
     }

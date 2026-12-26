@@ -427,7 +427,21 @@ test('haveFilesListChanged detects additions, deletions, renames, and size or up
   );
 });
 
-test('public/app.js implements refreshActiveWorkspace and wires focus, visibilitychange, and 3000ms polling', () => {
+test('public/index.html includes loading caption and live status wrapper preserving #save-status', () => {
+  const html = readFileSync(join(publicDir, 'index.html'), 'utf8');
+
+  assert.match(
+    html,
+    /id="loading-state"[\s\S]*<p\s+class="loading-caption">Connecting…<\/p>[\s\S]*<\/section>/,
+  );
+  assert.match(
+    html,
+    /<span\b[^>]*id="live-status"[^>]*class="live"[^>]*role="status"[^>]*aria-live="polite"[^>]*>[\s\S]*<span\b[^>]*id="status-dot"[^>]*>[\s\S]*<span\b[^>]*id="live-status-text"[^>]*hidden[^>]*>Reconnecting…<\/span>[\s\S]*<\/span>/,
+  );
+  assert.match(html, /id="save-status"/);
+});
+
+test('public/app.js implements refreshActiveWorkspace and wires focus, visibilitychange, resize, 0x0 detection, and 3-tier dynamic polling', () => {
   const appJs = readFileSync(join(publicDir, 'app.js'), 'utf8');
 
   assert.match(appJs, /function\s+refreshActiveWorkspace\s*\(/);
@@ -438,7 +452,12 @@ test('public/app.js implements refreshActiveWorkspace and wires focus, visibilit
   assert.ok(appJs.includes('haveFilesListChanged'), 'Expected app.js to use haveFilesListChanged');
   assert.match(appJs, /window\.addEventListener\(\s*['"]focus['"]/);
   assert.match(appJs, /document\.addEventListener\(\s*['"]visibilitychange['"]/);
-  assert.match(appJs, /setInterval\([\s\S]*refreshActiveWorkspace[\s\S]*3000/);
+  assert.match(appJs, /window\.addEventListener\(\s*['"]resize['"]/);
+  assert.match(appJs, /innerWidth\s*===\s*0\s*\|\|\s*window\.innerHeight\s*===\s*0/);
+  assert.match(appJs, /1500/);
+  assert.match(appJs, /3000/);
+  assert.match(appJs, /60000/);
+  assert.doesNotMatch(appJs, /setInterval\([\s\S]*refreshActiveWorkspace[\s\S]*3000/);
 });
 
 test('computeThemeFromColor classifies rgb, rgba, and color(srgb) strings and rejects transparent or invalid values', () => {
@@ -605,11 +624,23 @@ function createMockDomSandbox({
   withNotesEditor = true,
   wrapNotesEditor = null,
   clipboard = null,
+  innerWidth = 400,
+  innerHeight = 700,
+  hidden = false,
+  execCommand = null,
+  openImpl = null,
+  dateNow = null,
 } = {}) {
   const timers = new Set();
+  const scheduledTimeouts = [];
+  const rafQueue = [];
+  let nextRafId = 1;
   const intervals = new Set();
   const observers = [];
   const openCalls = [];
+  const createdBlobUrls = [];
+  const revokedBlobUrls = [];
+  let blobUrlSeq = 1;
   const storageMap = new Map();
   const localStorageMock = {
     getItem: (key) => (storageMap.has(key) ? storageMap.get(key) : null),
@@ -828,12 +859,17 @@ function createMockDomSandbox({
       const val = el.getAttribute(attrMatch[1]);
       return attrMatch[2] === undefined ? val !== null : val === attrMatch[2];
     }
+    if (/^[a-z][a-z0-9-]*$/i.test(selector)) {
+      return el.tagName === selector.toUpperCase();
+    }
     return false;
   }
 
   const doc = new MockEventTarget();
-  doc.visibilityState = 'visible';
+  doc.hidden = Boolean(hidden);
+  doc.visibilityState = hidden ? 'hidden' : 'visible';
   doc.activeElement = null;
+  doc.execCommand = typeof execCommand === 'function' ? execCommand : () => false;
   doc.documentElement = new MockElement('html', doc);
   doc.documentElement.parentNode = doc;
   doc.body = new MockElement('body', doc);
@@ -861,7 +897,20 @@ function createMockDomSandbox({
   register('empty-description', 'p', { class: 'empty-description' }, emptyState);
   const appShell = register('app-shell', 'div', { class: 'app-shell', hidden: true });
   const appHeader = register('app-header', 'header', { class: 'app-header' }, appShell);
-  register('status-dot', 'span', {}, appHeader);
+  const liveStatus = register(
+    'live-status',
+    'span',
+    { class: 'live', role: 'status', 'aria-live': 'polite' },
+    appHeader,
+  );
+  register('status-dot', 'span', { class: 'status-dot', 'aria-hidden': 'true' }, liveStatus);
+  const liveStatusText = register(
+    'live-status-text',
+    'span',
+    { class: 'live-text', hidden: true },
+    liveStatus,
+  );
+  liveStatusText.textContent = 'Reconnecting…';
   register('project-name', 'h1', {}, appHeader);
   const wsWrap = register(
     'workspace-select-wrap',
@@ -994,15 +1043,45 @@ function createMockDomSandbox({
   let currentBgColor = initialColor;
   const win = new MockEventTarget();
   win.scrollY = 0;
-  win.innerWidth = 400;
-  win.innerHeight = 700;
+  win.innerWidth = innerWidth;
+  win.innerHeight = innerHeight;
   win.location = { search };
   win.sidecar = sidecar;
   win.matchMedia = () => ({ matches: prefersDark });
   win.localStorage = localStorageMock;
   win.open = (...args) => {
     openCalls.push(args);
+    if (typeof openImpl === 'function') {
+      return openImpl(...args);
+    }
+    return undefined;
   };
+  win.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.push({ id, cb, cancelled: false });
+    return id;
+  };
+  win.cancelAnimationFrame = (id) => {
+    const entry = rafQueue.find((item) => item.id === id);
+    if (entry) entry.cancelled = true;
+  };
+
+  class MockURL extends URL {
+    static createObjectURL(blob) {
+      const url = `blob:mock/${blobUrlSeq++}`;
+      createdBlobUrls.push({ url, blob });
+      return url;
+    }
+    static revokeObjectURL(url) {
+      revokedBlobUrls.push(url);
+    }
+  }
+
+  class MockDate extends Date {
+    static now() {
+      return typeof dateNow === 'function' ? dateNow() : super.now();
+    }
+  }
 
   class MockMutationObserver {
     constructor(cb) {
@@ -1020,25 +1099,33 @@ function createMockDomSandbox({
     window: win,
     document: doc,
     Element: MockElement,
-    URL,
+    URL: MockURL,
     URLSearchParams,
     Headers,
+    Date: MockDate,
     MutationObserver: MockMutationObserver,
     getComputedStyle: () => ({ color: currentBgColor }),
     queueMicrotask,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
     navigator: clipboard ? { clipboard } : {},
     localStorage: localStorageMock,
     Blob,
     console,
     setTimeout: (fn, ms) => {
+      const entry = { fn, ms, id: null, cancelled: false };
       const id = setTimeout(() => {
         timers.delete(id);
-        fn();
+        if (!entry.cancelled) fn();
       }, ms);
+      entry.id = id;
       timers.add(id);
+      scheduledTimeouts.push(entry);
       return id;
     },
     clearTimeout: (id) => {
+      const entry = scheduledTimeouts.find((item) => item.id === id);
+      if (entry) entry.cancelled = true;
       timers.delete(id);
       clearTimeout(id);
     },
@@ -1078,6 +1165,15 @@ function createMockDomSandbox({
     document: doc,
     storage: localStorageMock,
     openCalls,
+    scheduledTimeouts,
+    createdBlobUrls,
+    revokedBlobUrls,
+    flushRaf() {
+      const pending = rafQueue.splice(0, rafQueue.length);
+      for (const entry of pending) {
+        if (!entry.cancelled) entry.cb();
+      }
+    },
     setBgColor(color) {
       currentBgColor = color;
       for (const obs of observers) obs.trigger();
@@ -1087,6 +1183,7 @@ function createMockDomSandbox({
       for (const id of intervals) clearInterval(id);
       timers.clear();
       intervals.clear();
+      rafQueue.length = 0;
     },
   };
 }
@@ -1817,4 +1914,352 @@ test('app.js integrates List progressive disclosure, Kanban mode switching, defe
   await flush();
   assert.equal(dom.document.body.querySelector('.kanban-modal-backdrop'), null);
   assert.equal(dom.document.getElementById('empty-state').hidden, false);
+});
+
+test('app.js enforces 0x0 hidden-pane detection, 3-tier dynamic polling, and rAF-coalesced wake', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let nowMs = 10000;
+  let scratchpadCalls = 0;
+  let scratchpadPayload = {
+    displayName: 'empty-ws',
+    canonicalPath: '/empty-ws',
+    links: [],
+    todos: [],
+    notes: '',
+  };
+
+  const dom = createMockDomSandbox({
+    innerWidth: 0,
+    innerHeight: 0,
+    hidden: false,
+    dateNow: () => nowMs,
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///empty-ws'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          scratchpadCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify(scratchpadPayload),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: {} }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // Hidden via 0x0 viewport even though document.hidden === false -> 60000ms cadence
+  const latestPollDelay = () => {
+    const active = dom.scheduledTimeouts.filter(
+      (item) => !item.cancelled && (item.ms === 1500 || item.ms === 3000 || item.ms === 60000),
+    );
+    return active.length > 0 ? active[active.length - 1].ms : null;
+  };
+  assert.equal(latestPollDelay(), 60000);
+
+  // Resize events coalesce via rAF; waking from 0x0 refreshes immediately and resets stale baseline
+  const callsBeforeWake = scratchpadCalls;
+  nowMs += 120000;
+  dom.window.innerWidth = 420;
+  dom.window.innerHeight = 800;
+  dom.window.dispatchEvent({ type: 'resize' });
+  dom.window.dispatchEvent({ type: 'resize' });
+  assert.equal(scratchpadCalls, callsBeforeWake, 'resize wake must wait for rAF');
+  dom.flushRaf();
+  await flush();
+  assert.equal(scratchpadCalls, callsBeforeWake + 1, 'rAF-coalesced resize wakes once');
+  assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
+  assert.equal(dom.document.getElementById('live-status-text').hidden, true);
+  // Empty scratchpad when visible polls at 3000ms
+  assert.equal(latestPollDelay(), 3000);
+
+  // Becoming active (has todo) switches cadence to 1500ms
+  scratchpadPayload = {
+    ...scratchpadPayload,
+    todos: [{ id: 't1', text: 'Active', done: false }],
+  };
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(latestPollDelay(), 1500);
+
+  // Transitioning document.hidden -> true switches back to 60000ms
+  dom.document.hidden = true;
+  dom.document.visibilityState = 'hidden';
+  dom.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(latestPollDelay(), 60000);
+
+  // Waking via visibilitychange resets lastOkAt and refreshes without flashing .stale
+  const callsBeforeVisWake = scratchpadCalls;
+  nowMs += 180000;
+  dom.document.hidden = false;
+  dom.document.visibilityState = 'visible';
+  dom.document.dispatchEvent({ type: 'visibilitychange' });
+  await flush();
+  assert.equal(scratchpadCalls, callsBeforeVisWake + 1);
+  assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
+  assert.equal(latestPollDelay(), 1500);
+});
+
+test('app.js shows .live.stale after 4x visible poll interval failures while keeping #save-status intact', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let nowMs = 50000;
+  let failPoll = false;
+
+  const dom = createMockDomSandbox({
+    dateNow: () => nowMs,
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-live'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          if (failPoll) {
+            return {
+              ok: false,
+              status: 503,
+              text: async () => JSON.stringify({ error: 'Offline' }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'ws-live',
+                canonicalPath: '/ws-live',
+                links: [],
+                todos: [{ id: 't1', text: 'Item', done: false }],
+                notes: '',
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: {} }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+  const liveStatus = dom.document.getElementById('live-status');
+  const liveText = dom.document.getElementById('live-status-text');
+  const saveStatus = dom.document.getElementById('save-status');
+
+  assert.equal(liveStatus.classList.contains('stale'), false);
+  assert.equal(liveText.hidden, true);
+  assert.equal(saveStatus.textContent, 'Saved');
+
+  // Single failure within 4 * 1500ms stays calm
+  failPoll = true;
+  nowMs += 4000;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(liveStatus.classList.contains('stale'), false);
+  assert.equal(saveStatus.textContent, 'Saved');
+
+  // Failure past 4 * 1500ms (6000ms) toggles .live.stale and reveals Reconnecting…
+  nowMs += 3000;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(liveStatus.classList.contains('stale'), true);
+  assert.equal(liveText.hidden, false);
+  assert.equal(liveText.textContent, 'Reconnecting…');
+  assert.equal(saveStatus.textContent, 'Saved');
+
+  // Recovery clears .live.stale
+  failPoll = false;
+  nowMs += 1500;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(liveStatus.classList.contains('stale'), false);
+  assert.equal(liveText.hidden, true);
+
+  // Hidden pane suspends .stale transitions
+  failPoll = true;
+  dom.document.hidden = true;
+  dom.document.visibilityState = 'hidden';
+  nowMs += 60000;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(liveStatus.classList.contains('stale'), false);
+});
+
+test('app.js falls back to hidden textarea execCommand copy and opens sandbox-safe Export modal when copy fails', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  const execCalls = [];
+  let copiedValue = null;
+
+  // 1. writeText rejects -> execCommand('copy') succeeds -> NO modal, NO window.open
+  {
+    const dom = createMockDomSandbox({
+      clipboard: {
+        writeText: async () => {
+          throw new Error('Permissions policy blocked clipboard');
+        },
+      },
+      execCommand: (cmd) => {
+        execCalls.push(cmd);
+        const ta = dom.document.activeElement;
+        copiedValue = ta && ta.tagName === 'TEXTAREA' ? ta.value : null;
+        return true;
+      },
+      sidecar: {
+        getWorkspaceUris: async () => ['file:///ws-export'],
+        fetch: async (url) => {
+          if (url.startsWith('/api/scratchpad?')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  displayName: 'Export Demo',
+                  canonicalPath: '/ws-export',
+                  links: [],
+                  todos: [{ id: 't1', text: 'Ship drift fix', done: false }],
+                  notes: 'Notes line',
+                }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: {} }),
+          };
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+    const exportBtn = dom.document.getElementById('export-btn');
+    exportBtn.click();
+    await flush();
+
+    assert.deepEqual(execCalls, ['copy']);
+    assert.match(copiedValue || '', /Ship drift fix/);
+    assert.equal(dom.openCalls.length, 0);
+    assert.equal(dom.document.body.querySelector('.export-modal'), null);
+    assert.equal(exportBtn.textContent, 'Copied!');
+  }
+
+  // 2. Both writeText and execCommand fail -> Export modal opens with Download .md popup handoff
+  {
+    const popupListeners = new Map();
+    const popupLinks = [];
+    let popupClicked = 0;
+    let returnPopup = true;
+    const fakePopup = {
+      document: {
+        body: {
+          appendChild: (el) => popupLinks.push(el),
+        },
+        createElement: () => ({
+          href: '',
+          download: '',
+          click() {
+            popupClicked += 1;
+          },
+          remove() {},
+        }),
+      },
+      location: { href: '' },
+      addEventListener: (type, fn) => {
+        popupListeners.set(type, fn);
+      },
+    };
+
+    const dom = createMockDomSandbox({
+      execCommand: () => false,
+      openImpl: () => (returnPopup ? fakePopup : null),
+      sidecar: {
+        getWorkspaceUris: async () => ['file:///ws-export-2'],
+        fetch: async (url) => {
+          if (url.startsWith('/api/scratchpad?')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  displayName: 'Sandbox Export',
+                  canonicalPath: '/ws-export-2',
+                  links: [],
+                  todos: [{ id: 't1', text: 'Verify export', done: false }],
+                  notes: 'Body notes',
+                }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: {} }),
+          };
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+    const exportBtn = dom.document.getElementById('export-btn');
+    exportBtn.focus();
+    exportBtn.click();
+    await flush();
+
+    const backdrop = dom.document.body.querySelector('.kanban-modal-backdrop');
+    const modal = dom.document.body.querySelector('.export-modal');
+    assert.ok(
+      backdrop && modal,
+      'Expected body-mounted .export-modal inside .kanban-modal-backdrop',
+    );
+    assert.equal(modal.getAttribute('role'), 'dialog');
+    assert.equal(modal.getAttribute('aria-modal'), 'true');
+    const textarea = modal.querySelector('textarea');
+    assert.ok(textarea && textarea.value.includes('Verify export'));
+
+    const downloadBtn = modal
+      .querySelectorAll('button')
+      .find((btn) => btn.textContent === 'Download .md');
+    assert.ok(downloadBtn, 'Expected Download .md button in export modal');
+
+    // Popup success: synchronous window.open('', '_blank'), DOM Blob download, revoke on pagehide
+    downloadBtn.click();
+    assert.deepEqual(dom.openCalls[0], ['', '_blank']);
+    assert.equal(popupClicked, 1);
+    assert.equal(dom.createdBlobUrls.length, 1);
+    assert.equal(popupLinks[0].download, 'Sandbox-Export-scratchpad.md');
+    assert.equal(popupLinks[0].href, dom.createdBlobUrls[0].url);
+    assert.equal(dom.revokedBlobUrls.length, 0);
+    assert.equal(typeof popupListeners.get('pagehide'), 'function');
+    popupListeners.get('pagehide')();
+    assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url]);
+
+    // Popup blocked -> shows toast fallback
+    returnPopup = false;
+    downloadBtn.click();
+    assert.match(dom.document.getElementById('toast').textContent, /copy/i);
+
+    // Escape closes modal and restores focus to #export-btn
+    dom.document.dispatchEvent({
+      type: 'keydown',
+      key: 'Escape',
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    assert.equal(dom.document.body.querySelector('.export-modal'), null);
+    assert.equal(dom.document.activeElement, exportBtn);
+  }
 });

@@ -31,6 +31,7 @@
         <span class="skel" style="width: 20%; height: 12px;"></span>
         <span class="skel" style="width: 100%; height: 96px;"></span>
       </div>
+      <p class="loading-caption">Connecting…</p>
     </section>
 
     <section id="empty-state" class="empty-state" aria-label="No workspace open" hidden>
@@ -49,7 +50,10 @@
     <div id="app-shell" class="app-shell" hidden>
       <header id="app-header" class="app-header">
         <div class="project-identity">
-          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+          <span id="live-status" class="live" role="status" aria-live="polite">
+            <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+            <span id="live-status-text" class="live-text" hidden>Reconnecting…</span>
+          </span>
           <h1 id="project-name" class="project-name">Project</h1>
           <span id="workspace-select-wrap" class="select" hidden>
             <select id="workspace-select" class="workspace-select" aria-label="Switch active workspace" hidden></select>

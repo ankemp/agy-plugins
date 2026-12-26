@@ -152,6 +152,12 @@ button {
   animation: shimmer 1.5s ease-in-out infinite;
 }
 
+.loading-caption {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--ui-fg-muted);
+}
+
 @keyframes shimmer {
   from {
     background-position: 200% 0;
@@ -252,6 +258,17 @@ button {
   flex: 1 1 auto;
 }
 
+.live {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  font-size: var(--text-xs);
+  color: var(--ui-fg-muted);
+  transition: color 0.15s ease;
+}
+
 .status-dot {
   position: relative;
   width: 6px;
@@ -281,6 +298,28 @@ button {
 
 .status-dot.is-error::after {
   animation: none;
+}
+
+.live.stale {
+  color: var(--ui-warning);
+}
+
+.live.stale .status-dot {
+  background: var(--ui-warning);
+}
+
+.live.stale .status-dot::after {
+  animation: none;
+}
+
+.live-text {
+  white-space: nowrap;
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-warning) 14%, transparent);
+  color: var(--ui-warning);
 }
 
 @keyframes ping {
@@ -1476,6 +1515,32 @@ button {
 .kanban-modal-delete-btn:hover {
   background: color-mix(in srgb, var(--ui-error) 10%, transparent);
   color: var(--ui-error);
+}
+
+.export-modal {
+  width: min(92vw, 560px);
+}
+
+.export-modal-hint {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--ui-fg-muted);
+}
+
+.export-modal-textarea {
+  width: 100%;
+  min-height: 220px;
+  max-height: 55vh;
+  padding: 8px 10px;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--r-md);
+  background: var(--ui-card);
+  color: var(--ui-fg);
+  font-family: var(--ui-mono);
+  font-variation-settings: normal;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  resize: vertical;
 }
 
 .spacer {
