@@ -287,9 +287,23 @@ export function sendGzippableResponse(
     outHeaders['Content-Encoding'] = 'gzip';
     appendVary(outHeaders, 'Accept-Encoding');
   } else if (acceptGzip && isCompressible && rawBuf.length >= minGzipBytes) {
-    payload = zlib.gzipSync(rawBuf);
-    outHeaders['Content-Encoding'] = 'gzip';
-    appendVary(outHeaders, 'Accept-Encoding');
+    zlib.gzip(rawBuf, (err, compressed) => {
+      if (res.writableEnded || res.destroyed || res.closed || res.headersSent) {
+        return;
+      }
+      if (err) {
+        outHeaders['Content-Length'] = String(rawBuf.length);
+        res.writeHead(statusCode, outHeaders);
+        res.end(rawBuf);
+        return;
+      }
+      outHeaders['Content-Encoding'] = 'gzip';
+      appendVary(outHeaders, 'Accept-Encoding');
+      outHeaders['Content-Length'] = String(compressed.length);
+      res.writeHead(statusCode, outHeaders);
+      res.end(compressed);
+    });
+    return;
   }
 
   outHeaders['Content-Length'] = String(payload.length);
