@@ -1064,12 +1064,50 @@ export function DiffWorkspace({
   const pendingImageBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const flushTimerRef = useRef<{ kind: 'raf' | 'timeout'; id: number } | null>(null);
 
+  const getObserveChannel = useCallback((kind: 'patch' | 'image') => {
+    if (kind === 'image') {
+      return {
+        cacheRef: imagesByKeyRef,
+        loadingRef: imageLoadingKeysRef,
+        autoRequestedRef: autoRequestedImageRef,
+        everHadRef: everHadImageRef,
+        pendingBatchRef: pendingImageBatchRef,
+        requestBatch: (batch: DiffFileSummary[]) => {
+          if (onRequestImagesRef.current) {
+            onRequestImagesRef.current(batch);
+          } else if (onRequestImageRef.current) {
+            for (const file of batch) {
+              onRequestImageRef.current(file);
+            }
+          }
+        },
+      };
+    }
+    return {
+      cacheRef: patchesByKeyRef,
+      loadingRef: loadingKeysRef,
+      autoRequestedRef,
+      everHadRef: everHadPatchRef,
+      pendingBatchRef: pendingPatchBatchRef,
+      requestBatch: (batch: DiffFileSummary[]) => {
+        if (onRequestPatchesRef.current) {
+          onRequestPatchesRef.current(batch);
+        } else {
+          for (const file of batch) {
+            onRequestPatchRef.current(file);
+          }
+        }
+      },
+    };
+  }, []);
+
   if (prevBaseShaRef.current !== baseSha) {
     prevBaseShaRef.current = baseSha;
-    autoRequestedRef.current.clear();
-    everHadPatchRef.current.clear();
-    autoRequestedImageRef.current.clear();
-    everHadImageRef.current.clear();
+    for (const kind of ['patch', 'image'] as const) {
+      const channel = getObserveChannel(kind);
+      channel.autoRequestedRef.current.clear();
+      channel.everHadRef.current.clear();
+    }
   }
   baseShaRef.current = baseSha;
   patchesByKeyRef.current = patchesByKey;
@@ -1092,65 +1130,31 @@ export function DiffWorkspace({
 
   // Clear autoRequested entries when a previously-loaded patch or image is evicted by LRU.
   useEffect(() => {
+    const channels = [
+      { cache: patchesByKey, loading: loadingKeys, channel: getObserveChannel('patch') },
+      { cache: imagesByKey, loading: imageLoadingKeys, channel: getObserveChannel('image') },
+    ];
     for (const file of files) {
       const patchKey = getFilePatchKey(baseSha, file);
-      if (patchesByKey[patchKey]) {
-        everHadPatchRef.current.add(patchKey);
-      } else if (everHadPatchRef.current.has(patchKey) && !loadingKeys.has(patchKey)) {
-        everHadPatchRef.current.delete(patchKey);
-        autoRequestedRef.current.delete(patchKey);
-      }
-      if (imagesByKey[patchKey]) {
-        everHadImageRef.current.add(patchKey);
-      } else if (everHadImageRef.current.has(patchKey) && !imageLoadingKeys.has(patchKey)) {
-        everHadImageRef.current.delete(patchKey);
-        autoRequestedImageRef.current.delete(patchKey);
+      for (const { cache, loading, channel } of channels) {
+        if (cache[patchKey]) {
+          channel.everHadRef.current.add(patchKey);
+        } else if (channel.everHadRef.current.has(patchKey) && !loading.has(patchKey)) {
+          channel.everHadRef.current.delete(patchKey);
+          channel.autoRequestedRef.current.delete(patchKey);
+        }
       }
     }
-  }, [baseSha, files, imageLoadingKeys, imagesByKey, loadingKeys, patchesByKey]);
-
-  const getObserveChannel = useCallback((kind: 'patch' | 'image') => {
-    if (kind === 'image') {
-      return {
-        cacheRef: imagesByKeyRef,
-        loadingRef: imageLoadingKeysRef,
-        autoRequestedRef: autoRequestedImageRef,
-        pendingBatchRef: pendingImageBatchRef,
-      };
-    }
-    return {
-      cacheRef: patchesByKeyRef,
-      loadingRef: loadingKeysRef,
-      autoRequestedRef: autoRequestedRef,
-      pendingBatchRef: pendingPatchBatchRef,
-    };
-  }, []);
+  }, [baseSha, files, getObserveChannel, imageLoadingKeys, imagesByKey, loadingKeys, patchesByKey]);
 
   const flushPendingBatch = useCallback(() => {
     flushTimerRef.current = null;
-    const patchChannel = getObserveChannel('patch');
-    if (patchChannel.pendingBatchRef.current.size > 0) {
-      const batch = Array.from(patchChannel.pendingBatchRef.current.values());
-      patchChannel.pendingBatchRef.current.clear();
-      if (onRequestPatchesRef.current) {
-        onRequestPatchesRef.current(batch);
-      } else {
-        for (const file of batch) {
-          onRequestPatchRef.current(file);
-        }
-      }
-    }
-    const imageChannel = getObserveChannel('image');
-    if (imageChannel.pendingBatchRef.current.size > 0) {
-      const imgBatch = Array.from(imageChannel.pendingBatchRef.current.values());
-      imageChannel.pendingBatchRef.current.clear();
-      if (onRequestImagesRef.current) {
-        onRequestImagesRef.current(imgBatch);
-      } else if (onRequestImageRef.current) {
-        for (const file of imgBatch) {
-          onRequestImageRef.current(file);
-        }
-      }
+    for (const kind of ['patch', 'image'] as const) {
+      const channel = getObserveChannel(kind);
+      if (channel.pendingBatchRef.current.size === 0) continue;
+      const batch = Array.from(channel.pendingBatchRef.current.values());
+      channel.pendingBatchRef.current.clear();
+      channel.requestBatch(batch);
     }
   }, [getObserveChannel]);
 
@@ -1219,14 +1223,13 @@ export function DiffWorkspace({
         }
         flushTimerRef.current = null;
       }
-      for (const file of pendingPatchBatchRef.current.values()) {
-        autoRequestedRef.current.delete(getFilePatchKey(baseShaRef.current, file));
+      for (const kind of ['patch', 'image'] as const) {
+        const channel = getObserveChannel(kind);
+        for (const file of channel.pendingBatchRef.current.values()) {
+          channel.autoRequestedRef.current.delete(getFilePatchKey(baseShaRef.current, file));
+        }
+        channel.pendingBatchRef.current.clear();
       }
-      pendingPatchBatchRef.current.clear();
-      for (const file of pendingImageBatchRef.current.values()) {
-        autoRequestedImageRef.current.delete(getFilePatchKey(baseShaRef.current, file));
-      }
-      pendingImageBatchRef.current.clear();
     };
   }, [getObserveChannel, scheduleFlush, scrollRoot]);
 
