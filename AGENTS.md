@@ -52,10 +52,12 @@ Run checks through `pnpm nx` so builds and caches stay consistent:
 - **Local (with `agy` CLI installed):**
   ```bash
   pnpm lint && pnpm format:check
-  pnpm nx run-many -t typecheck,build,test,validate && agy plugin validate ./marketplace.json
+  pnpm check
+  # or validation only:
+  pnpm validate
   ```
   Run `pnpm format` to auto-format files with Biome. Git pre-commit hooks in `.githooks/pre-commit` (installed automatically via `pnpm install` / `pnpm run prepare`) run `biome check --staged` on every local commit.
-  Run `agy plugin validate ./marketplace.json` **without `--strict`** (do not use root `pnpm check` or `pnpm validate`, which pass `--strict` and fail on `agy-project-manager`'s pre-existing 33-character MCP tool prefix warning).
+  `pnpm check` and `pnpm validate` both run `agy plugin validate ./marketplace.json` without `--strict`. Use `pnpm validate:strict` when you want strict warning enforcement on `./marketplace.json` (which currently fails on `agy-project-manager`'s pre-existing 33-character MCP tool prefix warning).
 - **Cloud sandbox / CI (no `agy` CLI):**
   ```bash
   NX_NO_CLOUD=true pnpm nx run-many -t lint,format:check --output-style=stream && pnpm exec biome check scripts
