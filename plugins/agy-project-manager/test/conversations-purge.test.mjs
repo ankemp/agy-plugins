@@ -387,3 +387,283 @@ test('deleteConversationFiles preserves annotations/<id>.pbtxt if an earlier art
     await sandbox.cleanup();
   }
 });
+
+test('purgeArchivedConversations trips circuit breaker after first network failure and falls back to disk for remaining chats', async () => {
+  const sandbox = await createTestSandbox();
+  const now = Date.UTC(2026, 11, 8, 0, 0, 0);
+  const oldSec = Math.floor((now - 45 * 86_400_000) / 1000);
+  const count = 20;
+  try {
+    const rows = [];
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    for (let i = 0; i < count; i += 1) {
+      const id = `c-net-${String(i).padStart(2, '0')}`;
+      rows.push({
+        conversation_id: id,
+        project_id: 'proj-cb',
+        parent_conversation_id: '',
+        title: `Archived ${i}`,
+        last_modified_time: '2026-10-01 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      });
+      await writeAnnotationPbtxt(
+        sandbox.rootDir,
+        id,
+        `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+      );
+      await fs.writeFile(
+        path.join(sandbox.rootDir, 'conversations', `${id}.db`),
+        Buffer.alloc(512),
+      );
+    }
+    createConversationDb(sandbox.rootDir, rows);
+
+    let fetchCalls = 0;
+    const res = await purgeArchivedConversations(
+      { antigravityDir: sandbox.rootDir },
+      {
+        projectId: 'proj-cb',
+        amount: 30,
+        unit: 'days',
+        dryRun: false,
+        nowMs: now,
+        env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999', ANTIGRAVITY_CSRF_TOKEN: 'tok' },
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          throw new Error('ECONNREFUSED');
+        },
+      },
+    );
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(res.ok, true);
+    assert.equal(res.method, 'disk');
+    assert.equal(res.deletedCount, count);
+    assert.ok(res.freedBytes >= count * 512);
+    for (let i = 0; i < count; i += 1) {
+      const id = `c-net-${String(i).padStart(2, '0')}`;
+      await assert.rejects(() => fs.stat(path.join(sandbox.rootDir, 'conversations', `${id}.db`)));
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('purgeArchivedConversations executes healthy RPCs with bounded concurrency and preserves mixed mode on HTTP 503', async () => {
+  const sandbox = await createTestSandbox();
+  const now = Date.UTC(2026, 11, 8, 0, 0, 0);
+  const oldSec = Math.floor((now - 45 * 86_400_000) / 1000);
+  const count = 12;
+  const workerLimit = 4;
+  try {
+    const rows = [];
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    for (let i = 0; i < count; i += 1) {
+      const id = `c-conc-${String(i).padStart(2, '0')}`;
+      rows.push({
+        conversation_id: id,
+        project_id: 'proj-conc',
+        parent_conversation_id: '',
+        title: `Concurrent ${i}`,
+        last_modified_time: '2026-10-01 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      });
+      await writeAnnotationPbtxt(
+        sandbox.rootDir,
+        id,
+        `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+      );
+      await fs.writeFile(
+        path.join(sandbox.rootDir, 'conversations', `${id}.db`),
+        Buffer.alloc(1024),
+      );
+    }
+    createConversationDb(sandbox.rootDir, rows);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let rpcCalls = 0;
+    const res = await purgeArchivedConversations(
+      { antigravityDir: sandbox.rootDir },
+      {
+        projectId: 'proj-conc',
+        amount: 30,
+        unit: 'days',
+        dryRun: false,
+        nowMs: now,
+        concurrency: workerLimit,
+        env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999', ANTIGRAVITY_CSRF_TOKEN: 'tok' },
+        fetchImpl: async (_url, init) => {
+          rpcCalls += 1;
+          inFlight += 1;
+          if (inFlight > maxInFlight) {
+            maxInFlight = inFlight;
+          }
+          try {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            const { conversationId } = JSON.parse(init.body);
+            if (conversationId === 'c-conc-03') {
+              return { ok: false, status: 503 };
+            }
+            return { ok: true, status: 200 };
+          } finally {
+            inFlight -= 1;
+          }
+        },
+      },
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.method, 'mixed');
+    assert.equal(res.deletedCount, count);
+    assert.equal(rpcCalls, count);
+    assert.ok(maxInFlight > 1, `expected parallel RPCs, got maxInFlight=${maxInFlight}`);
+    assert.ok(
+      maxInFlight <= workerLimit,
+      `expected maxInFlight <= ${workerLimit}, got ${maxInFlight}`,
+    );
+    await assert.rejects(() =>
+      fs.stat(path.join(sandbox.rootDir, 'conversations', 'c-conc-03.db')),
+    );
+    await fs.access(path.join(sandbox.rootDir, 'conversations', 'c-conc-00.db'));
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('purgeArchivedConversations reuses conv.diskBytes on clean disk fallback and reports exact deleted bytes on partial errors', async (t) => {
+  const sandbox = await createTestSandbox();
+  const now = Date.UTC(2026, 11, 8, 0, 0, 0);
+  const oldSec = Math.floor((now - 45 * 86_400_000) / 1000);
+  try {
+    createConversationDb(sandbox.rootDir, [
+      {
+        conversation_id: 'c-clean',
+        project_id: 'proj-clean',
+        parent_conversation_id: '',
+        title: 'Clean disk fallback',
+        last_modified_time: '2026-10-01 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+      {
+        conversation_id: 'c-partial-db',
+        project_id: 'proj-partial-db',
+        parent_conversation_id: '',
+        title: 'Partial error on db',
+        last_modified_time: '2026-10-01 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+      {
+        conversation_id: 'c-partial-brain',
+        project_id: 'proj-partial-brain',
+        parent_conversation_id: '',
+        title: 'Partial error on brain',
+        last_modified_time: '2026-10-01 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+    ]);
+
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    const pbtxtContent = `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`;
+    const pbtxtBytes = Buffer.byteLength(pbtxtContent, 'utf8');
+
+    for (const id of ['c-clean', 'c-partial-db', 'c-partial-brain']) {
+      await writeAnnotationPbtxt(sandbox.rootDir, id, pbtxtContent);
+      await fs.writeFile(
+        path.join(sandbox.rootDir, 'conversations', `${id}.db`),
+        Buffer.alloc(256),
+      );
+      const brainDir = path.join(sandbox.rootDir, 'brain', id);
+      await fs.mkdir(brainDir, { recursive: true });
+      await fs.writeFile(path.join(brainDir, 'a.md'), Buffer.alloc(300));
+      await fs.writeFile(path.join(brainDir, 'b.md'), Buffer.alloc(212));
+    }
+
+    // 1. Clean disk fallback: brain/c-clean should be walked only once (during loadProjectConversations)
+    const cleanBrainDir = path.join(sandbox.rootDir, 'brain', 'c-clean');
+    let cleanBrainReaddirCalls = 0;
+    const origReaddir = fs.readdir.bind(fs);
+    t.mock.method(fs, 'readdir', async (targetPath, options) => {
+      if (String(targetPath) === cleanBrainDir) {
+        cleanBrainReaddirCalls += 1;
+      }
+      return origReaddir(targetPath, options);
+    });
+
+    const cleanRes = await purgeArchivedConversations(
+      { antigravityDir: sandbox.rootDir },
+      { projectId: 'proj-clean', amount: 30, unit: 'days', dryRun: false, nowMs: now, env: {} },
+    );
+    assert.equal(cleanRes.ok, true);
+    assert.equal(cleanRes.method, 'disk');
+    assert.equal(cleanRes.deletedCount, 1);
+    assert.equal(cleanRes.freedBytes, 256 + 512 + pbtxtBytes);
+    assert.equal(cleanBrainReaddirCalls, 1);
+
+    // 2. Partial error where .db fails while brain/ deletes: pbtxt preserved, only brain bytes reported
+    const partialDbRes = await purgeArchivedConversations(
+      { antigravityDir: sandbox.rootDir },
+      {
+        projectId: 'proj-partial-db',
+        amount: 30,
+        unit: 'days',
+        dryRun: false,
+        nowMs: now,
+        env: {},
+        rmImpl: async (targetPath, options) => {
+          if (targetPath.endsWith('c-partial-db.db')) {
+            throw new Error('EPERM: locked');
+          }
+          return fs.rm(targetPath, options);
+        },
+      },
+    );
+    assert.equal(partialDbRes.ok, false);
+    assert.equal(partialDbRes.deletedCount, 0);
+    assert.equal(partialDbRes.errors.length, 1);
+    assert.equal(partialDbRes.freedBytes, 512);
+    await fs.access(path.join(sandbox.rootDir, 'conversations', 'c-partial-db.db'));
+    await fs.access(path.join(sandbox.rootDir, 'annotations', 'c-partial-db.pbtxt'));
+    await assert.rejects(() => fs.stat(path.join(sandbox.rootDir, 'brain', 'c-partial-db')));
+
+    // 3. Partial error where brain/ fails while .db deletes: pbtxt preserved, only .db bytes reported
+    const partialBrainRes = await purgeArchivedConversations(
+      { antigravityDir: sandbox.rootDir },
+      {
+        projectId: 'proj-partial-brain',
+        amount: 30,
+        unit: 'days',
+        dryRun: false,
+        nowMs: now,
+        env: {},
+        rmImpl: async (targetPath, options) => {
+          if (targetPath.endsWith(path.join('brain', 'c-partial-brain'))) {
+            throw new Error('EPERM: locked');
+          }
+          return fs.rm(targetPath, options);
+        },
+      },
+    );
+    assert.equal(partialBrainRes.ok, false);
+    assert.equal(partialBrainRes.deletedCount, 0);
+    assert.equal(partialBrainRes.errors.length, 1);
+    assert.equal(partialBrainRes.freedBytes, 256);
+    await fs.access(path.join(sandbox.rootDir, 'brain', 'c-partial-brain'));
+    await fs.access(path.join(sandbox.rootDir, 'annotations', 'c-partial-brain.pbtxt'));
+    await assert.rejects(() =>
+      fs.stat(path.join(sandbox.rootDir, 'conversations', 'c-partial-brain.db')),
+    );
+  } finally {
+    await sandbox.cleanup();
+  }
+});

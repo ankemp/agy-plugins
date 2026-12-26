@@ -110,6 +110,71 @@ async function readProjectEntries(projectsDir, { excludeInternal = false } = {})
   return results;
 }
 
+function buildUserProject({ name: entryName, filePath, data, mtimeMs }, environments) {
+  const fallbackId = path.basename(entryName, '.json');
+  const id = String(data.id ?? fallbackId);
+  const name = String(data.name ?? id);
+
+  return {
+    id,
+    name,
+    filePath,
+    mtimeMs,
+    projectResources: parseProjectResources(data),
+    environments,
+    raw: data,
+  };
+}
+
+async function addEnvironmentReferencedPaths(environments, referenced, seenFsPaths) {
+  for (const env of environments) {
+    for (const uri of env.folderUris) {
+      const fsPath = fileUriToPath(uri);
+      if (!fsPath) continue;
+      const resolved = path.resolve(fsPath);
+      referenced.add(resolved);
+      if (seenFsPaths.has(resolved)) continue;
+      seenFsPaths.add(resolved);
+      try {
+        referenced.add(await fs.realpath(fsPath));
+      } catch {
+        // Path may not exist on disk yet/anymore; resolved path is already recorded.
+      }
+    }
+  }
+}
+
+/**
+ * Single-pass loader that reads every *.json file in projectsDir once and returns both
+ * sorted user projects (excluding internal/sidecar files) and the full set of referenced
+ * worktree paths across ALL project files (including internal and sidecar projects).
+ *
+ * @param {string} projectsDir
+ * @returns {Promise<{
+ *   projects: Array<Record<string, unknown>>,
+ *   referencedWorktreePaths: Set<string>,
+ * }>}
+ */
+export async function loadProjectsAndReferencedPaths(projectsDir) {
+  const entries = await readProjectEntries(projectsDir, { excludeInternal: false });
+  const projects = [];
+  const referencedWorktreePaths = new Set();
+  const seenFsPaths = new Set();
+
+  for (const entry of entries) {
+    const environments = parseEnvironments(entry.data);
+    await addEnvironmentReferencedPaths(environments, referencedWorktreePaths, seenFsPaths);
+
+    const isInternal = EXCLUDED_PROJECT_FILES.has(entry.name) || Boolean(entry.data.sidecar);
+    if (!isInternal) {
+      projects.push(buildUserProject(entry, environments));
+    }
+  }
+
+  projects.sort((a, b) => a.name.localeCompare(b.name));
+  return { projects, referencedWorktreePaths };
+}
+
 /**
  * List user projects from projectsDir, excluding internal/sidecar/backup files.
  * Skips unreadable/corrupt JSON files and dangling symlinks.
@@ -118,21 +183,7 @@ async function readProjectEntries(projectsDir, { excludeInternal = false } = {})
  */
 export async function listUserProjects(projectsDir) {
   const entries = await readProjectEntries(projectsDir, { excludeInternal: true });
-  const projects = entries.map(({ name: entryName, filePath, data, mtimeMs }) => {
-    const fallbackId = path.basename(entryName, '.json');
-    const id = String(data.id ?? fallbackId);
-    const name = String(data.name ?? id);
-
-    return {
-      id,
-      name,
-      filePath,
-      mtimeMs,
-      projectResources: parseProjectResources(data),
-      environments: parseEnvironments(data),
-      raw: data,
-    };
-  });
+  const projects = entries.map((entry) => buildUserProject(entry, parseEnvironments(entry.data)));
 
   projects.sort((a, b) => a.name.localeCompare(b.name));
   return projects;
@@ -147,20 +198,10 @@ export async function listUserProjects(projectsDir) {
 export async function listAllReferencedWorktreePaths(projectsDir) {
   const entries = await readProjectEntries(projectsDir, { excludeInternal: false });
   const referenced = new Set();
+  const seenFsPaths = new Set();
 
   for (const { data } of entries) {
-    for (const env of parseEnvironments(data)) {
-      for (const uri of env.folderUris) {
-        const fsPath = fileUriToPath(uri);
-        if (!fsPath) continue;
-        referenced.add(path.resolve(fsPath));
-        try {
-          referenced.add(await fs.realpath(fsPath));
-        } catch {
-          // Path may not exist on disk yet/anymore; resolved path is already recorded.
-        }
-      }
-    }
+    await addEnvironmentReferencedPaths(parseEnvironments(data), referenced, seenFsPaths);
   }
 
   return referenced;

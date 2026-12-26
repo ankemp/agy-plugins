@@ -11,6 +11,7 @@ import {
   formatRelativeTime,
   countArchivedOlderThan,
 } from './project-view-utils.mjs';
+import { createInitialHydrationController } from './hydration.mjs';
 
 const app = new App({ name: 'AGY Project Manager', version: manifest.version }, {});
 
@@ -38,6 +39,20 @@ const state = {
 
 let toastTimer = null;
 let toastSeq = 0;
+
+const initialHydration = createInitialHydrationController({
+  onHydrate(initialState) {
+    state.data = initialState;
+    state.error = null;
+    state.loading = false;
+    state.refreshing = false;
+    syncCruftSelections(state.data?.cruft);
+    render();
+  },
+  onFallbackFetch() {
+    fetchState();
+  },
+});
 
 const dom = {
   summaryPills: document.getElementById('summary-pills'),
@@ -218,6 +233,7 @@ function syncCruftSelections(cruft) {
 }
 
 async function fetchState({ silent = false, preserveError = false } = {}) {
+  initialHydration.markFetched();
   if (!state.data && !silent) {
     state.loading = true;
   } else {
@@ -1859,6 +1875,7 @@ async function init() {
 
   // Register MCP App handlers before calling app.connect() so no initial notification is missed.
   app.ontoolinput = (params) => {
+    initialHydration.handleToolInput();
     const pf = params?.arguments?.projectFilter;
     if (typeof pf === 'string' && !state.userEditedFilter) {
       state.filterText = pf;
@@ -1868,8 +1885,13 @@ async function init() {
 
   app.ontoolresult = (result) => {
     const pf = result?.structuredContent?.projectFilter;
-    if (typeof pf === 'string' && !state.userEditedFilter) {
+    let filterChanged = false;
+    if (typeof pf === 'string' && !state.userEditedFilter && state.filterText !== pf) {
       state.filterText = pf;
+      filterChanged = true;
+    }
+    const hydrated = initialHydration.handleToolResult(result);
+    if (!hydrated && filterChanged) {
       render();
     }
   };
@@ -1881,7 +1903,7 @@ async function init() {
   try {
     await app.connect();
     applyHostThemeContext(app.getHostContext());
-    await fetchState();
+    initialHydration.onConnected();
   } catch (err) {
     state.loading = false;
     state.error = err?.message || 'Failed to connect to MCP Apps host';

@@ -1,8 +1,10 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isWithinRoot, sha256Prefix, tryRealpath } from '@agy/plugin-utils';
+
+export { tryRealpath };
 
 const FLAT_CONVERSATION_ID_RE = /^[0-9a-f-]{8,}$/i;
 const V1_REALM_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -30,18 +32,6 @@ function hasBrainDir(candidate) {
   } catch {
     return false;
   }
-}
-
-import {
-  isWithinRoot as sharedIsWithinRoot,
-  tryRealpath as sharedTryRealpath,
-} from '@agy/plugin-utils';
-
-function isWithinRoot(realTarget, realRoot) {
-  if (realRoot === path.sep) {
-    return realTarget.startsWith(path.sep);
-  }
-  return sharedIsWithinRoot(realTarget, realRoot);
 }
 
 function resolveRealTarget(targetPath, depth = 0) {
@@ -83,13 +73,6 @@ function resolveRealTarget(targetPath, depth = 0) {
     }
     throw makePathAccessError(`Unable to resolve path: ${targetPath}`);
   }
-}
-
-export function tryRealpath(candidate) {
-  if (typeof candidate !== 'string' || candidate.length === 0 || candidate.includes('\0')) {
-    return null;
-  }
-  return sharedTryRealpath(candidate, null);
 }
 
 function resolveCanonicalBrainConvDir(appDataDir, conversationId) {
@@ -229,10 +212,10 @@ export function workspaceUriToPath(uri) {
 export function normalizeRepoKey(repoRoot, branch) {
   const rawRepo = typeof repoRoot === 'string' ? repoRoot : '';
   const canonicalRepo = tryRealpath(rawRepo) ?? path.resolve(rawRepo);
-  const repoHash = crypto.createHash('sha256').update(canonicalRepo).digest('hex').slice(0, 12);
+  const repoHash = sha256Prefix(canonicalRepo, 12);
 
   const rawBranch = typeof branch === 'string' && branch.length > 0 ? branch : 'HEAD';
-  const branchHash = crypto.createHash('sha256').update(rawBranch).digest('hex').slice(0, 6);
+  const branchHash = sha256Prefix(rawBranch, 6);
   const sanitized = rawBranch
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
@@ -299,8 +282,8 @@ export function createPathGuard({
   conversationId = null,
   worktreeRoots = [],
 } = {}) {
-  const realWorkspaceRoots = workspaceRoots.map(tryRealpath).filter(Boolean);
-  const realWorktreeRoots = worktreeRoots.map(tryRealpath).filter(Boolean);
+  const realWorkspaceRoots = workspaceRoots.map((p) => tryRealpath(p)).filter(Boolean);
+  const realWorktreeRoots = worktreeRoots.map((p) => tryRealpath(p)).filter(Boolean);
   const realBrainRoot =
     appDataDir && conversationId ? resolveCanonicalBrainConvDir(appDataDir, conversationId) : null;
 
