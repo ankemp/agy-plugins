@@ -268,7 +268,8 @@ export async function getFullState({ projectsDir, worktreesDir, antigravityDir }
     listAllReferencedWorktreePaths(projectsDir),
   ]);
   const userProjectIds = new Set(rawProjects.map((p) => p.id));
-  const [conversationMap, inspectedProjects] = await Promise.all([
+  const allProjectRepos = collectAllGitRepos(rawProjects);
+  const [conversationMap, inspectedProjects, cruft] = await Promise.all([
     loadProjectConversations(resolvedAntigravityDir, {
       projectIds: userProjectIds,
       includeBrainBytes: false,
@@ -297,6 +298,12 @@ export async function getFullState({ projectsDir, worktreesDir, antigravityDir }
         return { project, environments };
       }),
     ),
+    scanCruft({
+      projectsDir,
+      worktreesDir,
+      referencedWorktreePaths,
+      projectRepos: allProjectRepos,
+    }),
   ]);
 
   const projects = [];
@@ -339,14 +346,6 @@ export async function getFullState({ projectsDir, worktreesDir, antigravityDir }
       hasCleanup,
     });
   }
-
-  const allProjectRepos = collectAllGitRepos(rawProjects);
-  const cruft = await scanCruft({
-    projectsDir,
-    worktreesDir,
-    referencedWorktreePaths,
-    projectRepos: allProjectRepos,
-  });
 
   const cruftCount =
     cruft.unreferencedWorktrees.length + cruft.backupFiles.length + cruft.emptyDirs.length;
