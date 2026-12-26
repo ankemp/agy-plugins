@@ -8,10 +8,13 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
   const preview = await startPreview({ port: 0 });
   try {
     assert.ok(preview.port > 0, 'expected ephemeral port > 0');
+    assert.equal(typeof preview.uiToken, 'string', 'expected preview.uiToken string');
+    assert.ok(preview.uiToken.length > 0, 'expected non-empty preview.uiToken');
     assert.ok(preview.lightUrl.includes('theme=light'), 'lightUrl should include theme=light');
     assert.ok(preview.darkUrl.includes('theme=dark'), 'darkUrl should include theme=dark');
 
     const encodedWorkspace = encodeURIComponent(preview.workspaceDir);
+    const encodedToken = encodeURIComponent(preview.uiToken);
     assert.ok(
       preview.lightUrl.includes(`workspace=${encodedWorkspace}`),
       'lightUrl should include encoded workspace=',
@@ -19,6 +22,14 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
     assert.ok(
       preview.darkUrl.includes(`workspace=${encodedWorkspace}`),
       'darkUrl should include encoded workspace=',
+    );
+    assert.ok(
+      preview.lightUrl.includes(`token=${encodedToken}`),
+      'lightUrl should include encoded token=',
+    );
+    assert.ok(
+      preview.darkUrl.includes(`token=${encodedToken}`),
+      'darkUrl should include encoded token=',
     );
 
     const indexRes = await fetch(`${preview.url}/`);
@@ -49,8 +60,32 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
     assert.ok(Array.isArray(scratchpad.todos) && scratchpad.todos.length >= 4);
     assert.ok(scratchpad.todos.some((todo) => todo.done === true));
     assert.ok(scratchpad.todos.some((todo) => todo.done === false));
+    assert.ok(
+      scratchpad.todos.filter((todo) => typeof todo.description === 'string' && todo.description)
+        .length >= 2,
+      'expected at least 2 seeded todos with Markdown descriptions',
+    );
+    assert.equal(scratchpad.board, undefined, 'preview should start without board (List mode)');
     assert.equal(typeof scratchpad.notes, 'string');
     assert.ok(scratchpad.notes.includes('# '), 'notes should contain a Markdown heading');
+
+    // Non-GET API routes require preview.uiToken
+    const unauthPost = await fetch(`${preview.url}/api/todos/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceUri: preview.workspaceDir, text: 'Unauthorized item' }),
+    });
+    assert.equal(unauthPost.status, 401);
+
+    const authPost = await fetch(`${preview.url}/api/todos/add`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Sidecar-Token': preview.uiToken,
+      },
+      body: JSON.stringify({ workspaceUri: preview.workspaceDir, text: 'Authorized item' }),
+    });
+    assert.equal(authPost.status, 200);
 
     const projectFilesRes = await fetch(
       `${preview.url}/api/files?scope=project&workspaceUri=${encodedWorkspace}`,
