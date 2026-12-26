@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { writeBufferAtomicAsync, writeJsonAtomicAsync } from '@agy/plugin-utils';
 
 import { createKeyedQueue, quarantineCorruptFile, resolveDataDir } from './store-utils.mjs';
-import { NotFoundError, ValidationError, resolveProject, withFileLock } from './store.mjs';
+import { NotFoundError, ValidationError, resolveProjectAsync, withFileLock } from './store.mjs';
 
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_READ_LINES = 800;
@@ -360,7 +360,7 @@ export function createFileStore(options = {}) {
     return run;
   }
 
-  function resolveScope(scope, workspaceUri) {
+  async function resolveScope(scope, workspaceUri) {
     if (scope !== 'project' && scope !== 'global') {
       throw new ValidationError('scope must be "project" or "global"');
     }
@@ -372,7 +372,7 @@ export function createFileStore(options = {}) {
         directory: join(filesRoot, 'global'),
       };
     }
-    const project = resolveProject(workspaceUri);
+    const project = await resolveProjectAsync(workspaceUri);
     return {
       scope: 'project',
       projectKey: project.projectKey,
@@ -451,7 +451,7 @@ export function createFileStore(options = {}) {
     dataDir,
 
     async listFiles(scope, workspaceUri) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       return enqueueScope(scopeInfo.scopeKey, async () => ({
         scope: scopeInfo.scope,
         projectKey: scopeInfo.projectKey,
@@ -469,7 +469,7 @@ export function createFileStore(options = {}) {
       overwrite = false,
       append = false,
     } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
 
       if (typeof content !== 'string') {
@@ -535,7 +535,7 @@ export function createFileStore(options = {}) {
     },
 
     async editFile({ scope, workspaceUri, filename, target, replacement } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
 
       if (typeof target !== 'string' || target.length === 0) {
@@ -584,7 +584,7 @@ export function createFileStore(options = {}) {
     },
 
     async importFileFromPath({ scope, workspaceUri, sourcePath } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const resolvedSource = resolveImportSourcePath(sourcePath);
 
       let st;
@@ -626,7 +626,7 @@ export function createFileStore(options = {}) {
     },
 
     async renameFile({ scope, workspaceUri, filename, newFilename } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanOld = sanitizeFileName(filename);
       const cleanNew = sanitizeFileName(newFilename);
 
@@ -656,7 +656,7 @@ export function createFileStore(options = {}) {
     },
 
     async deleteFile({ scope, workspaceUri, filename } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
 
       return runScopeMutation(scopeInfo, async () => {
@@ -671,7 +671,7 @@ export function createFileStore(options = {}) {
     },
 
     async resolveManagedFilePath({ scope, workspaceUri, filename } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
 
       return enqueueScope(scopeInfo.scopeKey, async () => {
@@ -690,7 +690,7 @@ export function createFileStore(options = {}) {
       endLine,
       byteOffset,
     } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
       if (encoding !== 'utf8' && encoding !== 'base64') {
         throw new ValidationError('encoding must be "utf8" or "base64"');

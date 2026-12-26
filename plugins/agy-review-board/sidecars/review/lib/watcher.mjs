@@ -1,20 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { tryRealpath } from '@agy/plugin-utils';
 
 const IGNORED_SEGMENTS = new Set(['node_modules', '.next', 'dist', 'build', 'target']);
 
-function safeRealpath(dirPath) {
-  if (!dirPath || typeof dirPath !== 'string') return null;
-  try {
-    return fs.realpathSync(dirPath);
-  } catch {
-    return null;
-  }
-}
-
 function canonicalKey(dirPath) {
   if (!dirPath || typeof dirPath !== 'string') return null;
-  return safeRealpath(dirPath) ?? path.resolve(dirPath);
+  return tryRealpath(dirPath) ?? path.resolve(dirPath);
 }
 
 function isDirectory(dirPath) {
@@ -33,7 +25,7 @@ function resolveNearestExistingDir(targetDir, stopAtDir) {
 
   while (current) {
     if (isDirectory(current)) {
-      return safeRealpath(current);
+      return tryRealpath(current);
     }
     if (stop && current === stop) {
       return null;
@@ -70,7 +62,7 @@ export function resolveGitDir(repoRoot) {
   }
 
   if (stat.isDirectory()) {
-    return safeRealpath(dotGit) ?? path.resolve(dotGit);
+    return tryRealpath(dotGit) ?? path.resolve(dotGit);
   }
 
   if (!stat.isFile()) return null;
@@ -92,7 +84,7 @@ export function resolveGitDir(repoRoot) {
     : path.resolve(repoRoot, gitdirRaw);
 
   if (!isDirectory(resolved)) return null;
-  return safeRealpath(resolved) ?? resolved;
+  return tryRealpath(resolved) ?? resolved;
 }
 
 /**
@@ -101,7 +93,7 @@ export function resolveGitDir(repoRoot) {
  */
 export function resolveGitCommonDir(gitDir) {
   if (!gitDir || typeof gitDir !== 'string') return null;
-  const canonicalGitDir = safeRealpath(gitDir) ?? path.resolve(gitDir);
+  const canonicalGitDir = tryRealpath(gitDir) ?? path.resolve(gitDir);
   const commondirFile = path.join(canonicalGitDir, 'commondir');
   let raw;
   try {
@@ -113,7 +105,7 @@ export function resolveGitCommonDir(gitDir) {
   if (!rel) return canonicalGitDir;
   const resolved = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(canonicalGitDir, rel);
   if (!isDirectory(resolved)) return canonicalGitDir;
-  return safeRealpath(resolved) ?? resolved;
+  return tryRealpath(resolved) ?? resolved;
 }
 
 /**
@@ -571,7 +563,7 @@ export function createChangeHub({
 
     let realRepo = null;
     if (repoRoot) {
-      realRepo = safeRealpath(repoRoot);
+      realRepo = tryRealpath(repoRoot);
       if (realRepo && isDirectory(realRepo)) {
         addBinding(realRepo, true, {
           scope: 'git',
@@ -612,7 +604,7 @@ export function createChangeHub({
         const refsBase = commonDir ?? gitDir;
         const refsDir = path.join(refsBase, 'refs');
         if (isDirectory(refsDir)) {
-          const realRefsDir = safeRealpath(refsDir) ?? refsDir;
+          const realRefsDir = tryRealpath(refsDir) ?? refsDir;
           addBinding(realRefsDir, true, {
             scope: 'git',
             repoKey,
@@ -630,7 +622,7 @@ export function createChangeHub({
       const seenWt = new Set();
       for (const wt of worktreePaths) {
         if (!wt || typeof wt !== 'string') continue;
-        const realWt = safeRealpath(wt);
+        const realWt = tryRealpath(wt);
         if (!realWt || !isDirectory(realWt)) continue;
         if (realWt === realRepo || seenWt.has(realWt)) continue;
         seenWt.add(realWt);
@@ -647,7 +639,7 @@ export function createChangeHub({
     }
 
     if (dataDir) {
-      const realData = safeRealpath(dataDir);
+      const realData = tryRealpath(dataDir);
       if (realData && isDirectory(realData)) {
         addBinding(realData, false, {
           scope: 'state',
@@ -677,7 +669,7 @@ export function createChangeHub({
     }
 
     if (brainDir) {
-      const realBrain = safeRealpath(brainDir);
+      const realBrain = tryRealpath(brainDir);
       if (realBrain && isDirectory(realBrain)) {
         addBinding(realBrain, false, {
           scope: 'swarm',

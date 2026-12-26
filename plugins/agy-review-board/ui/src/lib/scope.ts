@@ -267,21 +267,6 @@ export function isSameScope(a: ScopeSelection, b: ScopeSelection): boolean {
   }
 }
 
-export function scopeSelectionKey(selection: ScopeSelection): string {
-  switch (selection.kind) {
-    case 'all':
-      return 'all';
-    case 'wave':
-      return `wave:${selection.waveId}`;
-    case 'worker':
-      return `worker:${selection.workerName}`;
-    case 'provenance':
-      return `provenance:${selection.bucket}`;
-    case 'round':
-      return `round:${selection.roundId}:${selection.point}`;
-  }
-}
-
 const INVALID_SCOPE_RESULT: ScopedViewResult = {
   files: [],
   contributingCommits: [],

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { isWithinRoot, writeJsonAtomic } from '@agy/plugin-utils';
 
 import { createChangeHub } from './watcher.mjs';
 
@@ -228,11 +229,6 @@ function sha256Hex(parts) {
   return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-function isWithinDir(realTarget, realDir) {
-  if (realDir === path.sep) return realTarget.startsWith(path.sep);
-  return realTarget === realDir || realTarget.startsWith(realDir + path.sep);
-}
-
 function isCompressibleMime(contentType) {
   return typeof contentType === 'string' && COMPRESSIBLE_MIME_RE.test(contentType);
 }
@@ -310,7 +306,7 @@ function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       const realFullPath = tryRealpathFn(fullPath);
-      if (!realFullPath || !isWithinDir(realFullPath, realDistDir)) continue;
+      if (!realFullPath || !isWithinRoot(realFullPath, realDistDir)) continue;
 
       let stat;
       try {
@@ -696,11 +692,7 @@ export function createReviewRouter({
       lastContextKey,
       workspacesByConv: Object.fromEntries(workspacesByConv.entries()),
     };
-    const dir = path.dirname(contextPath);
-    fs.mkdirSync(dir, { recursive: true });
-    const tmpPath = `${contextPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(serialized, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmpPath, contextPath);
+    writeJsonAtomic(contextPath, serialized);
   }
 
   hydrateContext();
@@ -1599,7 +1591,16 @@ export function createReviewRouter({
       if (!path.isAbsolute(requestedWt)) {
         throw new HttpError(403, 'worktreePath must be absolute');
       }
-      const realRequestedWt = env.tryRealpath(requestedWt);
+      if (!sharedContext.realpaths) {
+        sharedContext.realpaths = new Map();
+      }
+      let realRequestedWt;
+      if (sharedContext.realpaths.has(requestedWt)) {
+        realRequestedWt = sharedContext.realpaths.get(requestedWt);
+      } else {
+        realRequestedWt = env.tryRealpath(requestedWt);
+        sharedContext.realpaths.set(requestedWt, realRequestedWt);
+      }
       if (!realRequestedWt) {
         throw new HttpError(404, 'Worktree path does not exist');
       }
@@ -1610,13 +1611,21 @@ export function createReviewRouter({
       if (!sharedContext.allowedShareWorktrees.has(realRequestedWt)) {
         throw new HttpError(403, 'Worktree is not an active share member worktree');
       }
-      if (!sharedContext.verifiedWorktrees) {
-        sharedContext.verifiedWorktrees = await listVerifiedWorktreesCached(realRepoRoot);
+      if (!sharedContext.verifiedWorktreePathsPromise) {
+        sharedContext.verifiedWorktreePathsPromise = listVerifiedWorktreesCached(realRepoRoot).then(
+          (verifiedWorktrees) => {
+            const paths = new Set();
+            for (const wt of verifiedWorktrees) {
+              if (!wt.bare) {
+                paths.add(env.tryRealpath(wt.path) ?? wt.path);
+              }
+            }
+            return paths;
+          },
+        );
       }
-      const matched = sharedContext.verifiedWorktrees.find(
-        (wt) => !wt.bare && (env.tryRealpath(wt.path) ?? wt.path) === realRequestedWt,
-      );
-      if (!matched) {
+      const verifiedWorktreePaths = await sharedContext.verifiedWorktreePathsPromise;
+      if (!verifiedWorktreePaths.has(realRequestedWt)) {
         throw new HttpError(403, 'Worktree is not verified for repository');
       }
       verifiedWorktreePath = realRequestedWt;
@@ -1624,9 +1633,17 @@ export function createReviewRouter({
       scope = 'worktree';
     }
 
-    const guard = makeGuard(conversationId, verifiedWorktreePath ? [verifiedWorktreePath] : [], [
-      realRepoRoot,
-    ]);
+    if (!sharedContext.guardsByScopeRoot) {
+      sharedContext.guardsByScopeRoot = new Map();
+    }
+    const guardKey = `${scope}\0${targetRoot}`;
+    let guard = sharedContext.guardsByScopeRoot.get(guardKey);
+    if (!guard) {
+      guard = makeGuard(conversationId, verifiedWorktreePath ? [verifiedWorktreePath] : [], [
+        realRepoRoot,
+      ]);
+      sharedContext.guardsByScopeRoot.set(guardKey, guard);
+    }
     guard.assertAllowedPath(path.resolve(targetRoot, filePath), scope);
 
     let oldPath;
@@ -1909,19 +1926,32 @@ export function createReviewRouter({
     const seenKeys = new Set();
     const diffs = {};
 
-    for (const rawItem of data.files) {
-      if (!rawItem || typeof rawItem !== 'object') {
-        throw new HttpError(400, 'Each file entry must be an object');
-      }
-      let validated;
-      try {
-        validated = await resolveValidatedFileDiffItem(
-          realRepoRoot,
-          conversationId,
-          rawItem,
-          sharedContext,
-        );
-      } catch (err) {
+    const validationOutcomes = await Promise.all(
+      data.files.map(async (rawItem) => {
+        if (!rawItem || typeof rawItem !== 'object') {
+          return {
+            ok: false,
+            rawItem,
+            err: new HttpError(400, 'Each file entry must be an object'),
+          };
+        }
+        try {
+          const validated = await resolveValidatedFileDiffItem(
+            realRepoRoot,
+            conversationId,
+            rawItem,
+            sharedContext,
+          );
+          return { ok: true, rawItem, validated };
+        } catch (err) {
+          return { ok: false, rawItem, err };
+        }
+      }),
+    );
+
+    for (const outcome of validationOutcomes) {
+      if (!outcome.ok) {
+        const { rawItem, err } = outcome;
         if (err instanceof HttpError && err.status === 404) {
           const fallbackFilePath =
             typeof rawItem.filePath === 'string' ? rawItem.filePath.trim() : '';
@@ -1944,6 +1974,8 @@ export function createReviewRouter({
         }
         throw err;
       }
+
+      const { validated } = outcome;
       if (seenKeys.has(validated.key)) {
         throw new HttpError(400, `Duplicate file diff key: ${validated.key}`);
       }
@@ -1971,27 +2003,63 @@ export function createReviewRouter({
       });
     }
 
-    for (const group of groups.values()) {
-      const batchRes = await git.getFilePatchesBatch(
-        group.targetRoot,
-        group.baseSha,
-        group.headRef,
-        group.items,
-        {
-          includeUncommitted: group.includeUncommitted,
-          signal: reqCtx.signal,
-        },
-      );
-      for (const item of group.items) {
-        const entry = batchRes[item.key];
-        if (!entry) continue;
-        diffs[item.key] = {
-          path: entry.path,
-          worktreePath: group.verifiedWorktreePath ?? null,
-          patch: entry.patch,
-          isBinary: entry.isBinary,
-          truncated: entry.truncated,
-        };
+    const groupList = Array.from(groups.values());
+    if (groupList.length > 0) {
+      const batchController = new AbortController();
+      const parentSignal = reqCtx.signal;
+      const onParentAbort = () => {
+        batchController.abort(parentSignal.reason);
+      };
+      if (parentSignal) {
+        if (parentSignal.aborted) {
+          batchController.abort(parentSignal.reason);
+        } else {
+          parentSignal.addEventListener('abort', onParentAbort, { once: true });
+        }
+      }
+
+      let groupResults;
+      try {
+        groupResults = await Promise.all(
+          groupList.map(async (group) => {
+            try {
+              const batchRes = await git.getFilePatchesBatch(
+                group.targetRoot,
+                group.baseSha,
+                group.headRef,
+                group.items,
+                {
+                  includeUncommitted: group.includeUncommitted,
+                  signal: batchController.signal,
+                },
+              );
+              return { group, batchRes };
+            } catch (err) {
+              if (!batchController.signal.aborted) {
+                batchController.abort(err);
+              }
+              throw err;
+            }
+          }),
+        );
+      } finally {
+        if (parentSignal) {
+          parentSignal.removeEventListener('abort', onParentAbort);
+        }
+      }
+
+      for (const { group, batchRes } of groupResults) {
+        for (const item of group.items) {
+          const entry = batchRes[item.key];
+          if (!entry) continue;
+          diffs[item.key] = {
+            path: entry.path,
+            worktreePath: group.verifiedWorktreePath ?? null,
+            patch: entry.patch,
+            isBinary: entry.isBinary,
+            truncated: entry.truncated,
+          };
+        }
       }
     }
 

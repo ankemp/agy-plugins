@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,15 +14,18 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { clearGitRepoRootCache } from '@agy/plugin-utils';
 
+import { createFileStore } from '../files-store.mjs';
 import {
   NotFoundError,
   ValidationError,
   createStore,
   normalizeLinkUrl,
   resolveProject,
+  resolveProjectAsync,
 } from '../store.mjs';
 
 function makeTempDir(prefix = 'agy-todo-test-') {
@@ -323,4 +327,95 @@ test('8. Stale lockfiles are evicted and cleaned up during mutations', async (t)
   assert.equal(pad.todos.length, 1);
   assert.equal(pad.todos[0].text, 'Recovered after stale lock');
   assert.equal(existsSync(staleLock), false);
+});
+
+test('9. resolveProjectAsync matches resolveProject for linked worktrees, nested subdirs, files, and ValidationError cases', async (t) => {
+  clearGitRepoRootCache();
+  const root = makeTempDir('agy-todo-async-wt-');
+  t.after(() => {
+    clearGitRepoRootCache();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const mainRepo = join(root, 'main-repo');
+  const wtDir = join(root, 'feat-wt');
+  mkdirSync(mainRepo, { recursive: true });
+
+  git(mainRepo, ['init']);
+  const readmePath = join(mainRepo, 'README.md');
+  writeFileSync(readmePath, '# hello\n', 'utf8');
+  git(mainRepo, ['add', 'README.md']);
+  git(mainRepo, ['commit', '-m', 'init']);
+  git(mainRepo, ['worktree', 'add', wtDir, '-b', 'feat-wt']);
+
+  const nestedDir = join(wtDir, 'src', 'nested');
+  mkdirSync(nestedDir, { recursive: true });
+
+  for (const input of [
+    pathToFileURL(mainRepo).href,
+    pathToFileURL(wtDir).href,
+    pathToFileURL(nestedDir).href,
+    pathToFileURL(readmePath).href,
+  ]) {
+    assert.deepEqual(await resolveProjectAsync(input), resolveProject(input));
+  }
+
+  for (const invalid of ['', '   ', null, undefined, 'http://example.com/repo']) {
+    await assert.rejects(
+      () => resolveProjectAsync(invalid),
+      (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+    );
+  }
+});
+
+test('10. Repeated getScratchpad and listFiles calls spawn at most 1 git process within cache TTL', async (t) => {
+  clearGitRepoRootCache();
+  const root = makeTempDir('agy-todo-git-count-');
+  const originalPath = process.env.PATH ?? '';
+  t.after(() => {
+    process.env.PATH = originalPath;
+    clearGitRepoRootCache();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const repoDir = join(root, 'repo');
+  const dataDir = join(root, 'data');
+  const binDir = join(root, 'bin');
+  const logFile = join(root, 'git-spawns.log');
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  git(repoDir, ['init']);
+
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const wrapperPath = join(binDir, 'git');
+  writeFileSync(wrapperPath, `#!/bin/sh\necho 1 >> "${logFile}"\nexec "${realGit}" "$@"\n`, 'utf8');
+  chmodSync(wrapperPath, 0o755);
+
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
+  clearGitRepoRootCache();
+
+  const workspaceUri = pathToFileURL(repoDir).href;
+  const store = createStore({ dataDir });
+  const fileStore = createFileStore({ dataDir });
+
+  // Concurrent initial poll pair (coalesced into a single git spawn)
+  await Promise.all([
+    store.getScratchpad(workspaceUri),
+    fileStore.listFiles('project', workspaceUri),
+  ]);
+
+  // Repeated steady-state polling and mutations within TTL
+  for (let i = 0; i < 10; i += 1) {
+    await Promise.all([
+      store.getScratchpad(workspaceUri),
+      fileStore.listFiles('project', workspaceUri),
+    ]);
+  }
+  await store.saveNotes(workspaceUri, 'cached notes');
+
+  const lines = existsSync(logFile)
+    ? readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+    : [];
+  assert.equal(lines.length, 1, `Expected at most 1 git spawn within TTL, saw ${lines.length}`);
 });
