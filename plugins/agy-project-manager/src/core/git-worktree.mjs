@@ -97,6 +97,102 @@ async function runGit(args) {
   }
 }
 
+const REPO_PATH_INDEX_TAG = Symbol('RepoPathIndex');
+
+/**
+ * Check whether a value is an immutable repository path lookup index created by `createRepoPathIndex`.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isRepoPathIndex(value) {
+  return Boolean(value && typeof value === 'object' && value[REPO_PATH_INDEX_TAG] === true);
+}
+
+/**
+ * Pre-index registered repository paths once per state load or cruft scan into an immutable lookup index.
+ * Resolves each unique `fsPath` at most once with `tryRealpath` and `path.resolve` while preserving
+ * first-match precedence for both path-based defaultBranch lookups and basename-based missing-worktree lookups.
+ *
+ * @param {Array<{ fsPath: string | null, defaultBranch: string | null }> | ReturnType<typeof createRepoPathIndex>} [projectRepos]
+ * @param {{ realpathCache?: Map<string, string | null> }} [options]
+ * @returns {Promise<{
+ *   readonly size: number,
+ *   getDefaultBranch: (repoRealPath: string | null | undefined) => string | null,
+ *   getByBasename: (baseName: string | null | undefined) => { readonly parentRepoPath: string | null, readonly defaultBranch: string | null } | null,
+ * }>}
+ */
+export async function createRepoPathIndex(projectRepos = [], options = {}) {
+  if (isRepoPathIndex(projectRepos)) {
+    return projectRepos;
+  }
+
+  const repos = Array.isArray(projectRepos) ? projectRepos : [];
+  const realpathCache = options?.realpathCache instanceof Map ? options.realpathCache : null;
+
+  const uniqueFsPathsToResolve = [];
+  const seenFsPaths = new Set();
+  for (const repo of repos) {
+    if (repo?.fsPath && typeof repo.fsPath === 'string' && !seenFsPaths.has(repo.fsPath)) {
+      seenFsPaths.add(repo.fsPath);
+      if (!realpathCache?.has(repo.fsPath)) {
+        uniqueFsPathsToResolve.push(repo.fsPath);
+      }
+    }
+  }
+
+  const resolvedMap = realpathCache ?? new Map();
+  if (uniqueFsPathsToResolve.length > 0) {
+    const resolvedEntries = await Promise.all(
+      uniqueFsPathsToResolve.map(async (fsPath) => [fsPath, await tryRealpath(fsPath)]),
+    );
+    for (const [fsPath, realPath] of resolvedEntries) {
+      resolvedMap.set(fsPath, realPath);
+    }
+  }
+
+  const defaultBranchByPath = new Map();
+  const byBasename = new Map();
+
+  for (const repo of repos) {
+    if (!repo?.fsPath || typeof repo.fsPath !== 'string') {
+      continue;
+    }
+
+    const resolvedPath = path.resolve(repo.fsPath);
+    const realPath = resolvedMap.get(repo.fsPath) ?? null;
+    const defaultBranch = repo.defaultBranch ?? null;
+
+    if (realPath && !defaultBranchByPath.has(realPath)) {
+      defaultBranchByPath.set(realPath, defaultBranch);
+    }
+    if (!defaultBranchByPath.has(resolvedPath)) {
+      defaultBranchByPath.set(resolvedPath, defaultBranch);
+    }
+
+    const baseName = path.basename(repo.fsPath);
+    if (baseName && !byBasename.has(baseName)) {
+      byBasename.set(baseName, Object.freeze({ parentRepoPath: realPath, defaultBranch }));
+    }
+  }
+
+  return Object.freeze({
+    [REPO_PATH_INDEX_TAG]: true,
+    size: seenFsPaths.size,
+    getDefaultBranch(repoRealPath) {
+      if (!repoRealPath || typeof repoRealPath !== 'string') {
+        return null;
+      }
+      return defaultBranchByPath.has(repoRealPath) ? defaultBranchByPath.get(repoRealPath) : null;
+    },
+    getByBasename(baseName) {
+      if (!baseName || typeof baseName !== 'string') {
+        return null;
+      }
+      return byBasename.get(baseName) ?? null;
+    },
+  });
+}
+
 /**
  * Find a matching project repo entry by realpath (or resolved path) to retrieve defaultBranch.
  * @param {string} repoRealPath
@@ -122,11 +218,12 @@ async function findDefaultBranchForRepo(repoRealPath, projectRepos) {
  * Falls back to matching `projectRepos` by parent directory basename when missing on disk.
  *
  * @param {string} worktreePath
- * @param {Array<{ fsPath: string | null, defaultBranch: string | null }>} [projectRepos]
+ * @param {Array<{ fsPath: string | null, defaultBranch: string | null }> | Awaited<ReturnType<typeof createRepoPathIndex>>} [projectRepos]
  * @returns {Promise<{ parentRepoPath: string | null, defaultBranch: string | null }>}
  */
 export async function resolveParentRepo(worktreePath, projectRepos = []) {
-  const repos = Array.isArray(projectRepos) ? projectRepos : [];
+  const repoIndex = isRepoPathIndex(projectRepos) ? projectRepos : null;
+  const repos = repoIndex ? [] : Array.isArray(projectRepos) ? projectRepos : [];
 
   let worktreeStat;
   try {
@@ -134,6 +231,16 @@ export async function resolveParentRepo(worktreePath, projectRepos = []) {
   } catch (err) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
       const parentDirName = path.basename(path.dirname(path.resolve(worktreePath)));
+      if (repoIndex) {
+        const matched = repoIndex.getByBasename(parentDirName);
+        if (!matched) {
+          return { parentRepoPath: null, defaultBranch: null };
+        }
+        return {
+          parentRepoPath: matched.parentRepoPath,
+          defaultBranch: matched.defaultBranch,
+        };
+      }
       const matched = repos.find(
         (repo) => repo?.fsPath && path.basename(repo.fsPath) === parentDirName,
       );
@@ -226,7 +333,9 @@ export async function resolveParentRepo(worktreePath, projectRepos = []) {
     return { parentRepoPath: null, defaultBranch: null };
   }
 
-  const defaultBranch = await findDefaultBranchForRepo(parentRepoPath, repos);
+  const defaultBranch = repoIndex
+    ? repoIndex.getDefaultBranch(parentRepoPath)
+    : await findDefaultBranchForRepo(parentRepoPath, repos);
   return { parentRepoPath, defaultBranch };
 }
 
@@ -316,10 +425,15 @@ function buildStatus(resolvedPath, inContainment, state, overrides = {}) {
 /**
  * Inspect a worktree path and classify its git/filesystem status.
  * @param {string} worktreePath
- * @param {{ worktreesDir: string, projectRepos?: Array<{ fsPath: string | null, defaultBranch: string | null }> }} [options]
+ * @param {{
+ *   worktreesDir: string,
+ *   projectRepos?: Array<{ fsPath: string | null, defaultBranch: string | null }> | Awaited<ReturnType<typeof createRepoPathIndex>>,
+ *   repoPathIndex?: Awaited<ReturnType<typeof createRepoPathIndex>> | null,
+ * }} [options]
  */
 export async function inspectWorktree(worktreePath, options = {}) {
-  const { worktreesDir = '', projectRepos = [] } = options;
+  const { worktreesDir = '', projectRepos = [], repoPathIndex = null } = options;
+  const repoLookup = isRepoPathIndex(repoPathIndex) ? repoPathIndex : projectRepos;
   const resolvedPath = path.resolve(worktreePath);
   const inContainment = Boolean(worktreesDir && isPathContained(resolvedPath, worktreesDir));
 
@@ -328,7 +442,7 @@ export async function inspectWorktree(worktreePath, options = {}) {
     stat = await fs.stat(resolvedPath);
   } catch (err) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      const { parentRepoPath, defaultBranch } = await resolveParentRepo(resolvedPath, projectRepos);
+      const { parentRepoPath, defaultBranch } = await resolveParentRepo(resolvedPath, repoLookup);
       return buildStatus(resolvedPath, inContainment, 'missing', {
         exists: false,
         parentRepoPath,
@@ -356,7 +470,7 @@ export async function inspectWorktree(worktreePath, options = {}) {
   }
 
   const [parentInfo, statusResult] = await Promise.all([
-    resolveParentRepo(resolvedPath, projectRepos),
+    resolveParentRepo(resolvedPath, repoLookup),
     runGit(['-C', resolvedPath, 'status', '--porcelain=v2', '--branch']).then(
       ({ stdout }) => ({ ok: true, stdout }),
       (err) => ({ ok: false, err }),

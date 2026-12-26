@@ -379,6 +379,7 @@ function findWaveForMember(threads, memberName) {
 const ALLOWED_FILE_STATUSES = new Set(['A', 'M', 'D', 'R', 'C', 'U']);
 const MAX_CONVERSATION_CONTEXTS = 20;
 const MAX_WORKTREE_CACHE_ENTRIES = 32;
+const MAX_WORKTREE_CHANGES_CACHE_ENTRIES = 64;
 const MAX_PROVENANCE_CACHE_ENTRIES = 64;
 
 function createAbortError() {
@@ -531,10 +532,12 @@ export function createReviewRouter({
     typeof env.resolveAppDataDir === 'function' ? env.resolveAppDataDir() : null;
   const inFlight = new Map();
   const worktreeCache = new Map();
+  const worktreeChangesCache = new Map();
   const syncedProvenanceSig = new Map();
   const baseRefCache = new Map();
   const diffSummaryCache = new Map();
   const repoEpoch = new Map();
+  const worktreeEpoch = new Map();
 
   function evictRepoGitCaches(repoRoot) {
     const prefix = `${repoRoot}\0`;
@@ -544,12 +547,32 @@ export function createReviewRouter({
     for (const key of diffSummaryCache.keys()) {
       if (key.startsWith(prefix)) diffSummaryCache.delete(key);
     }
+    for (const key of worktreeChangesCache.keys()) {
+      if (key.startsWith(prefix)) worktreeChangesCache.delete(key);
+    }
+  }
+
+  function evictWorktreeChangesCache(worktreePath) {
+    if (!worktreePath) return;
+    const needle = `\0${worktreePath}\0`;
+    for (const key of worktreeChangesCache.keys()) {
+      if (key.includes(needle)) worktreeChangesCache.delete(key);
+    }
   }
 
   const unsubInvalidation = hub.onRepoInvalidated((repoRoot) => {
     repoEpoch.set(repoRoot, (repoEpoch.get(repoRoot) ?? 0) + 1);
     evictRepoGitCaches(repoRoot);
   });
+
+  const unsubWorktreeInvalidation =
+    typeof hub.onWorktreeInvalidated === 'function'
+      ? hub.onWorktreeInvalidated((_repoRoot, worktreePath) => {
+          if (!worktreePath) return;
+          worktreeEpoch.set(worktreePath, (worktreeEpoch.get(worktreePath) ?? 0) + 1);
+          evictWorktreeChangesCache(worktreePath);
+        })
+      : () => {};
 
   async function resolveBaseRefCached(repoRoot, branch, headSha, opts, useGitCache) {
     if (!useGitCache || !hub.hasActiveWatch(repoRoot)) {
@@ -842,12 +865,52 @@ export function createReviewRouter({
     return allowed;
   }
 
-  async function collectLiveWorktrees(repoRoot, baseSha, swarmState, signal) {
+  async function getWorktreeChangesCached(
+    repoRoot,
+    worktreePath,
+    baseSha,
+    memberName,
+    opts,
+    useGitCache,
+  ) {
+    const canCache =
+      useGitCache &&
+      typeof hub.hasActiveWorktreeWatch === 'function' &&
+      hub.hasActiveWorktreeWatch(worktreePath);
+    if (!canCache) {
+      return git.getWorktreeChanges(worktreePath, baseSha, memberName, opts);
+    }
+    const cacheKey = `${repoRoot}\0${worktreePath}\0${baseSha ?? ''}\0${memberName ?? ''}`;
+    const cached = lruGet(worktreeChangesCache, cacheKey);
+    if (cached !== undefined) return cached;
+
+    const repoEpochBefore = repoEpoch.get(repoRoot) ?? 0;
+    const wtEpochBefore = worktreeEpoch.get(worktreePath) ?? 0;
+    const result = await git.getWorktreeChanges(worktreePath, baseSha, memberName, opts);
+    if (
+      !opts.signal?.aborted &&
+      !result.vanished &&
+      (repoEpoch.get(repoRoot) ?? 0) === repoEpochBefore &&
+      (worktreeEpoch.get(worktreePath) ?? 0) === wtEpochBefore &&
+      hub.hasActiveWorktreeWatch(worktreePath)
+    ) {
+      lruSet(worktreeChangesCache, cacheKey, result, MAX_WORKTREE_CHANGES_CACHE_ENTRIES);
+    }
+    return result;
+  }
+
+  async function collectLiveWorktrees(
+    repoRoot,
+    baseSha,
+    swarmState,
+    signal,
+    { useGitCache = false } = {},
+  ) {
     if (!swarmState?.active || !swarmState?.snapshot?.members) {
-      return [];
+      return { worktrees: [], worktreeEpochs: new Map() };
     }
 
-    const coalesceKey = `worktrees:${repoRoot}\0${baseSha ?? ''}\0${swarmState?.signature ?? ''}`;
+    const coalesceKey = `worktrees:${repoRoot}\0${baseSha ?? ''}\0${swarmState?.signature ?? ''}\0${useGitCache ? '1' : '0'}`;
     return coalesceInFlight(
       inFlight,
       coalesceKey,
@@ -861,7 +924,9 @@ export function createReviewRouter({
           if (realWt === realMainRoot) continue;
           verifiedMap.set(realWt, { ...wt, path: realWt });
         }
-        if (verifiedMap.size === 0) return [];
+        if (verifiedMap.size === 0) {
+          return { worktrees: [], worktreeEpochs: new Map() };
+        }
 
         const threads = swarmState.snapshot.threads;
         const seenPaths = new Set();
@@ -881,12 +946,20 @@ export function createReviewRouter({
           targets.push({ memberName, verifiedWt });
         }
 
+        const worktreeEpochs = new Map();
         const settled = await Promise.all(
           targets.map(async ({ memberName, verifiedWt }) => {
-            const changes = await git.getWorktreeChanges(verifiedWt.path, baseSha, memberName, {
-              signal: sharedSignal,
-            });
+            const wtEpochBefore = worktreeEpoch.get(verifiedWt.path) ?? 0;
+            const changes = await getWorktreeChangesCached(
+              repoRoot,
+              verifiedWt.path,
+              baseSha,
+              memberName,
+              { signal: sharedSignal },
+              useGitCache,
+            );
             if (changes.vanished) return null;
+            worktreeEpochs.set(verifiedWt.path, wtEpochBefore);
             return {
               workerName: memberName,
               wave: findWaveForMember(threads, memberName),
@@ -898,7 +971,7 @@ export function createReviewRouter({
           }),
         );
 
-        return settled.filter(Boolean);
+        return { worktrees: settled.filter(Boolean), worktreeEpochs };
       },
       signal,
     );
@@ -1309,6 +1382,107 @@ export function createReviewRouter({
     });
   }
 
+  async function rebuildReviewSnapshotWorktreesFromCache(data, cached, { signal } = {}) {
+    if (!cached?.activeRepo?.repoRoot || !Array.isArray(cached.worktrees)) return null;
+    const { conversationId, compareRoundId, compareRoundPoint } = parseReviewSnapshotParams(data);
+
+    if (
+      compareRoundId !== cached.compareRoundId ||
+      compareRoundPoint !== cached.compareRoundPoint
+    ) {
+      return null;
+    }
+
+    const {
+      repos,
+      activeRepo,
+      baseRefInfo,
+      rawCommits,
+      diffSummary,
+      worktrees,
+      worktreeEpochs,
+      swarmState,
+      artifacts,
+    } = cached;
+    const branchState = state.loadBranchState(activeRepo.repoRoot, activeRepo.branch);
+    if (hasBaseStateDrifted(branchState, cached)) {
+      return null;
+    }
+
+    if (compareRoundId) {
+      const targetRound = branchState.rounds.find((r) => r.roundId === compareRoundId);
+      if (!targetRound) {
+        return null;
+      }
+      if (
+        (targetRound.preReviewSha ?? null) !== cached.comparedRoundPreReviewSha ||
+        (targetRound.postReviewSha ?? null) !== cached.comparedRoundPostReviewSha
+      ) {
+        return null;
+      }
+    }
+
+    const nextWorktreeEpochs = new Map();
+    const settled = await Promise.all(
+      worktrees.map(async (wt) => {
+        const currentEpoch = worktreeEpoch.get(wt.worktreePath) ?? 0;
+        const cachedEpoch = worktreeEpochs?.get(wt.worktreePath);
+        if (
+          cachedEpoch !== undefined &&
+          currentEpoch === cachedEpoch &&
+          typeof hub.hasActiveWorktreeWatch === 'function' &&
+          hub.hasActiveWorktreeWatch(wt.worktreePath)
+        ) {
+          nextWorktreeEpochs.set(wt.worktreePath, cachedEpoch);
+          return wt;
+        }
+        const wtEpochBefore = worktreeEpoch.get(wt.worktreePath) ?? 0;
+        const changes = await getWorktreeChangesCached(
+          activeRepo.repoRoot,
+          wt.worktreePath,
+          baseRefInfo.baseSha,
+          wt.workerName,
+          { signal },
+          true,
+        );
+        if (changes.vanished) return null;
+        nextWorktreeEpochs.set(wt.worktreePath, wtEpochBefore);
+        return {
+          workerName: wt.workerName,
+          wave: wt.wave,
+          worktreePath: wt.worktreePath,
+          headSha: changes.headSha,
+          commits: changes.commits,
+          files: changes.files,
+        };
+      }),
+    );
+
+    const nextWorktrees = settled.filter(Boolean);
+    const nextStreamCache = {
+      ...cached,
+      worktrees: nextWorktrees,
+      worktreeEpochs: nextWorktreeEpochs,
+    };
+
+    return finalizeReviewSnapshot({
+      conversationId,
+      compareRoundId,
+      compareRoundPoint,
+      repos,
+      activeRepo,
+      baseRefInfo,
+      rawCommits,
+      diffSummary,
+      worktrees: nextWorktrees,
+      swarmState,
+      artifacts,
+      branchState,
+      requestEtag: data.etag,
+      streamCache: nextStreamCache,
+    });
+  }
+
   async function buildReviewSnapshot(data, { signal, useGitCache = false } = {}) {
     const { conversationId, compareRoundId, compareRoundPoint } = parseReviewSnapshotParams(data);
 
@@ -1383,80 +1557,84 @@ export function createReviewRouter({
     );
 
     const snapshotKey = `snapshot:${activeRepo.repoRoot}\0${activeRepo.branch}\0${activeRepo.headSha ?? ''}\0${compareRoundId ?? ''}\0${compareRoundPoint ?? ''}\0${branchState.baseRefOverride ?? ''}\0${branchState.recordedBaseSha ?? ''}\0${swarmState.signature}\0${useGitCache ? '1' : '0'}`;
-    const { baseRefInfo, rawCommits, diffSummary, worktrees } = await coalesceInFlight(
-      inFlight,
-      snapshotKey,
-      async (sharedSignal) => {
-        const normalBaseRefInfo = await resolveBaseRefCached(
-          activeRepo.repoRoot,
-          activeRepo.branch,
-          activeRepo.headSha,
-          {
-            overrideBaseRef: branchState.baseRefOverride ?? undefined,
-            recordedBaseSha: branchState.recordedBaseSha ?? undefined,
-            headSha: activeRepo.headSha,
-            branch: activeRepo.branch,
-            signal: sharedSignal,
-          },
-          useGitCache,
-        );
-
-        let resolvedBaseRefInfo = normalBaseRefInfo;
-        if (compareRoundId) {
-          const targetRound = branchState.rounds.find((r) => r.roundId === compareRoundId);
-          if (!targetRound) {
-            throw new HttpError(404, `Round not found: ${compareRoundId}`);
-          }
-          const effectivePoint = compareRoundPoint ?? (targetRound.postReviewSha ? 'post' : 'pre');
-          const selectedSha =
-            effectivePoint === 'post'
-              ? (targetRound.postReviewSha ?? targetRound.preReviewSha)
-              : targetRound.preReviewSha;
-          resolvedBaseRefInfo = {
-            baseRef: `${targetRound.roundId}:${effectivePoint}`,
-            baseSha: selectedSha ?? null,
-            source: 'round',
-            availableRefs: normalBaseRefInfo.availableRefs,
-            localRefs: normalBaseRefInfo.localRefs ?? [],
-            remoteRefs: normalBaseRefInfo.remoteRefs ?? [],
-            ...(normalBaseRefInfo.autoBase ? { autoBase: normalBaseRefInfo.autoBase } : {}),
-          };
-        }
-
-        const [commits, summary, liveWorktrees] = await Promise.all([
-          git.listCommits(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, 'HEAD', {
-            headSha: activeRepo.headSha,
-            signal: sharedSignal,
-          }),
-          getBranchDiffSummaryCached(
+    const { baseRefInfo, rawCommits, diffSummary, worktrees, worktreeEpochs } =
+      await coalesceInFlight(
+        inFlight,
+        snapshotKey,
+        async (sharedSignal) => {
+          const normalBaseRefInfo = await resolveBaseRefCached(
             activeRepo.repoRoot,
             activeRepo.branch,
             activeRepo.headSha,
-            resolvedBaseRefInfo.baseSha,
             {
-              includeUncommitted: true,
+              overrideBaseRef: branchState.baseRefOverride ?? undefined,
+              recordedBaseSha: branchState.recordedBaseSha ?? undefined,
               headSha: activeRepo.headSha,
+              branch: activeRepo.branch,
               signal: sharedSignal,
             },
             useGitCache,
-          ),
-          collectLiveWorktrees(
-            activeRepo.repoRoot,
-            resolvedBaseRefInfo.baseSha,
-            swarmState,
-            sharedSignal,
-          ),
-        ]);
+          );
 
-        return {
-          baseRefInfo: resolvedBaseRefInfo,
-          rawCommits: commits,
-          diffSummary: summary,
-          worktrees: liveWorktrees,
-        };
-      },
-      signal,
-    );
+          let resolvedBaseRefInfo = normalBaseRefInfo;
+          if (compareRoundId) {
+            const targetRound = branchState.rounds.find((r) => r.roundId === compareRoundId);
+            if (!targetRound) {
+              throw new HttpError(404, `Round not found: ${compareRoundId}`);
+            }
+            const effectivePoint =
+              compareRoundPoint ?? (targetRound.postReviewSha ? 'post' : 'pre');
+            const selectedSha =
+              effectivePoint === 'post'
+                ? (targetRound.postReviewSha ?? targetRound.preReviewSha)
+                : targetRound.preReviewSha;
+            resolvedBaseRefInfo = {
+              baseRef: `${targetRound.roundId}:${effectivePoint}`,
+              baseSha: selectedSha ?? null,
+              source: 'round',
+              availableRefs: normalBaseRefInfo.availableRefs,
+              localRefs: normalBaseRefInfo.localRefs ?? [],
+              remoteRefs: normalBaseRefInfo.remoteRefs ?? [],
+              ...(normalBaseRefInfo.autoBase ? { autoBase: normalBaseRefInfo.autoBase } : {}),
+            };
+          }
+
+          const [commits, summary, liveWorktreesResult] = await Promise.all([
+            git.listCommits(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, 'HEAD', {
+              headSha: activeRepo.headSha,
+              signal: sharedSignal,
+            }),
+            getBranchDiffSummaryCached(
+              activeRepo.repoRoot,
+              activeRepo.branch,
+              activeRepo.headSha,
+              resolvedBaseRefInfo.baseSha,
+              {
+                includeUncommitted: true,
+                headSha: activeRepo.headSha,
+                signal: sharedSignal,
+              },
+              useGitCache,
+            ),
+            collectLiveWorktrees(
+              activeRepo.repoRoot,
+              resolvedBaseRefInfo.baseSha,
+              swarmState,
+              sharedSignal,
+              { useGitCache },
+            ),
+          ]);
+
+          return {
+            baseRefInfo: resolvedBaseRefInfo,
+            rawCommits: commits,
+            diffSummary: summary,
+            worktrees: liveWorktreesResult.worktrees,
+            worktreeEpochs: liveWorktreesResult.worktreeEpochs,
+          };
+        },
+        signal,
+      );
 
     const comparedRound = compareRoundId
       ? (branchState.rounds.find((r) => r.roundId === compareRoundId) ?? null)
@@ -1469,6 +1647,7 @@ export function createReviewRouter({
       rawCommits,
       diffSummary,
       worktrees,
+      worktreeEpochs,
       swarmState,
       artifacts,
       baseRefOverride: branchState.baseRefOverride ?? null,
@@ -2235,7 +2414,10 @@ export function createReviewRouter({
     return result;
   });
 
-  function registerSseStream(route, { eventName, buildData, rebuildStateOnly, extractMeta }) {
+  function registerSseStream(
+    route,
+    { eventName, buildData, rebuildStateOnly, rebuildWorktreesOnly, extractMeta },
+  ) {
     streamRoutes.set(route, async (data = {}, ctx) => {
       const { res, signal, startStream } = ctx;
       const body = data && typeof data === 'object' ? data : {};
@@ -2320,6 +2502,40 @@ export function createReviewRouter({
         return currentEpoch === cachedStreamData.repoEpoch;
       };
 
+      const canRunWorktreesOnly = (scopes, degraded) => {
+        if (typeof rebuildWorktreesOnly !== 'function') return false;
+        if (degraded || !cachedStreamData?.activeRepo?.repoRoot) return false;
+        if (!Array.isArray(cachedStreamData.worktrees) || cachedStreamData.worktrees.length === 0) {
+          return false;
+        }
+        if (scopes.size === 0) return false;
+        let hasWorktreeScope = false;
+        for (const scope of scopes) {
+          if (scope === 'worktree') {
+            hasWorktreeScope = true;
+          } else if (scope !== 'state') {
+            return false;
+          }
+        }
+        if (!hasWorktreeScope) return false;
+        if (
+          typeof hub.hasActiveWatch !== 'function' ||
+          !hub.hasActiveWatch(cachedStreamData.activeRepo.repoRoot)
+        ) {
+          return false;
+        }
+        if (typeof hub.hasActiveWorktreeWatch !== 'function') {
+          return false;
+        }
+        for (const wt of cachedStreamData.worktrees) {
+          if (!wt?.worktreePath || !hub.hasActiveWorktreeWatch(wt.worktreePath)) {
+            return false;
+          }
+        }
+        const currentEpoch = repoEpoch.get(cachedStreamData.activeRepo.repoRoot) ?? 0;
+        return currentEpoch === cachedStreamData.repoEpoch;
+      };
+
       const scheduleRecompute = () => {
         if (cleanedUp || signal.aborted) return;
         if (inFlightController) {
@@ -2352,10 +2568,18 @@ export function createReviewRouter({
         delete reqBody.etag;
 
         Promise.resolve()
-          .then(() => {
+          .then(async () => {
             if (cleanedUp || ctrl.signal.aborted) return null;
             if (canRunStateOnly(runScopes, runDegraded)) {
               const fastResult = rebuildStateOnly(reqBody, cachedStreamData);
+              if (fastResult) {
+                return fastResult;
+              }
+            }
+            if (canRunWorktreesOnly(runScopes, runDegraded)) {
+              const fastResult = await rebuildWorktreesOnly(reqBody, cachedStreamData, {
+                signal: ctrl.signal,
+              });
               if (fastResult) {
                 return fastResult;
               }
@@ -2512,6 +2736,7 @@ export function createReviewRouter({
     eventName: 'snapshot',
     buildData: buildReviewSnapshot,
     rebuildStateOnly: rebuildReviewSnapshotFromCache,
+    rebuildWorktreesOnly: rebuildReviewSnapshotWorktreesFromCache,
     extractMeta: (result, conversationId) => ({
       repoRoot: result.activeRepo?.repoRoot ?? null,
       reviewDir: resolveReviewDir(result.activeRepo),
@@ -2539,13 +2764,16 @@ export function createReviewRouter({
     }
     activeStreamCleanups.clear();
     unsubInvalidation();
+    unsubWorktreeInvalidation();
     if (ownsChangeHub) {
       hub.close();
     }
     baseRefCache.clear();
     diffSummaryCache.clear();
     repoEpoch.clear();
+    worktreeEpoch.clear();
     worktreeCache.clear();
+    worktreeChangesCache.clear();
     syncedProvenanceSig.clear();
     inFlight.clear();
   }

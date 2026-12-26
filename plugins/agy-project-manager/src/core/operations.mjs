@@ -10,6 +10,8 @@ import {
 } from './projects-store.mjs';
 import {
   DEFAULT_GIT_CONCURRENCY,
+  createRepoPathIndex,
+  isRepoPathIndex,
   inspectWorktree,
   removeWorktree,
   pruneRepoWorktrees,
@@ -139,6 +141,8 @@ async function inspectEnvironmentMembers(
   projectRepos,
   referencedSet = null,
 ) {
+  const repoPathIndex = isRepoPathIndex(projectRepos) ? projectRepos : null;
+  const rawProjectRepos = repoPathIndex ? [] : projectRepos;
   const worktrees = new Array(folderUris.length);
 
   await mapPool(folderUris, DEFAULT_GIT_CONCURRENCY, async (folderUri, idx) => {
@@ -157,7 +161,11 @@ async function inspectEnvironmentMembers(
       }
     }
 
-    const status = await inspectWorktree(fsPath, { worktreesDir, projectRepos });
+    const status = await inspectWorktree(fsPath, {
+      worktreesDir,
+      projectRepos: rawProjectRepos,
+      repoPathIndex,
+    });
     worktrees[idx] = {
       ...status,
       folderUri,
@@ -323,6 +331,22 @@ export async function getFullState(
     await loadProjectsAndReferencedPaths(projectsDir);
   const userProjectIds = new Set(rawProjects.map((p) => p.id));
   const allProjectRepos = includeCruftDetails ? collectAllGitRepos(rawProjects) : [];
+  const realpathCache = new Map();
+  let allRepoPathIndex = null;
+
+  if (includeCruftDetails) {
+    allRepoPathIndex = await createRepoPathIndex(allProjectRepos, { realpathCache });
+  } else {
+    const envProjectRepos = rawProjects.flatMap((project) =>
+      project.environments.some((env) => env.folderUris.length > 0)
+        ? collectGitReposFromProject(project)
+        : [],
+    );
+    if (envProjectRepos.length > 0) {
+      await createRepoPathIndex(envProjectRepos, { realpathCache });
+    }
+  }
+
   const [conversationMap, inspectedProjects, cruftResult] = await Promise.all([
     loadProjectConversations(resolvedAntigravityDir, {
       projectIds: userProjectIds,
@@ -330,13 +354,16 @@ export async function getFullState(
     }),
     Promise.all(
       rawProjects.map(async (project) => {
-        const projectRepos = collectGitReposFromProject(project);
+        const hasEnvFolders = project.environments.some((env) => env.folderUris.length > 0);
+        const projectRepoIndex = hasEnvFolders
+          ? await createRepoPathIndex(collectGitReposFromProject(project), { realpathCache })
+          : null;
         const environments = await Promise.all(
           project.environments.map(async (env) => {
             const worktrees = await inspectEnvironmentMembers(
               env.folderUris,
               worktreesDir,
-              projectRepos,
+              projectRepoIndex,
             );
             const { state, requiresForce } = aggregateEnvironmentState(worktrees);
             return {
@@ -356,6 +383,7 @@ export async function getFullState(
       worktreesDir,
       referencedWorktreePaths,
       projectRepos: allProjectRepos,
+      repoPathIndex: allRepoPathIndex,
       includeDetails: includeCruftDetails,
     }),
   ]);
