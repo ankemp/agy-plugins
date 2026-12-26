@@ -172,6 +172,9 @@ export async function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 1
  * @returns {string | null}
  */
 export function tryRealpath(targetPath, fallback = null) {
+  if (typeof targetPath !== 'string' || targetPath.length === 0 || targetPath.includes('\0')) {
+    return fallback;
+  }
   try {
     return fs.realpathSync(targetPath);
   } catch {
@@ -234,7 +237,8 @@ export function resolveGitRepoRoot(dirPath) {
 export function isWithinRoot(candidate, rootDir) {
   const normRoot = path.resolve(rootDir);
   const normCandidate = path.resolve(candidate);
-  return normCandidate === normRoot || normCandidate.startsWith(normRoot + path.sep);
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  return normCandidate === normRoot || normCandidate.startsWith(prefix);
 }
 
 /**

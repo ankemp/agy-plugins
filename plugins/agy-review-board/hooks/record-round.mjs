@@ -119,10 +119,6 @@ function derivePluginDirName() {
   return path.basename(pluginRoot);
 }
 
-function atomicWriteJson(dest, value) {
-  writeJsonAtomic(dest, value);
-}
-
 async function main() {
   try {
     const raw = await readStdinUtf8();
@@ -282,7 +278,7 @@ async function main() {
         outcome: 'awaiting_reply',
         recordedAt: new Date().toISOString(),
       };
-      atomicWriteJson(openRound.resultPath, awaitingPayload);
+      writeJsonAtomic(openRound.resultPath, awaitingPayload);
       return;
     }
 
@@ -297,7 +293,7 @@ async function main() {
       recordedAt: new Date().toISOString(),
     };
 
-    atomicWriteJson(openRound.resultPath, resultPayload);
+    writeJsonAtomic(openRound.resultPath, resultPayload);
   } catch {
     // Fail open on any error so agent execution is never blocked.
   } finally {
