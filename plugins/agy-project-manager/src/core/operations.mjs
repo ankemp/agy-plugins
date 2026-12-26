@@ -614,11 +614,7 @@ export async function deleteEnvironment(config, params) {
  */
 export async function forceDeleteBranch(config, params) {
   const { repoPath, branch, defaultBranch } = params;
-  const registration = await resolveRegisteredRepoForPath(
-    config?.projectsDir,
-    repoPath,
-    branch,
-  );
+  const registration = await resolveRegisteredRepoForPath(config?.projectsDir, repoPath, branch);
 
   if (!registration.registered || !registration.repoPath) {
     return {

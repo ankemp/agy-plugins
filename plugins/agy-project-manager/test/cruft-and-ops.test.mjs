@@ -645,7 +645,12 @@ test('forceDeleteBranch rejects unregistered repos, missing projectsDir, and sym
       name: 'registered-project',
       projectResources: {
         resources: [
-          { gitFolder: { folderUri: pathToFileUri(regWithDefault.repoPath), defaultBranch: 'develop' } },
+          {
+            gitFolder: {
+              folderUri: pathToFileUri(regWithDefault.repoPath),
+              defaultBranch: 'develop',
+            },
+          },
           { gitFolder: { folderUri: pathToFileUri(regNoDefault.repoPath) } },
         ],
       },
@@ -732,4 +737,3 @@ test('forceDeleteBranch rejects unregistered repos, missing projectsDir, and sym
     await sb.cleanup();
   }
 });
-
