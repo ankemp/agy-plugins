@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { isValidConversationId, resolveBrainFile } from './env.mjs';
+import { lruSet } from './lru.mjs';
 
 const SWARM_REL_DIR = '.system_generated/swarm';
 const MAX_FILE_CACHE = 128;
@@ -65,18 +66,6 @@ function makeInactiveState() {
     deltaEntries: [],
     latestSeq: 0,
   };
-}
-
-function lruSet(map, key, value, maxSize) {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= maxSize) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) {
-      map.delete(oldest);
-    }
-  }
-  map.set(key, value);
 }
 
 function statKeyOf(stat) {
