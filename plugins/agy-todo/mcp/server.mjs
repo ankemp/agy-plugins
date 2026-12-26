@@ -1,6 +1,5 @@
-import { realpathSync } from 'node:fs';
 import { extname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isDirectExecution } from '@agy/sidecar-server';
 
 import manifest from '../plugin.json' with { type: 'json' };
 import {
@@ -610,10 +609,6 @@ function runStdioServer() {
   });
 }
 
-const isDirectExecution =
-  Boolean(process.argv[1]) &&
-  realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
-
-if (isDirectExecution) {
+if (isDirectExecution(import.meta.url)) {
   runStdioServer();
 }

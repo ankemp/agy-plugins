@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { MIME_TYPES, getMimeType, initSseStream } from '@agy/sidecar-server';
 
 import { createChangeHub } from './watcher.mjs';
 
@@ -19,28 +20,6 @@ const MAX_BATCH_FILE_DIFFS = 30;
 const MAX_GIT_LAYER_CACHE_ENTRIES = 32;
 const COMPRESSIBLE_MIME_RE =
   /^(?:text\/|application\/javascript|application\/json|image\/svg\+xml)/i;
-
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.avif': 'image/avif',
-  '.bmp': 'image/bmp',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
-  '.ttf': 'font/ttf',
-  '.txt': 'text/plain; charset=utf-8',
-  '.map': 'application/json; charset=utf-8',
-};
 
 const INACTIVE_SWARM_STATE = {
   active: false,
@@ -207,11 +186,6 @@ export class HttpError extends Error {
   }
 }
 
-function getMimeType(filePath) {
-  const ext = path.extname(filePath).toLowerCase();
-  return MIME_TYPES[ext] ?? 'application/octet-stream';
-}
-
 function jsonResponse(status, payload, headers) {
   const resp = {
     status,
@@ -373,12 +347,15 @@ function requireNonEmptyString(value, fieldName) {
   return value.trim();
 }
 
-function errorToResponse(err) {
+export function errorToResponse(err) {
   if (err instanceof HttpError) {
     return jsonResponse(
       err.status,
       err.details ? { error: err.message, ...err.details } : { error: err.message },
     );
+  }
+  if (typeof err?.status === 'number') {
+    return jsonResponse(err.status, { error: err.message || 'Internal server error' });
   }
   if (err && err.code === 'EACCES_PATH') {
     return jsonResponse(403, { error: err.message || 'Path access denied' });
@@ -644,20 +621,6 @@ export function createReviewRouter({
   function resolveBrainDir(conversationId) {
     if (!cachedAppDataDir || !conversationId) return null;
     return path.join(cachedAppDataDir, 'brain', conversationId);
-  }
-
-  function writeSseEvent(res, event, data, id) {
-    if (res.writableEnded || res.destroyed) return false;
-    let chunk = '';
-    if (event) chunk += `event: ${event}\n`;
-    if (id !== undefined && id !== null) chunk += `id: ${id}\n`;
-    chunk += `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
-    try {
-      res.write(chunk);
-      return true;
-    } catch {
-      return false;
-    }
   }
 
   // Track workspace roots registered via POST /api/context.
@@ -2279,7 +2242,7 @@ export function createReviewRouter({
       let cleanedUp = false;
       let headersSent = false;
       let lastSentEtag = null;
-      let keepaliveTimer = null;
+      let sse = null;
       let inFlightController = null;
       let inFlightScopes = null;
       let inFlightDegraded = false;
@@ -2298,9 +2261,9 @@ export function createReviewRouter({
         pendingDegraded = false;
         inFlightScopes = null;
         inFlightDegraded = false;
-        if (keepaliveTimer) {
-          clearInterval(keepaliveTimer);
-          keepaliveTimer = null;
+        if (sse) {
+          sse.close();
+          sse = null;
         }
         if (sub) {
           sub.unsubscribe();
@@ -2394,7 +2357,7 @@ export function createReviewRouter({
               });
             }
             if (result.etag !== lastSentEtag) {
-              if (!writeSseEvent(res, eventName, result.payload, hub.getRevision())) {
+              if (!sse?.send(eventName, result.payload, hub.getRevision())) {
                 cleanup();
                 return;
               }
@@ -2407,7 +2370,7 @@ export function createReviewRouter({
           .catch((err) => {
             if (cleanedUp || ctrl.signal.aborted) return;
             if (headersSent && !res.writableEnded && !res.destroyed) {
-              writeSseEvent(res, 'error', { error: err?.message || 'Stream error' });
+              sse?.send('error', { error: err?.message || 'Stream error' });
             }
             cleanup();
           })
@@ -2497,14 +2460,18 @@ export function createReviewRouter({
         worktreePaths: initMeta.worktreePaths,
       });
 
-      startStream();
+      startStream?.();
+      sse = initSseStream(res, {
+        keepaliveMs: sseKeepaliveMs,
+        onError: () => cleanup(),
+      });
       headersSent = true;
 
       const rev = hub.getRevision();
       const wrote =
         lastEtag !== null && lastEtag === initialResult.etag
-          ? writeSseEvent(res, 'unchanged', { etag: initialResult.etag, rev }, rev)
-          : writeSseEvent(res, eventName, initialResult.payload, rev);
+          ? sse.send('unchanged', { etag: initialResult.etag, rev }, rev)
+          : sse.send(eventName, initialResult.payload, rev);
       if (!wrote) {
         cleanup();
         return;
@@ -2513,19 +2480,6 @@ export function createReviewRouter({
       if (typeof initialResult.payload?.latestSeq === 'number') {
         currentSinceSeq = initialResult.payload.latestSeq;
       }
-
-      keepaliveTimer = setInterval(() => {
-        if (cleanedUp || res.writableEnded || res.destroyed) {
-          cleanup();
-          return;
-        }
-        try {
-          res.write(': keepalive\n\n');
-        } catch {
-          cleanup();
-        }
-      }, sseKeepaliveMs);
-      keepaliveTimer.unref?.();
 
       streamReady = true;
       if (dirtyWhileHydrating) {

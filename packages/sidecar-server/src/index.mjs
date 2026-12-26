@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
-const MIME_TYPES = {
+export const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -16,10 +16,15 @@ const MIME_TYPES = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
   '.wasm': 'application/wasm',
   '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
 };
 
 export const DEFAULT_THEME_PRESETS = {
@@ -341,44 +346,82 @@ export function attachHttpRouter(server, { handler, fallbackHandler, onClose }) 
 /**
  * Initialize an SSE response stream with unref'd keepalive pings.
  * @param {import('node:http').ServerResponse} res
- * @param {{ keepaliveMs?: number }} [options]
+ * @param {{ keepaliveMs?: number, onError?: (err: unknown) => void }} [options]
  */
-export function initSseStream(res, { keepaliveMs = 20_000 } = {}) {
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache, no-transform',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  });
-  res.flushHeaders?.();
+export function initSseStream(res, { keepaliveMs = 20_000, onError } = {}) {
+  if (!res.headersSent) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders?.();
+  }
 
   let ended = false;
+  const close = () => {
+    if (ended) return;
+    ended = true;
+    clearInterval(keepalive);
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.end();
+      } catch {
+        // ignore end errors on broken sockets
+      }
+    }
+  };
+
+  const handleWriteError = (err) => {
+    if (ended) return;
+    close();
+    if (typeof onError === 'function') {
+      onError(err);
+    }
+  };
+
   const keepalive = setInterval(() => {
-    if (ended || res.writableEnded || res.destroyed) return;
-    res.write(': keepalive\n\n');
+    if (ended) return;
+    if (res.writableEnded || res.destroyed) {
+      handleWriteError(new Error('SSE stream closed'));
+      return;
+    }
+    try {
+      res.write(': keepalive\n\n');
+    } catch (err) {
+      handleWriteError(err);
+    }
   }, keepaliveMs);
   keepalive.unref?.();
 
   return {
     send(event, data, id) {
-      if (ended || res.writableEnded || res.destroyed) return;
-      if (id !== undefined && id !== null) res.write(`id: ${id}\n`);
-      if (event) res.write(`event: ${event}\n`);
+      if (ended || res.writableEnded || res.destroyed) return false;
+      let chunk = '';
+      if (id !== undefined && id !== null) chunk += `id: ${id}\n`;
+      if (event) chunk += `event: ${event}\n`;
       const serialized = typeof data === 'string' ? data : JSON.stringify(data);
-      res.write(`data: ${serialized}\n\n`);
-    },
-    comment(text) {
-      if (ended || res.writableEnded || res.destroyed) return;
-      res.write(`: ${text}\n\n`);
-    },
-    close() {
-      if (ended) return;
-      ended = true;
-      clearInterval(keepalive);
-      if (!res.writableEnded && !res.destroyed) {
-        res.end();
+      chunk += `data: ${serialized}\n\n`;
+      try {
+        res.write(chunk);
+        return true;
+      } catch (err) {
+        handleWriteError(err);
+        return false;
       }
     },
+    comment(text) {
+      if (ended || res.writableEnded || res.destroyed) return false;
+      try {
+        res.write(`: ${text}\n\n`);
+        return true;
+      } catch (err) {
+        handleWriteError(err);
+        return false;
+      }
+    },
+    close,
   };
 }
 
