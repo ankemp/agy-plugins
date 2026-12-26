@@ -50,16 +50,218 @@
     return { open, done };
   }
 
+  const DEFAULT_BOARD_LANES = Object.freeze([
+    Object.freeze({ id: 'lane_todo', title: 'To Do', role: 'default' }),
+    Object.freeze({ id: 'lane_in_progress', title: 'In Progress', role: 'active' }),
+    Object.freeze({ id: 'lane_review', title: 'Review', role: 'active' }),
+    Object.freeze({ id: 'lane_done', title: 'Done', role: 'done' }),
+  ]);
+
+  const VALID_LANE_ROLES = new Set(['default', 'active', 'done']);
+
+  function isPlainObject(value) {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+  }
+
+  function cloneDefaultLanes() {
+    return DEFAULT_BOARD_LANES.map((lane) => ({
+      id: lane.id,
+      title: lane.title,
+      role: lane.role,
+    }));
+  }
+
+  function findDefaultLane(lanes) {
+    return (
+      lanes.find((lane) => lane.role === 'default') ||
+      lanes.find((lane) => lane.role !== 'done') ||
+      lanes[0]
+    );
+  }
+
+  function findDoneLane(lanes) {
+    return lanes.find((lane) => lane.role === 'done') || null;
+  }
+
+  /**
+   * Returns a sanitized, non-mutating board configuration for a scratchpad.
+   * Falls back to `mode: 'list'` and `DEFAULT_BOARD_LANES` when `board` is absent or invalid.
+   * @param {unknown} scratchpad
+   * @returns {{ mode: 'list' | 'kanban', lanes: Array<{ id: string, title: string, role: string }> }}
+   */
+  function getEffectiveBoard(scratchpad) {
+    const rawBoard =
+      isPlainObject(scratchpad) && isPlainObject(scratchpad.board) ? scratchpad.board : null;
+    if (!rawBoard) {
+      return { mode: 'list', lanes: cloneDefaultLanes() };
+    }
+    const mode = rawBoard.mode === 'kanban' ? 'kanban' : 'list';
+    let lanes = [];
+    if (Array.isArray(rawBoard.lanes)) {
+      const seenIds = new Set();
+      let seenDefault = false;
+      let seenDone = false;
+      for (const entry of rawBoard.lanes) {
+        if (!isPlainObject(entry)) {
+          continue;
+        }
+        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+        const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+        if (!id || !title || seenIds.has(id)) {
+          continue;
+        }
+        let role = VALID_LANE_ROLES.has(entry.role) ? entry.role : 'active';
+        if (role === 'default') {
+          if (seenDefault) {
+            role = 'active';
+          } else {
+            seenDefault = true;
+          }
+        } else if (role === 'done') {
+          if (seenDone) {
+            role = 'active';
+          } else {
+            seenDone = true;
+          }
+        }
+        seenIds.add(id);
+        lanes.push({ id, title, role });
+      }
+    }
+    if (lanes.length === 0) {
+      lanes = cloneDefaultLanes();
+    } else if (!lanes.some((lane) => lane.role === 'default')) {
+      const fallbackDefault = lanes.find((lane) => lane.role !== 'done') || lanes[0];
+      fallbackDefault.role = 'default';
+    }
+    return { mode, lanes };
+  }
+
+  /**
+   * Resolves a todo's effective lane ID: exact match on `todo.laneId`,
+   * else the `done` lane when `todo.done` is truthy, else the `default`/first lane.
+   * @param {{ laneId?: string, done?: boolean }} todo
+   * @param {Array<{ id: string, role?: string }>} lanes
+   * @returns {string}
+   */
+  function resolveTodoLaneId(todo, lanes) {
+    const laneList = Array.isArray(lanes) && lanes.length > 0 ? lanes : DEFAULT_BOARD_LANES;
+    if (todo && typeof todo.laneId === 'string' && laneList.some((l) => l.id === todo.laneId)) {
+      return todo.laneId;
+    }
+    if (todo && todo.done) {
+      const doneLane = findDoneLane(laneList);
+      if (doneLane) {
+        return doneLane.id;
+      }
+    }
+    return findDefaultLane(laneList).id;
+  }
+
+  /**
+   * Groups todos into a plain object keyed by lane ID, sorted by numeric `order` ascending
+   * and then original array index.
+   * @param {Array} todos
+   * @param {Array<{ id: string, role?: string }>} lanes
+   * @returns {Record<string, Array>}
+   */
+  function groupTodosByLane(todos, lanes) {
+    const laneList = Array.isArray(lanes) && lanes.length > 0 ? lanes : DEFAULT_BOARD_LANES;
+    const buckets = {};
+    for (const lane of laneList) {
+      buckets[lane.id] = [];
+    }
+    const list = Array.isArray(todos) ? todos : [];
+    for (let i = 0; i < list.length; i += 1) {
+      const todo = list[i];
+      if (!todo) {
+        continue;
+      }
+      const laneId = resolveTodoLaneId(todo, laneList);
+      if (Object.prototype.hasOwnProperty.call(buckets, laneId)) {
+        buckets[laneId].push({ todo, index: i });
+      }
+    }
+    const grouped = {};
+    for (const lane of laneList) {
+      const entries = buckets[lane.id];
+      entries.sort((a, b) => {
+        const aHasOrder = typeof a.todo.order === 'number' && Number.isFinite(a.todo.order);
+        const bHasOrder = typeof b.todo.order === 'number' && Number.isFinite(b.todo.order);
+        if (aHasOrder && bHasOrder && a.todo.order !== b.todo.order) {
+          return a.todo.order - b.todo.order;
+        }
+        if (aHasOrder !== bHasOrder) {
+          return aHasOrder ? -1 : 1;
+        }
+        return a.index - b.index;
+      });
+      grouped[lane.id] = entries.map((entry) => entry.todo);
+    }
+    return grouped;
+  }
+
+  /**
+   * Strips common Markdown syntax into clean single-line plain text for compact previews.
+   * @param {unknown} markdown
+   * @returns {string}
+   */
+  function stripMarkdownPreview(markdown) {
+    if (typeof markdown !== 'string') {
+      return '';
+    }
+    const lines = markdown.split(/\r?\n/);
+    const cleaned = [];
+    for (const rawLine of lines) {
+      let line = rawLine;
+      if (/^\s*(?:```|~~~)/.test(line)) {
+        continue;
+      }
+      line = line.replace(/^\s*(?:>\s*)+/, '');
+      line = line.replace(/^\s{0,3}#{1,6}[ \t]+/, '').replace(/[ \t]+#+\s*$/, '');
+      line = line.replace(/^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s+/, '');
+      cleaned.push(line);
+    }
+    let text = cleaned.join(' ');
+    text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+    text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    text = text.replace(/`([^`\n]+)`/g, '$1').replace(/`/g, '');
+    text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, '$1');
+    text = text.replace(/___([^_\n]+)___/g, '$1');
+    text = text.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+    text = text.replace(/__([^_\n]+)__/g, '$1');
+    text = text.replace(/~~([^~\n]+)~~/g, '$1');
+    text = text.replace(/(^|[^\w*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?=[^\w*]|$)/g, '$1$2');
+    text = text.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1$2');
+    return text.replace(/\s+/g, ' ').trim();
+  }
+
+  function appendTodoMarkdownLines(lines, todo) {
+    const mark = todo.done ? 'x' : ' ';
+    lines.push(`- [${mark}] ${todo.text}`);
+    if (typeof todo.description === 'string') {
+      const trimmed = todo.description.trim();
+      if (trimmed !== '') {
+        for (const descLine of trimmed.split(/\r?\n/)) {
+          lines.push(descLine === '' ? '' : `  ${descLine}`);
+        }
+      }
+    }
+  }
+
   /**
    * Formats a scratchpad object into deterministic Markdown for export.
-   * @param {{ displayName?: string, links?: Array, todos?: Array, notes?: string }} scratchpad
+   * Preserves flat checklist output in list mode (or when `board` is absent)
+   * and groups under `### <Lane Title>` subheadings in kanban mode.
+   * @param {{ displayName?: string, board?: object, links?: Array, todos?: Array, notes?: string }} scratchpad
    * @returns {string}
    */
   function formatMarkdown(scratchpad) {
     const name = scratchpad?.displayName || 'Scratchpad';
     const links = Array.isArray(scratchpad?.links) ? scratchpad.links : [];
-    const { open, done } = partitionTodos(scratchpad?.todos);
-    const orderedTodos = [...open, ...done];
+    const todos = Array.isArray(scratchpad?.todos) ? scratchpad.todos : [];
+    const hasBoard = isPlainObject(scratchpad) && isPlainObject(scratchpad.board);
+    const effectiveBoard = hasBoard ? getEffectiveBoard(scratchpad) : null;
     const notes = typeof scratchpad?.notes === 'string' ? scratchpad.notes : '';
 
     const lines = [`# ${name}`, '', '## Links'];
@@ -73,12 +275,32 @@
     }
 
     lines.push('', '## Todos');
-    if (orderedTodos.length === 0) {
-      lines.push('_None_');
+    if (effectiveBoard && effectiveBoard.mode === 'kanban') {
+      const grouped = groupTodosByLane(todos, effectiveBoard.lanes);
+      for (let i = 0; i < effectiveBoard.lanes.length; i += 1) {
+        const lane = effectiveBoard.lanes[i];
+        if (i > 0) {
+          lines.push('');
+        }
+        lines.push(`### ${lane.title}`);
+        const laneTodos = grouped[lane.id] || [];
+        if (laneTodos.length === 0) {
+          lines.push('_Empty_');
+        } else {
+          for (const todo of laneTodos) {
+            appendTodoMarkdownLines(lines, todo);
+          }
+        }
+      }
     } else {
-      for (const todo of orderedTodos) {
-        const mark = todo.done ? 'x' : ' ';
-        lines.push(`- [${mark}] ${todo.text}`);
+      const { open, done } = partitionTodos(todos);
+      const orderedTodos = [...open, ...done];
+      if (orderedTodos.length === 0) {
+        lines.push('_None_');
+      } else {
+        for (const todo of orderedTodos) {
+          appendTodoMarkdownLines(lines, todo);
+        }
       }
     }
 
@@ -352,12 +574,17 @@
       label: link && typeof link.label === 'string' ? link.label : '',
       url: link && typeof link.url === 'string' ? link.url : '',
     }));
+    const board = isPlainObject(scratchpad.board) ? getEffectiveBoard(scratchpad) : null;
     const todos = (Array.isArray(scratchpad.todos) ? scratchpad.todos : []).map((todo) => ({
       id: todo && todo.id != null ? String(todo.id) : '',
       text: todo && typeof todo.text === 'string' ? todo.text : '',
       done: Boolean(todo && todo.done),
+      description: todo && typeof todo.description === 'string' ? todo.description : '',
+      laneId: todo && typeof todo.laneId === 'string' ? todo.laneId : '',
+      order:
+        todo && typeof todo.order === 'number' && Number.isFinite(todo.order) ? todo.order : null,
     }));
-    return JSON.stringify({ displayName, canonicalPath, links, todos });
+    return JSON.stringify({ displayName, canonicalPath, board, links, todos });
   }
 
   /**
@@ -394,6 +621,11 @@
   return {
     escapeHtml,
     partitionTodos,
+    DEFAULT_BOARD_LANES,
+    getEffectiveBoard,
+    resolveTodoLaneId,
+    groupTodosByLane,
+    stripMarkdownPreview,
     formatMarkdown,
     createNotesAutosaver,
     extractWorkspaceUrisFromMetadata,
