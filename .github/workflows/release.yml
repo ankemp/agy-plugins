@@ -45,9 +45,12 @@ jobs:
       - name: Resolve release target
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -78,28 +81,37 @@ jobs:
 
       - name: Typecheck, build, test, and validate plugin(s)
         shell: bash
+        env:
+          RELEASE_MODE: ${{ steps.meta.outputs.mode }}
+          RELEASE_PLUGIN: ${{ steps.meta.outputs.plugin }}
         run: |
-          if [ "${{ steps.meta.outputs.mode }}" = "plugin" ]; then
-            pnpm nx run-many -p "${{ steps.meta.outputs.plugin }}" -t typecheck,build,test,validate --output-style=stream
+          if [ "${RELEASE_MODE}" = "plugin" ]; then
+            pnpm nx run-many -p "${RELEASE_PLUGIN}" -t typecheck,build,test,validate --output-style=stream
           else
             pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
           fi
 
       - name: Package plugin release zip(s) and SHA-256 sums
         shell: bash
+        env:
+          RELEASE_MODE: ${{ steps.meta.outputs.mode }}
+          RELEASE_PLUGIN: ${{ steps.meta.outputs.plugin }}
         run: |
-          if [ "${{ steps.meta.outputs.mode }}" = "plugin" ]; then
-            pnpm plugins:zip "${{ steps.meta.outputs.plugin }}"
+          if [ "${RELEASE_MODE}" = "plugin" ]; then
+            pnpm plugins:zip "${RELEASE_PLUGIN}"
           else
             pnpm plugins:zip
           fi
 
       - name: Merge release entry into latest marketplace.json
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_REPO: ${{ github.repository }}
         run: |
           git fetch origin main
           git checkout origin/main -- marketplace.json
-          node scripts/update-marketplace.mjs --tag "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}"
+          node scripts/update-marketplace.mjs --tag "${RELEASE_TAG}" --repo "${RELEASE_REPO}"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -115,6 +127,8 @@ jobs:
 
       - name: Commit updated marketplace.json to main
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           git fetch origin main
           git checkout -B main origin/main
@@ -124,5 +138,5 @@ jobs:
             exit 0
           fi
           git add marketplace.json
-          git commit -m "chore(release): update marketplace.json for ${{ steps.meta.outputs.tag }} [skip ci]"
+          git commit -m "chore(release): update marketplace.json for ${RELEASE_TAG} [skip ci]"
           git push origin main
