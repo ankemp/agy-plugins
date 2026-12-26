@@ -43,6 +43,10 @@ import {
   type ScopeSelection,
   type SendReviewRoundResponse,
 } from './api/types';
+import {
+  createSseReconnectLoop,
+  type SseReconnectLoop,
+} from '../../sidecars/review/shared/sse-client';
 import { DiffWorkspace, type AddCommentInput } from './components/DiffWorkspace';
 import { ScopeSidebar } from './components/ScopeSidebar';
 import { TopBar } from './components/TopBar';
@@ -218,9 +222,7 @@ export function App() {
   const sinceSeqRef = useRef<number>(0);
   const lastOkRef = useRef<number>(0);
   const requestGenRef = useRef<number>(0);
-  const streamAbortRef = useRef<AbortController | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const reconnectAttemptRef = useRef<number>(0);
+  const streamLoopRef = useRef<SseReconnectLoop | null>(null);
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef<boolean>(true);
 
@@ -233,23 +235,12 @@ export function App() {
   const diffEpochRef = useRef<number>(0);
   const onUnauthorizedRef = useRef<() => void>(() => {});
 
-  const clearReconnectTimer = useCallback(() => {
-    if (reconnectTimerRef.current !== null) {
-      window.clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-  }, []);
-
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      streamAbortRef.current?.abort();
-      streamAbortRef.current = null;
+      streamLoopRef.current?.dispose();
+      streamLoopRef.current = null;
       snapshotAbortRef.current?.abort();
       snapshotAbortRef.current = null;
     };
@@ -391,7 +382,7 @@ export function App() {
 
       lastOkRef.current = Date.now();
       etagRef.current = res.etag;
-      reconnectAttemptRef.current = 0;
+      streamLoopRef.current?.resetBackoff();
       setLiveStatus('live');
 
       if (res.latestSeq > sinceSeqRef.current) {
@@ -491,45 +482,16 @@ export function App() {
       snapshotAbortRef.current = null;
       etagRef.current = undefined;
       sinceSeqRef.current = 0;
-      reconnectAttemptRef.current = 0;
       cancelAllDiffRequests(true);
     }
 
     let cancelled = false;
 
-    const closeStream = () => {
-      clearReconnectTimer();
-      streamAbortRef.current?.abort();
-      streamAbortRef.current = null;
-    };
-
-    const scheduleReconnect = () => {
-      if (cancelled || !mountedRef.current || document.hidden || authError) {
-        return;
-      }
-      clearReconnectTimer();
-      const attempt = reconnectAttemptRef.current;
-      reconnectAttemptRef.current = attempt + 1;
-      const delay = Math.min(STREAM_RECONNECT_MAX_MS, STREAM_RECONNECT_BASE_MS * 2 ** attempt);
-      const isStale = lastOkRef.current > 0 && Date.now() - lastOkRef.current > STALE_THRESHOLD_MS;
-      setLiveStatus(isStale ? 'stale' : 'syncing');
-
-      reconnectTimerRef.current = window.setTimeout(() => {
-        reconnectTimerRef.current = null;
-        if (!cancelled && mountedRef.current && !document.hidden) {
-          void connectStream();
-        }
-      }, delay);
-    };
-
     const connectStream = async () => {
       if (cancelled || !mountedRef.current || document.hidden || authError) {
         return;
       }
-      closeStream();
-
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      streamAbortRef.current = controller;
+      const controller = loop.beginAttempt();
       if (!snapshotRef.current) {
         setLiveStatus('syncing');
       }
@@ -546,36 +508,36 @@ export function App() {
           },
           {
             onSnapshot: (data) => {
-              if (cancelled || streamAbortRef.current !== controller) return;
+              if (cancelled || !loop.isCurrent(controller)) return;
               applySnapshot(data);
             },
             onUnchanged: (etag) => {
-              if (cancelled || streamAbortRef.current !== controller) return;
+              if (cancelled || !loop.isCurrent(controller)) return;
               lastOkRef.current = Date.now();
               etagRef.current = etag;
-              reconnectAttemptRef.current = 0;
+              loop.resetBackoff();
               setLiveStatus('live');
             },
             onKeepalive: () => {
-              if (cancelled || streamAbortRef.current !== controller) return;
+              if (cancelled || !loop.isCurrent(controller)) return;
               lastOkRef.current = Date.now();
             },
           },
           controller ? { signal: controller.signal } : undefined,
         );
 
-        if (cancelled || streamAbortRef.current !== controller) return;
-        streamAbortRef.current = null;
-        scheduleReconnect();
+        if (cancelled || !loop.isCurrent(controller)) return;
+        loop.finishAttempt(controller);
+        loop.scheduleReconnect();
       } catch (err) {
         if (isAbortError(err)) return;
-        if (cancelled || streamAbortRef.current !== controller) return;
+        if (cancelled || !loop.isCurrent(controller)) return;
         controller?.abort();
-        streamAbortRef.current = null;
+        loop.finishAttempt(controller);
         setInitialLoading(false);
 
         if (err instanceof ApiError && err.status === 401) {
-          clearReconnectTimer();
+          loop.clearTimer();
           cancelAllDiffRequests(true);
           setAuthError(
             'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
@@ -589,35 +551,50 @@ export function App() {
             err instanceof Error ? err.message : 'Failed to connect to review stream.',
           );
         }
-        scheduleReconnect();
+        loop.scheduleReconnect();
       }
     };
+
+    const loop = createSseReconnectLoop({
+      baseMs: STREAM_RECONNECT_BASE_MS,
+      maxMs: STREAM_RECONNECT_MAX_MS,
+      isHidden: () => document.hidden,
+      visibilityTarget: document,
+      onConnect: () => {
+        if (!cancelled && mountedRef.current && !authError) {
+          void connectStream();
+        }
+      },
+      onResume: () => {
+        loop.resetBackoff();
+        if (!cancelled && mountedRef.current && !authError) {
+          void connectStream();
+        }
+      },
+      onScheduleReconnect: () => {
+        const isStale =
+          lastOkRef.current > 0 && Date.now() - lastOkRef.current > STALE_THRESHOLD_MS;
+        setLiveStatus(isStale ? 'stale' : 'syncing');
+      },
+    });
+    streamLoopRef.current = loop;
+    loop.start();
 
     if (!document.hidden) {
       void connectStream();
     }
 
-    const onVisibilityChange = () => {
-      if (document.hidden) {
-        closeStream();
-      } else {
-        reconnectAttemptRef.current = 0;
-        void connectStream();
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
     return () => {
       cancelled = true;
-      closeStream();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      loop.dispose();
+      if (streamLoopRef.current === loop) {
+        streamLoopRef.current = null;
+      }
     };
   }, [
     applySnapshot,
     authError,
     cancelAllDiffRequests,
-    clearReconnectTimer,
     compareRoundId,
     compareRoundPoint,
     conversationId,
