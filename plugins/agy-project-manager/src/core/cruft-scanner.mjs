@@ -4,6 +4,38 @@ import { inspectWorktree } from './git-worktree.mjs';
 
 export const IGNORED_WORKTREE_ENTRIES = new Set(['.DS_Store', '.pnpm-store']);
 export const BACKUP_FILE_RE = /\.json\.bak\.[^/\\]+$/;
+export const DEFAULT_SCAN_CONCURRENCY = 8;
+
+function normalizeConcurrency(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  return DEFAULT_SCAN_CONCURRENCY;
+}
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  if (items.length === 0) {
+    return [];
+  }
+
+  const limit = Math.min(normalizeConcurrency(concurrency), items.length);
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function runWorker() {
+    while (true) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      if (currentIndex >= items.length) {
+        return;
+      }
+      results[currentIndex] = await worker(items[currentIndex], currentIndex);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
 
 async function safeReaddir(dirPath) {
   try {
@@ -27,30 +59,32 @@ async function tryRealpath(targetPath) {
 /**
  * Scan projectsDir for `.json.bak.<timestamp>` backup files.
  * @param {string} projectsDir
+ * @param {number} [concurrency]
  * @returns {Promise<Array<{ name: string, path: string, sizeBytes: number, mtimeMs: number }>>}
  */
-async function scanBackupFiles(projectsDir) {
+async function scanBackupFiles(projectsDir, concurrency = DEFAULT_SCAN_CONCURRENCY) {
   const entries = await safeReaddir(projectsDir);
-  const backups = [];
+  const matchingEntries = entries.filter(
+    (entry) => entry.isFile() && BACKUP_FILE_RE.test(entry.name),
+  );
 
-  for (const entry of entries) {
-    if (!entry.isFile() || !BACKUP_FILE_RE.test(entry.name)) {
-      continue;
-    }
+  const stats = await mapWithConcurrency(matchingEntries, concurrency, async (entry) => {
     const filePath = path.join(projectsDir, entry.name);
     try {
       const stat = await fs.stat(filePath);
-      backups.push({
+      return {
         name: entry.name,
         path: filePath,
         sizeBytes: stat.size,
         mtimeMs: stat.mtimeMs,
-      });
+      };
     } catch {
       // Ignore files deleted concurrently during scan.
+      return null;
     }
-  }
+  });
 
+  const backups = stats.filter(Boolean);
   backups.sort((a, b) => a.name.localeCompare(b.name));
   return backups;
 }
@@ -64,6 +98,8 @@ async function scanBackupFiles(projectsDir) {
  *   worktreesDir: string,
  *   referencedWorktreePaths?: Set<string>,
  *   projectRepos?: Array<{ fsPath: string | null, defaultBranch: string | null }>,
+ *   concurrency?: number,
+ *   inspectWorktreeFn?: typeof inspectWorktree,
  * }} params
  * @returns {Promise<{
  *   unreferencedWorktrees: Array<Record<string, unknown>>,
@@ -76,61 +112,110 @@ export async function scanCruft({
   worktreesDir,
   referencedWorktreePaths = new Set(),
   projectRepos = [],
+  concurrency = DEFAULT_SCAN_CONCURRENCY,
+  inspectWorktreeFn = inspectWorktree,
 }) {
+  const limit = normalizeConcurrency(concurrency);
   const referenced = referencedWorktreePaths instanceof Set ? referencedWorktreePaths : new Set();
   const [backupFiles, topEntries] = await Promise.all([
-    scanBackupFiles(projectsDir),
+    scanBackupFiles(projectsDir, limit),
     safeReaddir(worktreesDir),
   ]);
 
   const emptyDirs = [];
-  const unreferencedWorktrees = [];
+  const repoDirs = topEntries.filter(
+    (entry) => entry.isDirectory() && !IGNORED_WORKTREE_ENTRIES.has(entry.name),
+  );
 
-  for (const entry of topEntries) {
-    if (!entry.isDirectory() || IGNORED_WORKTREE_ENTRIES.has(entry.name)) {
-      continue;
-    }
-
+  const topResults = await mapWithConcurrency(repoDirs, limit, async (entry) => {
     const topPath = path.join(worktreesDir, entry.name);
     const topChildren = await safeReaddir(topPath);
     const nonDsChildren = topChildren.filter((child) => child.name !== '.DS_Store');
 
     if (nonDsChildren.length === 0) {
-      emptyDirs.push({ name: entry.name, path: topPath });
-      continue;
+      return {
+        emptyDir: { name: entry.name, path: topPath },
+        childDirs: [],
+      };
     }
 
-    for (const child of nonDsChildren) {
-      if (!child.isDirectory()) {
-        continue;
-      }
+    const childDirs = nonDsChildren
+      .filter((child) => child.isDirectory())
+      .map((child) => ({
+        repoDirName: entry.name,
+        envDirName: child.name,
+        envPath: path.join(topPath, child.name),
+      }));
 
-      const envPath = path.join(topPath, child.name);
+    return { emptyDir: null, childDirs };
+  });
+
+  const candidateChildren = [];
+  for (const result of topResults) {
+    if (result.emptyDir) {
+      emptyDirs.push(result.emptyDir);
+    }
+    for (const childDir of result.childDirs) {
+      candidateChildren.push(childDir);
+    }
+  }
+
+  const childClassifications = await mapWithConcurrency(
+    candidateChildren,
+    limit,
+    async ({ repoDirName, envDirName, envPath }) => {
       const [envRealPath, envResolvedPath] = await Promise.all([
         tryRealpath(envPath),
         Promise.resolve(path.resolve(envPath)),
       ]);
 
       if (referenced.has(envRealPath) || referenced.has(envResolvedPath)) {
-        continue;
+        return null;
       }
 
       const envChildren = await safeReaddir(envPath);
       const envNonDs = envChildren.filter((c) => c.name !== '.DS_Store');
 
       if (envNonDs.length === 0) {
-        emptyDirs.push({ name: `${entry.name}/${child.name}`, path: envPath });
-        continue;
+        return {
+          type: 'empty',
+          emptyDir: { name: `${repoDirName}/${envDirName}`, path: envPath },
+        };
       }
 
-      const status = await inspectWorktree(envPath, { worktreesDir, projectRepos });
-      unreferencedWorktrees.push({
-        ...status,
-        repoDirName: entry.name,
-        envDirName: child.name,
-      });
+      return {
+        type: 'worktree',
+        repoDirName,
+        envDirName,
+        envPath,
+      };
+    },
+  );
+
+  const worktreeCandidates = [];
+  for (const classification of childClassifications) {
+    if (!classification) {
+      continue;
+    }
+    if (classification.type === 'empty') {
+      emptyDirs.push(classification.emptyDir);
+    } else {
+      worktreeCandidates.push(classification);
     }
   }
+
+  const unreferencedWorktrees = await mapWithConcurrency(
+    worktreeCandidates,
+    limit,
+    async ({ repoDirName, envDirName, envPath }) => {
+      const status = await inspectWorktreeFn(envPath, { worktreesDir, projectRepos });
+      return {
+        ...status,
+        repoDirName,
+        envDirName,
+      };
+    },
+  );
 
   emptyDirs.sort((a, b) => a.name.localeCompare(b.name));
   unreferencedWorktrees.sort(
