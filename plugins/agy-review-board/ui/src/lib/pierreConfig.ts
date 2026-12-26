@@ -1,11 +1,7 @@
 import { createElement, type ReactNode } from 'react';
-import {
-  WorkerPoolContextProvider,
-  type FileDiffOptions,
-  type SelectedLineRange,
-} from '@pierre/diffs/react';
+import { WorkerPoolContextProvider, type FileDiffOptions } from '@pierre/diffs/react';
 import DiffsWorker from '@pierre/diffs/worker/worker.js?worker';
-import type { CommentSide, DiffTheme, DiffViewStyle } from '../api/types';
+import type { DiffTheme, DiffViewStyle } from '../api/types';
 
 /**
  * Verified `@pierre/diffs@1.7.3` architecture spike findings:
@@ -46,34 +42,10 @@ import type { CommentSide, DiffTheme, DiffViewStyle } from '../api/types';
  *    - `DiffLineAnnotation<LAnnotation>`: `{ side: 'deletions' | 'additions'; lineNumber: number } & (LAnnotation extends undefined ? { metadata?: undefined } : { metadata: LAnnotation })`
  *    - Slot name format (`getLineAnnotationName.js`): `annotation-${side}-${lineNumber}`
  */
-export const ANNOTATION_SLOT_MODE = 'light-dom-slot' as const;
-
-export const DEFAULT_DIFF_THEMES = {
+const DEFAULT_DIFF_THEMES = {
   light: 'pierre-light',
   dark: 'pierre-dark',
 } as const;
-
-export const DEFAULT_DIFF_LANGS = [
-  'typescript',
-  'tsx',
-  'javascript',
-  'jsx',
-  'json',
-  'css',
-  'html',
-  'markdown',
-  'bash',
-  'yaml',
-  'toml',
-  'sql',
-  'python',
-  'go',
-  'rust',
-] as const;
-
-export function getAnnotationSlotName(side: CommentSide, lineNumber: number): string {
-  return `annotation-${side}-${lineNumber}`;
-}
 
 export function buildBaseDiffOptions<LAnnotation = undefined, Caret = undefined>(
   theme: DiffTheme,
@@ -103,7 +75,7 @@ const HIGHLIGHTER_OPTIONS = {
   preferredHighlighter: 'highlights' as const,
 };
 
-export interface DiffWorkerProviderProps {
+interface DiffWorkerProviderProps {
   children: ReactNode;
 }
 
@@ -114,5 +86,3 @@ export function DiffWorkerProvider({ children }: DiffWorkerProviderProps) {
     children,
   });
 }
-
-export type { FileDiffOptions, SelectedLineRange };

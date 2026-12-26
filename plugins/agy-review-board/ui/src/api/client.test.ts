@@ -3,7 +3,6 @@ import {
   ApiError,
   apiPost,
   fetchFileBlob,
-  fetchFileDiff,
   fetchFileDiffs,
   fetchFileImageDiff,
   fetchSnapshot,
@@ -166,7 +165,7 @@ describe('api client auth & transport', () => {
     expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('strict-secret');
   });
 
-  it('forwards AbortSignal in fetchSnapshot/fetchFileDiff and serializes optional status in fetchFileDiff', async () => {
+  it('forwards AbortSignal in fetchSnapshot', async () => {
     window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'tok');
     initAuthFromUrl();
 
@@ -182,30 +181,11 @@ describe('api client auth & transport', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     await fetchSnapshot({ conversationId: 'conv-1', etag: 'e1' }, { signal: controller.signal });
-    await fetchFileDiff(
-      {
-        conversationId: 'conv-1',
-        repoRoot: '/repo',
-        filePath: 'src/new.ts',
-        status: 'U',
-      },
-      { signal: controller.signal },
-    );
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     const [snapUrl, snapInit] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(snapUrl).toBe('/api/review/snapshot');
     expect(snapInit.signal).toBe(controller.signal);
-
-    const [diffUrl, diffInit] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(diffUrl).toBe('/api/review/file-diff');
-    expect(diffInit.signal).toBe(controller.signal);
-    expect(JSON.parse(String(diffInit.body))).toEqual({
-      conversationId: 'conv-1',
-      repoRoot: '/repo',
-      filePath: 'src/new.ts',
-      status: 'U',
-    });
   });
 
   it('fetchFileDiffs sends batched POST /api/review/file-diffs with X-Sidecar-Token and AbortSignal', async () => {

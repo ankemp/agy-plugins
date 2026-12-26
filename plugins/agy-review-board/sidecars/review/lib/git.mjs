@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sha256Prefix } from '@agy/plugin-utils';
 import { tryRealpath } from './env.mjs';
 
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -153,10 +154,6 @@ function normalizeStatusLetter(rawStatus) {
   if (ch === 'D') return 'D';
   if (ch === 'U') return 'U';
   return 'M';
-}
-
-function sha256Prefix(input, len = 16) {
-  return crypto.createHash('sha256').update(input).digest('hex').slice(0, len);
 }
 
 function truncateUtf8(str, maxBytes) {

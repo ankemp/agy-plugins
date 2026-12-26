@@ -844,6 +844,74 @@ describe('review router and standalone server', () => {
     assert.equal(snapResp.status, 200);
   });
 
+  test('3b. persistContext cleans up temporary files and propagates errors on write/rename failure', async (t) => {
+    const failDataDir = makeTempDir('agy-router-persist-fail-');
+    tmpRoots.push(failDataDir);
+    const localSwarm = createSwarmWatcher({ appDataDir });
+    const localState = createStateStore(failDataDir);
+    const agent = {
+      async sendReviewMessage() {
+        return { ok: true };
+      },
+    };
+
+    // Case 1: renameSync fails because context.json is a directory.
+    fs.mkdirSync(path.join(failDataDir, 'context.json'));
+    const router1 = createReviewRouter({
+      env,
+      git,
+      swarm: localSwarm,
+      state: localState,
+      agent,
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: failDataDir,
+    });
+    const renameFailResp = await router1.postRoutes.get('/api/context')({
+      conversationId: CONV_ID,
+      workspaceUris: [`file://${realRepoDir}`],
+    });
+    assert.equal(renameFailResp.status, 500);
+    assert.deepEqual(
+      fs.readdirSync(failDataDir).filter((name) => name.includes('.tmp.')),
+      [],
+    );
+
+    // Case 2: writeFileSync throws after creating a partial temp file.
+    const writeFailDataDir = makeTempDir('agy-router-write-fail-');
+    tmpRoots.push(writeFailDataDir);
+    const router2 = createReviewRouter({
+      env,
+      git,
+      swarm: localSwarm,
+      state: createStateStore(writeFailDataDir),
+      agent,
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: writeFailDataDir,
+    });
+    const origWriteFileSync = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (target, data, ...rest) => {
+      if (typeof target === 'string' && target.startsWith(writeFailDataDir)) {
+        origWriteFileSync.call(fs, target, 'partial', ...rest);
+        const err = new Error('ENOSPC: no space left on device');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return origWriteFileSync.call(fs, target, data, ...rest);
+    });
+    const writeFailResp = await router2.postRoutes.get('/api/context')({
+      conversationId: CONV_ID,
+      workspaceUris: [`file://${realRepoDir}`],
+    });
+    assert.equal(writeFailResp.status, 500);
+    assert.match(JSON.parse(writeFailResp.body).error, /ENOSPC/);
+    assert.deepEqual(
+      fs.readdirSync(writeFailDataDir).filter((name) => name.includes('.tmp.')),
+      [],
+    );
+  });
+
   test('4. ETag invalidates on same-SHA branch switch and new implementation_plan.md', async () => {
     const tempRepo = makeTempDir('agy-router-etag-repo-');
     const tempAppData = makeTempDir('agy-router-etag-appdata-');
