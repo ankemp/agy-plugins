@@ -59,14 +59,24 @@ async function tryRealpath(targetPath) {
 /**
  * Scan projectsDir for `.json.bak.<timestamp>` backup files.
  * @param {string} projectsDir
- * @param {number} [concurrency]
- * @returns {Promise<Array<{ name: string, path: string, sizeBytes: number, mtimeMs: number }>>}
+ * @param {{ includeDetails?: boolean, concurrency?: number }} [options]
+ * @returns {Promise<{
+ *   items: Array<{ name: string, path: string, sizeBytes: number, mtimeMs: number }>,
+ *   count: number,
+ * }>}
  */
-async function scanBackupFiles(projectsDir, concurrency = DEFAULT_SCAN_CONCURRENCY) {
+async function scanBackupFiles(
+  projectsDir,
+  { includeDetails = true, concurrency = DEFAULT_SCAN_CONCURRENCY } = {},
+) {
   const entries = await safeReaddir(projectsDir);
   const matchingEntries = entries.filter(
     (entry) => entry.isFile() && BACKUP_FILE_RE.test(entry.name),
   );
+
+  if (!includeDetails) {
+    return { items: [], count: matchingEntries.length };
+  }
 
   const stats = await mapWithConcurrency(matchingEntries, concurrency, async (entry) => {
     const filePath = path.join(projectsDir, entry.name);
@@ -86,12 +96,15 @@ async function scanBackupFiles(projectsDir, concurrency = DEFAULT_SCAN_CONCURREN
 
   const backups = stats.filter(Boolean);
   backups.sort((a, b) => a.name.localeCompare(b.name));
-  return backups;
+  return { items: backups, count: backups.length };
 }
 
 /**
  * Scan projectsDir and worktreesDir for backup files, empty directories, and unreferenced worktrees.
  * Ignores `.DS_Store` and `.pnpm-store`, and never follows symlinks outside containment.
+ *
+ * When `includeDetails` is `false`, classifies and counts items using filesystem entries only
+ * without invoking `inspectWorktree` (avoiding git subprocesses on unreferenced worktrees).
  *
  * @param {{
  *   projectsDir: string,
@@ -99,12 +112,19 @@ async function scanBackupFiles(projectsDir, concurrency = DEFAULT_SCAN_CONCURREN
  *   referencedWorktreePaths?: Set<string>,
  *   projectRepos?: Array<{ fsPath: string | null, defaultBranch: string | null }>,
  *   concurrency?: number,
+ *   includeDetails?: boolean,
  *   inspectWorktreeFn?: typeof inspectWorktree,
  * }} params
  * @returns {Promise<{
  *   unreferencedWorktrees: Array<Record<string, unknown>>,
  *   backupFiles: Array<{ name: string, path: string, sizeBytes: number, mtimeMs: number }>,
  *   emptyDirs: Array<{ name: string, path: string }>,
+ *   counts?: {
+ *     unreferencedWorktrees: number,
+ *     backupFiles: number,
+ *     emptyDirs: number,
+ *     total: number,
+ *   },
  * }>}
  */
 export async function scanCruft({
@@ -113,12 +133,13 @@ export async function scanCruft({
   referencedWorktreePaths = new Set(),
   projectRepos = [],
   concurrency = DEFAULT_SCAN_CONCURRENCY,
+  includeDetails = true,
   inspectWorktreeFn = inspectWorktree,
 }) {
   const limit = normalizeConcurrency(concurrency);
   const referenced = referencedWorktreePaths instanceof Set ? referencedWorktreePaths : new Set();
-  const [backupFiles, topEntries] = await Promise.all([
-    scanBackupFiles(projectsDir, limit),
+  const [backupResult, topEntries] = await Promise.all([
+    scanBackupFiles(projectsDir, { includeDetails, concurrency: limit }),
     safeReaddir(worktreesDir),
   ]);
 
@@ -204,6 +225,20 @@ export async function scanCruft({
     }
   }
 
+  if (!includeDetails) {
+    return {
+      unreferencedWorktrees: [],
+      backupFiles: [],
+      emptyDirs: [],
+      counts: {
+        unreferencedWorktrees: worktreeCandidates.length,
+        backupFiles: backupResult.count,
+        emptyDirs: emptyDirs.length,
+        total: worktreeCandidates.length + backupResult.count + emptyDirs.length,
+      },
+    };
+  }
+
   const unreferencedWorktrees = await mapWithConcurrency(
     worktreeCandidates,
     limit,
@@ -226,7 +261,7 @@ export async function scanCruft({
 
   return {
     unreferencedWorktrees,
-    backupFiles,
+    backupFiles: backupResult.items,
     emptyDirs,
   };
 }

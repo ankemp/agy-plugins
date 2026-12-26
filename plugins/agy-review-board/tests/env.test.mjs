@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  isWithinRoot as sharedIsWithinRoot,
+  tryRealpath as sharedTryRealpath,
+} from '@agy/plugin-utils';
 
 import {
   tryRealpath,
@@ -80,6 +84,45 @@ describe('env.mjs', () => {
       assert.equal(tryRealpath(`${target}\0bad`), null);
       assert.equal(tryRealpath(null), null);
       assert.equal(tryRealpath(undefined), null);
+    });
+
+    it('returns fallback from @agy/plugin-utils tryRealpath for invalid and missing inputs', () => {
+      const target = path.join(workspaceDir, 'src', 'index.js');
+      assert.equal(sharedTryRealpath(target), fs.realpathSync(target));
+      assert.equal(sharedTryRealpath(''), null);
+      assert.equal(sharedTryRealpath('', 'fallback'), 'fallback');
+      assert.equal(sharedTryRealpath(null, 'fallback'), 'fallback');
+      assert.equal(sharedTryRealpath(undefined, 'fallback'), 'fallback');
+      assert.equal(sharedTryRealpath(123, 'fallback'), 'fallback');
+      assert.equal(sharedTryRealpath(`${target}\0bad`, 'fallback'), 'fallback');
+      assert.equal(
+        sharedTryRealpath(path.join(workspaceDir, 'does-not-exist.js'), 'fallback'),
+        'fallback',
+      );
+    });
+
+    it('handles root paths cleanly in @agy/plugin-utils isWithinRoot', () => {
+      assert.equal(sharedIsWithinRoot('/tmp/file', '/'), true);
+      assert.equal(sharedIsWithinRoot('/', '/'), true);
+      assert.equal(sharedIsWithinRoot('/tmp/file', '/tmp'), true);
+      assert.equal(sharedIsWithinRoot('/tmp', '/tmp'), true);
+      assert.equal(sharedIsWithinRoot('/tmp2/file', '/tmp'), false);
+    });
+
+    it('does not pass array indices as fallback when createPathGuard maps missing roots', () => {
+      const guard = createPathGuard({
+        workspaceRoots: [
+          path.join(tmpRoot, 'missing-workspace-0'),
+          path.join(tmpRoot, 'missing-workspace-1'),
+        ],
+        worktreeRoots: [
+          path.join(tmpRoot, 'missing-worktree-0'),
+          path.join(tmpRoot, 'missing-worktree-1'),
+        ],
+      });
+      assert.throws(() => guard.assertAllowedPath(path.join(workspaceDir, 'src', 'index.js')), {
+        code: 'EACCES_PATH',
+      });
     });
   });
 
