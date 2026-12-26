@@ -110,7 +110,11 @@ describe('static AUX_PANE launcher', () => {
     const sourceCss = fs.readFileSync(path.join(SOURCE_LAUNCHER_DIR, 'launcher.css'), 'utf8');
 
     assert.doesNotMatch(sourceCss, /--ui-bg\s*:/, 'source launcher.css must not redefine --ui-bg');
-    assert.doesNotMatch(sourceCss, /:root\[data-theme="dark"\]/, 'source launcher.css must not redefine :root[data-theme="dark"]');
+    assert.doesNotMatch(
+      sourceCss,
+      /:root\[data-theme="dark"\]/,
+      'source launcher.css must not redefine :root[data-theme="dark"]',
+    );
 
     assert.match(css, /--ui-bg\s*:\s*var\(--background/);
     assert.match(css, /--ui-error\s*:\s*var\(--error/);
@@ -130,14 +134,30 @@ describe('static AUX_PANE launcher', () => {
     assert.doesNotMatch(js, /\.innerHTML\b/, 'launcher.js must not assign innerHTML');
     assert.match(js, /\/api\/context/);
     assert.match(js, /\/api\/launcher\/stream/);
-    assert.doesNotMatch(js, /\/api\/launcher\/summary/, 'launcher.js must not poll /api/launcher/summary');
+    assert.doesNotMatch(
+      js,
+      /\/api\/launcher\/summary/,
+      'launcher.js must not poll /api/launcher/summary',
+    );
     assert.doesNotMatch(js, /\?token=/, 'launcher.js must not pass tokens in URL query params');
     assert.match(js, /AGYSidecarUI/);
     assert.match(js, /observeHostTheme/);
     assert.match(js, /createSidecarClient/);
-    assert.doesNotMatch(js, /function\s+syncScheme\b/, 'launcher.js must not define local syncScheme');
-    assert.doesNotMatch(js, /\bMutationObserver\b/, 'launcher.js must not define local theme MutationObserver');
-    assert.doesNotMatch(js, /function\s+buildFetchHeaders\b/, 'launcher.js must not define local buildFetchHeaders');
+    assert.doesNotMatch(
+      js,
+      /function\s+syncScheme\b/,
+      'launcher.js must not define local syncScheme',
+    );
+    assert.doesNotMatch(
+      js,
+      /\bMutationObserver\b/,
+      'launcher.js must not define local theme MutationObserver',
+    );
+    assert.doesNotMatch(
+      js,
+      /function\s+buildFetchHeaders\b/,
+      'launcher.js must not define local buildFetchHeaders',
+    );
     assert.match(js, /\/api\/launcher\/open-url/);
     assert.match(js, /openExternal/);
     assert.match(js, /ResizeObserver/);
@@ -301,7 +321,10 @@ function createMockSseResponse(signal) {
   const pushEvent = (event, data, id) => {
     const payload = typeof data === 'string' ? data : JSON.stringify(data);
     const idLine = id !== undefined ? `id: ${id}\n` : '';
-    const dataLines = payload.split('\n').map((line) => `data: ${line}`).join('\n');
+    const dataLines = payload
+      .split('\n')
+      .map((line) => `data: ${line}`)
+      .join('\n');
     pushRaw(`${idLine}event: ${event}\n${dataLines}\n\n`);
   };
 
@@ -380,13 +403,34 @@ function createLauncherHarness({
   const launcherCode = fs.readFileSync(path.join(LAUNCHER_DIR, 'launcher.js'), 'utf8');
   const elements = new Map();
   const ids = [
-    'app', 'loading', 'shell', 'header', 'live', 'live-label',
-    'error-banner', 'error-message', 'retry-btn', 'empty-view',
-    'empty-retry-btn', 'active-view', 'repo-name', 'repo-select-wrap',
-    'repo-select', 'branch-pill', 'swarm-title', 'changed-count',
-    'changed-label', 'comment-count', 'comment-label', 'badges-row',
-    'swarm-pill', 'swarm-pill-text', 'round-badge', 'open-btn',
-    'open-btn-label', 'action-error',
+    'app',
+    'loading',
+    'shell',
+    'header',
+    'live',
+    'live-label',
+    'error-banner',
+    'error-message',
+    'retry-btn',
+    'empty-view',
+    'empty-retry-btn',
+    'active-view',
+    'repo-name',
+    'repo-select-wrap',
+    'repo-select',
+    'branch-pill',
+    'swarm-title',
+    'changed-count',
+    'changed-label',
+    'comment-count',
+    'comment-label',
+    'badges-row',
+    'swarm-pill',
+    'swarm-pill-text',
+    'round-badge',
+    'open-btn',
+    'open-btn-label',
+    'action-error',
   ];
   for (const id of ids) {
     elements.set(id, createMockElement(id));
@@ -579,7 +623,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.setFetchHandler(async (url, opts) => {
       calls.push({ url, headers: opts.headers, body: JSON.parse(opts.body || '{}') });
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         streamCtrl = createMockSseResponse(opts.signal);
@@ -591,7 +637,10 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.start();
     await flushMicrotasks();
 
-    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context', '/api/launcher/stream'],
+    );
     const streamToken =
       calls[1].headers instanceof Headers
         ? calls[1].headers.get('X-Sidecar-Token')
@@ -601,13 +650,17 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     assert.equal(calls[1].body.repoRoot, '/ws/repo');
     assert.equal(calls[1].body.lastEtag, undefined);
 
-    streamCtrl.pushEvent('summary', {
-      etag: 'e-boot-1',
-      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-      changedFileCount: 4,
-      unresolvedCommentCount: 2,
-    }, 1);
+    streamCtrl.pushEvent(
+      'summary',
+      {
+        etag: 'e-boot-1',
+        repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+        changedFileCount: 4,
+        unresolvedCommentCount: 2,
+      },
+      1,
+    );
     await flushMicrotasks();
 
     assert.equal(h.elements.get('changed-count').textContent, '4');
@@ -624,7 +677,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     });
     h.setFetchHandler(async (url, opts) => {
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         streamCalls += 1;
@@ -637,13 +692,17 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.start();
     await flushMicrotasks();
 
-    streamCtrl.pushEvent('summary', {
-      etag: 'e-1',
-      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-      changedFileCount: 1,
-      unresolvedCommentCount: 0,
-    }, 1);
+    streamCtrl.pushEvent(
+      'summary',
+      {
+        etag: 'e-1',
+        repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+        changedFileCount: 1,
+        unresolvedCommentCount: 0,
+      },
+      1,
+    );
     await flushMicrotasks();
     assert.equal(h.elements.get('changed-count').textContent, '1');
     assert.equal(h.elements.get('live').classList.contains('flash'), false);
@@ -677,7 +736,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     });
     h.setFetchHandler(async (url, opts) => {
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         streamCtrl = createMockSseResponse(opts.signal);
@@ -689,13 +750,17 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.start();
     await flushMicrotasks();
 
-    streamCtrl.pushEvent('summary', {
-      etag: 'e-1',
-      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
-      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
-      changedFileCount: 5,
-      unresolvedCommentCount: 1,
-    }, 1);
+    streamCtrl.pushEvent(
+      'summary',
+      {
+        etag: 'e-1',
+        repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+        changedFileCount: 5,
+        unresolvedCommentCount: 1,
+      },
+      1,
+    );
     await flushMicrotasks();
 
     h.advanceNow(15_000);
@@ -766,9 +831,17 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.elements.get('open-btn').dispatchEvent({ type: 'click' });
     await flushMicrotasks();
     assert.equal(openCalls.length, 1);
-    assert.equal(openCalls[0].repoRoot, repoB, 'open-btn must send newly selected repoRoot immediately');
+    assert.equal(
+      openCalls[0].repoRoot,
+      repoB,
+      'open-btn must send newly selected repoRoot immediately',
+    );
     assert.equal(h.window.openCalls.length, 1, 'fallback popup must open synchronously');
-    assert.equal(h.window.openCalls[0].features, undefined, 'must not pass noopener,noreferrer so popup handle is retained');
+    assert.equal(
+      h.window.openCalls[0].features,
+      undefined,
+      'must not pass noopener,noreferrer so popup handle is retained',
+    );
     assert.equal(h.window.openCalls[0].popup.opener, null, 'must sever popup.opener immediately');
     assert.equal(h.window.openCalls[0].popup.location.href, 'http://127.0.0.1:4321/review?repo=b');
 
@@ -781,7 +854,11 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       unresolvedCommentCount: 99,
     });
     await flushMicrotasks();
-    assert.notEqual(h.elements.get('changed-count').textContent, '99', 'stale stream event must not overwrite UI');
+    assert.notEqual(
+      h.elements.get('changed-count').textContent,
+      '99',
+      'stale stream event must not overwrite UI',
+    );
 
     // New repo-b event renders cleanly.
     streams[1].ctrl.pushEvent('summary', {
@@ -819,16 +896,26 @@ describe('launcher.js behavioral contract (node:vm)', () => {
 
     h.start();
     await flushMicrotasks();
-    assert.equal(subscribedBeforeCtxDone, false, 'must not subscribe onWorkspaceChange before getWorkspaceUris');
+    assert.equal(
+      subscribedBeforeCtxDone,
+      false,
+      'must not subscribe onWorkspaceChange before getWorkspaceUris',
+    );
 
     wsDeferred.resolve(['file:///ws/repo']);
     await flushMicrotasks();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, '/api/context');
-    assert.equal(subscribedBeforeCtxDone, false, 'must not subscribe onWorkspaceChange before initial syncContext resolves');
+    assert.equal(
+      subscribedBeforeCtxDone,
+      false,
+      'must not subscribe onWorkspaceChange before initial syncContext resolves',
+    );
 
     ctxDone = true;
-    ctxDeferred.resolve(makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] }));
+    ctxDeferred.resolve(
+      makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] }),
+    );
     await flushMicrotasks();
     assert.equal(subscribedBeforeCtxDone, false);
     assert.equal(calls[1].url, '/api/launcher/stream');
@@ -844,7 +931,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.setFetchHandler(async (url, opts) => {
       if (url === '/api/context') {
         contextCalls += 1;
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         streamCalls += 1;
@@ -860,11 +949,17 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.start();
     await flushMicrotasks();
     // 1st stream call returns 403 -> immediately re-registers context (backoff cooldown = 1000ms) -> 2nd stream call also returns 403 -> waits backoff
-    assert.equal(contextCalls, 2, 'first 403 must trigger immediate POST /api/context re-registration');
+    assert.equal(
+      contextCalls,
+      2,
+      'first 403 must trigger immediate POST /api/context re-registration',
+    );
     assert.equal(streamCalls, 2);
 
     // Wait for reconnect timer (cooldown) to fire
-    const pendingBackoff = [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
+    const pendingBackoff = [...h.timers.values()].find(
+      (t) => t.type === 'timeout' && t.delay !== 600,
+    )?.delay;
     assert.ok(pendingBackoff >= 1000, `expected >= 1000ms cooldown backoff, got ${pendingBackoff}`);
     h.advanceNow(pendingBackoff);
     h.fireTimeoutMatching((t) => t.delay !== 600);
@@ -897,7 +992,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       const body = JSON.parse(opts.body || '{}');
       calls.push({ url, body });
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         const ctrl = createMockSseResponse(opts.signal);
@@ -909,7 +1006,10 @@ describe('launcher.js behavioral contract (node:vm)', () => {
 
     h.start();
     await flushMicrotasks();
-    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context', '/api/launcher/stream'],
+    );
 
     streams[0].ctrl.pushEvent('summary', {
       etag: 'etag-conv-1',
@@ -932,8 +1032,15 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.fireIntervals(1000);
     await flushMicrotasks();
 
-    assert.equal(streams[0].signal.aborted, true, 'previous stream must abort on conversation switch');
-    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
+    assert.equal(
+      streams[0].signal.aborted,
+      true,
+      'previous stream must abort on conversation switch',
+    );
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context', '/api/launcher/stream'],
+    );
     assert.equal(calls[0].body.conversationId, 'conv-2');
     assert.equal(calls[1].body.conversationId, 'conv-2');
     assert.equal(calls[1].body.lastEtag, undefined, 'lastEtag must reset on conversation switch');
@@ -945,7 +1052,10 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     await flushMicrotasks();
 
     assert.equal(streams[1].signal.aborted, true);
-    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context', '/api/launcher/stream'],
+    );
     assert.equal(calls[0].body.conversationId, 'conv-3');
     assert.equal(calls[1].body.conversationId, 'conv-3');
   });
@@ -960,7 +1070,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.setFetchHandler(async (url, opts) => {
       const body = JSON.parse(opts.body || '{}');
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         const ctrl = createMockSseResponse(opts.signal);
@@ -1032,7 +1144,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     });
     h.setFetchHandler(async (url, opts) => {
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         streamCtrl = createMockSseResponse(opts.signal);
@@ -1065,7 +1179,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.setFetchHandler(async (url, opts) => {
       const body = JSON.parse(opts.body || '{}');
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         if (shouldFailHttp) {
@@ -1078,7 +1194,8 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       return makeResponse(404, {});
     });
 
-    const nextReconnectDelay = () => [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
+    const nextReconnectDelay = () =>
+      [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
 
     h.start();
     await flushMicrotasks();
@@ -1123,7 +1240,11 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     // Drop again via event: error -> backoff must be reset to 1000ms.
     streams[1].ctrl.pushEvent('error', { error: 'boom' });
     await flushMicrotasks();
-    assert.equal(nextReconnectDelay(), 1000, 'backoff must reset to 1000ms after successful summary');
+    assert.equal(
+      nextReconnectDelay(),
+      1000,
+      'backoff must reset to 1000ms after successful summary',
+    );
   });
 
   test('window blur/focus toggles .launcher-unfocused without tearing down active SSE stream', async () => {
@@ -1133,7 +1254,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     });
     h.setFetchHandler(async (url, opts) => {
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         const ctrl = createMockSseResponse(opts.signal);
@@ -1180,21 +1303,37 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     // Focus while getWorkspaceUris() is still pending.
     h.window.dispatchEvent({ type: 'focus' });
     await flushMicrotasks();
-    assert.deepEqual(calls, [], 'focus while awaiting getWorkspaceUris must not trigger /api/context or /api/launcher/stream');
+    assert.deepEqual(
+      calls,
+      [],
+      'focus while awaiting getWorkspaceUris must not trigger /api/context or /api/launcher/stream',
+    );
 
     wsDeferred.resolve(['file:///ws/repo']);
     await flushMicrotasks();
-    assert.deepEqual(calls.map((c) => c.url), ['/api/context']);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context'],
+    );
 
     // Focus while initial syncContext() is still pending.
     h.window.dispatchEvent({ type: 'focus' });
     await flushMicrotasks();
-    assert.deepEqual(calls.map((c) => c.url), ['/api/context'], 'focus while awaiting initial syncContext must not duplicate /api/context or open stream');
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context'],
+      'focus while awaiting initial syncContext must not duplicate /api/context or open stream',
+    );
 
     // Resolve initial syncContext() -> opens exactly one stream.
-    ctxDeferred.resolve(makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] }));
+    ctxDeferred.resolve(
+      makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] }),
+    );
     await flushMicrotasks();
-    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream']);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context', '/api/launcher/stream'],
+    );
   });
 
   test('onWorkspaceChange with identical workspace URIs after conversationId change immediately re-syncs context and resets etag', async () => {
@@ -1208,7 +1347,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       const body = JSON.parse(opts.body || '{}');
       calls.push({ url, body });
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         const ctrl = createMockSseResponse(opts.signal);
@@ -1235,8 +1376,16 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.triggerWorkspaceChange(['file:///ws/repo']);
     await flushMicrotasks();
 
-    assert.equal(streams[0].signal.aborted, true, 'previous stream must abort on conversationId change');
-    assert.deepEqual(calls.map((c) => c.url), ['/api/context', '/api/launcher/stream'], 'must dispatch exactly one /api/context and one stream');
+    assert.equal(
+      streams[0].signal.aborted,
+      true,
+      'previous stream must abort on conversationId change',
+    );
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context', '/api/launcher/stream'],
+      'must dispatch exactly one /api/context and one stream',
+    );
     assert.equal(calls[0].body.conversationId, 'conv-2');
     assert.equal(calls[1].body.conversationId, 'conv-2');
     assert.equal(calls[1].body.lastEtag, undefined, 'etag must reset on conversationId change');
@@ -1282,21 +1431,35 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     h.window.sidecar.conversationId = 'conv-2';
     h.fireIntervals(1000);
     await flushMicrotasks();
-    assert.equal(streamCalls.length, 2, 'empty-workspace conversation switch opens new stream for conv-2');
+    assert.equal(
+      streamCalls.length,
+      2,
+      'empty-workspace conversation switch opens new stream for conv-2',
+    );
     assert.equal(streamCalls[1].body.conversationId, 'conv-2');
 
     // Now the stale syncContext([]) #2 settles; it MUST be ignored via contextGen AND decrement syncInFlightCount.
     releaseFirst = true;
-    staleCtxDeferred.resolve(makeResponse(200, { repos: [{ repoRoot: '/stale/repo', name: 'stale', branch: 'old' }] }));
+    staleCtxDeferred.resolve(
+      makeResponse(200, { repos: [{ repoRoot: '/stale/repo', name: 'stale', branch: 'old' }] }),
+    );
     await flushMicrotasks();
-    assert.equal(streamCalls.length, 2, 'stale in-flight syncContext([]) must NOT reopen a stream with stale context');
+    assert.equal(
+      streamCalls.length,
+      2,
+      'stale in-flight syncContext([]) must NOT reopen a stream with stale context',
+    );
 
     // Drop the conv-2 stream so a subsequent focus event would try to reopen it if syncInFlightCount returned to 0.
     streamCalls[1].ctrl.close();
     await flushMicrotasks();
     h.window.dispatchEvent({ type: 'focus' });
     await flushMicrotasks();
-    assert.equal(streamCalls.length, 3, 'focus after stale syncContext settles must not be deadlocked by syncInFlightCount');
+    assert.equal(
+      streamCalls.length,
+      3,
+      'focus after stale syncContext settles must not be deadlocked by syncInFlightCount',
+    );
     assert.equal(streamCalls[2].body.conversationId, 'conv-2');
   });
 
@@ -1310,7 +1473,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       if (url === '/api/context') {
         contextCalls += 1;
         // First context succeeds; later re-registrations keep succeeding while stream keeps returning 403.
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         streamCalls += 1;
@@ -1332,9 +1497,19 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     await flushMicrotasks();
 
     // Must be exactly 1 re-register (context #3) and 1 stream attempt (stream #3), NOT 2x back-to-back (context #4).
-    assert.equal(contextCalls, 3, 'openSummaryStream re-registration must arm backoff before calling syncContext');
-    assert.equal(streamCalls, 3, 'persistent 403 must not trigger 2x back-to-back stream/context bursts');
-    const nextDelay = [...h.timers.values()].find((t) => t.type === 'timeout' && t.delay !== 600)?.delay;
+    assert.equal(
+      contextCalls,
+      3,
+      'openSummaryStream re-registration must arm backoff before calling syncContext',
+    );
+    assert.equal(
+      streamCalls,
+      3,
+      'persistent 403 must not trigger 2x back-to-back stream/context bursts',
+    );
+    const nextDelay = [...h.timers.values()].find(
+      (t) => t.type === 'timeout' && t.delay !== 600,
+    )?.delay;
     assert.equal(nextDelay, 2000, 'next backoff cooldown must be 2000ms');
   });
 
@@ -1345,7 +1520,9 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     });
     h.setFetchHandler(async (url, opts) => {
       if (url === '/api/context') {
-        return makeResponse(200, { repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }] });
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
       }
       if (url === '/api/launcher/stream') {
         streamCtrl = createMockSseResponse(opts.signal);

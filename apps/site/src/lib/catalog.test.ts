@@ -31,11 +31,7 @@ function makePlugin(name: string, overrides: Partial<CatalogPlugin> = {}): Catal
 
 describe('catalog helpers', () => {
   it('enforces canonical plugin display order regardless of input order', () => {
-    expect(PLUGIN_ORDER).toEqual([
-      'agy-review-board',
-      'agy-todo',
-      'agy-project-manager',
-    ]);
+    expect(PLUGIN_ORDER).toEqual(['agy-review-board', 'agy-todo', 'agy-project-manager']);
 
     const shuffled = [
       makePlugin('agy-project-manager'),

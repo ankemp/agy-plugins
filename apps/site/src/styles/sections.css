@@ -118,11 +118,11 @@
   display: block;
 }
 
-:root[data-theme='dark'] .theme-icon-sun {
+:root[data-theme="dark"] .theme-icon-sun {
   display: block;
 }
 
-:root[data-theme='dark'] .theme-icon-moon {
+:root[data-theme="dark"] .theme-icon-moon {
   display: none;
 }
 
@@ -144,7 +144,10 @@
     radial-gradient(62% 58% at 50% 0%, var(--hero-wash), transparent 72%),
     linear-gradient(to right, var(--hero-grid) 1px, transparent 1px),
     linear-gradient(to bottom, var(--hero-grid) 1px, transparent 1px);
-  background-size: 100% 100%, 48px 48px, 48px 48px;
+  background-size:
+    100% 100%,
+    48px 48px,
+    48px 48px;
   mask-image: linear-gradient(to bottom, black 0%, black 55%, transparent 100%);
   -webkit-mask-image: linear-gradient(to bottom, black 0%, black 55%, transparent 100%);
 }
@@ -379,7 +382,7 @@
   border-color: var(--code-muted);
 }
 
-.btn-cli-copy[data-copy-state='copied'] {
+.btn-cli-copy[data-copy-state="copied"] {
   border-color: #14b8a6;
   color: #5eead4;
 }

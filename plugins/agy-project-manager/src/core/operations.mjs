@@ -1,9 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {
-  fileUriToPath,
-  assertSafeContainedPath,
-} from './paths.mjs';
+import { fileUriToPath, assertSafeContainedPath } from './paths.mjs';
 import {
   listUserProjects,
   listAllReferencedWorktreePaths,
@@ -16,11 +13,7 @@ import {
   pruneRepoWorktrees,
   deleteLocalBranch,
 } from './git-worktree.mjs';
-import {
-  scanCruft,
-  IGNORED_WORKTREE_ENTRIES,
-  BACKUP_FILE_RE,
-} from './cruft-scanner.mjs';
+import { scanCruft, IGNORED_WORKTREE_ENTRIES, BACKUP_FILE_RE } from './cruft-scanner.mjs';
 import { loadProjectConversations } from './conversations-store.mjs';
 import { purgeArchivedConversations } from './conversations-purge.mjs';
 
@@ -138,7 +131,12 @@ function aggregateEnvironmentState(worktrees) {
   };
 }
 
-async function inspectEnvironmentMembers(folderUris, worktreesDir, projectRepos, referencedSet = null) {
+async function inspectEnvironmentMembers(
+  folderUris,
+  worktreesDir,
+  projectRepos,
+  referencedSet = null,
+) {
   const worktrees = [];
 
   for (const folderUri of folderUris) {
@@ -167,41 +165,37 @@ async function inspectEnvironmentMembers(folderUris, worktreesDir, projectRepos,
 async function updateProjectEnvResources(filePath, expectedMtimeMs, envId, urisToRemove) {
   let envRemoved = false;
   try {
-    const updateRes = await atomicUpdateProjectEnvironments(
-      filePath,
-      expectedMtimeMs,
-      (envs) => {
-        const nextEnvs = [];
-        for (const item of envs) {
-          if (!item || typeof item !== 'object' || String(item.id ?? '') !== envId) {
-            nextEnvs.push(item);
-            continue;
-          }
-
-          const currentResources = Array.isArray(item?.resources?.resources)
-            ? item.resources.resources
-            : [];
-          const remainingResources = currentResources.filter((res) => {
-            const uri = res?.folderUri ?? res?.gitFolder?.folderUri;
-            return !(typeof uri === 'string' && urisToRemove.has(uri));
-          });
-
-          if (remainingResources.length === 0) {
-            envRemoved = true;
-            continue;
-          }
-
-          nextEnvs.push({
-            ...item,
-            resources: {
-              ...(item.resources && typeof item.resources === 'object' ? item.resources : {}),
-              resources: remainingResources,
-            },
-          });
+    const updateRes = await atomicUpdateProjectEnvironments(filePath, expectedMtimeMs, (envs) => {
+      const nextEnvs = [];
+      for (const item of envs) {
+        if (!item || typeof item !== 'object' || String(item.id ?? '') !== envId) {
+          nextEnvs.push(item);
+          continue;
         }
-        return nextEnvs;
-      },
-    );
+
+        const currentResources = Array.isArray(item?.resources?.resources)
+          ? item.resources.resources
+          : [];
+        const remainingResources = currentResources.filter((res) => {
+          const uri = res?.folderUri ?? res?.gitFolder?.folderUri;
+          return !(typeof uri === 'string' && urisToRemove.has(uri));
+        });
+
+        if (remainingResources.length === 0) {
+          envRemoved = true;
+          continue;
+        }
+
+        nextEnvs.push({
+          ...item,
+          resources: {
+            ...(item.resources && typeof item.resources === 'object' ? item.resources : {}),
+            resources: remainingResources,
+          },
+        });
+      }
+      return nextEnvs;
+    });
 
     return {
       ok: true,
@@ -250,7 +244,8 @@ async function findDefaultBranchForRepoPath(projectsDir, repoPath, targetBranch)
  * @param {{ projectsDir: string, worktreesDir: string, antigravityDir?: string }} config
  */
 export async function getFullState({ projectsDir, worktreesDir, antigravityDir }) {
-  const resolvedAntigravityDir = antigravityDir || (worktreesDir ? path.dirname(worktreesDir) : null);
+  const resolvedAntigravityDir =
+    antigravityDir || (worktreesDir ? path.dirname(worktreesDir) : null);
   const [rawProjects, referencedWorktreePaths] = await Promise.all([
     listUserProjects(projectsDir),
     listAllReferencedWorktreePaths(projectsDir),
@@ -337,9 +332,7 @@ export async function getFullState({ projectsDir, worktreesDir, antigravityDir }
   });
 
   const cruftCount =
-    cruft.unreferencedWorktrees.length +
-    cruft.backupFiles.length +
-    cruft.emptyDirs.length;
+    cruft.unreferencedWorktrees.length + cruft.backupFiles.length + cruft.emptyDirs.length;
 
   return {
     projects,
@@ -588,7 +581,9 @@ export async function deleteEnvironment(config, params) {
     newMtimeMs: jsonRes.newMtimeMs,
     results,
     branchDeleteErrors,
-    ...(allSucceeded ? {} : { error: results.find((r) => !r.succeeded)?.error || 'Partial failure' }),
+    ...(allSucceeded
+      ? {}
+      : { error: results.find((r) => !r.succeeded)?.error || 'Partial failure' }),
   };
 }
 
@@ -703,9 +698,7 @@ async function pruneMissingEnv(config, params) {
     };
   }
 
-  const reposToPrune = new Set(
-    missingMembers.map((w) => w.parentRepoPath).filter(Boolean),
-  );
+  const reposToPrune = new Set(missingMembers.map((w) => w.parentRepoPath).filter(Boolean));
   for (const repoPath of reposToPrune) {
     await pruneRepoWorktrees(repoPath);
   }
@@ -922,7 +915,10 @@ export async function cleanupCruft(config, params = {}) {
       await fs.rmdir(safePath);
       deleted.push(emptyDirPath);
     } catch (err) {
-      errors.push({ path: emptyDirPath, message: err?.message || 'Failed to remove empty directory' });
+      errors.push({
+        path: emptyDirPath,
+        message: err?.message || 'Failed to remove empty directory',
+      });
     }
   }
 

@@ -33,7 +33,11 @@ const SHELF_FILES: Record<ShelfScope, readonly ShelfFile[]> = {
   ],
   global: [
     { label: 'review-prompts.md', attachPath: '@~/.agy-todo/review-prompts.md', size: '3.1 KB' },
-    { label: 'commit-conventions.md', attachPath: '@~/.agy-todo/commit-conventions.md', size: '2.4 KB' },
+    {
+      label: 'commit-conventions.md',
+      attachPath: '@~/.agy-todo/commit-conventions.md',
+      size: '2.4 KB',
+    },
   ],
 };
 

@@ -111,9 +111,7 @@ export function resolveGitCommonDir(gitDir) {
   }
   const rel = raw.trim();
   if (!rel) return canonicalGitDir;
-  const resolved = path.isAbsolute(rel)
-    ? path.resolve(rel)
-    : path.resolve(canonicalGitDir, rel);
+  const resolved = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(canonicalGitDir, rel);
   if (!isDirectory(resolved)) return canonicalGitDir;
   return safeRealpath(resolved) ?? resolved;
 }
@@ -177,11 +175,7 @@ function isIgnoredForBinding(binding, filename) {
     if (binding.isRefsDir) {
       return isTempOrLockBase(normalized);
     }
-    if (
-      binding.isGitDir ||
-      normalized.startsWith('.git/refs/') ||
-      normalized.startsWith('refs/')
-    ) {
+    if (binding.isGitDir || normalized.startsWith('.git/refs/') || normalized.startsWith('refs/')) {
       if (
         normalized === 'objects' ||
         normalized.startsWith('objects/') ||
@@ -371,7 +365,8 @@ export function createChangeHub({
 
   function handleWatchEvent(entry, filename) {
     if (closed) return;
-    const rawName = filename == null ? null : typeof filename === 'string' ? filename : filename.toString('utf8');
+    const rawName =
+      filename == null ? null : typeof filename === 'string' ? filename : filename.toString('utf8');
 
     const invalidatedRepos = new Set();
     const pendingBySub = new Map();
@@ -380,7 +375,8 @@ export function createChangeHub({
       if (sub.unsubscribed) continue;
       for (const binding of bindings) {
         if (isIgnoredForBinding(binding, rawName)) continue;
-        const repoKey = binding.repoKey ?? (binding.repoRoot ? canonicalKey(binding.repoRoot) : null);
+        const repoKey =
+          binding.repoKey ?? (binding.repoRoot ? canonicalKey(binding.repoRoot) : null);
         if (binding.scope === 'git' && repoKey) {
           invalidatedRepos.add(repoKey);
         }

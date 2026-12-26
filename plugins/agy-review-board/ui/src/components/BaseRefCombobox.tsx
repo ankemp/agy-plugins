@@ -18,6 +18,7 @@ import { getErrorMessage } from '../lib/format';
 import styles from './BaseRefCombobox.module.css';
 
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in git refs
 const UNSAFE_REF_RE = /[\s\x00-\x1f\x7f]/;
 
 const SOURCE_TOOLTIPS: Record<BaseRefSource, string> = {
@@ -136,9 +137,7 @@ export function BaseRefCombobox({
 
   const autoTarget = useMemo(
     () =>
-      effectiveAutoBase
-        ? formatTarget(effectiveAutoBase.baseRef, effectiveAutoBase.baseSha)
-        : null,
+      effectiveAutoBase ? formatTarget(effectiveAutoBase.baseRef, effectiveAutoBase.baseSha) : null,
     [effectiveAutoBase],
   );
 
@@ -193,11 +192,7 @@ export function BaseRefCombobox({
 
   const trimmedQuery = query.trim();
   const queryTokens = useMemo(
-    () =>
-      trimmedQuery
-        .toLowerCase()
-        .split(/\s+/)
-        .filter(Boolean),
+    () => trimmedQuery.toLowerCase().split(/\s+/).filter(Boolean),
     [trimmedQuery],
   );
 
@@ -271,9 +266,7 @@ export function BaseRefCombobox({
     ) {
       const overrideShort = shortSha(baseRefInfo.baseSha);
       const sub =
-        overrideShort && overrideShort !== activeCustomOverride
-          ? overrideShort
-          : undefined;
+        overrideShort && overrideShort !== activeCustomOverride ? overrideShort : undefined;
       customItems.push({
         id: `${listboxId}-opt-active-custom`,
         value: activeCustomOverride,
@@ -343,6 +336,7 @@ export function BaseRefCombobox({
   }, [options.length]);
 
   // Focus input on open; reset search state when closed
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset active index and focus only when dropdown opens/closes, not on every options update
   useEffect(() => {
     if (open) {
       setInlineError(null);
@@ -355,7 +349,6 @@ export function BaseRefCombobox({
       setQuery('');
       setInlineError(null);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   // Close on click outside
@@ -448,6 +441,7 @@ export function BaseRefCombobox({
   let runningOptionIndex = 0;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: handles bubbled keyboard navigation from interactive combobox descendants
     <div
       ref={rootRef}
       className={styles.root}
@@ -501,12 +495,7 @@ export function BaseRefCombobox({
       {open ? (
         <div className={`${styles.popover} ${alignEnd ? styles.popoverAlignEnd : ''}`}>
           <div className={styles.searchWrap}>
-            <svg
-              className={styles.searchIcon}
-              viewBox="0 0 16 16"
-              fill="none"
-              aria-hidden="true"
-            >
+            <svg className={styles.searchIcon} viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.5" />
               <path
                 d="M10.7 10.7L14 14"
@@ -574,9 +563,7 @@ export function BaseRefCombobox({
             ) : (
               groups.map((group) => (
                 <div key={group.key} className={styles.group}>
-                  {group.title ? (
-                    <div className={styles.groupHeader}>{group.title}</div>
-                  ) : null}
+                  {group.title ? <div className={styles.groupHeader}>{group.title}</div> : null}
                   {group.items.map((opt) => {
                     const idx = runningOptionIndex++;
                     const isActive = idx === activeIndex;

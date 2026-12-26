@@ -8,8 +8,16 @@ const panelDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pluginRoot = join(panelDir, '..', '..');
 
 const ALLOWED_PLUGIN_KEYS = new Set([
-  'name', 'description', 'logo', 'suggestedPrompts', 'displayName',
-  'version', 'author', 'homepage', 'repository', 'disabled'
+  'name',
+  'description',
+  'logo',
+  'suggestedPrompts',
+  'displayName',
+  'version',
+  'author',
+  'homepage',
+  'repository',
+  'disabled',
 ]);
 
 test('plugin.json conforms to Antigravity plugin schema and references existing SVG logo', () => {
@@ -32,11 +40,13 @@ test('sidecar.json uses snake_case AUX_PANE schema and ESM package.json', () => 
   assert.deepEqual(sidecar.args, ['main.mjs']);
   assert.equal(sidecar.restart_policy, 'always');
   assert.equal(sidecar.has_web_ui, true);
-  assert.deepEqual(sidecar.ui_config?.views, [{
-    path: '/',
-    entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
-    title: 'AGY Todo'
-  }]);
+  assert.deepEqual(sidecar.ui_config?.views, [
+    {
+      path: '/',
+      entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
+      title: 'AGY Todo',
+    },
+  ]);
   const panelPkg = JSON.parse(readFileSync(join(panelDir, 'package.json'), 'utf8'));
   assert.equal(panelPkg.type, 'module');
   assert.equal(existsSync(join(pluginRoot, '.gitignore')), true);

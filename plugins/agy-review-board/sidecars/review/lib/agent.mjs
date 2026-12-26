@@ -13,9 +13,8 @@ const SEND_TIMEOUT_MS = 15_000;
  * @returns {{ file: string, args: string[] }}
  */
 export function buildAgentApiInvocation(subArgs, env = process.env) {
-  const exe = typeof env?.ANTIGRAVITY_AGENTAPI_EXE === 'string'
-    ? env.ANTIGRAVITY_AGENTAPI_EXE.trim()
-    : '';
+  const exe =
+    typeof env?.ANTIGRAVITY_AGENTAPI_EXE === 'string' ? env.ANTIGRAVITY_AGENTAPI_EXE.trim() : '';
   if (exe.length > 0) {
     return {
       file: exe,
@@ -32,7 +31,8 @@ function buildReviewPrompt({ mode, roundId, roundMdPath, commentCount, repoRoot,
   const count = Number.isFinite(commentCount) ? commentCount : 0;
   const itemLabel = count === 1 ? 'review item' : 'review items';
   const roundLabel = roundId ? ` (${roundId})` : '';
-  const location = repoRoot && branch ? ` in ${repoRoot} (${branch})` : repoRoot ? ` in ${repoRoot}` : '';
+  const location =
+    repoRoot && branch ? ` in ${repoRoot} (${branch})` : repoRoot ? ` in ${repoRoot}` : '';
 
   if (mode === 'plan') {
     return [
@@ -105,11 +105,10 @@ export function createAgentClient({
       return normalizedFallback;
     }
 
-    const meta = (
-      parsed?.response?.conversationMetadata ||
-      parsed?.response?.conversation_metadata
-    )?.metadata;
-    const resolved = normalizeProjectId(meta?.projectId || meta?.project_id || '') || normalizedFallback;
+    const meta = (parsed?.response?.conversationMetadata || parsed?.response?.conversation_metadata)
+      ?.metadata;
+    const resolved =
+      normalizeProjectId(meta?.projectId || meta?.project_id || '') || normalizedFallback;
     projectIdCache.set(conversationId, resolved);
     return resolved;
   }

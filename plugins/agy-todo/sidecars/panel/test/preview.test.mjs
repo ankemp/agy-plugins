@@ -25,7 +25,10 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
     assert.equal(indexRes.status, 200);
     assert.match(indexRes.headers.get('content-type') || '', /text\/html/i);
     const indexHtml = await indexRes.text();
-    assert.ok(indexHtml.includes('<script src="/preload.js">'), 'index.html should load /preload.js');
+    assert.ok(
+      indexHtml.includes('<script src="/preload.js">'),
+      'index.html should load /preload.js',
+    );
 
     const preloadRes = await fetch(`${preview.url}/preload.js`);
     assert.equal(preloadRes.status, 200);

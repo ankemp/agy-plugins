@@ -83,8 +83,19 @@
           if (!fs.existsSync(bundlePath)) {
             bundlePath = path.join(
               __dirname,
-              '..', '..', '..', '..', '..',
-              'dist', 'plugins', 'agy-todo', 'sidecars', 'panel', 'public', 'vendor', 'cm6-bundle.js',
+              '..',
+              '..',
+              '..',
+              '..',
+              '..',
+              'dist',
+              'plugins',
+              'agy-todo',
+              'sidecars',
+              'panel',
+              'public',
+              'vendor',
+              'cm6-bundle.js',
             );
           }
           var code = fs.readFileSync(bundlePath, 'utf8');
@@ -143,11 +154,14 @@
     if (UrlCtor) {
       try {
         var parsed = new UrlCtor(trimmed);
-        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host);
+        return (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host)
+        );
       } catch (_err) {
         return false;
       }
     }
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in URLs
     if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
       return false;
     }
@@ -175,7 +189,9 @@
     }
     var ranges = Array.isArray(selection.ranges)
       ? selection.ranges
-      : (typeof selection.from === 'number' && typeof selection.to === 'number' ? [selection] : null);
+      : typeof selection.from === 'number' && typeof selection.to === 'number'
+        ? [selection]
+        : null;
     if (!ranges) {
       return false;
     }
@@ -239,7 +255,10 @@
           emitSyntaxOrHide(specs, child.from, openTo, onLine);
         } else {
           var closeFrom = child.from;
-          if (closeFrom > node.from && isHorizontalWhitespace(state.sliceDoc(closeFrom - 1, closeFrom))) {
+          if (
+            closeFrom > node.from &&
+            isHorizontalWhitespace(state.sliceDoc(closeFrom - 1, closeFrom))
+          ) {
             closeFrom -= 1;
           }
           emitSyntaxOrHide(specs, closeFrom, child.to, onLine);
@@ -301,7 +320,12 @@
     var closeMark = marks[marks.length - 1];
     emitSyntaxOrHide(specs, openMark.from, openMark.to, revealed);
     if (openMark.to < closeMark.from) {
-      specs.push({ kind: 'mark', from: openMark.to, to: closeMark.from, className: config.className });
+      specs.push({
+        kind: 'mark',
+        from: openMark.to,
+        to: closeMark.from,
+        className: config.className,
+      });
     }
     emitSyntaxOrHide(specs, closeMark.from, closeMark.to, revealed);
   }
@@ -341,7 +365,11 @@
     }
 
     var rawUrl = urlNode ? state.sliceDoc(urlNode.from, urlNode.to) : '';
-    if (rawUrl.length >= 2 && rawUrl.charAt(0) === '<' && rawUrl.charAt(rawUrl.length - 1) === '>') {
+    if (
+      rawUrl.length >= 2 &&
+      rawUrl.charAt(0) === '<' &&
+      rawUrl.charAt(rawUrl.length - 1) === '>'
+    ) {
       rawUrl = rawUrl.slice(1, -1);
     }
     var safe = isSafeHttpUrl(rawUrl);
@@ -365,15 +393,35 @@
       return;
     }
 
-    specs.push({ kind: 'mark', from: openBracket.from, to: openBracket.to, className: 'cm-md-syntax' });
-    specs.push({ kind: 'mark', from: closeBracket.from, to: openParen.to, className: 'cm-md-syntax' });
+    specs.push({
+      kind: 'mark',
+      from: openBracket.from,
+      to: openBracket.to,
+      className: 'cm-md-syntax',
+    });
+    specs.push({
+      kind: 'mark',
+      from: closeBracket.from,
+      to: openParen.to,
+      className: 'cm-md-syntax',
+    });
     if (urlNode && urlNode.from < urlNode.to) {
       specs.push({ kind: 'mark', from: urlNode.from, to: urlNode.to, className: 'cm-md-link-url' });
     }
     if (titleNode && titleNode.from < titleNode.to) {
-      specs.push({ kind: 'mark', from: titleNode.from, to: titleNode.to, className: 'cm-md-syntax' });
+      specs.push({
+        kind: 'mark',
+        from: titleNode.from,
+        to: titleNode.to,
+        className: 'cm-md-syntax',
+      });
     }
-    specs.push({ kind: 'mark', from: closeParen.from, to: closeParen.to, className: 'cm-md-syntax' });
+    specs.push({
+      kind: 'mark',
+      from: closeParen.from,
+      to: closeParen.to,
+      className: 'cm-md-syntax',
+    });
   }
 
   function addAutolinkSpecs(state, node, revealed, specs) {
@@ -467,11 +515,19 @@
 
         if (checked) {
           var bodyFrom = taskMarker.to;
-          while (bodyFrom < taskNode.to && isHorizontalWhitespace(state.sliceDoc(bodyFrom, bodyFrom + 1))) {
+          while (
+            bodyFrom < taskNode.to &&
+            isHorizontalWhitespace(state.sliceDoc(bodyFrom, bodyFrom + 1))
+          ) {
             bodyFrom += 1;
           }
           if (bodyFrom < taskNode.to) {
-            specs.push({ kind: 'mark', from: bodyFrom, to: taskNode.to, className: 'cm-md-task-done' });
+            specs.push({
+              kind: 'mark',
+              from: bodyFrom,
+              to: taskNode.to,
+              className: 'cm-md-task-done',
+            });
           }
         }
         return;
@@ -481,12 +537,22 @@
     var markText = state.sliceDoc(listMark.from, listMark.to);
     if (markText === '-' || markText === '*' || markText === '+') {
       if (hasFocus && isSelectionInRange(state.selection, listMark.from, listMark.to)) {
-        specs.push({ kind: 'mark', from: listMark.from, to: listMark.to, className: 'cm-md-syntax' });
+        specs.push({
+          kind: 'mark',
+          from: listMark.from,
+          to: listMark.to,
+          className: 'cm-md-syntax',
+        });
       } else {
         specs.push({ kind: 'widget', from: listMark.from, to: listMark.to, widget: 'bullet' });
       }
     } else {
-      specs.push({ kind: 'mark', from: listMark.from, to: listMark.to, className: 'cm-md-list-num' });
+      specs.push({
+        kind: 'mark',
+        from: listMark.from,
+        to: listMark.to,
+        className: 'cm-md-list-num',
+      });
     }
   }
 
@@ -517,7 +583,10 @@
         var line = state.doc.line(ln);
         var scanStart = quoteLinePrefixEnd.get(line.from) || line.from;
         var firstNonWs = scanStart;
-        while (firstNonWs < line.to && isHorizontalWhitespace(state.sliceDoc(firstNonWs, firstNonWs + 1))) {
+        while (
+          firstNonWs < line.to &&
+          isHorizontalWhitespace(state.sliceDoc(firstNonWs, firstNonWs + 1))
+        ) {
           firstNonWs += 1;
         }
         if (firstNonWs >= line.to || isOffsetInRanges(firstNonWs, fencedRanges)) {
@@ -527,7 +596,11 @@
         var depthAtContent = 0;
         for (var j = 0; j < listItems.length; j += 1) {
           var candidate = listItems[j];
-          if (candidate.from <= firstNonWs && firstNonWs <= candidate.to && candidate.depth > depthAtContent) {
+          if (
+            candidate.from <= firstNonWs &&
+            firstNonWs <= candidate.to &&
+            candidate.depth > depthAtContent
+          ) {
             depthAtContent = candidate.depth;
           }
         }
@@ -663,8 +736,11 @@
         }
 
         if (INLINE_CONTAINER_TYPES[name]) {
-          var parentRevealed = inlineRevealStack.length > 0 && inlineRevealStack[inlineRevealStack.length - 1];
-          var revealed = hasFocus && (parentRevealed || isSelectionInRange(state.selection, nodeRef.from, nodeRef.to));
+          var parentRevealed =
+            inlineRevealStack.length > 0 && inlineRevealStack[inlineRevealStack.length - 1];
+          var revealed =
+            hasFocus &&
+            (parentRevealed || isSelectionInRange(state.selection, nodeRef.from, nodeRef.to));
           inlineRevealStack.push(revealed);
 
           if (INLINE_SPAN_CONFIG[name]) {
@@ -739,7 +815,7 @@
 
   var DELIMITER_PAIRS = {
     '*': '*',
-    '_': '_',
+    _: '_',
     '`': '`',
     '~': '~',
     '[': ']',
@@ -780,7 +856,12 @@
       return false;
     }
     var resolvedCm = resolveCodeMirror(cm);
-    if (resolvedCm && resolvedCm.EditorView && resolvedCm.EditorView.editable && typeof state.facet === 'function') {
+    if (
+      resolvedCm &&
+      resolvedCm.EditorView &&
+      resolvedCm.EditorView.editable &&
+      typeof state.facet === 'function'
+    ) {
       return state.facet(resolvedCm.EditorView.editable) !== false;
     }
     return true;
@@ -982,7 +1063,7 @@
     var beforeCount = countContiguousChars(slice, from, -1, '*', docLen);
     var afterCount = countContiguousChars(slice, to, 1, '*', docLen);
     // Avoid misclassifying **bold** delimiters (2 stars) as *italic* wrappers.
-    return (beforeCount % 2 === 1) && (afterCount % 2 === 1);
+    return beforeCount % 2 === 1 && afterCount % 2 === 1;
   }
 
   /**
@@ -1032,16 +1113,21 @@
     }
 
     var selected = state.sliceDoc(from, to);
-    if (selected.length >= mLen * 2 && selected.slice(0, mLen) === marker && selected.slice(selected.length - mLen) === marker) {
+    if (
+      selected.length >= mLen * 2 &&
+      selected.slice(0, mLen) === marker &&
+      selected.slice(selected.length - mLen) === marker
+    ) {
       var canUnwrapInside = false;
       if (marker === '*') {
         var lead = 0;
         var trail = 0;
         while (lead < selected.length && selected.charAt(lead) === '*') lead += 1;
-        while (trail < selected.length && selected.charAt(selected.length - 1 - trail) === '*') trail += 1;
+        while (trail < selected.length && selected.charAt(selected.length - 1 - trail) === '*')
+          trail += 1;
         canUnwrapInside =
-          (lead % 2 === 1) &&
-          (trail % 2 === 1) &&
+          lead % 2 === 1 &&
+          trail % 2 === 1 &&
           lead + trail <= selected.length &&
           selected.slice(lead, selected.length - trail).indexOf('*') === -1;
       } else {
@@ -1144,9 +1230,10 @@
 
     var close = DELIMITER_PAIRS[text];
     var main = state.selection ? state.selection.main : null;
-    var sel = main && main.from === from && main.to === to
-      ? makeOrientedSelection(main, from + 1, to + 1)
-      : { anchor: from + 1, head: to + 1 };
+    var sel =
+      main && main.from === from && main.to === to
+        ? makeOrientedSelection(main, from + 1, to + 1)
+        : { anchor: from + 1, head: to + 1 };
 
     return {
       changes: [
@@ -1213,7 +1300,9 @@
     var hasMod;
     if (typeof navigator !== 'undefined' && typeof navigator.platform === 'string') {
       var isMac = /Mac|iPod|iPhone|iPad/i.test(navigator.platform);
-      hasMod = isMac ? (Boolean(event.metaKey) && !event.ctrlKey) : (Boolean(event.ctrlKey) && !event.metaKey);
+      hasMod = isMac
+        ? Boolean(event.metaKey) && !event.ctrlKey
+        : Boolean(event.ctrlKey) && !event.metaKey;
     } else {
       hasMod = Boolean(event.metaKey) !== Boolean(event.ctrlKey);
     }
@@ -1221,7 +1310,9 @@
       return false;
     }
     var key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
-    return Object.prototype.hasOwnProperty.call(CLAIMED_MOD_KEYS, key) || event.code === 'Backquote';
+    return (
+      Object.prototype.hasOwnProperty.call(CLAIMED_MOD_KEYS, key) || event.code === 'Backquote'
+    );
   }
 
   function makeCommandHandler(resolvedCm, computeFn) {
@@ -1252,11 +1343,36 @@
 
     var bindings = [
       { key: 'Enter', run: makeCommandHandler(resolvedCm, computeSmartEnter) },
-      { key: 'Tab', run: makeCommandHandler(resolvedCm, function (s) { return computeSmartTab(s, false); }) },
-      { key: 'Shift-Tab', run: makeCommandHandler(resolvedCm, function (s) { return computeSmartTab(s, true); }) },
-      { key: 'Mod-b', run: makeCommandHandler(resolvedCm, function (s) { return computeToggleInlineWrap(s, '**'); }) },
-      { key: 'Mod-i', run: makeCommandHandler(resolvedCm, function (s) { return computeToggleInlineWrap(s, '*'); }) },
-      { key: 'Mod-`', run: makeCommandHandler(resolvedCm, function (s) { return computeToggleInlineWrap(s, '`'); }) },
+      {
+        key: 'Tab',
+        run: makeCommandHandler(resolvedCm, function (s) {
+          return computeSmartTab(s, false);
+        }),
+      },
+      {
+        key: 'Shift-Tab',
+        run: makeCommandHandler(resolvedCm, function (s) {
+          return computeSmartTab(s, true);
+        }),
+      },
+      {
+        key: 'Mod-b',
+        run: makeCommandHandler(resolvedCm, function (s) {
+          return computeToggleInlineWrap(s, '**');
+        }),
+      },
+      {
+        key: 'Mod-i',
+        run: makeCommandHandler(resolvedCm, function (s) {
+          return computeToggleInlineWrap(s, '*');
+        }),
+      },
+      {
+        key: 'Mod-`',
+        run: makeCommandHandler(resolvedCm, function (s) {
+          return computeToggleInlineWrap(s, '`');
+        }),
+      },
       { key: 'Mod-k', run: makeCommandHandler(resolvedCm, computeInsertLink) },
     ];
 
@@ -1264,16 +1380,18 @@
     // ensures our smart list/task Enter and Tab passthrough run first regardless of extension order.
     var extensions = [resolvedCm.Prec.highest(resolvedCm.keymap.of(bindings))];
     if (typeof resolvedCm.EditorView.domEventHandlers === 'function') {
-      extensions.push(resolvedCm.EditorView.domEventHandlers({
-        keydown: function (event, view) {
-          if (view && isEditorEditable(view.state, resolvedCm) && isClaimedModShortcut(event)) {
-            if (typeof event.preventDefault === 'function') {
-              event.preventDefault();
+      extensions.push(
+        resolvedCm.EditorView.domEventHandlers({
+          keydown: function (event, view) {
+            if (view && isEditorEditable(view.state, resolvedCm) && isClaimedModShortcut(event)) {
+              if (typeof event.preventDefault === 'function') {
+                event.preventDefault();
+              }
             }
-          }
-          return false;
-        },
-      }));
+            return false;
+          },
+        }),
+      );
     }
     return extensions;
   }
@@ -1367,7 +1485,7 @@
             this.checked === other.checked &&
             this.markerFrom === other.markerFrom &&
             this.markerTo === other.markerTo &&
-            this.disabled === other.disabled
+            this.disabled === other.disabled,
         );
       }
 
@@ -1611,7 +1729,12 @@
    */
   function buildDecorationsFromSpecs(specs, cm, options) {
     var resolvedCm = resolveCodeMirror(cm);
-    if (!resolvedCm || !resolvedCm.RangeSetBuilder || !resolvedCm.Decoration || !resolvedCm.WidgetType) {
+    if (
+      !resolvedCm ||
+      !resolvedCm.RangeSetBuilder ||
+      !resolvedCm.Decoration ||
+      !resolvedCm.WidgetType
+    ) {
       return null;
     }
     var opts = options || {};
@@ -1634,9 +1757,17 @@
       } else if (spec.kind === 'widget') {
         var widgetInstance = createWidgetForSpec(widgets, spec, Boolean(opts.disabled));
         if (spec.from === spec.to) {
-          builder.add(spec.from, spec.to, resolvedCm.Decoration.widget({ widget: widgetInstance, side: -1 }));
+          builder.add(
+            spec.from,
+            spec.to,
+            resolvedCm.Decoration.widget({ widget: widgetInstance, side: -1 }),
+          );
         } else {
-          builder.add(spec.from, spec.to, resolvedCm.Decoration.replace({ widget: widgetInstance }));
+          builder.add(
+            spec.from,
+            spec.to,
+            resolvedCm.Decoration.replace({ widget: widgetInstance }),
+          );
         }
       }
     }
@@ -1683,7 +1814,8 @@
           var nextFocus = Boolean(update && update.view && update.view.hasFocus);
           var editableChanged =
             Boolean(update.startState) &&
-            isEditorEditable(update.startState, resolvedCm) !== isEditorEditable(update.state, resolvedCm);
+            isEditorEditable(update.startState, resolvedCm) !==
+              isEditorEditable(update.state, resolvedCm);
           if (
             update.docChanged ||
             update.selectionSet ||
@@ -1703,12 +1835,17 @@
         decorations: function (value) {
           return value.decorations;
         },
-      }
+      },
     );
   }
 
   function createSourceHighlightExtension(resolvedCm) {
-    if (!resolvedCm || !resolvedCm.HighlightStyle || !resolvedCm.syntaxHighlighting || !resolvedCm.tags) {
+    if (
+      !resolvedCm ||
+      !resolvedCm.HighlightStyle ||
+      !resolvedCm.syntaxHighlighting ||
+      !resolvedCm.tags
+    ) {
       return [];
     }
     var t = resolvedCm.tags;
@@ -1818,7 +1955,8 @@
       event.preventDefault();
     }
     var cleanHref = rawHref.trim();
-    var openUrl = options && typeof options.openUrl === 'function' ? options.openUrl : openExternalUrlFallback;
+    var openUrl =
+      options && typeof options.openUrl === 'function' ? options.openUrl : openExternalUrlFallback;
     openUrl(cleanHref);
     return true;
   }
@@ -1828,14 +1966,24 @@
       return [];
     }
     return resolvedCm.EditorState.transactionFilter.of(function (tr) {
-      if (!tr || typeof tr.isUserEvent !== 'function' || !tr.isUserEvent('input.type') || !tr.docChanged) {
+      if (
+        !tr ||
+        typeof tr.isUserEvent !== 'function' ||
+        !tr.isUserEvent('input.type') ||
+        !tr.docChanged
+      ) {
         return tr;
       }
       if (!tr.startState || !isEditorEditable(tr.startState, resolvedCm)) {
         return tr;
       }
       var selection = tr.startState.selection;
-      if (!selection || !selection.ranges || selection.ranges.length !== 1 || selection.main.empty) {
+      if (
+        !selection ||
+        !selection.ranges ||
+        selection.ranges.length !== 1 ||
+        selection.main.empty
+      ) {
         return tr;
       }
       var sel = selection.main;
@@ -1870,7 +2018,9 @@
         Array.isArray(txs) &&
         txs.length > 0 &&
         txs.every(function (tr) {
-          return tr && typeof tr.isUserEvent === 'function' && tr.isUserEvent(EXTERNAL_SYNC_USER_EVENT);
+          return (
+            tr && typeof tr.isUserEvent === 'function' && tr.isUserEvent(EXTERNAL_SYNC_USER_EVENT)
+          );
         });
       if (isExternal) {
         return;
@@ -1891,7 +2041,8 @@
       return [];
     }
 
-    var modeCompartment = opts.modeCompartment || (resolvedCm.Compartment ? new resolvedCm.Compartment() : null);
+    var modeCompartment =
+      opts.modeCompartment || (resolvedCm.Compartment ? new resolvedCm.Compartment() : null);
     var editableCompartment =
       opts.editableCompartment || (resolvedCm.Compartment ? new resolvedCm.Compartment() : null);
     var mode = normalizeNotesMode(opts.mode);
@@ -1928,14 +2079,18 @@
     if (resolvedCm.EditorView && resolvedCm.EditorView.lineWrapping) {
       extensions.push(resolvedCm.EditorView.lineWrapping);
     }
-    if (typeof opts.placeholderText === 'string' && opts.placeholderText && typeof resolvedCm.placeholder === 'function') {
+    if (
+      typeof opts.placeholderText === 'string' &&
+      opts.placeholderText &&
+      typeof resolvedCm.placeholder === 'function'
+    ) {
       extensions.push(resolvedCm.placeholder(opts.placeholderText));
     }
     if (resolvedCm.EditorView && resolvedCm.EditorView.contentAttributes) {
       extensions.push(
         resolvedCm.EditorView.contentAttributes.of({
           'aria-label': opts.ariaLabel || 'Project notes',
-        })
+        }),
       );
     }
 
@@ -1962,7 +2117,13 @@
       if (typeof opts.onBlur === 'function') {
         domHandlers.blur = function (event, view) {
           var related = event ? event.relatedTarget : null;
-          if (related && view && view.dom && typeof view.dom.contains === 'function' && view.dom.contains(related)) {
+          if (
+            related &&
+            view &&
+            view.dom &&
+            typeof view.dom.contains === 'function' &&
+            view.dom.contains(related)
+          ) {
             return false;
           }
           opts.onBlur();
@@ -2000,9 +2161,13 @@
       return false;
     }
     if (isKeyUp) {
-      return Boolean((event.metaKey && event.key !== 'Meta') || (event.ctrlKey && event.key !== 'Control'));
+      return Boolean(
+        (event.metaKey && event.key !== 'Meta') || (event.ctrlKey && event.key !== 'Control'),
+      );
     }
-    return Boolean(event.metaKey || event.ctrlKey || event.key === 'Meta' || event.key === 'Control');
+    return Boolean(
+      event.metaKey || event.ctrlKey || event.key === 'Meta' || event.key === 'Control',
+    );
   }
 
   function resolveWindowTarget(opts) {
@@ -2030,7 +2195,11 @@
     }
     if (fallbackEl) {
       fallbackEl.hidden = false;
-      if (typeof opts.placeholderText === 'string' && opts.placeholderText && !fallbackEl.placeholder) {
+      if (
+        typeof opts.placeholderText === 'string' &&
+        opts.placeholderText &&
+        !fallbackEl.placeholder
+      ) {
         fallbackEl.placeholder = opts.placeholderText;
       }
     }
@@ -2087,7 +2256,9 @@
         }
       },
       isFocused: function () {
-        return Boolean(fallbackEl && typeof document !== 'undefined' && document.activeElement === fallbackEl);
+        return Boolean(
+          fallbackEl && typeof document !== 'undefined' && document.activeElement === fallbackEl,
+        );
       },
       getMode: function () {
         return currentMode;
@@ -2128,14 +2299,21 @@
     var mountEl = opts.mountEl || null;
     var fallbackEl = opts.fallbackEl || null;
     var modeToggleEl = opts.modeToggleEl || null;
-    var currentMode = opts.initialMode ? normalizeNotesMode(opts.initialMode) : loadSavedNotesMode(opts.storage);
+    var currentMode = opts.initialMode
+      ? normalizeNotesMode(opts.initialMode)
+      : loadSavedNotesMode(opts.storage);
     var resolvedCm = opts.cm === null || opts.cm === false ? null : resolveCodeMirror(opts.cm);
 
     var canMountRich =
       Boolean(mountEl) &&
       typeof document !== 'undefined' &&
       typeof document.createRange === 'function' &&
-      Boolean(resolvedCm && typeof resolvedCm.EditorView === 'function' && resolvedCm.EditorState && typeof resolvedCm.EditorState.create === 'function');
+      Boolean(
+        resolvedCm &&
+          typeof resolvedCm.EditorView === 'function' &&
+          resolvedCm.EditorState &&
+          typeof resolvedCm.EditorState.create === 'function',
+      );
 
     if (!canMountRich) {
       return createFallbackNotesController(opts, currentMode);
@@ -2150,16 +2328,22 @@
     var placeholderText =
       typeof opts.placeholderText === 'string'
         ? opts.placeholderText
-        : (fallbackEl && typeof fallbackEl.placeholder === 'string' ? fallbackEl.placeholder : '');
+        : fallbackEl && typeof fallbackEl.placeholder === 'string'
+          ? fallbackEl.placeholder
+          : '';
     var ariaLabel =
       typeof opts.ariaLabel === 'string' && opts.ariaLabel
         ? opts.ariaLabel
-        : (fallbackEl && typeof fallbackEl.getAttribute === 'function' && fallbackEl.getAttribute('aria-label')) ||
+        : (fallbackEl &&
+            typeof fallbackEl.getAttribute === 'function' &&
+            fallbackEl.getAttribute('aria-label')) ||
           'Project notes';
     var initialDoc =
       typeof opts.initialValue === 'string'
         ? opts.initialValue
-        : (fallbackEl && typeof fallbackEl.value === 'string' ? fallbackEl.value : '');
+        : fallbackEl && typeof fallbackEl.value === 'string'
+          ? fallbackEl.value
+          : '';
 
     function notifyBlurOnce() {
       if (blurFlushed || typeof opts.onBlur !== 'function') {
@@ -2256,7 +2440,7 @@
         typeof document !== 'undefined' &&
           view.dom &&
           typeof view.dom.contains === 'function' &&
-          view.dom.contains(document.activeElement)
+          view.dom.contains(document.activeElement),
       );
       if (hadDomFocus) {
         notifyBlurOnce();
@@ -2338,7 +2522,11 @@
         if (destroyed) {
           return false;
         }
-        if (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+        if (
+          typeof document !== 'undefined' &&
+          typeof document.hasFocus === 'function' &&
+          !document.hasFocus()
+        ) {
           return false;
         }
         if (view.hasFocus) {
@@ -2348,7 +2536,7 @@
           typeof document !== 'undefined' &&
             view.dom &&
             typeof view.dom.contains === 'function' &&
-            view.dom.contains(document.activeElement)
+            view.dom.contains(document.activeElement),
         );
       },
       getMode: function () {

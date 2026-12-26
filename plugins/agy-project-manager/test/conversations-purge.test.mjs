@@ -50,7 +50,7 @@ test('deleteConversationViaService follows decision table for missing creds, 2xx
   assert.equal(okRes.fallbackAllowed, false);
   assert.equal(
     capturedUrl,
-    'http://127.0.0.1:9999/product.v1.ConversationService/DeleteConversation'
+    'http://127.0.0.1:9999/product.v1.ConversationService/DeleteConversation',
   );
   assert.equal(capturedInit.method, 'POST');
   assert.equal(capturedInit.headers['Content-Type'], 'application/json');
@@ -84,7 +84,12 @@ test('deleteConversationFiles rejects path traversal IDs without deleting outsid
     const outsideFile = path.join(sandbox.rootDir, 'keep.txt');
     await fs.writeFile(outsideFile, 'safe', 'utf8');
 
-    const res = await deleteConversationFiles(sandbox.rootDir, ['../escape', 'nested/id', '..', '.']);
+    const res = await deleteConversationFiles(sandbox.rootDir, [
+      '../escape',
+      'nested/id',
+      '..',
+      '.',
+    ]);
     assert.equal(res.deletedPaths.length, 0);
     assert.equal(res.errors.length, 4);
     await fs.access(outsideFile);
@@ -141,19 +146,34 @@ test('purgeArchivedConversations respects cutoff, skips running conversations, s
         not_fully_idle: 0,
       },
     ]);
-    await writeAnnotationPbtxt(sandbox.rootDir, 'c-old', `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`);
-    await writeAnnotationPbtxt(sandbox.rootDir, 'c-old-running', `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`);
-    await writeAnnotationPbtxt(sandbox.rootDir, 'c-recent', `archived:true archival_status_timestamp:{seconds:${recentSec} nanos:0}`);
+    await writeAnnotationPbtxt(
+      sandbox.rootDir,
+      'c-old',
+      `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+    );
+    await writeAnnotationPbtxt(
+      sandbox.rootDir,
+      'c-old-running',
+      `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+    );
+    await writeAnnotationPbtxt(
+      sandbox.rootDir,
+      'c-recent',
+      `archived:true archival_status_timestamp:{seconds:${recentSec} nanos:0}`,
+    );
     await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
     await fs.writeFile(path.join(sandbox.rootDir, 'conversations', 'c-old.db'), Buffer.alloc(2048));
-    await fs.writeFile(path.join(sandbox.rootDir, 'conversations', 'c-old-sub.db'), Buffer.alloc(1024));
+    await fs.writeFile(
+      path.join(sandbox.rootDir, 'conversations', 'c-old-sub.db'),
+      Buffer.alloc(1024),
+    );
     await fs.mkdir(path.join(sandbox.rootDir, 'brain', 'c-old'), { recursive: true });
     await fs.writeFile(path.join(sandbox.rootDir, 'brain', 'c-old', 'a.md'), Buffer.alloc(512));
 
     // 1. Dry run
     const dry = await purgeArchivedConversations(
       { antigravityDir: sandbox.rootDir },
-      { projectId: 'proj-1', amount: 30, unit: 'days', dryRun: true, nowMs: now, env: {} }
+      { projectId: 'proj-1', amount: 30, unit: 'days', dryRun: true, nowMs: now, env: {} },
     );
     assert.equal(dry.ok, true);
     assert.equal(dry.dryRun, true);
@@ -178,7 +198,7 @@ test('purgeArchivedConversations respects cutoff, skips running conversations, s
           calls.push({ url, body: JSON.parse(init.body) });
           return { ok: true, status: 200 };
         },
-      }
+      },
     );
     assert.equal(svcRes.ok, true);
     assert.equal(svcRes.method, 'service');
@@ -190,20 +210,25 @@ test('purgeArchivedConversations respects cutoff, skips running conversations, s
     // 3. Disk fallback when LS env vars absent
     const diskRes = await purgeArchivedConversations(
       { antigravityDir: sandbox.rootDir },
-      { projectId: 'proj-1', amount: 30, unit: 'days', dryRun: false, nowMs: now, env: {} }
+      { projectId: 'proj-1', amount: 30, unit: 'days', dryRun: false, nowMs: now, env: {} },
     );
     assert.equal(diskRes.ok, true);
     assert.equal(diskRes.method, 'disk');
     assert.equal(diskRes.deletedCount, 1);
     assert.ok(diskRes.freedBytes >= 3584);
     await assert.rejects(() => fs.stat(path.join(sandbox.rootDir, 'conversations', 'c-old.db')));
-    await assert.rejects(() => fs.stat(path.join(sandbox.rootDir, 'conversations', 'c-old-sub.db')));
+    await assert.rejects(() =>
+      fs.stat(path.join(sandbox.rootDir, 'conversations', 'c-old-sub.db')),
+    );
     await assert.rejects(() => fs.stat(path.join(sandbox.rootDir, 'brain', 'c-old')));
     // conversation_summaries.db remains intact, and reloading omits the purged conversation
     const dbStat = await fs.stat(path.join(sandbox.rootDir, 'conversation_summaries.db'));
     assert.ok(dbStat.size > 0);
     const reloaded = await loadProjectConversations(sandbox.rootDir);
-    assert.equal(reloaded.get('proj-1')?.archivedConversations.some((c) => c.id === 'c-old'), false);
+    assert.equal(
+      reloaded.get('proj-1')?.archivedConversations.some((c) => c.id === 'c-old'),
+      false,
+    );
     assert.equal(reloaded.get('proj-1')?.activeCount ?? 0, 0);
   } finally {
     await sandbox.cleanup();
@@ -237,11 +262,22 @@ test('purgeArchivedConversations reports mixed method when service succeeds for 
         not_fully_idle: 0,
       },
     ]);
-    await writeAnnotationPbtxt(sandbox.rootDir, 'c-svc', `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`);
-    await writeAnnotationPbtxt(sandbox.rootDir, 'c-disk', `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`);
+    await writeAnnotationPbtxt(
+      sandbox.rootDir,
+      'c-svc',
+      `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+    );
+    await writeAnnotationPbtxt(
+      sandbox.rootDir,
+      'c-disk',
+      `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+    );
     await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
     await fs.writeFile(path.join(sandbox.rootDir, 'conversations', 'c-svc.db'), Buffer.alloc(1000));
-    await fs.writeFile(path.join(sandbox.rootDir, 'conversations', 'c-disk.db'), Buffer.alloc(2000));
+    await fs.writeFile(
+      path.join(sandbox.rootDir, 'conversations', 'c-disk.db'),
+      Buffer.alloc(2000),
+    );
 
     const res = await purgeArchivedConversations(
       { worktreesDir: sandbox.worktreesDir },
@@ -259,7 +295,7 @@ test('purgeArchivedConversations reports mixed method when service succeeds for 
           }
           return { ok: false, status: 503 };
         },
-      }
+      },
     );
 
     assert.equal(res.ok, true);
@@ -286,7 +322,7 @@ test('deleteConversationViaService preserves https:// scheme and defaults bare a
   assert.equal(httpsRes.ok, true);
   assert.equal(
     calledUrls[0],
-    'https://127.0.0.1:8443/product.v1.ConversationService/DeleteConversation'
+    'https://127.0.0.1:8443/product.v1.ConversationService/DeleteConversation',
   );
   assert.ok(calledUrls[0].startsWith('https://127.0.0.1:8443/'));
 
@@ -301,7 +337,7 @@ test('deleteConversationViaService preserves https:// scheme and defaults bare a
   assert.equal(httpRes.ok, true);
   assert.equal(
     calledUrls[1],
-    'http://127.0.0.1:9999/product.v1.ConversationService/DeleteConversation'
+    'http://127.0.0.1:9999/product.v1.ConversationService/DeleteConversation',
   );
 });
 

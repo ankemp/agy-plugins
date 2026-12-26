@@ -14,7 +14,8 @@ const PLAN_ARTIFACT_ALLOWLIST = new Set([
 const LANDED_SECTION_RE = /\blanded:\s*(.+)$/i;
 const BASE_SHA_RE = /\bbase=([0-9a-fA-F]{7,40})\b/;
 const WAVE_ID_RE = /\bwave=([a-zA-Z0-9._-]+)/;
-const LANDED_PAIR_RE = /(?:^|[\s,;])([a-z0-9][a-z0-9_-]{0,23})=([0-9a-fA-F]{7,40})(?=$|[\s,;.)\]])/g;
+const LANDED_PAIR_RE =
+  /(?:^|[\s,;])([a-z0-9][a-z0-9_-]{0,23})=([0-9a-fA-F]{7,40})(?=$|[\s,;.)\]])/g;
 
 const LEGACY_COMMITS_RE = /\bcommits?\s+([0-9a-fA-F]{7,40}(?:\s*,\s*[0-9a-fA-F]{7,40})*)\b/g;
 const MENTION_RE = /@([a-z0-9][a-z0-9_-]{0,23})\b/g;
@@ -44,11 +45,12 @@ function resolveLegacyTask(entry, text) {
     return agent;
   }
   MENTION_RE.lastIndex = 0;
-  let match;
-  while ((match = MENTION_RE.exec(text)) !== null) {
+  let match = MENTION_RE.exec(text);
+  while (match !== null) {
     if (match[1] !== 'coordinator') {
       return match[1];
     }
+    match = MENTION_RE.exec(text);
   }
   return agent || 'unknown';
 }
@@ -209,9 +211,10 @@ export function parseBoardLandedLines(entries, planJson = null) {
 
         const pairs = [];
         LANDED_PAIR_RE.lastIndex = 0;
-        let pairMatch;
-        while ((pairMatch = LANDED_PAIR_RE.exec(landedBody)) !== null) {
+        let pairMatch = LANDED_PAIR_RE.exec(landedBody);
+        while (pairMatch !== null) {
           pairs.push({ task: pairMatch[1], sha: pairMatch[2].toLowerCase() });
+          pairMatch = LANDED_PAIR_RE.exec(landedBody);
         }
 
         if (pairs.length > 0) {
@@ -239,8 +242,8 @@ export function parseBoardLandedLines(entries, planJson = null) {
       }
 
       LEGACY_COMMITS_RE.lastIndex = 0;
-      let legacyMatch;
-      while ((legacyMatch = LEGACY_COMMITS_RE.exec(line)) !== null) {
+      let legacyMatch = LEGACY_COMMITS_RE.exec(line);
+      while (legacyMatch !== null) {
         const task = resolveLegacyTask(entry, line);
         const wave = taskToWave.get(task) ?? null;
         const shas = legacyMatch[1].split(/\s*,\s*/);
@@ -252,6 +255,7 @@ export function parseBoardLandedLines(entries, planJson = null) {
           seen.add(dedupeKey);
           landed.push({ sha, task, wave, seq, time });
         }
+        legacyMatch = LEGACY_COMMITS_RE.exec(line);
       }
     }
   }
@@ -445,7 +449,12 @@ export function createSwarmWatcher({ appDataDir }) {
     const cached = fileCache.get(key);
     if (cached && cached.statKey === currentStatKey) {
       lruSet(fileCache, key, cached, MAX_FILE_CACHE);
-      return { exists: true, statKey: currentStatKey, data: cached.data, latestSeq: cached.latestSeq };
+      return {
+        exists: true,
+        statKey: currentStatKey,
+        data: cached.data,
+        latestSeq: cached.latestSeq,
+      };
     }
 
     // Incremental tail branch: same inode and file strictly grew.
@@ -455,7 +464,12 @@ export function createSwarmWatcher({ appDataDir }) {
       try {
         buf = readFileRangeSync(filePath, cached.offset, bytesToRead);
       } catch {
-        return { exists: true, statKey: cached.statKey, data: cached.data, latestSeq: cached.latestSeq };
+        return {
+          exists: true,
+          statKey: cached.statKey,
+          data: cached.data,
+          latestSeq: cached.latestSeq,
+        };
       }
 
       const { entries: newEntries, bytesConsumed } = parseBoardBuffer(buf);
@@ -485,7 +499,12 @@ export function createSwarmWatcher({ appDataDir }) {
       buf = fs.readFileSync(filePath);
     } catch {
       if (cached) {
-        return { exists: true, statKey: cached.statKey, data: cached.data, latestSeq: cached.latestSeq };
+        return {
+          exists: true,
+          statKey: cached.statKey,
+          data: cached.data,
+          latestSeq: cached.latestSeq,
+        };
       }
       return { exists: true, statKey: 'unparsed', data: [], latestSeq: 0 };
     }
@@ -493,7 +512,12 @@ export function createSwarmWatcher({ appDataDir }) {
     const { entries, nonEmptyLines, bytesConsumed } = parseBoardBuffer(buf);
 
     if (nonEmptyLines > 0 && entries.length === 0 && cached && cached.data.length > 0) {
-      return { exists: true, statKey: cached.statKey, data: cached.data, latestSeq: cached.latestSeq };
+      return {
+        exists: true,
+        statKey: cached.statKey,
+        data: cached.data,
+        latestSeq: cached.latestSeq,
+      };
     }
 
     let latestSeq = 0;
@@ -609,7 +633,12 @@ export function createSwarmWatcher({ appDataDir }) {
       designSpec: checkArtifactExists(conversationId, 'design_spec.md'),
       walkthrough: checkArtifactExists(conversationId, 'walkthrough.md'),
     };
-    lruSet(artifactListCache, conversationId, { statKey: dirStatKey, value }, MAX_ARTIFACT_LIST_CACHE);
+    lruSet(
+      artifactListCache,
+      conversationId,
+      { statKey: dirStatKey, value },
+      MAX_ARTIFACT_LIST_CACHE,
+    );
     return { ...value };
   }
 

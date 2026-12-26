@@ -39,10 +39,26 @@ test('source styles.css delegates host tokens and dark-mode overrides to @agy/si
 
   assert.doesNotMatch(sourceCss, /--ui-bg\s*:/, 'source styles.css must not redefine --ui-bg');
   assert.doesNotMatch(sourceCss, /--ui-fg\s*:/, 'source styles.css must not redefine --ui-fg');
-  assert.doesNotMatch(sourceCss, /--ui-hover\s*:/, 'source styles.css must not redefine --ui-hover');
-  assert.doesNotMatch(sourceCss, /--ui-press\s*:/, 'source styles.css must not redefine --ui-press');
-  assert.doesNotMatch(sourceCss, /:root\[data-theme="dark"\]/, 'source styles.css must not redefine :root[data-theme="dark"]');
-  assert.doesNotMatch(sourceCss, /@media\s*\(prefers-color-scheme:\s*dark\)/, 'source styles.css must not duplicate OS dark fallback');
+  assert.doesNotMatch(
+    sourceCss,
+    /--ui-hover\s*:/,
+    'source styles.css must not redefine --ui-hover',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /--ui-press\s*:/,
+    'source styles.css must not redefine --ui-press',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /:root\[data-theme="dark"\]/,
+    'source styles.css must not redefine :root[data-theme="dark"]',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /@media\s*\(prefers-color-scheme:\s*dark\)/,
+    'source styles.css must not duplicate OS dark fallback',
+  );
 });
 
 test('styles.css binds all 20 AGY host tokens and avoids --destructive', () => {
@@ -116,7 +132,11 @@ test('styles.css overrides preload.js body font and configures Google Sans Flex 
     'Expected heading font-variation-settings',
   );
   assert.match(css, /font-variant-ligatures:\s*no-contextual/, 'Expected no-contextual ligatures');
-  assert.match(css, /font-variant-numeric:\s*tabular-nums/, 'Expected tabular-nums on counts/sizes');
+  assert.match(
+    css,
+    /font-variant-numeric:\s*tabular-nums/,
+    'Expected tabular-nums on counts/sizes',
+  );
 });
 
 test('styles.css defines centered 760px column, sticky header, skeleton/empty/toast states, controls, scrollbars, focus rings, and reduced motion', () => {
@@ -201,16 +221,60 @@ test('styles.css styles hybrid Markdown notes editor, Live Preview tokens, Sourc
     assert.ok(css.includes(sel), `Expected styles.css to include ${sel}`);
   }
 
-  assert.match(css, /\.notes-editor[\s\S]*min-height:\s*160px;/, 'Expected min-height: 160px on .notes-editor');
-  assert.match(css, /\.notes-editor[\s\S]*min-width:\s*0;/, 'Expected min-width: 0 on .notes-editor');
-  assert.match(css, /\.cm-editor\.cm-focused\s*\{[^}]*outline:\s*none;/, 'Expected CM6 focused outline removal');
-  assert.match(css, /\.cm-scroller\s*\{[^}]*overflow:\s*visible;/, 'Expected single outer scroll via .cm-scroller overflow: visible');
-  assert.match(css, /\.cm-content\s*\{[^}]*overflow-wrap:\s*anywhere;/, 'Expected overflow-wrap: anywhere on .cm-content');
-  assert.match(css, /\.cm-content\s*\{[^}]*min-width:\s*0;/, 'Expected min-width: 0 on .cm-content');
-  assert.match(css, /\.cm-md-checkbox[\s\S]*--ui-primary/, 'Expected checkbox styling to use --ui-primary');
-  assert.match(css, /\.cm-md-checkbox[\s\S]*--ui-primary-fg/, 'Expected checkbox styling to use --ui-primary-fg');
-  assert.match(css, /\.cm-md-code\s*\{[^}]*--ui-mono[\s\S]*--ui-fill[\s\S]*--ui-code-fg/, 'Expected inline code styling with AGY mono/fill/code tokens');
-  assert.match(css, /\.cm-md-quote\s*\{[^}]*2px solid var\(--ui-line\)/, 'Expected blockquote 2px solid var(--ui-line)');
-  assert.match(css, /\.cm-md-hr\s*\{[^}]*var\(--ui-line\)/, 'Expected horizontal rule styling with var(--ui-line)');
+  assert.match(
+    css,
+    /\.notes-editor[\s\S]*min-height:\s*160px;/,
+    'Expected min-height: 160px on .notes-editor',
+  );
+  assert.match(
+    css,
+    /\.notes-editor[\s\S]*min-width:\s*0;/,
+    'Expected min-width: 0 on .notes-editor',
+  );
+  assert.match(
+    css,
+    /\.cm-editor\.cm-focused\s*\{[^}]*outline:\s*none;/,
+    'Expected CM6 focused outline removal',
+  );
+  assert.match(
+    css,
+    /\.cm-scroller\s*\{[^}]*overflow:\s*visible;/,
+    'Expected single outer scroll via .cm-scroller overflow: visible',
+  );
+  assert.match(
+    css,
+    /\.cm-content\s*\{[^}]*overflow-wrap:\s*anywhere;/,
+    'Expected overflow-wrap: anywhere on .cm-content',
+  );
+  assert.match(
+    css,
+    /\.cm-content\s*\{[^}]*min-width:\s*0;/,
+    'Expected min-width: 0 on .cm-content',
+  );
+  assert.match(
+    css,
+    /\.cm-md-checkbox[\s\S]*--ui-primary/,
+    'Expected checkbox styling to use --ui-primary',
+  );
+  assert.match(
+    css,
+    /\.cm-md-checkbox[\s\S]*--ui-primary-fg/,
+    'Expected checkbox styling to use --ui-primary-fg',
+  );
+  assert.match(
+    css,
+    /\.cm-md-code\s*\{[^}]*--ui-mono[\s\S]*--ui-fill[\s\S]*--ui-code-fg/,
+    'Expected inline code styling with AGY mono/fill/code tokens',
+  );
+  assert.match(
+    css,
+    /\.cm-md-quote\s*\{[^}]*2px solid var\(--ui-line\)/,
+    'Expected blockquote 2px solid var(--ui-line)',
+  );
+  assert.match(
+    css,
+    /\.cm-md-hr\s*\{[^}]*var\(--ui-line\)/,
+    'Expected horizontal rule styling with var(--ui-line)',
+  );
   assert.match(css, /--ui-line/, 'Expected indent guides/dividers to use var(--ui-line)');
 });
