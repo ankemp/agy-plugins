@@ -19,24 +19,46 @@ function isDirectory(dirPath) {
 }
 
 function resolveNearestExistingDir(targetDir, stopAtDir) {
-  if (!targetDir || typeof targetDir !== 'string') return null;
-  let current = path.resolve(targetDir);
+  if (!targetDir || typeof targetDir !== 'string') return { dir: null, exact: false };
+  const target = path.resolve(targetDir);
+  let current = target;
   const stop = stopAtDir ? path.resolve(stopAtDir) : null;
 
   while (current) {
     if (isDirectory(current)) {
-      return tryRealpath(current);
+      const resolved = tryRealpath(current);
+      return { dir: resolved, exact: Boolean(resolved) && current === target };
     }
     if (stop && current === stop) {
-      return null;
+      return { dir: null, exact: false };
     }
     const parent = path.dirname(current);
     if (parent === current) {
-      return null;
+      return { dir: null, exact: false };
     }
     current = parent;
   }
-  return null;
+  return { dir: null, exact: false };
+}
+
+function sameStringArray(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameWatchTargets(prev, next) {
+  return (
+    prev.repoRoot === next.repoRoot &&
+    prev.dataDir === next.dataDir &&
+    prev.reviewDir === next.reviewDir &&
+    prev.brainDir === next.brainDir &&
+    sameStringArray(prev.worktreePaths, next.worktreePaths)
+  );
 }
 
 function normalizeRelPath(relPath) {
@@ -640,6 +662,7 @@ export function createChangeHub({
   function computeTargetSpecs(targets) {
     /** @type {Map<string, { dirPath: string, recursive: boolean, bindings: any[] }>} */
     const map = new Map();
+    let hasPendingPromotion = false;
 
     const addBinding = (dirPath, recursive, binding) => {
       if (!dirPath) return;
@@ -669,6 +692,8 @@ export function createChangeHub({
           isRefsDir: false,
           isWorktree: false,
         });
+      } else {
+        hasPendingPromotion = true;
       }
 
       const gitDir = resolveGitDir(repoRoot);
@@ -710,7 +735,11 @@ export function createChangeHub({
             isRefsDir: true,
             isWorktree: false,
           });
+        } else {
+          hasPendingPromotion = true;
         }
+      } else {
+        hasPendingPromotion = true;
       }
     }
 
@@ -719,7 +748,10 @@ export function createChangeHub({
       for (const wt of worktreePaths) {
         if (!wt || typeof wt !== 'string') continue;
         const realWt = tryRealpath(wt);
-        if (!realWt || !isDirectory(realWt)) continue;
+        if (!realWt || !isDirectory(realWt)) {
+          hasPendingPromotion = true;
+          continue;
+        }
         if (realWt === realRepo || seenWt.has(realWt)) continue;
         seenWt.add(realWt);
         const wtGitDir = resolveGitDir(realWt);
@@ -764,11 +796,16 @@ export function createChangeHub({
           isRefsDir: false,
           isWorktree: false,
         });
+      } else {
+        hasPendingPromotion = true;
       }
     }
 
     if (reviewDir) {
-      const targetReview = resolveNearestExistingDir(reviewDir, dataDir);
+      const { dir: targetReview, exact } = resolveNearestExistingDir(reviewDir, dataDir);
+      if (!exact) {
+        hasPendingPromotion = true;
+      }
       if (targetReview) {
         addBinding(targetReview, false, {
           scope: 'state',
@@ -796,7 +833,10 @@ export function createChangeHub({
         });
 
         const swarmDir = path.join(realBrain, '.system_generated', 'swarm');
-        const targetSwarm = resolveNearestExistingDir(swarmDir, realBrain);
+        const { dir: targetSwarm, exact } = resolveNearestExistingDir(swarmDir, realBrain);
+        if (!exact) {
+          hasPendingPromotion = true;
+        }
         if (targetSwarm) {
           addBinding(targetSwarm, false, {
             scope: 'swarm',
@@ -808,10 +848,12 @@ export function createChangeHub({
             isWorktree: false,
           });
         }
+      } else {
+        hasPendingPromotion = true;
       }
     }
 
-    return map;
+    return { specs: map, hasPendingPromotion };
   }
 
   function applyTargets(sub, nextTargets) {
@@ -819,7 +861,8 @@ export function createChangeHub({
     sub.targets = nextTargets;
     sub.repoKey = nextTargets.repoRoot ? canonicalKey(nextTargets.repoRoot) : null;
 
-    const nextSpecs = computeTargetSpecs(nextTargets);
+    const { specs: nextSpecs, hasPendingPromotion } = computeTargetSpecs(nextTargets);
+    sub.hasPendingPromotion = hasPendingPromotion;
     const nextKeys = new Set(nextSpecs.keys());
 
     // Release removed keys
@@ -886,6 +929,7 @@ export function createChangeHub({
       pendingScopes: new Set(),
       debounceTimer: null,
       degraded: false,
+      hasPendingPromotion: false,
       unsubscribed: false,
     };
 
@@ -898,6 +942,7 @@ export function createChangeHub({
       unsubscribe() {
         if (sub.unsubscribed) return;
         sub.unsubscribed = true;
+        sub.hasPendingPromotion = false;
         clearSubscriberTimer(sub);
         sub.pendingScopes.clear();
         subscribers.delete(sub);
@@ -907,20 +952,29 @@ export function createChangeHub({
         sub.watchKeys.clear();
         syncDegradedTimer();
       },
+      hasPendingPromotion() {
+        return sub.hasPendingPromotion;
+      },
       updateTargets(patch = {}) {
         if (closed || sub.unsubscribed) return;
         const merged = {
-          repoRoot: 'repoRoot' in patch ? patch.repoRoot : sub.targets.repoRoot,
+          repoRoot: 'repoRoot' in patch ? (patch.repoRoot ?? null) : sub.targets.repoRoot,
           conversationId:
-            'conversationId' in patch ? patch.conversationId : sub.targets.conversationId,
-          dataDir: 'dataDir' in patch ? patch.dataDir : sub.targets.dataDir,
-          reviewDir: 'reviewDir' in patch ? patch.reviewDir : sub.targets.reviewDir,
-          brainDir: 'brainDir' in patch ? patch.brainDir : sub.targets.brainDir,
+            'conversationId' in patch ? (patch.conversationId ?? null) : sub.targets.conversationId,
+          dataDir: 'dataDir' in patch ? (patch.dataDir ?? null) : sub.targets.dataDir,
+          reviewDir: 'reviewDir' in patch ? (patch.reviewDir ?? null) : sub.targets.reviewDir,
+          brainDir: 'brainDir' in patch ? (patch.brainDir ?? null) : sub.targets.brainDir,
           worktreePaths:
             'worktreePaths' in patch && Array.isArray(patch.worktreePaths)
               ? [...patch.worktreePaths]
               : sub.targets.worktreePaths,
         };
+        if (!sub.hasPendingPromotion && !sub.degraded && sameWatchTargets(sub.targets, merged)) {
+          if (merged.conversationId !== sub.targets.conversationId) {
+            sub.targets.conversationId = merged.conversationId;
+          }
+          return;
+        }
         applyTargets(sub, merged);
       },
     };
@@ -1008,6 +1062,7 @@ export function createChangeHub({
     }
     for (const sub of subscribers) {
       sub.unsubscribed = true;
+      sub.hasPendingPromotion = false;
       clearSubscriberTimer(sub);
       sub.pendingScopes.clear();
       sub.watchKeys.clear();

@@ -4940,6 +4940,182 @@ describe('review router and standalone server', () => {
       router.close();
     }
   });
+
+  test('34. SSE state-only recompute skips sub.updateTargets when no promotion is pending and calls it when awaiting promotion', {
+    timeout: 15_000,
+  }, async () => {
+    const tmpRepo = makeTempDir('agy-router-skip-target-repo-');
+    const tmpData = makeTempDir('agy-router-skip-target-data-');
+    const tmpAppData = makeTempDir('agy-router-skip-target-appdata-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+    const convId = '77777777-aaaa-bbbb-cccc-888888888888';
+
+    let subscriberCallback = null;
+    let fakeRev = 1;
+    let updateTargetsCalls = 0;
+    let pendingPromotion = false;
+    let exposeHasPendingPromotion = true;
+
+    const fakeHub = {
+      subscribe(_targets, onEvent) {
+        subscriberCallback = onEvent;
+        const handle = {
+          updateTargets() {
+            updateTargetsCalls += 1;
+          },
+          unsubscribe() {
+            if (subscriberCallback === onEvent) {
+              subscriberCallback = null;
+            }
+          },
+        };
+        if (exposeHasPendingPromotion) {
+          handle.hasPendingPromotion = () => pendingPromotion;
+        }
+        return handle;
+      },
+      onRepoInvalidated() {
+        return () => {};
+      },
+      hasActiveWatch() {
+        return true;
+      },
+      notifyMutation() {},
+      getRevision() {
+        return fakeRev;
+      },
+      close() {},
+    };
+
+    let detectCalls = 0;
+    const controlledGit = {
+      ...git,
+      async detectGitRoots(...args) {
+        detectCalls += 1;
+        return git.detectGitRoots(...args);
+      },
+    };
+
+    const stateStore = createStateStore(tmpData);
+    const router = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git: controlledGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: stateStore,
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: fakeHub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        srvUrl,
+        '/api/context',
+        { conversationId: convId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      const ctrl = new AbortController();
+      const resp = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: convId, repoRoot: realTmpRepo }),
+        signal: ctrl.signal,
+      });
+      const reader = readSseEvents(resp);
+      await reader.next();
+      assert.ok(subscriberCallback, 'expected subscriber callback');
+      assert.equal(updateTargetsCalls, 1, 'initial hydration must call updateTargets once');
+
+      // 1) State-only fast path with hasPendingPromotion() === false skips updateTargets
+      detectCalls = 0;
+      updateTargetsCalls = 0;
+      pendingPromotion = false;
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+        shaOrHash: 'h1',
+        viewed: true,
+      });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: false });
+      const evtSkipped = await reader.next();
+      assert.equal(evtSkipped.event, 'snapshot');
+      assert.equal(detectCalls, 0, 'state-only recompute must stay on fast path');
+      assert.equal(
+        updateTargetsCalls,
+        0,
+        'state-only recompute must skip sub.updateTargets when no promotion is pending',
+      );
+
+      // 2) State-only fast path with hasPendingPromotion() === true still calls updateTargets
+      detectCalls = 0;
+      updateTargetsCalls = 0;
+      pendingPromotion = true;
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+        shaOrHash: 'h1',
+        viewed: false,
+      });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: false });
+      const evtPromote = await reader.next();
+      assert.equal(evtPromote.event, 'snapshot');
+      assert.equal(detectCalls, 0, 'state-only recompute must stay on fast path');
+      assert.equal(
+        updateTargetsCalls,
+        1,
+        'state-only recompute must still call sub.updateTargets when promotion is pending',
+      );
+
+      ctrl.abort();
+      await reader.close();
+
+      // 3) Test doubles omitting hasPendingPromotion() fall through to sub.updateTargets unchanged
+      exposeHasPendingPromotion = false;
+      updateTargetsCalls = 0;
+      const ctrl2 = new AbortController();
+      const resp2 = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: convId, repoRoot: realTmpRepo }),
+        signal: ctrl2.signal,
+      });
+      const reader2 = readSseEvents(resp2);
+      await reader2.next();
+      assert.equal(updateTargetsCalls, 1);
+
+      detectCalls = 0;
+      updateTargetsCalls = 0;
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+        shaOrHash: 'h1',
+        viewed: true,
+      });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: false });
+      const evtCompat = await reader2.next();
+      assert.equal(evtCompat.event, 'snapshot');
+      assert.equal(detectCalls, 0);
+      assert.equal(
+        updateTargetsCalls,
+        1,
+        'subscribers omitting hasPendingPromotion() must fall through to sub.updateTargets',
+      );
+
+      ctrl2.abort();
+      await reader2.close();
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+  });
 });
 
 describe('image blob route, magic-byte sniffing, and LFS detection', () => {
