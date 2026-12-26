@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   resolveGitRepoRoot,
+  resolveGitRepoRootAsync,
   sha256Prefix,
   tryRealpath,
   withFileLock,
@@ -107,25 +108,28 @@ export function normalizeLinkUrl(rawUrl) {
   return parsed.toString();
 }
 
-/**
- * Resolve a workspace URI or filesystem path to a canonical repository key.
- * Linked Git worktrees resolve to the shared main repository root.
- */
-export function resolveProject(workspaceInput) {
+function parseWorkspaceInput(workspaceInput) {
   if (typeof workspaceInput !== 'string' || workspaceInput.trim() === '') {
     throw new ValidationError('Workspace path or URI is required');
   }
 
   const raw = workspaceInput.trim();
-  let fsPath;
   try {
-    fsPath = workspaceUriToPath(raw);
+    return workspaceUriToPath(raw);
   } catch {
     if (/^file:/i.test(raw)) {
       throw new ValidationError('Invalid file:// workspace URI');
     }
     throw new ValidationError('Unsupported workspace URI scheme');
   }
+}
+
+/**
+ * Resolve a workspace URI or filesystem path to a canonical repository key.
+ * Linked Git worktrees resolve to the shared main repository root.
+ */
+export function resolveProject(workspaceInput) {
+  const fsPath = parseWorkspaceInput(workspaceInput);
 
   let dir = safeRealpath(fsPath);
   try {
@@ -137,6 +141,36 @@ export function resolveProject(workspaceInput) {
   }
 
   const canonicalPath = resolveGitRepoRoot(dir) || dir;
+  const projectKey = sha256Prefix(canonicalPath, 16);
+  const displayName = basename(canonicalPath) || canonicalPath;
+
+  return { projectKey, canonicalPath, displayName };
+}
+
+/**
+ * Asynchronously resolve a workspace URI or filesystem path to a canonical repository key
+ * using non-blocking fs metadata checks and cached async git root resolution.
+ */
+export async function resolveProjectAsync(workspaceInput) {
+  const fsPath = parseWorkspaceInput(workspaceInput);
+
+  let dir;
+  try {
+    dir = await fsp.realpath(fsPath);
+  } catch {
+    dir = resolve(fsPath);
+  }
+
+  try {
+    const st = await fsp.stat(dir);
+    if (st.isFile()) {
+      dir = dirname(dir);
+    }
+  } catch {
+    // Keep resolved path if stat fails.
+  }
+
+  const canonicalPath = (await resolveGitRepoRootAsync(dir)) || dir;
   const projectKey = sha256Prefix(canonicalPath, 16);
   const displayName = basename(canonicalPath) || canonicalPath;
 
@@ -288,7 +322,7 @@ export function createStore(options = {}) {
   }
 
   async function mutateProject(workspaceUri, mutator) {
-    const project = resolveProject(workspaceUri);
+    const project = await resolveProjectAsync(workspaceUri);
     return enqueueProject(project.projectKey, () =>
       withFileLock(`${projectFilePath(project.projectKey)}.lock`, async () => {
         const pad = await loadProjectScratchpad(project);
@@ -304,9 +338,10 @@ export function createStore(options = {}) {
   return {
     dataDir,
     resolveProject,
+    resolveProjectAsync,
 
     async getScratchpad(workspaceUri) {
-      const project = resolveProject(workspaceUri);
+      const project = await resolveProjectAsync(workspaceUri);
       return enqueueProject(project.projectKey, () => loadProjectScratchpad(project));
     },
 

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -197,6 +197,90 @@ export function workspaceUriToPath(rawInput) {
   return raw;
 }
 
+const DEFAULT_GIT_ROOT_CACHE_TTL_MS = 30_000;
+const DEFAULT_GIT_ROOT_CACHE_MAX_ENTRIES = 256;
+
+/** @type {Map<string, { value: string | null, cachedAt: number }>} */
+const gitRepoRootCache = new Map();
+/** @type {Map<string, Promise<string | null>>} */
+const gitRepoRootInFlight = new Map();
+let gitRepoRootCacheGeneration = 0;
+
+/**
+ * Resolve realpath safely (async), returning `fallback` (default null) on failure.
+ * @param {string} targetPath
+ * @param {string | null} [fallback=null]
+ * @returns {Promise<string | null>}
+ */
+async function tryRealpathAsync(targetPath, fallback = null) {
+  try {
+    return await fs.promises.realpath(targetPath);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Parse `git rev-parse --show-toplevel --git-common-dir` stdout into the canonical candidate path.
+ * @param {string} dirPath
+ * @param {string} stdout
+ * @returns {string | null}
+ */
+function parseGitRevParseCandidate(dirPath, stdout) {
+  const lines = String(stdout ?? '')
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  const topLevel = path.resolve(dirPath, lines[0]);
+  const commonDir = lines[1] ? path.resolve(dirPath, lines[1]) : null;
+  return commonDir && path.basename(commonDir) === '.git' ? path.dirname(commonDir) : topLevel;
+}
+
+/**
+ * Determine whether a failed `git rev-parse` error explicitly indicates a non-git directory
+ * rather than a transient process/OS error (e.g., ENOENT, EAGAIN, signal/kill, missing dir).
+ * @param {any} err
+ * @param {string} [stderr='']
+ * @returns {boolean}
+ */
+function isNonGitDirectoryError(err, stderr = '') {
+  if (!err || err.killed || err.signal) return false;
+  if (typeof err.code !== 'number' || err.code === 0) return false;
+  if (err.code === 128) {
+    return /not a git repository/i.test(stderr) || !/cannot change to/i.test(stderr);
+  }
+  return false;
+}
+
+/**
+ * Run `execFile` asynchronously and return `{ err, stdout, stderr }`.
+ * @param {typeof execFile} execFileFn
+ * @param {string} file
+ * @param {string[]} args
+ * @returns {Promise<{ err: Error | null, stdout: string, stderr: string }>}
+ */
+function execFileResult(execFileFn, file, args) {
+  return new Promise((resolvePromise) => {
+    execFileFn(file, args, { encoding: 'utf8' }, (err, stdout = '', stderr = '') => {
+      resolvePromise({
+        err: err ?? null,
+        stdout: String(stdout ?? ''),
+        stderr: String(stderr ?? ''),
+      });
+    });
+  });
+}
+
+/**
+ * Clear the in-memory git repo root resolution cache and in-flight map.
+ */
+export function clearGitRepoRootCache() {
+  gitRepoRootCache.clear();
+  gitRepoRootInFlight.clear();
+  gitRepoRootCacheGeneration += 1;
+}
+
 /**
  * Return the canonical main git repository root for `dirPath` (unifying linked worktrees
  * under their main repo root when `--git-common-dir` ends with `.git`), or `null` if not in git.
@@ -213,16 +297,100 @@ export function resolveGitRepoRoot(dirPath) {
         stdio: ['ignore', 'pipe', 'ignore'],
       },
     ).trim();
-    const lines = out.split(/\r?\n/).filter(Boolean);
-    if (lines.length === 0) return null;
-    const topLevel = path.resolve(dirPath, lines[0]);
-    const commonDir = lines[1] ? path.resolve(dirPath, lines[1]) : null;
-    const candidate =
-      commonDir && path.basename(commonDir) === '.git' ? path.dirname(commonDir) : topLevel;
+    const candidate = parseGitRevParseCandidate(dirPath, out);
+    if (!candidate) return null;
     return tryRealpath(candidate, candidate);
   } catch {
     return null;
   }
+}
+
+/**
+ * Asynchronously return the canonical main git repository root for `dirPath` using non-blocking
+ * `execFile` and `fs.promises.realpath`, with bounded LRU + TTL caching and in-flight deduplication.
+ * @param {string} dirPath
+ * @param {{ ttlMs?: number, maxEntries?: number, now?: () => number, execFileImpl?: typeof execFile }} [options]
+ * @returns {Promise<string | null>}
+ */
+export async function resolveGitRepoRootAsync(dirPath, options = {}) {
+  if (typeof dirPath !== 'string' || dirPath.trim() === '') {
+    return null;
+  }
+
+  const ttlMs =
+    typeof options.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs >= 0
+      ? options.ttlMs
+      : DEFAULT_GIT_ROOT_CACHE_TTL_MS;
+  const maxEntries =
+    typeof options.maxEntries === 'number' &&
+    Number.isInteger(options.maxEntries) &&
+    options.maxEntries >= 0
+      ? options.maxEntries
+      : DEFAULT_GIT_ROOT_CACHE_MAX_ENTRIES;
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const execFileFn = typeof options.execFileImpl === 'function' ? options.execFileImpl : execFile;
+
+  const cacheKey = await tryRealpathAsync(dirPath, path.resolve(dirPath));
+  if (!cacheKey) return null;
+
+  if (ttlMs > 0) {
+    const cached = gitRepoRootCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (now() - cached.cachedAt < ttlMs) {
+        // Refresh LRU recency by reinserting at the tail of the Map.
+        gitRepoRootCache.delete(cacheKey);
+        gitRepoRootCache.set(cacheKey, cached);
+        return cached.value;
+      }
+      gitRepoRootCache.delete(cacheKey);
+    }
+  }
+
+  const existingInFlight = gitRepoRootInFlight.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const generation = gitRepoRootCacheGeneration;
+  const lookupPromise = (async () => {
+    const { err, stdout, stderr } = await execFileResult(execFileFn, 'git', [
+      '-C',
+      cacheKey,
+      'rev-parse',
+      '--show-toplevel',
+      '--git-common-dir',
+    ]);
+
+    let resolved = null;
+    let shouldCache = false;
+
+    if (!err) {
+      const candidate = parseGitRevParseCandidate(cacheKey, stdout);
+      resolved = candidate ? await tryRealpathAsync(candidate, candidate) : null;
+      shouldCache = true;
+    } else if (isNonGitDirectoryError(err, stderr)) {
+      resolved = null;
+      shouldCache = true;
+    }
+
+    if (shouldCache && generation === gitRepoRootCacheGeneration && ttlMs > 0 && maxEntries > 0) {
+      gitRepoRootCache.delete(cacheKey);
+      gitRepoRootCache.set(cacheKey, { value: resolved, cachedAt: now() });
+      while (gitRepoRootCache.size > maxEntries) {
+        const oldestKey = gitRepoRootCache.keys().next().value;
+        gitRepoRootCache.delete(oldestKey);
+      }
+    }
+
+    return resolved;
+  })().finally(() => {
+    if (gitRepoRootInFlight.get(cacheKey) === lookupPromise) {
+      gitRepoRootInFlight.delete(cacheKey);
+    }
+  });
+
+  gitRepoRootInFlight.set(cacheKey, lookupPromise);
+  return lookupPromise;
 }
 
 /**
