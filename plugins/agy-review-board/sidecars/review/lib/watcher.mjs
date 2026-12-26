@@ -163,9 +163,18 @@ function isIgnoredForBinding(binding, filename) {
   const normalized = normalizeRelPath(filename);
   if (!normalized) return false;
 
-  if (binding.scope === 'git') {
+  if (binding.scope === 'git' || binding.scope === 'worktree') {
     if (binding.isRefsDir) {
       return isTempOrLockBase(normalized);
+    }
+    if (
+      binding.scope === 'git' &&
+      !binding.isWorktree &&
+      (normalized === '.git/worktrees' ||
+        normalized.startsWith('.git/worktrees/') ||
+        (binding.isGitDir && (normalized === 'worktrees' || normalized.startsWith('worktrees/'))))
+    ) {
+      return true;
     }
     if (binding.isGitDir || normalized.startsWith('.git/refs/') || normalized.startsWith('refs/')) {
       if (
@@ -201,6 +210,7 @@ export function createChangeHub({
   idleGraceMs = 5000,
   degradedFallbackMs = 3000,
   onRepoInvalidated: initialInvalidationListener,
+  onWorktreeInvalidated: initialWorktreeInvalidationListener,
 } = {}) {
   let rev = 0;
   let closed = false;
@@ -210,6 +220,12 @@ export function createChangeHub({
   const invalidationListeners = new Set();
   if (typeof initialInvalidationListener === 'function') {
     invalidationListeners.add(initialInvalidationListener);
+  }
+
+  /** @type {Set<(repoRoot: string | null, worktreePath: string, reason: 'change' | 'teardown') => void>} */
+  const worktreeInvalidationListeners = new Set();
+  if (typeof initialWorktreeInvalidationListener === 'function') {
+    worktreeInvalidationListeners.add(initialWorktreeInvalidationListener);
   }
 
   /** @type {Map<string, any>} */
@@ -235,6 +251,27 @@ export function createChangeHub({
     invalidationListeners.add(listener);
     return () => {
       invalidationListeners.delete(listener);
+    };
+  }
+
+  function emitWorktreeInvalidated(repoRoot, worktreePath, reason) {
+    if (!worktreePath) return;
+    for (const listener of worktreeInvalidationListeners) {
+      try {
+        listener(repoRoot ?? null, worktreePath, reason);
+      } catch {
+        // Listener errors must not break event fan-out
+      }
+    }
+  }
+
+  function onWorktreeInvalidated(listener) {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
+    worktreeInvalidationListeners.add(listener);
+    return () => {
+      worktreeInvalidationListeners.delete(listener);
     };
   }
 
@@ -347,6 +384,9 @@ export function createChangeHub({
     if (entry.repoRoot && entry.isRepoRoot) {
       emitRepoInvalidated(entry.repoRoot, 'teardown');
     }
+    if (entry.isWorktree && entry.worktreePath) {
+      emitWorktreeInvalidated(entry.worktreeRepoRoot ?? null, entry.worktreePath, 'teardown');
+    }
   }
 
   function handleWatchEvent(entry, filename) {
@@ -355,6 +395,7 @@ export function createChangeHub({
       filename == null ? null : typeof filename === 'string' ? filename : filename.toString('utf8');
 
     const invalidatedRepos = new Set();
+    const invalidatedWorktrees = new Map();
     const pendingBySub = new Map();
 
     for (const [sub, bindings] of entry.bindings.entries()) {
@@ -363,7 +404,9 @@ export function createChangeHub({
         if (isIgnoredForBinding(binding, rawName)) continue;
         const repoKey =
           binding.repoKey ?? (binding.repoRoot ? canonicalKey(binding.repoRoot) : null);
-        if (binding.scope === 'git' && repoKey) {
+        if (binding.isWorktree && binding.worktreePath) {
+          invalidatedWorktrees.set(binding.worktreePath, repoKey);
+        } else if (binding.scope === 'git' && repoKey) {
           invalidatedRepos.add(repoKey);
         }
         let scopes = pendingBySub.get(sub);
@@ -379,6 +422,10 @@ export function createChangeHub({
       emitRepoInvalidated(repoRoot, 'change');
     }
 
+    for (const [worktreePath, repoRoot] of invalidatedWorktrees.entries()) {
+      emitWorktreeInvalidated(repoRoot, worktreePath, 'change');
+    }
+
     for (const [sub, scopes] of pendingBySub.entries()) {
       queueSubscriberEvent(sub, scopes, debounceMs);
     }
@@ -388,7 +435,7 @@ export function createChangeHub({
     const repoKeys = new Set();
     for (const bindings of entry.bindings.values()) {
       for (const b of bindings) {
-        if (b.isGitDir && b.repoKey) {
+        if (b.isGitDir && !b.isWorktree && b.repoKey) {
           repoKeys.add(b.repoKey);
         }
       }
@@ -396,9 +443,26 @@ export function createChangeHub({
     return repoKeys;
   }
 
+  function collectWorktreeGitDirTargets(entry) {
+    const targets = new Map();
+    for (const bindings of entry.bindings.values()) {
+      for (const b of bindings) {
+        if (b.isGitDir && b.isWorktree && b.worktreePath) {
+          const repoKey = b.repoKey ?? (b.repoRoot ? canonicalKey(b.repoRoot) : null);
+          targets.set(b.worktreePath, repoKey);
+        }
+      }
+    }
+    return targets;
+  }
+
   function degradeEntryAndNotify(entry) {
     if (entry.recursive) {
       entry.degraded = true;
+    }
+    if (entry.isWorktree && entry.worktreePath) {
+      entry.degraded = true;
+      emitWorktreeInvalidated(entry.worktreeRepoRoot ?? null, entry.worktreePath, 'teardown');
     }
     const affectedRepoKeys = collectGitDirRepoKeys(entry);
     if (affectedRepoKeys.size > 0) {
@@ -411,11 +475,24 @@ export function createChangeHub({
         emitRepoInvalidated(repoKey, 'teardown');
       }
     }
+    const affectedWorktrees = collectWorktreeGitDirTargets(entry);
+    if (affectedWorktrees.size > 0) {
+      entry.degraded = true;
+      for (const [worktreePath, repoKey] of affectedWorktrees.entries()) {
+        const wtEntry = watchers.get(`R:${worktreePath}`);
+        if (wtEntry) {
+          wtEntry.degraded = true;
+        }
+        emitWorktreeInvalidated(repoKey, worktreePath, 'teardown');
+      }
+    }
   }
 
   function attachNonRecursiveFallback(entry) {
     if (entry.watcher || !entry.recursive) return;
-    if (collectGitDirRepoKeys(entry).size === 0) return;
+    if (collectGitDirRepoKeys(entry).size === 0 && collectWorktreeGitDirTargets(entry).size === 0) {
+      return;
+    }
     try {
       const w = fs.watch(entry.dirPath, undefined, (_eventType, filename) => {
         handleWatchEvent(entry, filename);
@@ -473,6 +550,7 @@ export function createChangeHub({
     let entry = watchers.get(key);
     const bindingRepoKey =
       binding.repoKey ?? (binding.repoRoot ? canonicalKey(binding.repoRoot) : null);
+    const isWorktreeRoot = Boolean(binding.isWorktree && !binding.isGitDir && binding.worktreePath);
     if (!entry) {
       entry = {
         key,
@@ -480,6 +558,10 @@ export function createChangeHub({
         recursive: spec.recursive,
         isRepoRoot: Boolean(binding.isRepoRoot),
         repoRoot: binding.isRepoRoot ? bindingRepoKey : null,
+        isWorktree: isWorktreeRoot,
+        worktreePath: isWorktreeRoot ? binding.worktreePath : null,
+        worktreeRepoRoot: isWorktreeRoot ? bindingRepoKey : null,
+        wtGitDirKey: isWorktreeRoot ? (binding.wtGitDirKey ?? null) : null,
         refCount: 0,
         degraded: false,
         watcher: null,
@@ -498,6 +580,16 @@ export function createChangeHub({
         entry.repoRoot = bindingRepoKey;
       }
     }
+    if (isWorktreeRoot) {
+      entry.isWorktree = true;
+      entry.worktreePath = binding.worktreePath;
+      if (!entry.worktreeRepoRoot && bindingRepoKey) {
+        entry.worktreeRepoRoot = bindingRepoKey;
+      }
+      if (binding.wtGitDirKey) {
+        entry.wtGitDirKey = binding.wtGitDirKey;
+      }
+    }
 
     if (!entry.bindings.has(sub)) {
       entry.bindings.set(sub, new Set());
@@ -507,12 +599,20 @@ export function createChangeHub({
 
     if (!entry.watcher && !entry.degraded) {
       attachOsWatcher(entry);
-    } else if (entry.degraded && binding.isGitDir && binding.repoKey) {
-      const repoEntry = watchers.get(`R:${binding.repoKey}`);
-      if (repoEntry) {
-        repoEntry.degraded = true;
+    } else if (entry.degraded && binding.isGitDir) {
+      if (binding.isWorktree && binding.worktreePath) {
+        const wtEntry = watchers.get(`R:${binding.worktreePath}`);
+        if (wtEntry) {
+          wtEntry.degraded = true;
+        }
+        emitWorktreeInvalidated(bindingRepoKey, binding.worktreePath, 'teardown');
+      } else if (!binding.isWorktree && binding.repoKey) {
+        const repoEntry = watchers.get(`R:${binding.repoKey}`);
+        if (repoEntry) {
+          repoEntry.degraded = true;
+        }
+        emitRepoInvalidated(binding.repoKey, 'teardown');
       }
-      emitRepoInvalidated(binding.repoKey, 'teardown');
     }
   }
 
@@ -556,6 +656,7 @@ export function createChangeHub({
     const repoKey = repoRoot ? canonicalKey(repoRoot) : null;
 
     let realRepo = null;
+    let mainGitDir = null;
     if (repoRoot) {
       realRepo = tryRealpath(repoRoot);
       if (realRepo && isDirectory(realRepo)) {
@@ -571,6 +672,7 @@ export function createChangeHub({
       }
 
       const gitDir = resolveGitDir(repoRoot);
+      mainGitDir = gitDir;
       if (gitDir && isDirectory(gitDir)) {
         addBinding(gitDir, false, {
           scope: 'git',
@@ -620,15 +722,33 @@ export function createChangeHub({
         if (!realWt || !isDirectory(realWt)) continue;
         if (realWt === realRepo || seenWt.has(realWt)) continue;
         seenWt.add(realWt);
+        const wtGitDir = resolveGitDir(realWt);
+        const distinctWtGitDir =
+          wtGitDir && wtGitDir !== mainGitDir && isDirectory(wtGitDir) ? wtGitDir : null;
+        const wtRepoRoot = repoKey ?? canonicalKey(wt);
         addBinding(realWt, true, {
-          scope: 'git',
+          scope: 'worktree',
           repoKey,
-          repoRoot: repoKey ?? canonicalKey(wt),
+          repoRoot: wtRepoRoot,
+          worktreePath: realWt,
+          wtGitDirKey: distinctWtGitDir ? `N:${distinctWtGitDir}` : null,
           isRepoRoot: false,
           isGitDir: false,
           isRefsDir: false,
           isWorktree: true,
         });
+        if (distinctWtGitDir) {
+          addBinding(distinctWtGitDir, false, {
+            scope: 'worktree',
+            repoKey,
+            repoRoot: wtRepoRoot,
+            worktreePath: realWt,
+            isRepoRoot: false,
+            isGitDir: true,
+            isRefsDir: false,
+            isWorktree: true,
+          });
+        }
       }
     }
 
@@ -724,6 +844,17 @@ export function createChangeHub({
               entry.repoRoot = bRepoKey;
             }
           }
+          if (b.isWorktree && !b.isGitDir && b.worktreePath) {
+            entry.isWorktree = true;
+            entry.worktreePath = b.worktreePath;
+            const bRepoKey = b.repoKey ?? (b.repoRoot ? canonicalKey(b.repoRoot) : null);
+            if (!entry.worktreeRepoRoot && bRepoKey) {
+              entry.worktreeRepoRoot = bRepoKey;
+            }
+            if (b.wtGitDirKey) {
+              entry.wtGitDirKey = b.wtGitDirKey;
+            }
+          }
         }
         entry.bindings.set(sub, set);
       } else {
@@ -800,6 +931,23 @@ export function createChangeHub({
     const key = `R:${canonicalKey(repoRoot)}`;
     const entry = watchers.get(key);
     return Boolean(entry && entry.watcher && !entry.degraded && entry.refCount > 0);
+  }
+
+  function hasActiveWorktreeWatch(worktreePath) {
+    if (closed || !worktreePath || typeof worktreePath !== 'string') return false;
+    const realWt = canonicalKey(worktreePath);
+    if (!realWt) return false;
+    const entry = watchers.get(`R:${realWt}`);
+    if (!entry || !entry.watcher || entry.degraded || entry.refCount <= 0) {
+      return false;
+    }
+    if (entry.wtGitDirKey) {
+      const gitEntry = watchers.get(entry.wtGitDirKey);
+      if (!gitEntry || !gitEntry.watcher || gitEntry.degraded || gitEntry.refCount <= 0) {
+        return false;
+      }
+    }
+    return true;
   }
 
   function notifyMutation({ scope, repoRoot = null, conversationId = null } = {}) {
@@ -883,13 +1031,16 @@ export function createChangeHub({
       }
     }
     invalidationListeners.clear();
+    worktreeInvalidationListeners.clear();
   }
 
   return {
     subscribe,
     onRepoInvalidated,
+    onWorktreeInvalidated,
     notifyMutation,
     hasActiveWatch,
+    hasActiveWorktreeWatch,
     getRevision,
     getStats,
     close,

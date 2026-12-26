@@ -944,6 +944,26 @@ describe('git.mjs', () => {
         files: [],
       });
     });
+
+    it('handles unborn HEAD worktrees cleanly in getWorktreeChanges', async () => {
+      const unbornWt = path.join(tmpRoot, 'wt-unborn');
+      gitSync(mainRepo, ['worktree', 'add', '--orphan', '-b', 'worker/unborn', unbornWt]);
+      const realUnborn = fs.realpathSync(unbornWt);
+      try {
+        fs.writeFileSync(path.join(realUnborn, 'unborn-file.txt'), 'hello unborn\n');
+
+        const changes = await getWorktreeChanges(realUnborn, mainBaseSha, 'orphan-worker');
+        assert.equal(changes.vanished, false);
+        assert.equal(changes.headSha, null);
+        assert.deepEqual(changes.commits, []);
+        const fileEntry = changes.files.find((f) => f.path === 'unborn-file.txt');
+        assert.ok(fileEntry, 'expected unborn-file.txt in files list');
+        assert.equal(fileEntry.worktreePath, realUnborn);
+        assert.equal(fileEntry.workerName, 'orphan-worker');
+      } finally {
+        gitSync(mainRepo, ['worktree', 'remove', '--force', unbornWt]);
+      }
+    });
   });
 
   describe('edge-case pathspecs, untracked headers, and newline filenames', () => {

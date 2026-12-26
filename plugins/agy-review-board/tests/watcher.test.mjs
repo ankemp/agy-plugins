@@ -604,5 +604,104 @@ describe('watcher.mjs', () => {
         sub.unsubscribe();
       }
     });
+
+    it('isolates worker worktree edits to worktree scope and onWorktreeInvalidated without triggering onRepoInvalidated', async () => {
+      const root = trackDir(makeTempDir());
+      const mainRepo = path.join(root, 'main');
+      const wtDir = path.join(root, 'wt-worker');
+      fs.mkdirSync(mainRepo, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainRepo });
+      fs.writeFileSync(path.join(mainRepo, 'init.txt'), 'init\n');
+      execFileSync('git', ['add', 'init.txt'], { cwd: mainRepo });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo });
+      execFileSync('git', ['worktree', 'add', '-b', 'worker/isolated', wtDir], { cwd: mainRepo });
+
+      const realMain = fs.realpathSync(mainRepo);
+      const realWt = fs.realpathSync(wtDir);
+      const wtGitDir = resolveGitDir(realWt);
+      assert.ok(wtGitDir, 'linked worktree git dir should resolve');
+      fs.mkdirSync(path.join(realWt, 'node_modules'), { recursive: true });
+
+      const events = [];
+      const repoInvalidations = [];
+      const wtInvalidations = [];
+      const hub = trackHub(
+        createChangeHub({
+          debounceMs: 40,
+          idleGraceMs: 40,
+          onRepoInvalidated: (r, reason) => repoInvalidations.push({ repoRoot: r, reason }),
+          onWorktreeInvalidated: (r, w, reason) =>
+            wtInvalidations.push({ repoRoot: r, worktreePath: w, reason }),
+        }),
+      );
+
+      const sub = hub.subscribe({ repoRoot: mainRepo, worktreePaths: [wtDir] }, (ev) =>
+        events.push(ev),
+      );
+      assert.equal(hub.hasActiveWatch(mainRepo), true);
+      assert.equal(hub.hasActiveWorktreeWatch(wtDir), true);
+
+      try {
+        await delay(200);
+        events.length = 0;
+        repoInvalidations.length = 0;
+        wtInvalidations.length = 0;
+
+        // Ignored noise path inside worktree must not fire worktree or repo invalidations
+        fs.writeFileSync(path.join(realWt, 'node_modules', 'noise.js'), 'ignored\n');
+        await delay(140);
+        assert.equal(events.length, 0);
+        assert.equal(repoInvalidations.length, 0);
+        assert.equal(wtInvalidations.length, 0);
+
+        // Tracked file edit inside worktree emits scope 'worktree' and onWorktreeInvalidated only
+        fs.writeFileSync(path.join(realWt, 'worker-file.txt'), 'hello worker\n');
+        await waitFor(() => events.length >= 1, { label: 'worktree scope event' });
+        await delay(80);
+
+        assert.deepEqual(events[0].scopes, ['worktree']);
+        assert.equal(events[0].degraded, false);
+        assert.equal(repoInvalidations.length, 0);
+        assert.ok(
+          wtInvalidations.some(
+            (item) =>
+              item.repoRoot === realMain &&
+              item.worktreePath === realWt &&
+              item.reason === 'change',
+          ),
+        );
+
+        // Linked worktree gitdir update (e.g. git add updating index) also stays scoped to worktree
+        events.length = 0;
+        repoInvalidations.length = 0;
+        wtInvalidations.length = 0;
+        execFileSync('git', ['add', 'worker-file.txt'], { cwd: realWt });
+        await waitFor(() => events.length >= 1, { label: 'worktree gitdir event' });
+        await delay(80);
+
+        assert.ok(events.every((e) => e.scopes.every((s) => s === 'worktree')));
+        assert.equal(repoInvalidations.length, 0);
+        assert.ok(
+          wtInvalidations.some((item) => item.worktreePath === realWt && item.reason === 'change'),
+        );
+
+        // Removing worktree from targets marks hasActiveWorktreeWatch false and emits teardown
+        wtInvalidations.length = 0;
+        sub.updateTargets({ worktreePaths: [] });
+        assert.equal(hub.hasActiveWorktreeWatch(wtDir), false);
+        assert.equal(hub.hasActiveWatch(mainRepo), true);
+        await waitFor(
+          () =>
+            wtInvalidations.some(
+              (item) => item.worktreePath === realWt && item.reason === 'teardown',
+            ),
+          { label: 'worktree teardown invalidation' },
+        );
+      } finally {
+        sub.unsubscribe();
+      }
+    });
   });
 });
