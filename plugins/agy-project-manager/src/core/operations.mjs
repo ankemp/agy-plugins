@@ -9,13 +9,14 @@ import {
   atomicUpdateProjectEnvironments,
 } from './projects-store.mjs';
 import {
+  DEFAULT_GIT_CONCURRENCY,
   inspectWorktree,
   removeWorktree,
   pruneRepoWorktrees,
   deleteLocalBranch,
 } from './git-worktree.mjs';
 import { scanCruft, IGNORED_WORKTREE_ENTRIES, BACKUP_FILE_RE } from './cruft-scanner.mjs';
-import { loadProjectConversations } from './conversations-store.mjs';
+import { loadProjectConversations, mapPool } from './conversations-store.mjs';
 import { purgeArchivedConversations } from './conversations-purge.mjs';
 
 export { purgeArchivedConversations };
@@ -138,13 +139,13 @@ async function inspectEnvironmentMembers(
   projectRepos,
   referencedSet = null,
 ) {
-  const worktrees = [];
+  const worktrees = new Array(folderUris.length);
 
-  for (const folderUri of folderUris) {
+  await mapPool(folderUris, DEFAULT_GIT_CONCURRENCY, async (folderUri, idx) => {
     const fsPath = fileUriToPath(folderUri);
     if (!fsPath) {
-      worktrees.push(buildInvalidUriStatus(folderUri));
-      continue;
+      worktrees[idx] = buildInvalidUriStatus(folderUri);
+      return;
     }
 
     if (referencedSet) {
@@ -157,11 +158,11 @@ async function inspectEnvironmentMembers(
     }
 
     const status = await inspectWorktree(fsPath, { worktreesDir, projectRepos });
-    worktrees.push({
+    worktrees[idx] = {
       ...status,
       folderUri,
-    });
-  }
+    };
+  });
 
   return worktrees;
 }

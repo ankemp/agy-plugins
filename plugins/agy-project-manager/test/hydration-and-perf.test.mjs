@@ -14,6 +14,12 @@ import {
   listAllReferencedWorktreePaths,
 } from '../src/core/projects-store.mjs';
 import { scanCruft } from '../src/core/cruft-scanner.mjs';
+import {
+  DEFAULT_GIT_CONCURRENCY,
+  getGitConcurrency,
+  inspectWorktree,
+  setGitConcurrency,
+} from '../src/core/git-worktree.mjs';
 import { getFullState } from '../src/core/operations.mjs';
 import { createMcpServer, OPEN_MANAGER_MAX_PAYLOAD_BYTES } from '../src/server/server.mjs';
 import { extractHydratedState, createInitialHydrationController } from '../src/ui/hydration.mjs';
@@ -541,5 +547,232 @@ test('UI initial hydration controller hydrates from ontoolresult without invokin
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(hydratedPayloads.length, 1);
     assert.equal(fallbackCalls, 0);
+  }
+});
+
+test('getFullState bounds concurrent git subprocesses globally across active environments and scanCruft and preserves multi-folder order', async () => {
+  const sb = await createTestSandbox();
+  const origPath = process.env.PATH;
+  const origLimit = getGitConcurrency();
+  try {
+    const base = await createGitRepoWithWorktree(sb, 'cap-repo', 'env-00', { withRemote: true });
+    const activeWorktrees = [base.worktreePath];
+
+    for (let i = 1; i < 16; i += 1) {
+      const wtName = `env-${String(i).padStart(2, '0')}`;
+      const wtPath = path.join(sb.worktreesDir, 'cap-repo', wtName);
+      await execFile('git', ['-C', base.repoPath, 'worktree', 'add', '-b', wtName, wtPath, 'main']);
+      await execFile('git', ['-C', wtPath, 'push', '-u', 'origin', wtName]);
+      activeWorktrees.push(wtPath);
+    }
+
+    for (let i = 0; i < 6; i += 1) {
+      const wtName = `orphan-${String(i).padStart(2, '0')}`;
+      const wtPath = path.join(sb.worktreesDir, 'cap-repo', wtName);
+      await execFile('git', ['-C', base.repoPath, 'worktree', 'add', '-b', wtName, wtPath, 'main']);
+      await execFile('git', ['-C', wtPath, 'push', '-u', 'origin', wtName]);
+    }
+
+    // Create a multi-folder environment with mixed valid/invalid/missing URIs to verify input URI ordering
+    const missingUri = pathToFileUri(path.join(sb.worktreesDir, 'cap-repo', 'missing-wt'));
+    const invalidUri = 'https://example.invalid/not-a-file';
+    const multiFolderUris = [
+      pathToFileUri(activeWorktrees[0]),
+      invalidUri,
+      pathToFileUri(activeWorktrees[1]),
+      missingUri,
+      pathToFileUri(activeWorktrees[2]),
+    ];
+
+    await writeProjectJson(sb.projectsDir, 'p-multi.json', {
+      id: 'p-multi',
+      name: 'Alpha Multi',
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(base.repoPath), defaultBranch: 'main' } },
+        ],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e-multi',
+            name: 'multi-env',
+            resources: { resources: multiFolderUris.map((folderUri) => ({ folderUri })) },
+          },
+        ],
+      },
+    });
+
+    // Spread remaining active worktrees across additional projects
+    for (let i = 3; i < activeWorktrees.length; i += 1) {
+      const wtPath = activeWorktrees[i];
+      await writeProjectJson(sb.projectsDir, `p-${String(i).padStart(2, '0')}.json`, {
+        id: `p-${i}`,
+        name: `Project ${String(i).padStart(2, '0')}`,
+        projectResources: {
+          resources: [
+            { gitFolder: { folderUri: pathToFileUri(base.repoPath), defaultBranch: 'main' } },
+          ],
+        },
+        environments: {
+          environments: [
+            {
+              id: `e-${i}`,
+              name: path.basename(wtPath),
+              resources: { resources: [{ folderUri: pathToFileUri(wtPath) }] },
+            },
+          ],
+        },
+      });
+    }
+
+    // Install a git shim that adds a short delay and records live concurrent git invocations
+    const { stdout: realGitOut } = await execFile('which', ['git']);
+    const realGit = realGitOut.trim();
+    const shimDir = path.join(sb.rootDir, 'git-concurrency-shim');
+    const activeDir = path.join(sb.rootDir, 'git-active-pids');
+    const peakLog = path.join(sb.rootDir, 'git-concurrency.log');
+    await Promise.all([
+      fs.mkdir(shimDir, { recursive: true }),
+      fs.mkdir(activeDir, { recursive: true }),
+    ]);
+
+    const shimScript = `#!/usr/bin/env bash
+touch ${JSON.stringify(activeDir)}/$$
+count=$(ls -1 ${JSON.stringify(activeDir)} | wc -l)
+printf '%s\\n' "$count" >> ${JSON.stringify(peakLog)}
+sleep 0.03
+${JSON.stringify(realGit)} "$@"
+status=$?
+rm -f ${JSON.stringify(activeDir)}/$$
+exit $status
+`;
+    await fs.writeFile(path.join(shimDir, 'git'), shimScript, { mode: 0o755 });
+
+    async function measurePeak(fn) {
+      await fs.writeFile(peakLog, '', 'utf8');
+      const result = await fn();
+      const counts = (await fs.readFile(peakLog, 'utf8'))
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => Number.parseInt(line.trim(), 10))
+        .filter(Number.isFinite);
+      return {
+        result,
+        peak: counts.length > 0 ? Math.max(...counts) : 0,
+        totalCalls: counts.length,
+      };
+    }
+
+    process.env.PATH = `${shimDir}:${origPath || ''}`;
+
+    // 1. Default global cap (8) with cruft details disabled
+    const noCruft = await measurePeak(() =>
+      getFullState(
+        { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
+        { includeCruftDetails: false },
+      ),
+    );
+    assert.ok(
+      noCruft.peak >= 2 && noCruft.peak <= DEFAULT_GIT_CONCURRENCY,
+      `expected peak git concurrency in [2, ${DEFAULT_GIT_CONCURRENCY}] without cruft, got ${noCruft.peak}`,
+    );
+    assert.equal(noCruft.totalCalls, 16);
+
+    // 2. Default global cap (8) shared between active environments and scanCruft
+    const withCruft = await measurePeak(() =>
+      getFullState(
+        { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
+        { includeCruftDetails: true },
+      ),
+    );
+    assert.ok(
+      withCruft.peak >= 2 && withCruft.peak <= DEFAULT_GIT_CONCURRENCY,
+      `expected peak git concurrency in [2, ${DEFAULT_GIT_CONCURRENCY}] with cruft, got ${withCruft.peak}`,
+    );
+    assert.equal(withCruft.totalCalls, 22);
+    assert.equal(withCruft.result.cruft.unreferencedWorktrees.length, 6);
+
+    // Verify exact multi-folder worktrees order matches input folderUris
+    const multiProject = withCruft.result.projects.find((p) => p.id === 'p-multi');
+    assert.ok(multiProject);
+    assert.deepEqual(
+      multiProject.environments[0].worktrees.map((w) => w.folderUri),
+      multiFolderUris,
+    );
+
+    // 3. Tighter configured cap (3) is strictly respected across active + cruft
+    setGitConcurrency(3);
+    const tightCap = await measurePeak(() =>
+      getFullState(
+        { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
+        { includeCruftDetails: true },
+      ),
+    );
+    assert.ok(
+      tightCap.peak >= 2 && tightCap.peak <= 3,
+      `expected peak git concurrency in [2, 3] with custom cap, got ${tightCap.peak}`,
+    );
+  } finally {
+    setGitConcurrency(origLimit);
+    process.env.PATH = origPath;
+    await sb.cleanup();
+  }
+});
+
+test('inspectWorktree preserves parentRepoPath and defaultBranch on git status failure and releases limiter slots', async () => {
+  const sb = await createTestSandbox();
+  const origPath = process.env.PATH;
+  const origLimit = getGitConcurrency();
+  try {
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'err-repo', 'env-err', {
+      withRemote: true,
+    });
+    const repoRealPath = await fs.realpath(repoPath);
+
+    const shimDir = path.join(sb.rootDir, 'git-fail-shim');
+    await fs.mkdir(shimDir, { recursive: true });
+    await fs.writeFile(
+      path.join(shimDir, 'git'),
+      '#!/usr/bin/env sh\necho "fatal: simulated status failure" >&2\nexit 128\n',
+      { mode: 0o755 },
+    );
+
+    setGitConcurrency(1);
+    process.env.PATH = `${shimDir}:${origPath || ''}`;
+
+    // Trigger multiple failing git status calls under cap=1 to verify finally releases slots
+    const failedResults = await Promise.all([
+      inspectWorktree(worktreePath, {
+        worktreesDir: sb.worktreesDir,
+        projectRepos: [{ fsPath: repoPath, defaultBranch: 'develop' }],
+      }),
+      inspectWorktree(worktreePath, {
+        worktreesDir: sb.worktreesDir,
+        projectRepos: [{ fsPath: repoPath, defaultBranch: 'develop' }],
+      }),
+    ]);
+
+    for (const res of failedResults) {
+      assert.equal(res.state, 'error');
+      assert.equal(res.parentRepoPath, repoRealPath);
+      assert.equal(res.defaultBranch, 'develop');
+      assert.match(res.error, /simulated status failure/);
+    }
+
+    // Restore real git and verify the pool is not deadlocked
+    process.env.PATH = origPath;
+    const recovered = await inspectWorktree(worktreePath, {
+      worktreesDir: sb.worktreesDir,
+      projectRepos: [{ fsPath: repoPath, defaultBranch: 'develop' }],
+    });
+    assert.equal(recovered.state, 'clean');
+    assert.equal(recovered.parentRepoPath, repoRealPath);
+    assert.equal(recovered.defaultBranch, 'develop');
+  } finally {
+    setGitConcurrency(origLimit);
+    process.env.PATH = origPath;
+    await sb.cleanup();
   }
 });
