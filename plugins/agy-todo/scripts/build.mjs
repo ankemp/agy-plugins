@@ -1,12 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  bundleBrowserEntry,
-  bundleNodeEntry,
-  cleanDir,
-  copyFiltered,
-} from '@agy/plugin-build';
+import { bundleBrowserEntry, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
 import { CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -86,7 +81,14 @@ if (process.argv.includes('--watch')) {
       build().catch((err) => console.error(err));
     }, 150);
   };
-  for (const rel of ['sidecars/panel', 'mcp', 'skills', 'assets', 'plugin.json', 'mcp_config.json']) {
+  for (const rel of [
+    'sidecars/panel',
+    'mcp',
+    'skills',
+    'assets',
+    'plugin.json',
+    'mcp_config.json',
+  ]) {
     fs.watch(path.join(pluginRoot, rel), { recursive: true }, trigger);
   }
   console.log('Watching agy-todo for changes...');

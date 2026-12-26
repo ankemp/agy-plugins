@@ -1,0 +1,109 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig } from 'vitest/config';
+import { loadCatalog, normalizeBase } from './scripts/load-catalog.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../..');
+
+const VIRTUAL_MODULE_ID = 'virtual:agy-catalog';
+const RESOLVED_VIRTUAL_MODULE_ID = `\0${VIRTUAL_MODULE_ID}`;
+
+function collectCatalogWatchPaths(rootDir) {
+  const paths = [path.join(rootDir, 'marketplace.json')];
+  const pluginsDir = path.join(rootDir, 'plugins');
+  if (!fs.existsSync(pluginsDir)) {
+    return paths;
+  }
+
+  for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const pluginDir = path.join(pluginsDir, entry.name);
+    const manifestPath = path.join(pluginDir, 'plugin.json');
+    if (fs.existsSync(manifestPath)) {
+      paths.push(manifestPath);
+      try {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        const logoRel =
+          typeof manifest?.logo === 'string' && manifest.logo.trim()
+            ? manifest.logo.trim()
+            : 'assets/logo.svg';
+        const logoPath = path.resolve(pluginDir, logoRel);
+        if (fs.existsSync(logoPath)) {
+          paths.push(logoPath);
+        }
+      } catch {
+        const fallbackLogoPath = path.join(pluginDir, 'assets', 'logo.svg');
+        if (fs.existsSync(fallbackLogoPath)) {
+          paths.push(fallbackLogoPath);
+        }
+      }
+    }
+  }
+
+  return paths;
+}
+
+function agyCatalogPlugin() {
+  const watchSet = new Set();
+
+  return {
+    name: 'agy-catalog-plugin',
+    resolveId(id) {
+      if (id === VIRTUAL_MODULE_ID) {
+        return RESOLVED_VIRTUAL_MODULE_ID;
+      }
+      return undefined;
+    },
+    load(id) {
+      if (id !== RESOLVED_VIRTUAL_MODULE_ID) {
+        return undefined;
+      }
+      const catalog = loadCatalog(repoRoot);
+      for (const watchPath of collectCatalogWatchPaths(repoRoot)) {
+        watchSet.add(watchPath);
+        this.addWatchFile(watchPath);
+      }
+      return `export default ${JSON.stringify(catalog)};`;
+    },
+    configureServer(server) {
+      const initialPaths = collectCatalogWatchPaths(repoRoot);
+      for (const watchPath of initialPaths) {
+        watchSet.add(watchPath);
+        server.watcher.add(watchPath);
+      }
+
+      const handleCatalogChange = (filePath) => {
+        const normalized = path.resolve(filePath);
+        if (!watchSet.has(normalized)) {
+          return;
+        }
+        const mod = server.moduleGraph.getModuleById(RESOLVED_VIRTUAL_MODULE_ID);
+        if (mod) {
+          server.moduleGraph.invalidateModule(mod);
+        }
+        server.ws.send({ type: 'full-reload' });
+      };
+
+      server.watcher.on('change', handleCatalogChange);
+      server.watcher.on('add', handleCatalogChange);
+      server.watcher.on('unlink', handleCatalogChange);
+    },
+  };
+}
+
+export default defineConfig({
+  base: normalizeBase(process.env.SITE_BASE ?? '/agy-plugins/'),
+  build: {
+    outDir: '../../dist/site',
+    emptyOutDir: true,
+  },
+  plugins: [agyCatalogPlugin()],
+  test: {
+    environment: 'jsdom',
+    include: ['src/**/*.test.ts'],
+  },
+});

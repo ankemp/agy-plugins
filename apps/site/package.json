@@ -1,0 +1,77 @@
+{
+  "name": "@agy/site",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "lint": "biome lint .",
+    "format:check": "biome format .",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test scripts/*.test.mjs && vitest run",
+    "validate": "node scripts/validate.mjs",
+    "dev": "vite --port 4321",
+    "preview": "vite preview --host 127.0.0.1 --port 4322 --strictPort"
+  },
+  "devDependencies": {
+    "jsdom": "^26.0.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  },
+  "nx": {
+    "tags": [
+      "type:app"
+    ],
+    "targets": {
+      "build": {
+        "dependsOn": [],
+        "outputs": [
+          "{workspaceRoot}/dist/site"
+        ],
+        "inputs": [
+          "production",
+          "{workspaceRoot}/marketplace.json",
+          "{workspaceRoot}/plugins/*/plugin.json",
+          "{workspaceRoot}/plugins/*/assets/logo.svg",
+          {
+            "env": "SITE_BASE"
+          }
+        ]
+      },
+      "test": {
+        "dependsOn": [],
+        "inputs": [
+          "default",
+          "{workspaceRoot}/marketplace.json",
+          "{workspaceRoot}/plugins/*/plugin.json",
+          "{workspaceRoot}/plugins/*/assets/logo.svg",
+          {
+            "env": "SITE_BASE"
+          }
+        ]
+      },
+      "validate": {
+        "dependsOn": [
+          "build"
+        ],
+        "inputs": [
+          "production",
+          "{workspaceRoot}/marketplace.json",
+          "{workspaceRoot}/plugins/*/plugin.json",
+          "{workspaceRoot}/plugins/*/assets/logo.svg",
+          {
+            "env": "SITE_BASE"
+          },
+          {
+            "dependentTasksOutputFiles": "**/*",
+            "transitive": false
+          }
+        ]
+      }
+    }
+  }
+}

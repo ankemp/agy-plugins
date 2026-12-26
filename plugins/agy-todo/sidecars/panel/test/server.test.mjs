@@ -42,7 +42,8 @@ function createMockSidecarSdk() {
     run() {
       this.#pages.set(
         '/preload.js',
-        () => 'window.sidecar = { fetch: window.fetch.bind(window), getWorkspaceUris: async () => [], onWorkspaceChange: () => () => {} };',
+        () =>
+          'window.sidecar = { fetch: window.fetch.bind(window), getWorkspaceUris: async () => [], onWorkspaceChange: () => () => {} };',
       );
 
       const server = createServer(async (req, res) => {
@@ -101,9 +102,7 @@ function createMockSidecarSdk() {
               ) {
                 const status = result.status || 200;
                 const respBody =
-                  typeof result.body === 'string'
-                    ? result.body
-                    : Buffer.from(result.body);
+                  typeof result.body === 'string' ? result.body : Buffer.from(result.body);
                 res.writeHead(status, {
                   'Content-Type': result.contentType,
                   ...result.headers,
@@ -218,8 +217,16 @@ test('standalone mode serves static assets and /preload.js with accurate MIME ty
     { path: '/styles.css', contentType: 'text/css', snippet: '.app-shell' },
     { path: '/app.js', contentType: 'application/javascript', snippet: '/api/scratchpad' },
     { path: '/helpers.js', contentType: 'application/javascript', snippet: 'createNotesAutosaver' },
-    { path: '/vendor/cm6-bundle.js', contentType: 'application/javascript; charset=utf-8', snippet: 'AGYCodeMirror' },
-    { path: '/notes-editor.js', contentType: 'application/javascript; charset=utf-8', snippet: 'AGYNotesEditor' },
+    {
+      path: '/vendor/cm6-bundle.js',
+      contentType: 'application/javascript; charset=utf-8',
+      snippet: 'AGYCodeMirror',
+    },
+    {
+      path: '/notes-editor.js',
+      contentType: 'application/javascript; charset=utf-8',
+      snippet: 'AGYNotesEditor',
+    },
     { path: '/preload.js', contentType: 'application/javascript', snippet: 'window.sidecar' },
   ];
 
@@ -248,9 +255,15 @@ test('standalone /preload.js supports conversationId, ?theme= presets, theme-cha
   assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
   const preloadCode = await res.text();
 
-  assert.ok(handle.uiToken && /^[0-9a-f]{32}$/.test(handle.uiToken), 'Expected 16-byte hex uiToken');
+  assert.ok(
+    handle.uiToken && /^[0-9a-f]{32}$/.test(handle.uiToken),
+    'Expected 16-byte hex uiToken',
+  );
   assert.ok(preloadCode.includes('theme-change'), 'Expected theme-change listener in /preload.js');
-  assert.ok(preloadCode.includes('conversationId'), 'Expected conversationId support in /preload.js');
+  assert.ok(
+    preloadCode.includes('conversationId'),
+    'Expected conversationId support in /preload.js',
+  );
 
   function runPreload(search) {
     const cssProps = new Map();
@@ -407,7 +420,12 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   // Add two todos
   const t1 = await postJson(baseUrl, '/api/todos/add', { workspaceUri, text: 'First task' }, token);
   assert.equal(t1.status, 200);
-  const t2 = await postJson(baseUrl, '/api/todos/add', { workspaceUri, text: 'Second task' }, token);
+  const t2 = await postJson(
+    baseUrl,
+    '/api/todos/add',
+    { workspaceUri, text: 'Second task' },
+    token,
+  );
   assert.equal(t2.status, 200);
   assert.equal(t2.data.todos.length, 2);
   const id1 = t2.data.todos[0].id;

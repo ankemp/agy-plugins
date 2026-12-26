@@ -11,12 +11,7 @@ const SAFE_CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/;
  * @returns {boolean}
  */
 export function isSafeConversationId(id) {
-  return (
-    typeof id === 'string' &&
-    SAFE_CONVERSATION_ID_RE.test(id) &&
-    id !== '.' &&
-    id !== '..'
-  );
+  return typeof id === 'string' && SAFE_CONVERSATION_ID_RE.test(id) && id !== '.' && id !== '..';
 }
 
 function assertSafeConversationId(id) {
@@ -52,7 +47,7 @@ export function parseAnnotationPbtxt(text) {
   const stripped = text.replace(/"(?:\\.|[^"\\])*"/g, '""');
   const archived = /(?:^|\s)archived:\s*true(?:\s|$)/.test(stripped);
   const tsMatch = stripped.match(
-    /archival_status_timestamp:\s*\{[^}]*seconds:\s*(\d+)(?:[^}]*nanos:\s*(\d+))?[^}]*\}/
+    /archival_status_timestamp:\s*\{[^}]*seconds:\s*(\d+)(?:[^}]*nanos:\s*(\d+))?[^}]*\}/,
   );
 
   let archivedAtMs = null;
@@ -83,7 +78,7 @@ export function parseSqliteTimestampMs(value) {
   }
 
   const match = trimmed.match(
-    /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$/
+    /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$/,
   );
   if (!match) {
     const fallback = Date.parse(trimmed);
@@ -294,15 +289,13 @@ function readConversationDbRows(antigravityDir) {
           last_user_input_time,
           status,
           not_fully_idle
-        FROM conversation_summaries`
+        FROM conversation_summaries`,
       )
       .all();
 
     let parentRows = [];
     try {
-      parentRows = db
-        .prepare('SELECT conversation_id, parent_id FROM conversation_parents')
-        .all();
+      parentRows = db.prepare('SELECT conversation_id, parent_id FROM conversation_parents').all();
     } catch {
       parentRows = [];
     }
@@ -361,7 +354,7 @@ function isRowRunning(row) {
     row &&
       (row.status === 'CASCADE_RUN_STATUS_RUNNING' ||
         row.not_fully_idle === 1 ||
-        row.not_fully_idle === true)
+        row.not_fully_idle === true),
   );
 }
 

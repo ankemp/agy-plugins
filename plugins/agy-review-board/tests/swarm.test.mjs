@@ -68,10 +68,28 @@ describe('swarm.mjs', () => {
       const result = parseBoardLandedLines(entries);
       assert.equal(result.baseSha, 'abc1234');
       assert.deepEqual(result.landed, [
-        { sha: '1111111', task: 'api-worker', wave: 'wave-1', seq: 5, time: '2026-12-23T18:00:00Z' },
-        { sha: '1111112', task: 'api-worker', wave: 'wave-1', seq: 5, time: '2026-12-23T18:00:00Z' },
+        {
+          sha: '1111111',
+          task: 'api-worker',
+          wave: 'wave-1',
+          seq: 5,
+          time: '2026-12-23T18:00:00Z',
+        },
+        {
+          sha: '1111112',
+          task: 'api-worker',
+          wave: 'wave-1',
+          seq: 5,
+          time: '2026-12-23T18:00:00Z',
+        },
         { sha: '2222222', task: 'ui-worker', wave: 'wave-1', seq: 5, time: '2026-12-23T18:00:00Z' },
-        { sha: '3333333', task: 'integrator-1', wave: 'wave-1', seq: 5, time: '2026-12-23T18:00:00Z' },
+        {
+          sha: '3333333',
+          task: 'integrator-1',
+          wave: 'wave-1',
+          seq: 5,
+          time: '2026-12-23T18:00:00Z',
+        },
       ]);
     });
 
@@ -99,15 +117,35 @@ describe('swarm.mjs', () => {
       const result = parseBoardLandedLines(entries, planJson);
       assert.equal(result.baseSha, 'abcdef0123');
       assert.deepEqual(result.landed, [
-        { sha: 'aaaaaaa', task: 'git-worker', wave: 'explicit-wave', seq: 10, time: '2026-12-23T18:05:00Z' },
-        { sha: 'bbbbbbb', task: 'env-worker', wave: 'explicit-wave', seq: 10, time: '2026-12-23T18:05:00Z' },
-        { sha: 'ccccccc', task: 'swarm-worker', wave: 'wave-2', seq: 11, time: '2026-12-23T18:06:00Z' },
+        {
+          sha: 'aaaaaaa',
+          task: 'git-worker',
+          wave: 'explicit-wave',
+          seq: 10,
+          time: '2026-12-23T18:05:00Z',
+        },
+        {
+          sha: 'bbbbbbb',
+          task: 'env-worker',
+          wave: 'explicit-wave',
+          seq: 10,
+          time: '2026-12-23T18:05:00Z',
+        },
+        {
+          sha: 'ccccccc',
+          task: 'swarm-worker',
+          wave: 'wave-2',
+          seq: 11,
+          time: '2026-12-23T18:06:00Z',
+        },
       ]);
     });
 
     it('falls back to legacy commits format associating with entry.agent or first @mention', () => {
       const planJson = {
-        threads: [{ id: 'wave-legacy', title: 'Legacy', goal: 'g', tasks: ['api-worker', 'ui-worker'] }],
+        threads: [
+          { id: 'wave-legacy', title: 'Legacy', goal: 'g', tasks: ['api-worker', 'ui-worker'] },
+        ],
       };
       const entries = [
         {
@@ -133,9 +171,27 @@ describe('swarm.mjs', () => {
       const result = parseBoardLandedLines(entries, planJson);
       assert.equal(result.baseSha, null);
       assert.deepEqual(result.landed, [
-        { sha: '198720323', task: 'api-worker', wave: 'wave-legacy', seq: 2, time: '2026-12-23T17:00:00Z' },
-        { sha: '536a69c96', task: 'api-worker', wave: 'wave-legacy', seq: 2, time: '2026-12-23T17:00:00Z' },
-        { sha: 'deadbeef', task: 'ui-worker', wave: 'wave-legacy', seq: 3, time: '2026-12-23T17:01:00Z' },
+        {
+          sha: '198720323',
+          task: 'api-worker',
+          wave: 'wave-legacy',
+          seq: 2,
+          time: '2026-12-23T17:00:00Z',
+        },
+        {
+          sha: '536a69c96',
+          task: 'api-worker',
+          wave: 'wave-legacy',
+          seq: 2,
+          time: '2026-12-23T17:00:00Z',
+        },
+        {
+          sha: 'deadbeef',
+          task: 'ui-worker',
+          wave: 'wave-legacy',
+          seq: 3,
+          time: '2026-12-23T17:01:00Z',
+        },
       ]);
     });
 
@@ -152,10 +208,28 @@ describe('swarm.mjs', () => {
   describe('extractWorkerBriefs', () => {
     it('extracts kind=brief entries keyed by leading @mention with latest seq winning', () => {
       const entries = [
-        { seq: 1, agent: 'coordinator', kind: 'brief', time: 't1', text: '@api-worker first brief' },
+        {
+          seq: 1,
+          agent: 'coordinator',
+          kind: 'brief',
+          time: 't1',
+          text: '@api-worker first brief',
+        },
         { seq: 2, agent: 'coordinator', time: 't2', text: '@api-worker not a brief' },
-        { seq: 3, agent: 'coordinator', kind: 'brief', time: 't3', text: 'no leading mention @ui-worker' },
-        { seq: 4, agent: 'coordinator', kind: 'brief', time: 't4', text: '  @api-worker updated brief' },
+        {
+          seq: 3,
+          agent: 'coordinator',
+          kind: 'brief',
+          time: 't3',
+          text: 'no leading mention @ui-worker',
+        },
+        {
+          seq: 4,
+          agent: 'coordinator',
+          kind: 'brief',
+          time: 't4',
+          text: '  @api-worker updated brief',
+        },
         { seq: 5, agent: 'coordinator', kind: 'brief', time: 't5', text: '@ui-worker build ui' },
       ];
       assert.deepEqual(extractWorkerBriefs(entries), {
@@ -190,7 +264,12 @@ describe('swarm.mjs', () => {
 
     it('normalizes snapshot, summary, provenance, and briefs accurately', () => {
       const { swarmDir } = setupSwarm(appDataDir, convUuid, {
-        'swarm.json': { version: 1, backend: 'local', swarm_id: 's1', created_at: '2026-12-23T17:00:00Z' },
+        'swarm.json': {
+          version: 1,
+          backend: 'local',
+          swarm_id: 's1',
+          created_at: '2026-12-23T17:00:00Z',
+        },
         'plan.json': {
           goal: { title: 'Review Board', line: 'Build review board' },
           tasks: { 'api-worker': 'API', 'ui-worker': 'UI', 'old-worker': 'Old' },
@@ -204,15 +283,37 @@ describe('swarm.mjs', () => {
           members: {
             coordinator: { role: 'coordinator', phase: 'RUNNING' },
             'old-worker': { role: 'worker', phase: 'KILLED', killed: true },
-            'api-worker': { role: 'worker', desired_state: 'WORKING', workspace_mode: 'share', workspace: '/tmp/wt-api' },
+            'api-worker': {
+              role: 'worker',
+              desired_state: 'WORKING',
+              workspace_mode: 'share',
+              workspace: '/tmp/wt-api',
+            },
             'ui-worker': { role: 'worker', phase: 'WAITING', workspace_mode: 'inherit' },
           },
         },
-        'board.jsonl': [
-          JSON.stringify({ seq: 1, agent: 'coordinator', kind: 'brief', time: 't1', text: '@api-worker own api' }),
-          JSON.stringify({ seq: 2, agent: 'coordinator', time: 't2', text: 'gate: base=abc1234 wave=wave-1 landed: old-worker=0000111' }),
-          JSON.stringify({ seq: 3, agent: 'coordinator', time: 't3', text: 'gate: base=abc1234 wave=wave-2 landed: api-worker=2222333' }),
-        ].join('\n') + '\n',
+        'board.jsonl':
+          [
+            JSON.stringify({
+              seq: 1,
+              agent: 'coordinator',
+              kind: 'brief',
+              time: 't1',
+              text: '@api-worker own api',
+            }),
+            JSON.stringify({
+              seq: 2,
+              agent: 'coordinator',
+              time: 't2',
+              text: 'gate: base=abc1234 wave=wave-1 landed: old-worker=0000111',
+            }),
+            JSON.stringify({
+              seq: 3,
+              agent: 'coordinator',
+              time: 't3',
+              text: 'gate: base=abc1234 wave=wave-2 landed: api-worker=2222333',
+            }),
+          ].join('\n') + '\n',
       });
 
       const beforeFiles = listDirRecursive(swarmDir);
@@ -234,21 +335,32 @@ describe('swarm.mjs', () => {
 
       assert.deepEqual(state.snapshot.goal, { title: 'Review Board', line: 'Build review board' });
       assert.equal(state.snapshot.title, 'AGY Review Board Swarm');
-      assert.deepEqual(state.snapshot.tasks, { 'api-worker': 'API', 'ui-worker': 'UI', 'old-worker': 'Old' });
+      assert.deepEqual(state.snapshot.tasks, {
+        'api-worker': 'API',
+        'ui-worker': 'UI',
+        'old-worker': 'Old',
+      });
       assert.equal(state.snapshot.threads.length, 2);
       assert.equal(state.snapshot.members.coordinator.role, 'coordinator');
       assert.equal(state.snapshot.members['api-worker'].phase, 'WORKING');
       assert.equal(state.snapshot.members['api-worker'].workspace_mode, 'share');
       assert.equal(state.snapshot.members['api-worker'].workspace, '/tmp/wt-api');
       assert.equal(state.snapshot.members['old-worker'].killed, true);
-      assert.deepEqual(state.snapshot.briefs['api-worker'], { seq: 1, time: 't1', text: '@api-worker own api' });
+      assert.deepEqual(state.snapshot.briefs['api-worker'], {
+        seq: 1,
+        time: 't1',
+        text: '@api-worker own api',
+      });
 
       assert.equal(state.provenance.baseSha, 'abc1234');
       assert.equal(state.provenance.landed.length, 2);
 
       // Verify sinceSeq delta filtering
       const delta = watcher.readSwarmState(convUuid, { sinceSeq: 2 });
-      assert.deepEqual(delta.deltaEntries.map((e) => e.seq), [3]);
+      assert.deepEqual(
+        delta.deltaEntries.map((e) => e.seq),
+        [3],
+      );
       assert.equal(delta.latestSeq, 3);
 
       // Verify zero files written inside .system_generated/swarm/
@@ -257,7 +369,12 @@ describe('swarm.mjs', () => {
 
     it('falls back to plan.json goal.title and latest thread when all workers are killed', () => {
       setupSwarm(appDataDir, convUuid, {
-        'swarm.json': { version: 1, backend: 'local', swarm_id: 's2', created_at: '2026-12-23T17:00:00Z' },
+        'swarm.json': {
+          version: 1,
+          backend: 'local',
+          swarm_id: 's2',
+          created_at: '2026-12-23T17:00:00Z',
+        },
         'plan.json': {
           goal: { title: 'Plan Goal Title', line: 'One liner' },
           tasks: { w1: 't1' },
@@ -285,7 +402,12 @@ describe('swarm.mjs', () => {
 
     it('uses stat-keyed cache when unchanged, keeps last-good JSON on torn rewrite, and ignores torn final NDJSON line', () => {
       const { swarmDir } = setupSwarm(appDataDir, convUuid, {
-        'swarm.json': { version: 1, backend: 'local', swarm_id: 's3', created_at: '2026-12-23T17:00:00Z' },
+        'swarm.json': {
+          version: 1,
+          backend: 'local',
+          swarm_id: 's3',
+          created_at: '2026-12-23T17:00:00Z',
+        },
         'plan.json': {
           goal: { title: 'Cache Test', line: 'l' },
           tasks: { w1: 't1' },
@@ -328,7 +450,10 @@ describe('swarm.mjs', () => {
       // Restore valid updated members.json
       fs.writeFileSync(
         membersPath,
-        JSON.stringify({ title: 'Updated Title', members: { w1: { role: 'worker', phase: 'WAITING' } } }),
+        JSON.stringify({
+          title: 'Updated Title',
+          members: { w1: { role: 'worker', phase: 'WAITING' } },
+        }),
         'utf8',
       );
       const later = new Date(Date.now() + 10000);
@@ -366,13 +491,21 @@ describe('swarm.mjs', () => {
       // Reject non-allowlisted filenames and traversal attempts
       assert.equal(watcher.readPlanArtifact(convUuid, 'secret.md'), null);
       assert.equal(watcher.readPlanArtifact(convUuid, '../other/implementation_plan.md'), null);
-      assert.equal(watcher.readPlanArtifact(convUuid, '.system_generated/swarm/members.json'), null);
+      assert.equal(
+        watcher.readPlanArtifact(convUuid, '.system_generated/swarm/members.json'),
+        null,
+      );
       assert.equal(watcher.readPlanArtifact('../escape', 'implementation_plan.md'), null);
     });
 
     it('tails board.jsonl incrementally across multi-byte UTF-8, non-LF EOF, torn line completion, truncation, rewrite, and plan.json wave updates', () => {
       const { swarmDir } = setupSwarm(appDataDir, convUuid, {
-        'swarm.json': { version: 1, backend: 'local', swarm_id: 's-tail', created_at: '2026-12-23T17:00:00Z' },
+        'swarm.json': {
+          version: 1,
+          backend: 'local',
+          swarm_id: 's-tail',
+          created_at: '2026-12-23T17:00:00Z',
+        },
         'plan.json': {
           goal: { title: 'Tail Test', line: 'l' },
           tasks: { 'api-worker': 'API' },
@@ -417,7 +550,8 @@ describe('swarm.mjs', () => {
       );
 
       // (b) Append newline + genuinely torn trailing line, then complete it on the next append.
-      const line3Part1 = '\n{"seq":3,"agent":"api-worker","time":"t3","text":"landed: api-worker=bbbb222 — ';
+      const line3Part1 =
+        '\n{"seq":3,"agent":"api-worker","time":"t3","text":"landed: api-worker=bbbb222 — ';
       const line3Part2 = 'complete → 🎉"}\n';
       fs.appendFileSync(boardPath, line3Part1, 'utf8');
       const s3Torn = watcher.readSwarmState(convUuid);
@@ -455,7 +589,13 @@ describe('swarm.mjs', () => {
       );
 
       // (c1) Truncate board.jsonl -> full re-read.
-      const truncated = JSON.stringify({ seq: 10, agent: 'api-worker', time: 't10', text: 'landed: api-worker=cccc333' }) + '\n';
+      const truncated =
+        JSON.stringify({
+          seq: 10,
+          agent: 'api-worker',
+          time: 't10',
+          text: 'landed: api-worker=cccc333',
+        }) + '\n';
       fs.writeFileSync(boardPath, truncated, 'utf8');
       const laterTrunc = new Date(Date.now() + 10000);
       fs.utimesSync(boardPath, laterTrunc, laterTrunc);
@@ -467,7 +607,13 @@ describe('swarm.mjs', () => {
       );
 
       // (c2) Same-size in-place rewrite -> full re-read.
-      const rewritten = JSON.stringify({ seq: 11, agent: 'api-worker', time: 't11', text: 'landed: api-worker=dddd444' }) + '\n';
+      const rewritten =
+        JSON.stringify({
+          seq: 11,
+          agent: 'api-worker',
+          time: 't11',
+          text: 'landed: api-worker=dddd444',
+        }) + '\n';
       assert.equal(Buffer.byteLength(rewritten, 'utf8'), Buffer.byteLength(truncated, 'utf8'));
       fs.writeFileSync(boardPath, rewritten, 'utf8');
       const laterRewrite = new Date(Date.now() + 15000);
@@ -482,7 +628,12 @@ describe('swarm.mjs', () => {
 
     it('omits deltaEntries when includeEntries is false while preserving summary, provenance, and latestSeq', () => {
       setupSwarm(appDataDir, convUuid, {
-        'swarm.json': { version: 1, backend: 'local', swarm_id: 's-no-entries', created_at: '2026-12-23T17:00:00Z' },
+        'swarm.json': {
+          version: 1,
+          backend: 'local',
+          swarm_id: 's-no-entries',
+          created_at: '2026-12-23T17:00:00Z',
+        },
         'plan.json': {
           goal: { title: 'No Entries', line: 'l' },
           tasks: { w1: 't1' },
@@ -542,10 +693,16 @@ describe('swarm.mjs', () => {
         const id = `aaaaaaaa-bbbb-cccc-dddd-${suffix}`;
         ids.push(id);
         setupSwarm(appDataDir, id, {
-          'swarm.json': { version: 1, backend: 'local', swarm_id: `s-${i}`, created_at: '2026-12-23T17:00:00Z' },
+          'swarm.json': {
+            version: 1,
+            backend: 'local',
+            swarm_id: `s-${i}`,
+            created_at: '2026-12-23T17:00:00Z',
+          },
           'plan.json': { goal: { title: `Swarm ${i}`, line: 'l' }, tasks: {}, threads: [] },
           'members.json': { title: `Swarm ${i}`, members: {} },
-          'board.jsonl': JSON.stringify({ seq: 1, agent: 'coordinator', time: 't1', text: `msg ${i}` }) + '\n',
+          'board.jsonl':
+            JSON.stringify({ seq: 1, agent: 'coordinator', time: 't1', text: `msg ${i}` }) + '\n',
         });
         watcher.readSwarmState(id);
         watcher.listPlanArtifacts(id);

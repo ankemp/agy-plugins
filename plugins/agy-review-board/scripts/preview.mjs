@@ -22,9 +22,12 @@ const LAUNCHER_DIR = path.join(DIST_ROOT, 'launcher');
 const BRANCH_NAME = 'feat/preview-review';
 
 const GIT_IDENTITY_ARGS = [
-  '-c', 'user.name=Preview',
-  '-c', 'user.email=preview@example.com',
-  '-c', 'commit.gpgsign=false',
+  '-c',
+  'user.name=Preview',
+  '-c',
+  'user.email=preview@example.com',
+  '-c',
+  'commit.gpgsign=false',
 ];
 
 function assertBuiltBundle() {

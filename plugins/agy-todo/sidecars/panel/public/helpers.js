@@ -3,13 +3,13 @@
  * Exposed as window.AGYTodoHelpers in classic script tags and CommonJS module.exports in Node.
  */
 (function (root, factory) {
-  if (typeof module === "object" && module.exports) {
+  if (typeof module === 'object' && module.exports) {
     module.exports = factory();
   } else {
     root.AGYTodoHelpers = factory();
   }
-})(typeof globalThis !== "undefined" ? globalThis : this, function () {
-  "use strict";
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
 
   const HTML_ESCAPE_MAP = {
     '&': '&amp;',
@@ -127,9 +127,7 @@
       pendingUri = null;
       pendingNotes = null;
 
-      const run = inFlight
-        .catch(() => {})
-        .then(() => saveFn(uriToSave, notesToSave));
+      const run = inFlight.catch(() => {}).then(() => saveFn(uriToSave, notesToSave));
 
       inFlight = run.catch(() => {});
       return run;
@@ -166,9 +164,7 @@
    * @returns {string[]}
    */
   function extractWorkspaceUrisFromMetadata(data) {
-    const metaEvent =
-      data?.response?.conversationMetadata ||
-      data?.response?.conversation_metadata;
+    const metaEvent = data?.response?.conversationMetadata || data?.response?.conversation_metadata;
     const meta = metaEvent?.metadata;
     if (!meta || typeof meta !== 'object') {
       return [];
@@ -349,7 +345,8 @@
       return '';
     }
     const displayName = typeof scratchpad.displayName === 'string' ? scratchpad.displayName : '';
-    const canonicalPath = typeof scratchpad.canonicalPath === 'string' ? scratchpad.canonicalPath : '';
+    const canonicalPath =
+      typeof scratchpad.canonicalPath === 'string' ? scratchpad.canonicalPath : '';
     const links = (Array.isArray(scratchpad.links) ? scratchpad.links : []).map((link) => ({
       id: link && link.id != null ? String(link.id) : '',
       label: link && typeof link.label === 'string' ? link.label : '',
@@ -387,11 +384,9 @@
     const encodedSegments = normalized
       .slice(1)
       .split('/')
-      .map((segment, index) => (
-        index === 0 && /^[A-Za-z]:$/.test(segment)
-          ? segment
-          : encodeURIComponent(segment)
-      ));
+      .map((segment, index) =>
+        index === 0 && /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment),
+      );
 
     return 'file:///' + encodedSegments.join('/');
   }

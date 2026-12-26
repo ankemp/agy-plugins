@@ -51,7 +51,8 @@ function pruneStaleOpenRounds(openRounds, nowMs = Date.now()) {
     if (!entry || typeof entry !== 'object') {
       continue;
     }
-    const createdMs = typeof entry.createdAt === 'string' ? Date.parse(entry.createdAt) : Number.NaN;
+    const createdMs =
+      typeof entry.createdAt === 'string' ? Date.parse(entry.createdAt) : Number.NaN;
     if (Number.isFinite(createdMs) && createdMs < cutoff) {
       continue;
     }
@@ -153,12 +154,24 @@ function normalizeBranchState(raw, repoRoot, branch) {
     version: 1,
     repoRoot: typeof raw.repoRoot === 'string' ? raw.repoRoot : repoRoot,
     branch: typeof raw.branch === 'string' ? raw.branch : branch,
-    baseRefOverride: typeof raw.baseRefOverride === 'string' && raw.baseRefOverride.length > 0 ? raw.baseRefOverride : null,
-    recordedBaseSha: typeof raw.recordedBaseSha === 'string' && raw.recordedBaseSha.length > 0 ? raw.recordedBaseSha : null,
-    provenance: raw.provenance && typeof raw.provenance === 'object' && !Array.isArray(raw.provenance) ? { ...raw.provenance } : {},
+    baseRefOverride:
+      typeof raw.baseRefOverride === 'string' && raw.baseRefOverride.length > 0
+        ? raw.baseRefOverride
+        : null,
+    recordedBaseSha:
+      typeof raw.recordedBaseSha === 'string' && raw.recordedBaseSha.length > 0
+        ? raw.recordedBaseSha
+        : null,
+    provenance:
+      raw.provenance && typeof raw.provenance === 'object' && !Array.isArray(raw.provenance)
+        ? { ...raw.provenance }
+        : {},
     rounds: Array.isArray(raw.rounds) ? [...raw.rounds] : [],
     comments: Array.isArray(raw.comments) ? [...raw.comments] : [],
-    viewed: raw.viewed && typeof raw.viewed === 'object' && !Array.isArray(raw.viewed) ? { ...raw.viewed } : {},
+    viewed:
+      raw.viewed && typeof raw.viewed === 'object' && !Array.isArray(raw.viewed)
+        ? { ...raw.viewed }
+        : {},
   };
 }
 
@@ -311,7 +324,8 @@ export function createStateStore(dataDir) {
       return structuredClone(openRoundsCache.value);
     }
     const parsed = readJsonOrNull(openRoundsPath);
-    const value = !parsed || typeof parsed !== 'object' || Array.isArray(parsed) ? {} : { ...parsed };
+    const value =
+      !parsed || typeof parsed !== 'object' || Array.isArray(parsed) ? {} : { ...parsed };
     openRoundsCache = { statKey, value };
     return structuredClone(value);
   }
@@ -391,7 +405,10 @@ export function createStateStore(dataDir) {
     return structuredClone(list);
   }
 
-  function markMatchingOpenRoundAwaitingReply(openRounds, { conversationId, repoHash, branchSlug, roundId }) {
+  function markMatchingOpenRoundAwaitingReply(
+    openRounds,
+    { conversationId, repoHash, branchSlug, roundId },
+  ) {
     let changed = false;
 
     if (typeof conversationId === 'string' && conversationId.length > 0) {
@@ -511,7 +528,8 @@ export function createStateStore(dataDir) {
         }
         if (
           markMatchingOpenRoundAwaitingReply(openRounds, {
-            conversationId: typeof result.conversationId === 'string' ? result.conversationId : null,
+            conversationId:
+              typeof result.conversationId === 'string' ? result.conversationId : null,
             repoHash: paths.repoHash,
             branchSlug: paths.branchSlug,
             roundId: round.roundId,
@@ -654,7 +672,8 @@ export function createStateStore(dataDir) {
       }
 
       const entryBaseSha = baseSha ?? state.recordedBaseSha ?? null;
-      const convId = typeof conversationId === 'string' && conversationId.length > 0 ? conversationId : null;
+      const convId =
+        typeof conversationId === 'string' && conversationId.length > 0 ? conversationId : null;
 
       for (const [sha, item] of collapsed.entries()) {
         const existing = state.provenance[sha];
@@ -707,7 +726,10 @@ export function createStateStore(dataDir) {
   function addComment(repoRoot, branch, input) {
     return withBranchState(repoRoot, branch, ({ paths, state }) => {
       const comment = {
-        id: typeof input?.id === 'string' && input.id.length > 0 ? input.id : `c-${crypto.randomUUID()}`,
+        id:
+          typeof input?.id === 'string' && input.id.length > 0
+            ? input.id
+            : `c-${crypto.randomUUID()}`,
         filePath: typeof input?.filePath === 'string' ? input.filePath : '',
         side: input?.side === 'deletions' ? 'deletions' : 'additions',
         lineNumber: Number.isInteger(input?.lineNumber) ? input.lineNumber : 0,
@@ -725,7 +747,8 @@ export function createStateStore(dataDir) {
             ? input.createdAt
             : new Date().toISOString(),
         resolved: Boolean(input?.resolved),
-        roundId: typeof input?.roundId === 'string' && input.roundId.length > 0 ? input.roundId : null,
+        roundId:
+          typeof input?.roundId === 'string' && input.roundId.length > 0 ? input.roundId : null,
       };
       state.comments.push(comment);
       writeJsonCached(paths.statePath, state);
@@ -780,7 +803,15 @@ export function createStateStore(dataDir) {
   function createReviewRound(
     repoRoot,
     branch,
-    { conversationId = null, mode, preReviewSha = null, unbornHead, commentIds, generalNote = '', registerOpen },
+    {
+      conversationId = null,
+      mode,
+      preReviewSha = null,
+      unbornHead,
+      commentIds,
+      generalNote = '',
+      registerOpen,
+    },
   ) {
     return withBranchState(repoRoot, branch, ({ paths, state }) => {
       const maxIndex = state.rounds.reduce((max, r) => (r.index > max ? r.index : max), 0);

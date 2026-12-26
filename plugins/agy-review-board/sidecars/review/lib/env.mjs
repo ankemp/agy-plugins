@@ -32,7 +32,10 @@ function hasBrainDir(candidate) {
   }
 }
 
-import { isWithinRoot as sharedIsWithinRoot, tryRealpath as sharedTryRealpath } from '@agy/plugin-utils';
+import {
+  isWithinRoot as sharedIsWithinRoot,
+  tryRealpath as sharedTryRealpath,
+} from '@agy/plugin-utils';
 
 function isWithinRoot(realTarget, realRoot) {
   if (realRoot === path.sep) {

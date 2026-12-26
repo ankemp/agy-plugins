@@ -38,9 +38,21 @@ const STATIC_ROUTES = [
   { path: '/styles.css', file: 'styles.css', contentType: 'text/css; charset=utf-8' },
   { path: '/app.js', file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
   { path: '/helpers.js', file: 'helpers.js', contentType: 'application/javascript; charset=utf-8' },
-  { path: '/notes-editor.js', file: 'notes-editor.js', contentType: 'application/javascript; charset=utf-8' },
-  { path: '/vendor/sidecar-ui.js', file: 'vendor/sidecar-ui.js', contentType: 'application/javascript; charset=utf-8' },
-  { path: '/vendor/cm6-bundle.js', file: 'vendor/cm6-bundle.js', contentType: 'application/javascript; charset=utf-8' },
+  {
+    path: '/notes-editor.js',
+    file: 'notes-editor.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
+  {
+    path: '/vendor/sidecar-ui.js',
+    file: 'vendor/sidecar-ui.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
+  {
+    path: '/vendor/cm6-bundle.js',
+    file: 'vendor/cm6-bundle.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
 ];
 
 const STANDALONE_THEME_PRESETS = {
@@ -59,8 +71,10 @@ const STANDALONE_THEME_PRESETS = {
     '--placeholder': '#9da5ab',
     '--error': '#cb3d3d',
     '--ring': 'rgba(0, 122, 204, 0.70)',
-    '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-    '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+    '--font-family':
+      '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+    '--editor-font-family':
+      '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
   },
   dark: {
     '--background': '#111318',
@@ -77,8 +91,10 @@ const STANDALONE_THEME_PRESETS = {
     '--placeholder': '#69707d',
     '--error': '#ef6461',
     '--ring': 'rgba(59, 158, 255, 0.70)',
-    '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-    '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+    '--font-family':
+      '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+    '--editor-font-family':
+      '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
   },
 };
 
@@ -94,12 +110,7 @@ function buildResponse(ResponseCtor, status, contentType, body) {
 }
 
 function jsonResponse(ResponseCtor, status, payload) {
-  return buildResponse(
-    ResponseCtor,
-    status,
-    'application/json',
-    JSON.stringify(payload),
-  );
+  return buildResponse(ResponseCtor, status, 'application/json', JSON.stringify(payload));
 }
 
 function wrapApiHandler(ResponseCtor, handler) {
@@ -309,10 +320,7 @@ function isAllowedHostAndOrigin(req, boundPort) {
     return false;
   }
   const host = rawHost.trim().toLowerCase();
-  const allowedHosts = new Set([
-    `${BIND_HOST}:${boundPort}`,
-    `localhost:${boundPort}`,
-  ]);
+  const allowedHosts = new Set([`${BIND_HOST}:${boundPort}`, `localhost:${boundPort}`]);
   if (!allowedHosts.has(host)) {
     return false;
   }
@@ -343,9 +351,7 @@ function hasJsonContentType(req) {
 
 function startStandaloneServer(store, port, fileStore, editorRunner, uiToken) {
   const sessionToken =
-    uiToken ||
-    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
-    randomBytes(16).toString('hex');
+    uiToken || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
   const standalonePreloadJs = createMockPreloadScript({
     token: sessionToken,
     includeUi: false,
@@ -519,12 +525,7 @@ export async function startServer(options = {}) {
 
     for (const route of STATIC_ROUTES) {
       app.page(route.path, () =>
-        buildResponse(
-          ResponseCtor,
-          200,
-          route.contentType,
-          readPublicAsset(route.file),
-        ),
+        buildResponse(ResponseCtor, 200, route.contentType, readPublicAsset(route.file)),
       );
     }
 
@@ -554,9 +555,7 @@ export async function startServer(options = {}) {
       : DEFAULT_STANDALONE_PORT);
 
   const uiToken =
-    options.uiToken ||
-    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
-    randomBytes(16).toString('hex');
+    options.uiToken || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
 
   return startStandaloneServer(store, port, fileStore, editorRunner, uiToken);
 }

@@ -14,10 +14,7 @@ export const EXCLUDED_PROJECT_FILES = new Set([
  * @returns {Promise<{ data: Record<string, unknown>, mtimeMs: number }>}
  */
 export async function readProjectFile(filePath) {
-  const [stat, raw] = await Promise.all([
-    fs.stat(filePath),
-    fs.readFile(filePath, 'utf8'),
-  ]);
+  const [stat, raw] = await Promise.all([fs.stat(filePath), fs.readFile(filePath, 'utf8')]);
   return {
     data: JSON.parse(raw),
     mtimeMs: stat.mtimeMs,
@@ -58,9 +55,7 @@ function parseEnvironments(data) {
   return envs
     .filter((env) => env && typeof env === 'object')
     .map((env) => {
-      const resources = Array.isArray(env?.resources?.resources)
-        ? env.resources.resources
-        : [];
+      const resources = Array.isArray(env?.resources?.resources) ? env.resources.resources : [];
       const folderUris = resources
         .map((r) => r?.folderUri ?? r?.gitFolder?.folderUri)
         .filter((uri) => typeof uri === 'string');
