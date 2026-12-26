@@ -3021,6 +3021,532 @@ describe('review router and standalone server', () => {
     router.close();
     hub.close();
   });
+
+  test('27. state-only SSE mutations reuse cached git/swarm state with 0 git calls and exact ETag parity', { timeout: 15_000 }, async () => {
+    const tmpRepo = makeTempDir('agy-router-state-sse-repo-');
+    const tmpWt = makeTempDir('agy-router-state-sse-wt-');
+    const tmpData = makeTempDir('agy-router-state-sse-data-');
+    const tmpAppData = makeTempDir('agy-router-state-sse-appdata-');
+    tmpRoots.push(tmpRepo, tmpWt, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const { baseSha, planSha } = initFixtureRepo(realTmpRepo);
+
+    const wtPath = path.join(tmpWt, 'worker-1');
+    runGitSync(realTmpRepo, ['worktree', 'add', '-b', 'wt/state-sse-worker', wtPath, 'HEAD']);
+    const realWtPath = fs.realpathSync(wtPath);
+    fs.writeFileSync(path.join(realWtPath, 'worker-note.txt'), 'worker edit\n', 'utf8');
+
+    const sConvId = '77777777-aaaa-bbbb-cccc-888888888888';
+    const swarmDir = path.join(tmpAppData, 'brain', sConvId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'native', swarm_id: 'state-sse-swarm', created_at: '2026-01-01T00:00:00Z' }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'State SSE Swarm',
+        members: {
+          'worker-1': {
+            role: 'worker',
+            phase: 'WORKING',
+            workspace_mode: 'share',
+            workspace: realWtPath,
+          },
+        },
+        threads: [{ id: 'wave-1', tasks: ['worker-1'] }],
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'board.jsonl'),
+      `${JSON.stringify({ seq: 1, type: 'status', worker: 'worker-1', text: 'working' })}\n`,
+      'utf8',
+    );
+
+    const gitCounts = {
+      detectGitRoots: 0,
+      getWorktreeChanges: 0,
+      resolveBaseRef: 0,
+      getBranchDiffSummary: 0,
+      listCommits: 0,
+    };
+    const countedGit = {
+      ...git,
+      async detectGitRoots(...args) {
+        gitCounts.detectGitRoots += 1;
+        return git.detectGitRoots(...args);
+      },
+      async getWorktreeChanges(...args) {
+        gitCounts.getWorktreeChanges += 1;
+        return git.getWorktreeChanges(...args);
+      },
+      async resolveBaseRef(...args) {
+        gitCounts.resolveBaseRef += 1;
+        return git.resolveBaseRef(...args);
+      },
+      async getBranchDiffSummary(...args) {
+        gitCounts.getBranchDiffSummary += 1;
+        return git.getBranchDiffSummary(...args);
+      },
+      async listCommits(...args) {
+        gitCounts.listCommits += 1;
+        return git.listCommits(...args);
+      },
+    };
+    const resetCounts = () => {
+      gitCounts.detectGitRoots = 0;
+      gitCounts.getWorktreeChanges = 0;
+      gitCounts.resolveBaseRef = 0;
+      gitCounts.getBranchDiffSummary = 0;
+      gitCounts.listCommits = 0;
+    };
+
+    const hub = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git: countedGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        srvUrl,
+        '/api/context',
+        { conversationId: sConvId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      const revCtrl = new AbortController();
+      const revResp = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: sConvId, repoRoot: realTmpRepo }),
+        signal: revCtrl.signal,
+      });
+      const revReader = readSseEvents(revResp);
+      const revInit = await revReader.next();
+      assert.equal(revInit.event, 'snapshot');
+      assert.equal(revInit.data.worktrees.length, 1);
+      assert.equal(revInit.data.latestSeq, 1);
+      assert.equal(revInit.data.deltaEntries.length, 1);
+
+      const sumCtrl = new AbortController();
+      const sumResp = await fetch(`${srvUrl}/api/launcher/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: sConvId, repoRoot: realTmpRepo }),
+        signal: sumCtrl.signal,
+      });
+      const sumReader = readSseEvents(sumResp);
+      const sumInit = await sumReader.next();
+      assert.equal(sumInit.event, 'summary');
+      assert.equal(hub.hasActiveWatch(realTmpRepo), true);
+
+      // Reset counters after initial hydration.
+      resetCounts();
+
+      // 1) POST /api/review/viewed
+      const viewedRes = await postJson(
+        srvUrl,
+        '/api/review/viewed',
+        {
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          filePath: 'plan-file.txt',
+          shaOrHash: revInit.data.files[0]?.contentHash ?? 'hash',
+          viewed: true,
+        },
+        UI_TOKEN,
+      );
+      assert.equal(viewedRes.status, 200);
+      const revViewed = await revReader.next();
+      assert.equal(revViewed.event, 'snapshot');
+      assert.ok(revViewed.data.viewed['plan-file.txt']);
+      assert.deepEqual(revViewed.data.deltaEntries, []);
+      assert.equal(revViewed.data.latestSeq, 1);
+      const sumViewed = await sumReader.next();
+      assert.equal(sumViewed.event, 'summary');
+      assert.equal(gitCounts.detectGitRoots, 0, 'viewed SSE update must not call git.detectGitRoots');
+      assert.equal(gitCounts.getWorktreeChanges, 0, 'viewed SSE update must not call git.getWorktreeChanges');
+      assert.equal(gitCounts.resolveBaseRef, 0);
+      assert.equal(gitCounts.getBranchDiffSummary, 0);
+      assert.equal(gitCounts.listCommits, 0);
+
+      // 2) POST /api/review/comments/add
+      const addRes = await postJson(
+        srvUrl,
+        '/api/review/comments/add',
+        {
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          filePath: 'plan-file.txt',
+          side: 'additions',
+          lineNumber: 1,
+          body: 'First state-only comment',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(addRes.status, 200);
+      const commentId = addRes.json.comment.id;
+      const revAdded = await revReader.next();
+      assert.equal(revAdded.event, 'snapshot');
+      assert.equal(revAdded.data.comments.length, 1);
+      const sumAdded = await sumReader.next();
+      assert.equal(sumAdded.event, 'summary');
+      assert.equal(sumAdded.data.unresolvedCommentCount, 1);
+
+      // 3) POST /api/review/comments/update
+      const updRes = await postJson(
+        srvUrl,
+        '/api/review/comments/update',
+        {
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          id: commentId,
+          body: 'Updated state-only comment',
+          resolved: true,
+        },
+        UI_TOKEN,
+      );
+      assert.equal(updRes.status, 200);
+      const revUpdated = await revReader.next();
+      assert.equal(revUpdated.event, 'snapshot');
+      assert.equal(revUpdated.data.comments[0].body, 'Updated state-only comment');
+      assert.equal(revUpdated.data.comments[0].resolved, true);
+      const sumUpdated = await sumReader.next();
+      assert.equal(sumUpdated.event, 'summary');
+      assert.equal(sumUpdated.data.unresolvedCommentCount, 0);
+
+      // 4) POST /api/review/comments/delete
+      const delRes = await postJson(
+        srvUrl,
+        '/api/review/comments/delete',
+        {
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          id: commentId,
+        },
+        UI_TOKEN,
+      );
+      assert.equal(delRes.status, 200);
+      const revDeleted = await revReader.next();
+      assert.equal(revDeleted.event, 'snapshot');
+      assert.equal(revDeleted.data.comments.length, 0);
+      const sumDeleted = await sumReader.next();
+      assert.equal(sumDeleted.event, 'summary');
+      assert.equal(sumDeleted.data.unresolvedCommentCount, 0);
+
+      assert.equal(gitCounts.detectGitRoots, 0, 'all state-only SSE mutations must make 0 detectGitRoots calls');
+      assert.equal(gitCounts.getWorktreeChanges, 0, 'all state-only SSE mutations must make 0 getWorktreeChanges calls');
+      assert.equal(gitCounts.resolveBaseRef, 0);
+      assert.equal(gitCounts.getBranchDiffSummary, 0);
+      assert.equal(gitCounts.listCommits, 0);
+
+      // Verify identical ETag against fresh direct full snapshots.
+      const directSnap = await postJson(
+        srvUrl,
+        '/api/review/snapshot',
+        { conversationId: sConvId, repoRoot: realTmpRepo },
+        UI_TOKEN,
+      );
+      assert.equal(directSnap.status, 200);
+      assert.equal(
+        revDeleted.data.etag,
+        directSnap.json.etag,
+        'state-only review SSE ETag must match direct full snapshot ETag',
+      );
+      const directSum = await postJson(
+        srvUrl,
+        '/api/launcher/summary',
+        { conversationId: sConvId, repoRoot: realTmpRepo },
+        UI_TOKEN,
+      );
+      assert.equal(directSum.status, 200);
+      assert.equal(
+        sumDeleted.data.etag,
+        directSum.json.etag,
+        'state-only launcher SSE ETag must match direct full summary ETag',
+      );
+
+      // 5) POST /api/review/base-ref MUST trigger full git recompute and update baseRefInfo/commits/files.
+      resetCounts();
+      const baseRefRes = await postJson(
+        srvUrl,
+        '/api/review/base-ref',
+        {
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          baseRef: planSha,
+        },
+        UI_TOKEN,
+      );
+      assert.equal(baseRefRes.status, 200);
+      const revBaseRef = await revReader.next();
+      assert.equal(revBaseRef.event, 'snapshot');
+      assert.equal(revBaseRef.data.baseRefInfo.baseSha, planSha);
+      assert.equal(revBaseRef.data.commits.length, 1);
+      const sumBaseRef = await sumReader.next();
+      assert.equal(sumBaseRef.event, 'summary');
+      assert.ok(gitCounts.detectGitRoots >= 1, 'base-ref mutation must trigger full git recompute');
+      assert.ok(gitCounts.getWorktreeChanges >= 1, 'base-ref mutation must recompute worktrees');
+
+      // Reset baseRef back to baseSha and verify tracked file edit triggers full git recompute.
+      await postJson(
+        srvUrl,
+        '/api/review/base-ref',
+        { repoRoot: realTmpRepo, branch: 'feat/review', baseRef: baseSha },
+        UI_TOKEN,
+      );
+      await revReader.next();
+      await sumReader.next();
+      resetCounts();
+
+      fs.writeFileSync(path.join(realTmpRepo, 'README.md'), 'modified line\n', 'utf8');
+      const revGitEdit = await revReader.next();
+      assert.equal(revGitEdit.event, 'snapshot');
+      assert.ok(revGitEdit.data.files.some((f) => f.path === 'README.md'));
+      assert.ok(gitCounts.detectGitRoots >= 1, 'tracked file modification must trigger full git recompute');
+
+      revCtrl.abort();
+      sumCtrl.abort();
+      await revReader.close();
+      await sumReader.close();
+    } finally {
+      hub.close();
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  test('28. SSE state-only fast path falls back on degraded, unwatched, aborted git scope, and compared round SHA change', { timeout: 15_000 }, async () => {
+    const tmpRepo = makeTempDir('agy-router-state-fb-repo-');
+    const tmpData = makeTempDir('agy-router-state-fb-data-');
+    const tmpAppData = makeTempDir('agy-router-state-fb-appdata-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const { planSha, oneOffSha } = initFixtureRepo(realTmpRepo);
+    const fbConvId = '88888888-aaaa-bbbb-cccc-999999999999';
+
+    // Part A: degraded: true, hasActiveWatch: false, and aborted in-flight 'git' scope followed by 'state' scope.
+    let activeWatch = true;
+    let subscriberCallback = null;
+    let fakeRev = 1;
+    const fakeHub = {
+      subscribe(_targets, onEvent) {
+        subscriberCallback = onEvent;
+        return {
+          updateTargets() {},
+          unsubscribe() {
+            subscriberCallback = null;
+          },
+        };
+      },
+      onRepoInvalidated() {
+        return () => {};
+      },
+      hasActiveWatch() {
+        return activeWatch;
+      },
+      notifyMutation() {},
+      getRevision() {
+        return fakeRev;
+      },
+      close() {},
+    };
+
+    let detectCalls = 0;
+    let blockNextDetect = false;
+    let detectEnteredResolve = null;
+    let detectGateResolve = null;
+    const controlledGit = {
+      ...git,
+      async detectGitRoots(...args) {
+        detectCalls += 1;
+        if (blockNextDetect) {
+          blockNextDetect = false;
+          detectEnteredResolve?.();
+          await new Promise((resolve) => {
+            detectGateResolve = resolve;
+          });
+        }
+        return git.detectGitRoots(...args);
+      },
+    };
+
+    const stateStore = createStateStore(tmpData);
+    const router = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git: controlledGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: stateStore,
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: fakeHub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        srvUrl,
+        '/api/context',
+        { conversationId: fbConvId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      const ctrl = new AbortController();
+      const resp = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: fbConvId, repoRoot: realTmpRepo }),
+        signal: ctrl.signal,
+      });
+      const reader = readSseEvents(resp);
+      await reader.next();
+      assert.ok(subscriberCallback, 'expected subscriber callback');
+
+      // 1) degraded: true with scope ['state'] must run full recompute.
+      detectCalls = 0;
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', { shaOrHash: 'h1', viewed: true });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: true });
+      const evtDegraded = await reader.next();
+      assert.equal(evtDegraded.event, 'snapshot');
+      assert.equal(detectCalls, 1, 'degraded: true must bypass state-only cache');
+
+      // 2) hasActiveWatch: false with scope ['state'] must run full recompute.
+      detectCalls = 0;
+      activeWatch = false;
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', { shaOrHash: 'h1', viewed: false });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: false });
+      const evtUnwatched = await reader.next();
+      assert.equal(evtUnwatched.event, 'snapshot');
+      assert.equal(detectCalls, 1, 'hasActiveWatch: false must bypass state-only cache');
+      activeWatch = true;
+
+      // 3) Aborted in-flight 'git' recompute followed by 'state' event must preserve 'git' scope.
+      detectCalls = 0;
+      blockNextDetect = true;
+      const detectEntered = new Promise((resolve) => { detectEnteredResolve = resolve; });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['git'], degraded: false });
+      await detectEntered;
+      assert.equal(detectCalls, 1);
+
+      // Now trigger a state-only event while the 'git' recompute is still in flight.
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'oneoff.txt', { shaOrHash: 'h2', viewed: true });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: false });
+      detectGateResolve?.();
+
+      const evtAfterAbort = await reader.next();
+      assert.equal(evtAfterAbort.event, 'snapshot');
+      assert.equal(detectCalls, 2, 'aborted git recompute followed by state event must still run full git recompute');
+
+      ctrl.abort();
+      await reader.close();
+    } finally {
+      await new Promise((resolve) => srv.close(() => resolve()));
+      router.close();
+    }
+
+    // Part B: Compared round postReviewSha change falls back to full recompute even on state-only scope.
+    const hub2 = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    let detectCalls2 = 0;
+    const countedGit2 = {
+      ...git,
+      async detectGitRoots(...args) {
+        detectCalls2 += 1;
+        return git.detectGitRoots(...args);
+      },
+    };
+    const stateStore2 = createStateStore(tmpData);
+    const { round } = stateStore2.createReviewRound(realTmpRepo, 'feat/review', {
+      conversationId: fbConvId,
+      mode: 'quick-fix',
+      preReviewSha: planSha,
+      registerOpen: true,
+    });
+
+    const router2 = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git: countedGit2,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: stateStore2,
+      agent: { async sendReviewMessage() { return { ok: true }; } },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub2,
+    });
+    const srv2 = await createStandaloneServer({ router: router2, uiToken: UI_TOKEN, port: 0 });
+    const srv2Url = `http://127.0.0.1:${srv2.address().port}`;
+    try {
+      await postJson(
+        srv2Url,
+        '/api/context',
+        { conversationId: fbConvId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+      const ctrl2 = new AbortController();
+      const resp2 = await fetch(`${srv2Url}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: fbConvId,
+          repoRoot: realTmpRepo,
+          compareRoundId: round.roundId,
+        }),
+        signal: ctrl2.signal,
+      });
+      const reader2 = readSseEvents(resp2);
+      const init2 = await reader2.next();
+      assert.equal(init2.event, 'snapshot');
+      assert.equal(init2.data.baseRefInfo.baseSha, planSha);
+
+      // Closing the round updates postReviewSha (which emits scope: 'state').
+      // Because compareRoundId's postReviewSha changed, the stream must fall back to full git recompute.
+      detectCalls2 = 0;
+      const closeRes = await postJson(
+        srv2Url,
+        '/api/review/rounds/update',
+        {
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          roundId: round.roundId,
+          action: 'close',
+          keepShas: [oneOffSha],
+          postReviewSha: oneOffSha,
+        },
+        UI_TOKEN,
+      );
+      assert.equal(closeRes.status, 200);
+
+      const evtClosed = await reader2.next();
+      assert.equal(evtClosed.event, 'snapshot');
+      assert.equal(evtClosed.data.baseRefInfo.baseSha, oneOffSha);
+      assert.ok(detectCalls2 >= 1, 'compared round postReviewSha change must fall back to full git recompute');
+
+      ctrl2.abort();
+      await reader2.close();
+    } finally {
+      hub2.close();
+      await new Promise((resolve) => srv2.close(() => resolve()));
+    }
+  });
 });
 
 describe('image blob route, magic-byte sniffing, and LFS detection', () => {
