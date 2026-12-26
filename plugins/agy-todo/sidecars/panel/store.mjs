@@ -1,5 +1,4 @@
 import { existsSync, promises as fsp, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
@@ -11,6 +10,8 @@ import {
   workspaceUriToPath,
   writeJsonAtomicAsync,
 } from '@agy/plugin-utils';
+
+import { createKeyedQueue, quarantineCorruptFile, resolveDataDir } from './store-utils.mjs';
 
 export { withFileLock };
 
@@ -177,10 +178,6 @@ export async function resolveProjectAsync(workspaceInput) {
   return { projectKey, canonicalPath, displayName };
 }
 
-function defaultDataDir() {
-  return join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-todo', 'panel', 'data');
-}
-
 function emptyScratchpad(project) {
   return {
     version: 1,
@@ -207,19 +204,6 @@ function normalizeScratchpad(raw, project) {
   };
 }
 
-async function quarantineCorruptFileAsync(filePath, baseName) {
-  const dir = dirname(filePath);
-  const ts = Date.now();
-  let target = join(dir, `${baseName}.corrupt.${ts}.json`);
-  try {
-    await fsp.access(target);
-    target = join(dir, `${baseName}.corrupt.${ts}.${randomUUID().slice(0, 8)}.json`);
-  } catch {
-    // target does not exist
-  }
-  await fsp.rename(filePath, target);
-}
-
 function requireNonEmptyString(value, fieldName) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new ValidationError(`${fieldName} is required`);
@@ -231,33 +215,15 @@ function requireNonEmptyString(value, fieldName) {
  * Create an atomic, per-project serialized JSON scratchpad store.
  */
 export function createStore(options = {}) {
-  const dataDir =
-    options.dataDir ||
-    process.env.AGY_TODO_DATA_DIR ||
-    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
-    defaultDataDir();
+  const dataDir = resolveDataDir(options);
 
   const projectsDir = join(dataDir, 'projects');
   const indexFile = join(dataDir, 'index.json');
-  const projectQueues = new Map();
+  const enqueueProject = createKeyedQueue();
   let indexQueue = Promise.resolve();
 
   function projectFilePath(projectKey) {
     return join(projectsDir, `${projectKey}.json`);
-  }
-
-  function enqueueProject(projectKey, task) {
-    const prev = projectQueues.get(projectKey) ?? Promise.resolve();
-    const next = prev.then(task);
-    const tail = next
-      .catch(() => {})
-      .finally(() => {
-        if (projectQueues.get(projectKey) === tail) {
-          projectQueues.delete(projectKey);
-        }
-      });
-    projectQueues.set(projectKey, tail);
-    return next;
   }
 
   function enqueueIndexUpdate(project, updatedAt) {
@@ -269,7 +235,7 @@ export function createStore(options = {}) {
           rawIndex = await fsp.readFile(indexFile, 'utf8');
         } catch (error) {
           if (!error || error.code !== 'ENOENT') {
-            await quarantineCorruptFileAsync(indexFile, 'index');
+            await quarantineCorruptFile(indexFile, 'index');
           }
         }
         if (rawIndex !== null) {
@@ -278,10 +244,10 @@ export function createStore(options = {}) {
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
               indexData = parsed;
             } else {
-              await quarantineCorruptFileAsync(indexFile, 'index');
+              await quarantineCorruptFile(indexFile, 'index');
             }
           } catch {
-            await quarantineCorruptFileAsync(indexFile, 'index');
+            await quarantineCorruptFile(indexFile, 'index');
           }
         }
         indexData[project.projectKey] = {
@@ -305,7 +271,7 @@ export function createStore(options = {}) {
       if (error && error.code === 'ENOENT') {
         return emptyScratchpad(project);
       }
-      await quarantineCorruptFileAsync(filePath, project.projectKey);
+      await quarantineCorruptFile(filePath, project.projectKey);
       return emptyScratchpad(project);
     }
 
@@ -316,7 +282,7 @@ export function createStore(options = {}) {
       }
       return normalizeScratchpad(parsed, project);
     } catch {
-      await quarantineCorruptFileAsync(filePath, project.projectKey);
+      await quarantineCorruptFile(filePath, project.projectKey);
       return emptyScratchpad(project);
     }
   }
