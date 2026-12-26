@@ -1,0 +1,545 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execFile as execFileCb } from 'node:child_process';
+import { promisify } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createTestSandbox, createGitRepoWithWorktree, writeProjectJson } from './helpers.mjs';
+import { pathToFileUri } from '../src/core/paths.mjs';
+import {
+  loadProjectsAndReferencedPaths,
+  listUserProjects,
+  listAllReferencedWorktreePaths,
+} from '../src/core/projects-store.mjs';
+import { scanCruft } from '../src/core/cruft-scanner.mjs';
+import { getFullState } from '../src/core/operations.mjs';
+import { createMcpServer, OPEN_MANAGER_MAX_PAYLOAD_BYTES } from '../src/server/server.mjs';
+import { extractHydratedState, createInitialHydrationController } from '../src/ui/hydration.mjs';
+
+const execFile = promisify(execFileCb);
+
+async function connectTestPair(serverOptions) {
+  const server = createMcpServer(serverOptions);
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return {
+    server,
+    client,
+    close: async () => {
+      await client.close();
+      await server.close();
+    },
+  };
+}
+
+test('getFullState reads each project JSON file at most once per call and preserves internal/corrupt/dangling handling', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const wt1 = await createGitRepoWithWorktree(sb, 'repo-one', 'env-one', { withRemote: true });
+    const sidecarWt = path.join(sb.worktreesDir, 'internal-repo', 'sidecar-wt');
+    const defaultCliWt = path.join(sb.worktreesDir, 'internal-repo', 'cli-wt');
+    const outsideWt = path.join(sb.worktreesDir, 'internal-repo', 'outside-wt');
+    await Promise.all([
+      fs.mkdir(sidecarWt, { recursive: true }),
+      fs.mkdir(defaultCliWt, { recursive: true }),
+      fs.mkdir(outsideWt, { recursive: true }),
+    ]);
+    await Promise.all([
+      fs.writeFile(path.join(sidecarWt, 'marker.txt'), 'sidecar'),
+      fs.writeFile(path.join(defaultCliWt, 'marker.txt'), 'cli'),
+      fs.writeFile(path.join(outsideWt, 'marker.txt'), 'outside'),
+    ]);
+
+    await writeProjectJson(sb.projectsDir, 'p1.json', {
+      id: 'p1',
+      name: 'Alpha',
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(wt1.repoPath), defaultBranch: 'main' } },
+        ],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e1',
+            name: 'env-one',
+            resources: { resources: [{ folderUri: pathToFileUri(wt1.worktreePath) }] },
+          },
+        ],
+      },
+    });
+    await writeProjectJson(sb.projectsDir, 'p2.json', {
+      id: 'p2',
+      name: 'Beta',
+      environments: { environments: [] },
+    });
+    await writeProjectJson(sb.projectsDir, 'sidecar.json', {
+      id: 'sc1',
+      name: 'Sidecar',
+      sidecar: { sidecarId: 'agy-todo/panel' },
+      environments: {
+        environments: [
+          {
+            id: 'e-sc',
+            name: 'sidecar-wt',
+            resources: { resources: [{ folderUri: pathToFileUri(sidecarWt) }] },
+          },
+        ],
+      },
+    });
+    await writeProjectJson(sb.projectsDir, 'default-cli-project.json', {
+      id: 'default-cli-project',
+      name: 'CLI',
+      environments: {
+        environments: [
+          {
+            id: 'e-cli',
+            name: 'cli-wt',
+            resources: { resources: [{ folderUri: pathToFileUri(defaultCliWt) }] },
+          },
+        ],
+      },
+    });
+    await writeProjectJson(sb.projectsDir, 'outside-of-project.json', {
+      id: 'outside-of-project',
+      name: 'Outside',
+      environments: {
+        environments: [
+          {
+            id: 'e-out',
+            name: 'outside-wt',
+            resources: { resources: [{ folderUri: pathToFileUri(outsideWt) }] },
+          },
+        ],
+      },
+    });
+    await fs.writeFile(path.join(sb.projectsDir, 'corrupt.json'), '{not-valid-json');
+    await fs.symlink(
+      path.join(sb.projectsDir, 'missing-target.json'),
+      path.join(sb.projectsDir, 'dangling.json'),
+    );
+
+    const readCounts = new Map();
+    const origReadFile = fs.readFile;
+    fs.readFile = async function patchedReadFile(targetPath, ...rest) {
+      if (typeof targetPath === 'string' && targetPath.startsWith(sb.projectsDir)) {
+        readCounts.set(targetPath, (readCounts.get(targetPath) ?? 0) + 1);
+      }
+      return origReadFile.call(this, targetPath, ...rest);
+    };
+
+    let state;
+    try {
+      state = await getFullState({
+        projectsDir: sb.projectsDir,
+        worktreesDir: sb.worktreesDir,
+      });
+    } finally {
+      fs.readFile = origReadFile;
+    }
+
+    assert.equal(state.projects.length, 2);
+    assert.deepEqual(
+      state.projects.map((p) => p.name),
+      ['Alpha', 'Beta'],
+    );
+    assert.equal(state.cruft.unreferencedWorktrees.length, 0);
+    assert.equal(state.summary.cruftCount, 0);
+
+    // Every project JSON file must have been read at most once
+    assert.ok(
+      readCounts.size >= 5,
+      `expected project JSON reads to be tracked, got ${readCounts.size}`,
+    );
+    for (const [filePath, count] of readCounts.entries()) {
+      assert.equal(
+        count,
+        1,
+        `expected ${path.basename(filePath)} to be read once per getFullState, got ${count}`,
+      );
+    }
+
+    // Parity check between single-pass helper and backwards-compatible helpers
+    const [singlePass, compatProjects, compatRefs] = await Promise.all([
+      loadProjectsAndReferencedPaths(sb.projectsDir),
+      listUserProjects(sb.projectsDir),
+      listAllReferencedWorktreePaths(sb.projectsDir),
+    ]);
+    assert.deepEqual(singlePass.projects, compatProjects);
+    assert.deepEqual(
+      Array.from(singlePass.referencedWorktreePaths).sort(),
+      Array.from(compatRefs).sort(),
+    );
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('list_projects computes identical cruftCount without spawning git or calling inspectWorktree on unreferenced worktrees', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const active = await createGitRepoWithWorktree(sb, 'active-repo', 'active-wt', {
+      withRemote: true,
+    });
+    await createGitRepoWithWorktree(sb, 'orphan-repo-1', 'orphan-clean', {
+      withRemote: true,
+    });
+    const orphan2 = await createGitRepoWithWorktree(sb, 'orphan-repo-2', 'orphan-dirty', {
+      withRemote: true,
+    });
+    await fs.writeFile(path.join(orphan2.worktreePath, 'dirty.txt'), 'uncommitted');
+
+    await writeProjectJson(sb.projectsDir, 'p-active.json', {
+      id: 'p-active',
+      name: 'active-repo',
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(active.repoPath), defaultBranch: 'main' } },
+        ],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e-active',
+            name: 'active-wt',
+            resources: { resources: [{ folderUri: pathToFileUri(active.worktreePath) }] },
+          },
+        ],
+      },
+    });
+
+    // Backup file, empty dirs (plain + .DS_Store-only top/nested), ignored .pnpm-store, non-dir hidden file
+    await fs.writeFile(path.join(sb.projectsDir, 'p-active.json.bak.12345'), '{}');
+    await fs.mkdir(path.join(sb.worktreesDir, 'empty-top'), { recursive: true });
+    await fs.mkdir(path.join(sb.worktreesDir, 'ds-only-top'), { recursive: true });
+    await fs.writeFile(path.join(sb.worktreesDir, 'ds-only-top', '.DS_Store'), '');
+    await fs.mkdir(path.join(sb.worktreesDir, 'nested-repo', 'ds-only-env'), { recursive: true });
+    await fs.writeFile(path.join(sb.worktreesDir, 'nested-repo', 'ds-only-env', '.DS_Store'), '');
+    await fs.mkdir(path.join(sb.worktreesDir, '.pnpm-store', 'ignored-sub'), { recursive: true });
+    await fs.mkdir(path.join(sb.worktreesDir, 'has-hidden'), { recursive: true });
+    await fs.writeFile(path.join(sb.worktreesDir, 'has-hidden', '.env'), 'SECRET=1');
+
+    // 1. Direct scanCruft count-only parity & strict assertion that inspectWorktree never runs
+    const { referencedWorktreePaths } = await loadProjectsAndReferencedPaths(sb.projectsDir);
+    const fullCruft = await scanCruft({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      referencedWorktreePaths,
+      includeDetails: true,
+    });
+    const countOnlyCruft = await scanCruft({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      referencedWorktreePaths,
+      includeDetails: false,
+      inspectWorktreeFn: async () => {
+        throw new Error('inspectWorktree must not be called in count-only mode');
+      },
+    });
+
+    assert.equal(fullCruft.unreferencedWorktrees.length, 2);
+    assert.equal(fullCruft.backupFiles.length, 1);
+    assert.equal(fullCruft.emptyDirs.length, 3);
+    assert.deepEqual(countOnlyCruft.counts, {
+      unreferencedWorktrees: 2,
+      backupFiles: 1,
+      emptyDirs: 3,
+      total: 6,
+    });
+    assert.deepEqual(countOnlyCruft.unreferencedWorktrees, []);
+    assert.deepEqual(countOnlyCruft.backupFiles, []);
+    assert.deepEqual(countOnlyCruft.emptyDirs, []);
+
+    // 2. End-to-end list_projects vs app_get_state with a git shim logging all git -C targets
+    const { stdout: realGitPathOut } = await execFile('which', ['git']);
+    const realGitPath = realGitPathOut.trim();
+    const shimDir = path.join(sb.rootDir, 'git-shim');
+    const gitLogPath = path.join(sb.rootDir, 'git-spawns.log');
+    await fs.mkdir(shimDir, { recursive: true });
+    const shimPath = path.join(shimDir, 'git');
+    await fs.writeFile(
+      shimPath,
+      `#!/usr/bin/env sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(gitLogPath)}\nexec ${JSON.stringify(realGitPath)} "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+    });
+
+    const origPath = process.env.PATH;
+    try {
+      process.env.PATH = `${shimDir}:${origPath || ''}`;
+
+      await fs.writeFile(gitLogPath, '', 'utf8');
+      const listRes = await conn.client.callTool({ name: 'list_projects', arguments: {} });
+      const listGitLog = await fs.readFile(gitLogPath, 'utf8');
+
+      await fs.writeFile(gitLogPath, '', 'utf8');
+      const fullRes = await conn.client.callTool({ name: 'app_get_state', arguments: {} });
+      const fullGitLog = await fs.readFile(gitLogPath, 'utf8');
+
+      assert.equal(listRes.isError ?? false, false);
+      assert.equal(listRes.structuredContent.cruftCount, 6);
+      assert.equal(listRes.structuredContent.summary.cruftCount, 6);
+      assert.deepEqual(listRes.structuredContent.summary, fullRes.structuredContent.summary);
+
+      // list_projects must not spawn git for unreferenced worktree directories
+      assert.equal(
+        listGitLog.includes('orphan-clean'),
+        false,
+        `list_projects unexpectedly ran git on orphan-clean:\n${listGitLog}`,
+      );
+      assert.equal(
+        listGitLog.includes('orphan-dirty'),
+        false,
+        `list_projects unexpectedly ran git on orphan-dirty:\n${listGitLog}`,
+      );
+
+      // app_get_state DOES inspect unreferenced worktrees
+      assert.equal(fullGitLog.includes('orphan-clean'), true);
+      assert.equal(fullGitLog.includes('orphan-dirty'), true);
+      assert.ok(
+        listGitLog.trim().split('\n').filter(Boolean).length <
+          fullGitLog.trim().split('\n').filter(Boolean).length,
+      );
+    } finally {
+      process.env.PATH = origPath;
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('open_project_manager embeds initialState under size cap and omits it above cap', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'env1', {
+      withRemote: true,
+    });
+    await writeProjectJson(sb.projectsDir, 'p1.json', {
+      id: 'p1',
+      name: 'pulse',
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e1',
+            name: 'env1',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+        ],
+      },
+    });
+
+    // Default cap (512 KiB): embeds initialState and stays strictly below 1 MiB
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+    });
+    try {
+      const openRes = await conn.client.callTool({
+        name: 'open_project_manager',
+        arguments: { projectFilter: 'pulse' },
+      });
+      const stateRes = await conn.client.callTool({ name: 'app_get_state', arguments: {} });
+
+      assert.equal(openRes.isError ?? false, false);
+      assert.equal(openRes.structuredContent.projectFilter, 'pulse');
+      assert.deepEqual(openRes.structuredContent.summary, stateRes.structuredContent.summary);
+      assert.deepEqual(openRes.structuredContent.initialState, stateRes.structuredContent);
+
+      const byteLen = Buffer.byteLength(JSON.stringify(openRes), 'utf8');
+      assert.ok(byteLen <= OPEN_MANAGER_MAX_PAYLOAD_BYTES);
+      assert.ok(byteLen < 1024 * 1024);
+    } finally {
+      await conn.close();
+    }
+
+    // Tight cap: omits initialState while preserving summary and projectFilter
+    const cappedConn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+      maxInitialStateBytes: 256,
+    });
+    try {
+      const openRes = await cappedConn.client.callTool({
+        name: 'open_project_manager',
+        arguments: { projectFilter: 'pulse' },
+      });
+      assert.equal(openRes.isError ?? false, false);
+      assert.equal(openRes.structuredContent.projectFilter, 'pulse');
+      assert.equal(openRes.structuredContent.summary.projectCount, 1);
+      assert.equal(Object.hasOwn(openRes.structuredContent, 'initialState'), false);
+    } finally {
+      await cappedConn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('UI initial hydration controller hydrates from ontoolresult without invoking app_get_state and falls back when omitted', async () => {
+  const sampleState = {
+    projects: [{ id: 'p1', name: 'pulse', environments: [] }],
+    cruft: { unreferencedWorktrees: [], backupFiles: [], emptyDirs: [] },
+    summary: {
+      projectCount: 1,
+      environmentCount: 0,
+      dirtyCount: 0,
+      unpushedCount: 0,
+      missingCount: 0,
+      cruftCount: 0,
+      archivedConversationCount: 0,
+      archivedConversationBytes: 0,
+    },
+  };
+
+  assert.equal(extractHydratedState(null), null);
+  assert.equal(extractHydratedState({ structuredContent: { summary: sampleState.summary } }), null);
+  assert.deepEqual(
+    extractHydratedState({
+      structuredContent: {
+        summary: sampleState.summary,
+        projectFilter: null,
+        initialState: sampleState,
+      },
+    }),
+    sampleState,
+  );
+
+  // Case 1: ontoolresult arrives after connect() with initialState -> hydrates without calling app_get_state
+  {
+    const hydratedPayloads = [];
+    let fallbackCalls = 0;
+    const ctrl = createInitialHydrationController({
+      onHydrate: (s) => hydratedPayloads.push(s),
+      onFallbackFetch: () => {
+        fallbackCalls += 1;
+      },
+      fallbackDelayMs: 25,
+    });
+
+    ctrl.onConnected();
+    const hydrated = ctrl.handleToolResult({
+      structuredContent: {
+        summary: sampleState.summary,
+        projectFilter: null,
+        initialState: sampleState,
+      },
+    });
+    assert.equal(hydrated, true);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(hydratedPayloads.length, 1);
+    assert.deepEqual(hydratedPayloads[0], sampleState);
+    assert.equal(fallbackCalls, 0);
+  }
+
+  // Case 2: ontoolresult arrives BEFORE connect() resolves -> still skips app_get_state
+  {
+    const hydratedPayloads = [];
+    let fallbackCalls = 0;
+    const ctrl = createInitialHydrationController({
+      onHydrate: (s) => hydratedPayloads.push(s),
+      onFallbackFetch: () => {
+        fallbackCalls += 1;
+      },
+      fallbackDelayMs: 25,
+    });
+
+    ctrl.handleToolResult({
+      structuredContent: {
+        summary: sampleState.summary,
+        projectFilter: null,
+        initialState: sampleState,
+      },
+    });
+    ctrl.onConnected();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(hydratedPayloads.length, 1);
+    assert.equal(fallbackCalls, 0);
+  }
+
+  // Case 3: ontoolresult arrives WITHOUT initialState (payload exceeded cap) -> immediate fallback
+  {
+    const hydratedPayloads = [];
+    let fallbackCalls = 0;
+    const ctrl = createInitialHydrationController({
+      onHydrate: (s) => hydratedPayloads.push(s),
+      onFallbackFetch: () => {
+        fallbackCalls += 1;
+      },
+      fallbackDelayMs: 5000,
+    });
+
+    ctrl.onConnected();
+    const hydrated = ctrl.handleToolResult({
+      structuredContent: { summary: sampleState.summary, projectFilter: null },
+    });
+    assert.equal(hydrated, false);
+    assert.equal(hydratedPayloads.length, 0);
+    assert.equal(fallbackCalls, 1);
+  }
+
+  // Case 4: Host omits ontoolresult entirely -> fallback fires after delay
+  {
+    let fallbackCalls = 0;
+    const ctrl = createInitialHydrationController({
+      onHydrate: () => {},
+      onFallbackFetch: () => {
+        fallbackCalls += 1;
+      },
+      fallbackDelayMs: 20,
+    });
+
+    ctrl.onConnected();
+    assert.equal(fallbackCalls, 0);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(fallbackCalls, 1);
+  }
+
+  // Case 5: ontoolinput received -> waits longer for open_project_manager result instead of racing
+  {
+    const hydratedPayloads = [];
+    let fallbackCalls = 0;
+    const ctrl = createInitialHydrationController({
+      onHydrate: (s) => hydratedPayloads.push(s),
+      onFallbackFetch: () => {
+        fallbackCalls += 1;
+      },
+      fallbackDelayMs: 15,
+      toolInputFallbackDelayMs: 200,
+    });
+
+    ctrl.handleToolInput();
+    ctrl.onConnected();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(fallbackCalls, 0);
+    ctrl.handleToolResult({
+      structuredContent: {
+        summary: sampleState.summary,
+        projectFilter: null,
+        initialState: sampleState,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(hydratedPayloads.length, 1);
+    assert.equal(fallbackCalls, 0);
+  }
+});

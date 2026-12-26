@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileUriToPath, assertSafeContainedPath } from './paths.mjs';
 import {
+  loadProjectsAndReferencedPaths,
   listUserProjects,
   listAllReferencedWorktreePaths,
   readProjectFile,
@@ -147,9 +148,12 @@ async function inspectEnvironmentMembers(
     }
 
     if (referencedSet) {
-      referencedSet.add(path.resolve(fsPath));
-      const real = await resolveRealOrResolved(fsPath);
-      referencedSet.add(real);
+      const resolved = path.resolve(fsPath);
+      if (!referencedSet.has(resolved)) {
+        referencedSet.add(resolved);
+        const real = await resolveRealOrResolved(fsPath);
+        referencedSet.add(real);
+      }
     }
 
     const status = await inspectWorktree(fsPath, { worktreesDir, projectRepos });
@@ -258,15 +262,18 @@ async function resolveRegisteredRepoForPath(projectsDir, repoPath, targetBranch)
 
 /**
  * Inspect all user projects, environments, worktrees, conversations, and cruft across AGY directories.
- * @param {{ projectsDir: string, worktreesDir: string, antigravityDir?: string }} config
+ * @param {{ projectsDir: string, worktreesDir: string, antigravityDir?: string, includeCruftDetails?: boolean }} config
+ * @param {{ includeCruftDetails?: boolean }} [options]
  */
-export async function getFullState({ projectsDir, worktreesDir, antigravityDir }) {
+export async function getFullState(
+  { projectsDir, worktreesDir, antigravityDir, includeCruftDetails: configIncludeCruftDetails },
+  options = {},
+) {
+  const includeCruftDetails = options?.includeCruftDetails ?? configIncludeCruftDetails ?? true;
   const resolvedAntigravityDir =
     antigravityDir || (worktreesDir ? path.dirname(worktreesDir) : null);
-  const [rawProjects, referencedWorktreePaths] = await Promise.all([
-    listUserProjects(projectsDir),
-    listAllReferencedWorktreePaths(projectsDir),
-  ]);
+  const { projects: rawProjects, referencedWorktreePaths } =
+    await loadProjectsAndReferencedPaths(projectsDir);
   const userProjectIds = new Set(rawProjects.map((p) => p.id));
   const [conversationMap, inspectedProjects] = await Promise.all([
     loadProjectConversations(resolvedAntigravityDir, {
@@ -282,7 +289,6 @@ export async function getFullState({ projectsDir, worktreesDir, antigravityDir }
               env.folderUris,
               worktreesDir,
               projectRepos,
-              referencedWorktreePaths,
             );
             const { state, requiresForce } = aggregateEnvironmentState(worktrees);
             return {
@@ -340,16 +346,24 @@ export async function getFullState({ projectsDir, worktreesDir, antigravityDir }
     });
   }
 
-  const allProjectRepos = collectAllGitRepos(rawProjects);
-  const cruft = await scanCruft({
+  const allProjectRepos = includeCruftDetails ? collectAllGitRepos(rawProjects) : [];
+  const cruftResult = await scanCruft({
     projectsDir,
     worktreesDir,
     referencedWorktreePaths,
     projectRepos: allProjectRepos,
+    includeDetails: includeCruftDetails,
   });
 
-  const cruftCount =
-    cruft.unreferencedWorktrees.length + cruft.backupFiles.length + cruft.emptyDirs.length;
+  const cruft = {
+    unreferencedWorktrees: cruftResult.unreferencedWorktrees,
+    backupFiles: cruftResult.backupFiles,
+    emptyDirs: cruftResult.emptyDirs,
+  };
+
+  const cruftCount = includeCruftDetails
+    ? cruft.unreferencedWorktrees.length + cruft.backupFiles.length + cruft.emptyDirs.length
+    : (cruftResult.counts?.total ?? 0);
 
   return {
     projects,
