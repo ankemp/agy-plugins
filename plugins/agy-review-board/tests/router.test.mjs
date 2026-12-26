@@ -5447,6 +5447,74 @@ describe('standalone preload token isolation and API CSRF hardening', () => {
       body: JSON.stringify({ workspaceUris: ['file:///repo'] }),
     });
     assert.equal(validRes.status, 200);
-    assert.equal(receivedBodies.length, 2);
+
+    // 8. Embedded host webview POST with same-origin loopback Origin + Sec-Fetch-Site: cross-site -> 200
+    const embeddedRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: baseUrl,
+        'Sec-Fetch-Site': 'cross-site',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: ['file:///repo'] }),
+    });
+    assert.equal(embeddedRes.status, 200);
+
+    // 9. Missing Origin with Sec-Fetch-Site: cross-site -> 403
+    const crossSiteNoOriginRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        'Sec-Fetch-Site': 'cross-site',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(crossSiteNoOriginRes.status, 403);
+    assert.equal(receivedBodies.length, 3);
+  });
+
+  test('attachRouterHttpHandler preserves /_sidecar/* ?token= fallback while still blocking cross-origin CSRF', async () => {
+    let fallbackHits = 0;
+    const mockServer = http.createServer((req, res) => {
+      fallbackHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url }));
+    });
+    const [sdkHandler] = mockServer.listeners('request');
+    mockServer.removeAllListeners('request');
+    const router = { staticRoutes: new Map(), postRoutes: new Map() };
+    mainModule.attachRouterHttpHandler(mockServer, {
+      router,
+      uiToken: UI_TOKEN,
+      fallbackHandler: sdkHandler,
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const sdkPort = mockServer.address().port;
+    const sdkBase = `http://127.0.0.1:${sdkPort}`;
+    try {
+      const csrfFallback = await fetch(
+        `${sdkBase}/_sidecar/ping?token=${encodeURIComponent(UI_TOKEN)}`,
+        {
+          method: 'POST',
+          headers: { Origin: 'https://example.invalid', 'Sec-Fetch-Site': 'cross-site' },
+        },
+      );
+      assert.equal(csrfFallback.status, 403);
+      assert.equal(fallbackHits, 0);
+
+      const queryFallback = await fetch(
+        `${sdkBase}/_sidecar/ping?token=${encodeURIComponent(UI_TOKEN)}`,
+        {
+          method: 'POST',
+          headers: { Origin: sdkBase },
+        },
+      );
+      assert.equal(queryFallback.status, 200);
+      assert.equal(fallbackHits, 1);
+    } finally {
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
   });
 });

@@ -140,19 +140,18 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
         return;
       }
 
-      // 2. Global non-GET CSRF (Origin / Sec-Fetch-Site) and header-only auth guard.
+      // 2. Global non-GET CSRF (Origin / Sec-Fetch-Site) and token auth guard.
       if (method !== 'GET') {
         const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
         const origin = getSingleHeader(req, 'origin');
-        if (
-          secFetchSite === 'cross-site' ||
-          (origin && !isAllowedLoopbackOrigin(origin, hostPort))
-        ) {
+        const hasAllowedOrigin = origin ? isAllowedLoopbackOrigin(origin, hostPort) : false;
+        if ((origin && !hasAllowedOrigin) || (!origin && secFetchSite === 'cross-site')) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Forbidden' }));
           return;
         }
-        if (!isTokenValid(req, url, uiToken, { allowQuery: false })) {
+        const isPluginRoute = isStreamRoute || isPostRoute;
+        if (!isTokenValid(req, url, uiToken, { allowQuery: !isPluginRoute })) {
           res.writeHead(401, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'unauthorized' }));
           return;
