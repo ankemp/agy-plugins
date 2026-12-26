@@ -118,7 +118,7 @@ jobs:
           node scripts/update-marketplace.mjs --tag "${RELEASE_TAG}" --repo "${RELEASE_REPO}"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-artifacts-${{ steps.meta.outputs.tag }}
           path: dist/releases
