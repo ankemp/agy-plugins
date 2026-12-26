@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tryRealpath } from './env.mjs';
+import { lruGet, lruSet } from './lru.mjs';
 
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 export const MAX_IMAGE_BLOB_BYTES = 10 * 1024 * 1024;
@@ -74,24 +75,6 @@ function releaseGitSlot() {
     return;
   }
   activeGitSlots = Math.max(0, activeGitSlots - 1);
-}
-
-function lruGet(map, key) {
-  if (!map.has(key)) return undefined;
-  const value = map.get(key);
-  map.delete(key);
-  map.set(key, value);
-  return value;
-}
-
-function lruSet(map, key, value, maxSize) {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= maxSize) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey !== undefined) map.delete(oldestKey);
-  }
-  map.set(key, value);
 }
 
 async function mapWithConcurrency(items, limit, fn) {
