@@ -184,6 +184,11 @@ test('standalone mode serves static assets and /preload.js with accurate MIME ty
       contentType: 'application/javascript; charset=utf-8',
       snippet: 'AGYNotesEditor',
     },
+    {
+      path: '/board.js',
+      contentType: 'application/javascript; charset=utf-8',
+      snippet: 'AGYTodoBoard',
+    },
     { path: '/preload.js', contentType: 'application/javascript', snippet: 'window.sidecar' },
   ];
 

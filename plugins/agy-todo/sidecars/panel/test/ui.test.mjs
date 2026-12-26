@@ -881,11 +881,53 @@ function createMockDomSandbox({
   register('link-cancel-btn', 'button', {}, appShell);
   register('link-error', 'span', { hidden: true }, appShell);
 
-  register('todos-counts', 'span', {}, appShell);
-  register('clear-done-btn', 'button', { hidden: true }, appShell);
-  register('todo-add-form', 'form', {}, appShell);
-  register('todo-input', 'input', {}, appShell);
-  register('todos-list', 'ul', {}, appShell);
+  const todosSection = register('todos-section', 'section', { class: 'todos-section' }, appShell);
+  register('todos-counts', 'span', {}, todosSection);
+  const todosModeTabs = register(
+    'todos-mode-tabs',
+    'div',
+    { class: 'segmented todos-mode-tabs', role: 'tablist' },
+    todosSection,
+  );
+  register(
+    'todos-mode-list',
+    'button',
+    { class: 'todos-mode-tab is-active', role: 'tab', 'aria-selected': 'true', tabindex: '0' },
+    todosModeTabs,
+  );
+  register(
+    'todos-mode-kanban',
+    'button',
+    { class: 'todos-mode-tab', role: 'tab', 'aria-selected': 'false', tabindex: '-1' },
+    todosModeTabs,
+  );
+  register('lanes-toggle-btn', 'button', { hidden: true, 'aria-expanded': 'false' }, todosSection);
+  register('clear-done-btn', 'button', { hidden: true }, todosSection);
+  const todoAddForm = register('todo-add-form', 'form', {}, todosSection);
+  register('todo-input', 'input', {}, todoAddForm);
+  register(
+    'todo-details-toggle',
+    'button',
+    { 'aria-expanded': 'false', 'aria-controls': 'todo-desc-wrap' },
+    todoAddForm,
+  );
+  const todoDescWrap = register('todo-desc-wrap', 'div', { hidden: true }, todoAddForm);
+  register('todo-desc-input', 'textarea', {}, todoDescWrap);
+  register('todos-list', 'ul', {}, todosSection);
+  const todosBoardWrap = register(
+    'todos-board-wrap',
+    'div',
+    { class: 'todos-board-wrap', hidden: true },
+    todosSection,
+  );
+  register(
+    'todos-lanes-drawer',
+    'div',
+    { class: 'kanban-lanes-drawer', hidden: true },
+    todosBoardWrap,
+  );
+  register('todos-jump-pills', 'div', { class: 'kanban-jump-pills' }, todosBoardWrap);
+  register('todos-board', 'div', { class: 'todos-board-track' }, todosBoardWrap);
 
   const filesSection = register('files-section', 'section', {}, appShell);
   const tablist = register(
@@ -1025,6 +1067,9 @@ function createMockDomSandbox({
       wrapNotesEditor(win.AGYNotesEditor, { doc, win, context });
     }
   }
+  const boardJs = readFileSync(join(publicDir, 'board.js'), 'utf8');
+  vm.runInContext(boardJs, context, { filename: 'public/board.js' });
+  win.AGYTodoBoard = sandbox.AGYTodoBoard;
   const appJs = readFileSync(join(publicDir, 'app.js'), 'utf8');
   vm.runInContext(appJs, context, { filename: 'public/app.js' });
 
@@ -1425,4 +1470,351 @@ test('app.js wires AGYNotesEditor for workspace switching, polling refresh guard
   await flushMicrotasks();
   assert.equal(fallbackDom.document.getElementById('notes-input').value, '# Workspace A remote');
   assert.equal(fallbackDom.document.getElementById('notes-mode-btn').hidden, true);
+});
+
+test('app.js integrates List progressive disclosure, Kanban mode switching, deferred poll flush, migration toast, and workspace reset', async (t) => {
+  const flush = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const defaultLanes = () => [
+    { id: 'lane_todo', title: 'To Do', role: 'default' },
+    { id: 'lane_in_progress', title: 'In Progress', role: 'active' },
+    { id: 'lane_done', title: 'Done', role: 'done' },
+  ];
+
+  const workspaces = {
+    'file:///ws-1': {
+      version: 1,
+      projectKey: 'ws-1',
+      displayName: 'WS One',
+      canonicalPath: '/ws-1',
+      links: [],
+      todos: [
+        { id: 't1', text: 'Plain task', done: false, createdAt: '2026-01-01T00:00:00.000Z' },
+        {
+          id: 't2',
+          text: 'Rich task',
+          description: '**Bold** [docs](https://example.com)',
+          done: false,
+          createdAt: '2026-01-02T00:00:00.000Z',
+        },
+      ],
+      notes: '',
+    },
+    'file:///ws-2': {
+      version: 1,
+      projectKey: 'ws-2',
+      displayName: 'WS Two',
+      canonicalPath: '/ws-2',
+      links: [],
+      todos: [
+        {
+          id: 't9',
+          text: 'Second workspace task',
+          done: false,
+          createdAt: '2026-01-03T00:00:00.000Z',
+          laneId: 'lane_todo',
+          order: 0,
+        },
+      ],
+      board: { mode: 'kanban', lanes: defaultLanes() },
+      notes: '',
+    },
+  };
+
+  const requests = [];
+  const editorEvents = [];
+  let workspaceChangeCb = null;
+
+  const dom = createMockDomSandbox({
+    search: '?token=tok-kanban',
+    wrapNotesEditor: (api) => {
+      const origCreate = api.createNotesEditor;
+      api.createNotesEditor = (opts) => {
+        const entry = {
+          ariaLabel: opts.ariaLabel,
+          storage: opts.storage,
+          initialValue: opts.initialValue,
+          fallbackValueAtCreate: opts.fallbackEl ? opts.fallbackEl.value : undefined,
+          setValueCalls: [],
+          destroyed: 0,
+        };
+        editorEvents.push(entry);
+        const ctrl = origCreate(opts);
+        const origSetValue = ctrl.setValue;
+        const origDestroy = ctrl.destroy;
+        return {
+          ...ctrl,
+          setValue(text, setOpts) {
+            entry.setValueCalls.push(text);
+            return origSetValue(text, setOpts);
+          },
+          destroy() {
+            entry.destroyed += 1;
+            return origDestroy();
+          },
+        };
+      };
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-1', 'file:///ws-2'],
+      onWorkspaceChange: (cb) => {
+        workspaceChangeCb = cb;
+      },
+      // Omit sidecar.fetch so sidecarClient.fetch uses window.fetch + X-Sidecar-Token fallback
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  dom.window.fetch = async (url, options = {}) => {
+    const headers = options.headers || {};
+    const tokenHeader =
+      headers instanceof Headers
+        ? headers.get('X-Sidecar-Token')
+        : headers['X-Sidecar-Token'] || headers['x-sidecar-token'];
+    const body = options.body ? JSON.parse(options.body) : null;
+    requests.push({ url, method: options.method || 'GET', tokenHeader, body });
+
+    const ok = (payload) => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(payload),
+    });
+
+    if (url.startsWith('/api/scratchpad?')) {
+      const uri = decodeURIComponent(url.split('workspaceUri=')[1] || '');
+      return ok(workspaces[uri]);
+    }
+    if (url.startsWith('/api/files?')) {
+      return ok({ files: [], settings: { defaultEditor: 'system', customEditorCommand: '' } });
+    }
+    if (url === '/api/todos/add') {
+      const ws = workspaces[body.workspaceUri];
+      const todo = {
+        id: `t-${ws.todos.length + 1}`,
+        text: body.text,
+        ...(body.description ? { description: body.description } : {}),
+        ...(body.laneId ? { laneId: body.laneId, order: ws.todos.length } : {}),
+        done: false,
+        createdAt: '2026-01-04T00:00:00.000Z',
+      };
+      ws.todos.push(todo);
+      return ok(ws);
+    }
+    if (url === '/api/todos/update') {
+      const ws = workspaces[body.workspaceUri];
+      const target = ws.todos.find((item) => item.id === body.id);
+      if (body.text !== undefined) target.text = body.text;
+      if (body.description !== undefined) {
+        if (body.description.trim()) target.description = body.description;
+        else delete target.description;
+      }
+      if (body.laneId !== undefined) target.laneId = body.laneId;
+      return ok(ws);
+    }
+    if (url === '/api/todos/move') {
+      const ws = workspaces[body.workspaceUri];
+      const target = ws.todos.find((item) => item.id === body.id);
+      target.laneId = body.laneId;
+      target.order = body.index ?? 0;
+      target.done = body.laneId === 'lane_done';
+      return ok(ws);
+    }
+    if (url === '/api/board/configure') {
+      const ws = workspaces[body.workspaceUri];
+      if (!ws.board) {
+        ws.board = { mode: 'list', lanes: defaultLanes() };
+      }
+      if (body.mode) ws.board.mode = body.mode;
+      if (body.deleteLane) {
+        ws.board.lanes = ws.board.lanes.filter((l) => l.id !== body.deleteLane);
+        const migratedCount = 2;
+        return ok({ ...ws, migratedCount });
+      }
+      return ok(ws);
+    }
+    return ok({});
+  };
+
+  await flush();
+
+  // 1. Default List mode renders untouched project cleanly
+  const todosSection = dom.document.getElementById('todos-section');
+  const todosList = dom.document.getElementById('todos-list');
+  const todoAddForm = dom.document.getElementById('todo-add-form');
+  const boardWrap = dom.document.getElementById('todos-board-wrap');
+  const lanesBtn = dom.document.getElementById('lanes-toggle-btn');
+  const listTab = dom.document.getElementById('todos-mode-list');
+  const kanbanTab = dom.document.getElementById('todos-mode-kanban');
+
+  assert.equal(todosSection.classList.contains('is-kanban'), false);
+  assert.equal(todosList.hidden, false);
+  assert.equal(todoAddForm.hidden, false);
+  assert.equal(boardWrap.hidden, true);
+  assert.equal(lanesBtn.hidden, true);
+  assert.equal(listTab.getAttribute('aria-selected'), 'true');
+  assert.equal(kanbanTab.getAttribute('aria-selected'), 'false');
+
+  // Progressive disclosure preview appears ONLY on todos with description
+  const previews = todosList.querySelectorAll('.todo-desc-preview');
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].textContent, 'Bold docs');
+
+  // + Details toggle reveals #todo-desc-input and submits description
+  const detailsToggle = dom.document.getElementById('todo-details-toggle');
+  const descWrap = dom.document.getElementById('todo-desc-wrap');
+  const descInput = dom.document.getElementById('todo-desc-input');
+  assert.equal(descWrap.hidden, true);
+  detailsToggle.click();
+  assert.equal(descWrap.hidden, false);
+  assert.equal(detailsToggle.getAttribute('aria-expanded'), 'true');
+  dom.document.getElementById('todo-input').value = 'With desc';
+  descInput.value = 'Line one details';
+  todoAddForm.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await flush();
+  const addReq = requests.find((r) => r.url === '/api/todos/add');
+  assert.deepEqual(addReq.body, {
+    workspaceUri: 'file:///ws-1',
+    text: 'With desc',
+    description: 'Line one details',
+  });
+  assert.equal(addReq.tokenHeader, 'tok-kanban');
+
+  // 2. Inline List editor initializes with storage: null + fallbackEl.value + setValue
+  const editBtns = todosList.querySelectorAll('.todo-edit-btn');
+  assert.ok(editBtns.length >= 2);
+  editBtns[1].click();
+  await flush();
+  const inlineEntry = editorEvents[editorEvents.length - 1];
+  assert.equal(inlineEntry.storage, null);
+  assert.equal(inlineEntry.fallbackValueAtCreate, '**Bold** [docs](https://example.com)');
+  assert.equal(inlineEntry.setValueCalls[0], '**Bold** [docs](https://example.com)');
+
+  // Deferred poll while inline List edit is open skips render and flushes on cancel
+  workspaces['file:///ws-1'].todos.push({
+    id: 't-remote',
+    text: 'Remote while editing',
+    done: false,
+    createdAt: '2026-01-05T00:00:00.000Z',
+  });
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(
+    todosList.querySelectorAll('.todo-item').some((el) => el.textContent.includes('Remote')),
+    false,
+  );
+  const inlineCancel = todosList.querySelector('.todo-inline-cancel');
+  assert.ok(inlineCancel);
+  inlineCancel.click();
+  await flush();
+  assert.ok(inlineEntry.destroyed >= 1);
+  assert.ok(
+    todosList
+      .querySelectorAll('.todo-text')
+      .some((el) => el.textContent === 'Remote while editing'),
+  );
+
+  // 3. Switching List -> Kanban cancels open inline editor and sends X-Sidecar-Token
+  todosList.querySelectorAll('.todo-edit-btn')[0].click();
+  await flush();
+  const entryBeforeKanban = editorEvents[editorEvents.length - 1];
+  kanbanTab.click();
+  await flush();
+
+  const cfgKanban = requests.find(
+    (r) => r.url === '/api/board/configure' && r.body.mode === 'kanban',
+  );
+  assert.ok(cfgKanban);
+  assert.equal(cfgKanban.tokenHeader, 'tok-kanban');
+  assert.ok(entryBeforeKanban.destroyed >= 1);
+  assert.equal(todosSection.classList.contains('is-kanban'), true);
+  assert.equal(todosList.hidden, true);
+  assert.equal(todoAddForm.hidden, true);
+  assert.equal(boardWrap.hidden, false);
+  assert.equal(lanesBtn.hidden, false);
+  assert.equal(kanbanTab.getAttribute('aria-selected'), 'true');
+  assert.equal(
+    dom.document.getElementById('todos-board').querySelectorAll('.kanban-lane').length,
+    3,
+  );
+
+  // 4. Remote poll while Kanban card modal is open defers render and flushes on close
+  const cardEditBtn = dom.document
+    .getElementById('todos-board')
+    .querySelector('[aria-label="Edit card"]');
+  assert.ok(cardEditBtn);
+  cardEditBtn.click();
+  await flush();
+  assert.ok(dom.document.body.querySelector('.kanban-modal-backdrop'));
+  workspaces['file:///ws-1'].todos[0].text = 'Updated remotely';
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.ok(
+    !dom.document
+      .getElementById('todos-board')
+      .querySelectorAll('.kanban-card-title')
+      .some((el) => el.textContent === 'Updated remotely'),
+  );
+  dom.document.dispatchEvent({
+    type: 'keydown',
+    key: 'Escape',
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  await flush();
+  assert.equal(dom.document.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.ok(
+    dom.document
+      .getElementById('todos-board')
+      .querySelectorAll('.kanban-card-title')
+      .some((el) => el.textContent === 'Updated remotely'),
+  );
+
+  // 5. Deleting a non-empty lane via drawer shows migratedCount toast
+  lanesBtn.click();
+  assert.equal(dom.document.getElementById('todos-lanes-drawer').hidden, false);
+  const deleteLaneBtn = dom.document
+    .getElementById('todos-lanes-drawer')
+    .querySelector('[aria-label="Delete lane To Do"]');
+  assert.ok(deleteLaneBtn);
+  deleteLaneBtn.click();
+  await flush();
+  assert.match(dom.document.getElementById('toast').textContent, /2/);
+
+  // 6. Switching workspace resets open Kanban modal/drawer cleanly
+  dom.document.getElementById('todos-board').querySelector('[aria-label="Edit card"]').click();
+  await flush();
+  assert.ok(dom.document.body.querySelector('.kanban-modal-backdrop'));
+  const wsSelect = dom.document.getElementById('workspace-select');
+  wsSelect.value = 'file:///ws-2';
+  wsSelect.dispatchEvent({ type: 'change' });
+  await flush();
+  assert.equal(dom.document.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(dom.document.getElementById('todos-lanes-drawer').hidden, true);
+  assert.equal(todosSection.classList.contains('is-kanban'), true);
+
+  // 7. Switching back to List restores List UI with zero task loss
+  listTab.click();
+  await flush();
+  assert.equal(todosSection.classList.contains('is-kanban'), false);
+  assert.equal(todosList.hidden, false);
+  assert.equal(todoAddForm.hidden, false);
+  assert.equal(boardWrap.hidden, true);
+  assert.equal(lanesBtn.hidden, true);
+  assert.ok(
+    todosList
+      .querySelectorAll('.todo-text')
+      .some((el) => el.textContent === 'Second workspace task'),
+  );
+
+  // 8. Clearing workspaces resets transient state without throwing
+  workspaces['file:///ws-2'].board.mode = 'kanban';
+  kanbanTab.click();
+  await flush();
+  dom.document.getElementById('todos-board').querySelector('[aria-label="Edit card"]').click();
+  await flush();
+  assert.ok(dom.document.body.querySelector('.kanban-modal-backdrop'));
+  workspaceChangeCb([]);
+  await flush();
+  assert.equal(dom.document.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(dom.document.getElementById('empty-state').hidden, false);
 });

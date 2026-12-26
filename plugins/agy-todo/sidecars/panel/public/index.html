@@ -82,17 +82,35 @@
       </section>
 
       <section id="todos-section" class="todos-section" aria-label="Todos">
-        <div class="section-header">
+        <div class="section-header todos-header">
           <div class="section-title-group">
             <h2 class="section-title">Todos</h2>
             <span id="todos-counts" class="todos-counts">0 open · 0 done</span>
+            <div id="todos-mode-tabs" class="segmented todos-mode-tabs" role="tablist" aria-label="Todo view mode">
+              <button id="todos-mode-list" class="todos-mode-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="todos-list" tabindex="0">List</button>
+              <button id="todos-mode-kanban" class="todos-mode-tab" type="button" role="tab" aria-selected="false" aria-controls="todos-board-wrap" tabindex="-1">Kanban</button>
+            </div>
           </div>
-          <button id="clear-done-btn" class="btn btn-ghost btn-xs" type="button" hidden>Clear done</button>
+          <div class="todos-header-actions">
+            <button id="lanes-toggle-btn" class="btn btn-ghost btn-xs" type="button" aria-expanded="false" aria-controls="todos-lanes-drawer" hidden>Lanes</button>
+            <button id="clear-done-btn" class="btn btn-ghost btn-xs" type="button" hidden>Clear done</button>
+          </div>
         </div>
         <form id="todo-add-form" class="todo-add-form">
-          <input id="todo-input" class="input todo-input" type="text" placeholder="+ Add todo…" aria-label="Add todo" autocomplete="off">
+          <div class="todo-add-row">
+            <input id="todo-input" class="input todo-input" type="text" placeholder="+ Add todo…" aria-label="Add todo" autocomplete="off">
+            <button id="todo-details-toggle" class="btn btn-ghost btn-xs todo-details-toggle" type="button" aria-expanded="false" aria-controls="todo-desc-wrap">+ Details</button>
+          </div>
+          <div id="todo-desc-wrap" class="todo-desc-wrap" hidden>
+            <textarea id="todo-desc-input" class="input todo-desc-input" rows="2" placeholder="Description (Markdown supported, optional)…" aria-label="Todo description"></textarea>
+          </div>
         </form>
         <ul id="todos-list" class="todos-list"></ul>
+        <div id="todos-board-wrap" class="todos-board-wrap" hidden>
+          <div id="todos-lanes-drawer" class="kanban-lanes-drawer" hidden></div>
+          <div id="todos-jump-pills" class="kanban-jump-pills"></div>
+          <div id="todos-board" class="todos-board-track"></div>
+        </div>
       </section>
 
       <section id="files-section" class="files-section" aria-label="Saved files">
@@ -179,6 +197,7 @@
   <script src="/vendor/cm6-bundle.js"></script>
   <script src="/helpers.js"></script>
   <script src="/notes-editor.js"></script>
+  <script src="/board.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

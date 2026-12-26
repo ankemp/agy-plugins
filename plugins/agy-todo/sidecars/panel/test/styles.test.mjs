@@ -277,3 +277,52 @@ test('styles.css styles hybrid Markdown notes editor, Live Preview tokens, Sourc
   );
   assert.match(css, /--ui-line/, 'Expected indent guides/dividers to use var(--ui-line)');
 });
+
+test('styles.css styles Kanban full-bleed track, lanes, cards, drawer, modal, and List progressive disclosure', () => {
+  const css = readStyles();
+
+  const requiredKanbanSelectors = [
+    '.todos-section.is-kanban',
+    '.todos-board-track',
+    '.kanban-lane',
+    '.kanban-lane-header',
+    '.kanban-lane-role',
+    '.kanban-card',
+    '.kanban-card-dragging',
+    '.kanban-drop-target',
+    '.kanban-drop-before',
+    '.kanban-drop-after',
+    '.kanban-jump-pills',
+    '.kanban-jump-pill',
+    '.kanban-lanes-drawer',
+    '.kanban-modal-backdrop',
+    '.kanban-modal',
+    '.kanban-modal-header',
+    '.kanban-modal-body',
+    '.kanban-modal-footer',
+    '.feed-empty',
+    '.todo-details-toggle',
+    '.todo-desc-preview',
+    '.todo-inline-editor',
+  ];
+
+  for (const sel of requiredKanbanSelectors) {
+    assert.ok(css.includes(sel), `Expected styles.css to include ${sel}`);
+  }
+
+  assert.match(
+    css,
+    /\.todos-section\.is-kanban\s*\{[^}]*padding:\s*12px\s+var\(--pad-x\);/,
+    'Expected full-bleed breakout padding: 12px var(--pad-x) on .todos-section.is-kanban',
+  );
+  assert.match(
+    css,
+    /\.kanban-modal-backdrop\s*\{[^}]*z-index:\s*45;/,
+    'Expected z-index: 45 on .kanban-modal-backdrop',
+  );
+  assert.match(
+    css,
+    /\.todos-board-track\s*\{[^}]*overflow-x:\s*auto;/,
+    'Expected horizontal scroll containment on .todos-board-track',
+  );
+});
