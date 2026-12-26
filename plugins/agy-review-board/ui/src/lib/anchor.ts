@@ -1,9 +1,4 @@
-import type {
-  AnchoredComment,
-  CommentAnchor,
-  CommentSide,
-  ReviewComment,
-} from '../api/types';
+import type { AnchoredComment, CommentAnchor, CommentSide, ReviewComment } from '../api/types';
 
 export interface ParsedPatchLines {
   additions: Map<number, string>;
@@ -145,11 +140,7 @@ export function extractQuoteAndAnchor(
   };
 }
 
-function matchesAt(
-  sideMap: Map<number, string>,
-  startLine: number,
-  quoteLines: string[],
-): boolean {
+function matchesAt(sideMap: Map<number, string>, startLine: number, quoteLines: string[]): boolean {
   for (let i = 0; i < quoteLines.length; i += 1) {
     const text = sideMap.get(startLine + i);
     if (text === undefined || text !== quoteLines[i]) {
@@ -188,10 +179,7 @@ function scoreContext(
   return score;
 }
 
-export function reanchorComments(
-  comments: ReviewComment[],
-  patch: string | null,
-): ReanchorResult {
+export function reanchorComments(comments: ReviewComment[], patch: string | null): ReanchorResult {
   if (comments.length === 0) {
     return { anchored: [], fileLevel: [], orphaned: [] };
   }
@@ -201,8 +189,7 @@ export function reanchorComments(
   const orphaned: ReviewComment[] = [];
 
   const needsPatchParse =
-    Boolean(patch) &&
-    comments.some((comment) => comment.filePath !== '' && comment.lineNumber > 0);
+    Boolean(patch) && comments.some((comment) => comment.filePath !== '' && comment.lineNumber > 0);
   const parsed = needsPatchParse && patch ? parsePatchLines(patch) : null;
   const sortedKeysCache: Partial<Record<CommentSide, number[]>> = {};
 
@@ -312,9 +299,7 @@ export function reanchorComments(
   return { anchored, fileLevel, orphaned };
 }
 
-export function groupAnnotationsByLine(
-  anchored: AnchoredComment[],
-): AnnotationLineGroup[] {
+export function groupAnnotationsByLine(anchored: AnchoredComment[]): AnnotationLineGroup[] {
   const groups = new Map<string, AnnotationLineGroup>();
 
   for (const comment of anchored) {

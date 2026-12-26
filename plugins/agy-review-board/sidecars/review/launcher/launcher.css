@@ -51,14 +51,26 @@ body {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   font-variant-ligatures: no-contextual;
-  font-variation-settings: "ROND" 0, "slnt" 0, "wdth" 92;
+  font-variation-settings:
+    "ROND" 0,
+    "slnt" 0,
+    "wdth" 92;
 }
 
-h1, h2, h3, .pane-title, .empty-title {
-  font-variation-settings: "ROND" 20, "slnt" 0, "wdth" 100;
+h1,
+h2,
+h3,
+.pane-title,
+.empty-title {
+  font-variation-settings:
+    "ROND" 20,
+    "slnt" 0,
+    "wdth" 100;
 }
 
-code, pre, .mono {
+code,
+pre,
+.mono {
   font-family: var(--ui-mono);
   font-variation-settings: normal;
 }
@@ -67,7 +79,8 @@ code, pre, .mono {
   display: none !important;
 }
 
-button, select {
+button,
+select {
   font: inherit;
   color: inherit;
 }
@@ -178,7 +191,8 @@ button {
     transform: scale(1);
     opacity: 0.5;
   }
-  70%, 100% {
+  70%,
+  100% {
     transform: scale(2.6);
     opacity: 0;
   }
@@ -313,7 +327,9 @@ html.launcher-unfocused .live-dot::after {
   white-space: nowrap;
   overflow: hidden;
   cursor: pointer;
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
 }
 
 .select.sm select {
@@ -476,7 +492,10 @@ html.launcher-unfocused .live-dot::after {
   color: var(--ui-primary-fg);
   font-size: var(--text-sm);
   font-weight: 600;
-  transition: filter 0.12s ease, opacity 0.12s ease, transform 0.08s ease;
+  transition:
+    filter 0.12s ease,
+    opacity 0.12s ease,
+    transform 0.08s ease;
 }
 
 .btn-primary:not(:disabled):hover {
@@ -505,7 +524,9 @@ html.launcher-unfocused .live-dot::after {
   font-weight: 500;
   background: var(--ui-secondary);
   color: var(--ui-fg-2);
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
 }
 
 .btn-secondary:hover {
@@ -525,7 +546,9 @@ html.launcher-unfocused .live-dot::after {
   background: transparent;
   color: var(--ui-fg-muted);
   font-size: var(--text-xs);
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
 }
 
 .ghost-btn.sm {
@@ -663,7 +686,9 @@ html.launcher-unfocused .live-dot::after {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  *,
+  *::before,
+  *::after {
     animation: none !important;
     transition: none !important;
   }

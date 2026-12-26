@@ -43,12 +43,24 @@ test('MCP server enforces app-only visibility on destructive tools, registers en
   try {
     const htmlPath = path.join(sb.rootDir, 'app.html');
     await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
-    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'env1', { withRemote: true });
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'env1', {
+      withRemote: true,
+    });
     await writeProjectJson(sb.projectsDir, 'p1.json', {
       id: 'p1',
       name: 'pulse',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
-      environments: { environments: [{ id: 'e1', name: 'env1', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e1',
+            name: 'env1',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+        ],
+      },
     });
 
     const conn = await connectTestPair({
@@ -63,10 +75,13 @@ test('MCP server enforces app-only visibility on destructive tools, registers en
 
       // Entrypoints on open_project_manager
       assert.equal(byName.open_project_manager._meta?.ui?.resourceUri, APP_RESOURCE_URI);
-      assert.deepEqual(byName.open_project_manager._meta?.['com.google.antigravity/ui']?.entrypoints, [
-        { type: 'aux_pane', title: 'Projects' },
-        { type: 'global', title: 'Projects' },
-      ]);
+      assert.deepEqual(
+        byName.open_project_manager._meta?.['com.google.antigravity/ui']?.entrypoints,
+        [
+          { type: 'aux_pane', title: 'Projects' },
+          { type: 'global', title: 'Projects' },
+        ],
+      );
       assert.equal(byName.list_projects._meta?.ui?.visibility, undefined);
 
       // All destructive/state tools strictly app-only
@@ -132,27 +147,64 @@ test('list_projects defaults to includeClean=true and filters clean environments
     const htmlPath = path.join(sb.rootDir, 'app.html');
     await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
 
-    const cleanOnly = await createGitRepoWithWorktree(sb, 'alpha', 'env_clean', { withRemote: true });
-    const mixedClean = await createGitRepoWithWorktree(sb, 'beta', 'beta_clean', { withRemote: true });
+    const cleanOnly = await createGitRepoWithWorktree(sb, 'alpha', 'env_clean', {
+      withRemote: true,
+    });
+    const mixedClean = await createGitRepoWithWorktree(sb, 'beta', 'beta_clean', {
+      withRemote: true,
+    });
     const mixedDirtyWt = path.join(sb.worktreesDir, 'beta', 'beta_dirty');
-    await execFile('git', ['-C', mixedClean.repoPath, 'worktree', 'add', '-b', 'beta_dirty', mixedDirtyWt, 'main']);
+    await execFile('git', [
+      '-C',
+      mixedClean.repoPath,
+      'worktree',
+      'add',
+      '-b',
+      'beta_dirty',
+      mixedDirtyWt,
+      'main',
+    ]);
     await fs.writeFile(path.join(mixedDirtyWt, 'untracked.txt'), 'dirty');
 
     await writeProjectJson(sb.projectsDir, 'p-alpha.json', {
       id: 'p-alpha',
       name: 'alpha',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(cleanOnly.repoPath), defaultBranch: 'main' } }] },
-      environments: { environments: [{ id: 'e-clean', name: 'env_clean', resources: { resources: [{ folderUri: pathToFileUri(cleanOnly.worktreePath) }] } }] },
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(cleanOnly.repoPath), defaultBranch: 'main' } },
+        ],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e-clean',
+            name: 'env_clean',
+            resources: { resources: [{ folderUri: pathToFileUri(cleanOnly.worktreePath) }] },
+          },
+        ],
+      },
     });
 
     await writeProjectJson(sb.projectsDir, 'p-beta.json', {
       id: 'p-beta',
       name: 'beta',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(mixedClean.repoPath), defaultBranch: 'main' } }] },
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(mixedClean.repoPath), defaultBranch: 'main' } },
+        ],
+      },
       environments: {
         environments: [
-          { id: 'e-b1', name: 'beta_clean', resources: { resources: [{ folderUri: pathToFileUri(mixedClean.worktreePath) }] } },
-          { id: 'e-b2', name: 'beta_dirty', resources: { resources: [{ folderUri: pathToFileUri(mixedDirtyWt) }] } },
+          {
+            id: 'e-b1',
+            name: 'beta_clean',
+            resources: { resources: [{ folderUri: pathToFileUri(mixedClean.worktreePath) }] },
+          },
+          {
+            id: 'e-b2',
+            name: 'beta_dirty',
+            resources: { resources: [{ folderUri: pathToFileUri(mixedDirtyWt) }] },
+          },
         ],
       },
     });
@@ -210,7 +262,12 @@ test('app mutation tools validate mode-specific required fields and execute safe
     const htmlPath = path.join(sb.rootDir, 'app.html');
     await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
 
-    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(sb, 'gamma', 'feat_one', { withRemote: true });
+    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(
+      sb,
+      'gamma',
+      'feat_one',
+      { withRemote: true },
+    );
     // Create an unmerged commit on feat_one so branch -d fails with UNMERGED_BRANCH
     await fs.writeFile(path.join(worktreePath, 'feat.txt'), 'unmerged commit\n');
     await execFile('git', ['-C', worktreePath, 'add', 'feat.txt']);
@@ -219,7 +276,9 @@ test('app mutation tools validate mode-specific required fields and execute safe
     await execFile('git', ['-C', worktreePath, 'branch', '--unset-upstream']);
 
     const missingPath = path.join(sb.worktreesDir, 'gamma', 'ghost_wt');
-    const orphanWt = await createGitRepoWithWorktree(sb, 'delta', 'orphan_wt', { withRemote: true });
+    const orphanWt = await createGitRepoWithWorktree(sb, 'delta', 'orphan_wt', {
+      withRemote: true,
+    });
     const backupFile = path.join(sb.projectsDir, 'p1.json.bak.99999');
     const emptyDir = path.join(sb.worktreesDir, 'empty-uuid');
     await fs.writeFile(backupFile, '{}');
@@ -228,11 +287,21 @@ test('app mutation tools validate mode-specific required fields and execute safe
     const { mtimeMs } = await writeProjectJson(sb.projectsDir, 'p1.json', {
       id: 'p1',
       name: 'gamma',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
       environments: {
         environments: [
-          { id: 'e-feat', name: 'feat_one', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } },
-          { id: 'e-miss', name: 'ghost_wt', resources: { resources: [{ folderUri: pathToFileUri(missingPath) }] } },
+          {
+            id: 'e-feat',
+            name: 'feat_one',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+          {
+            id: 'e-miss',
+            name: 'ghost_wt',
+            resources: { resources: [{ folderUri: pathToFileUri(missingPath) }] },
+          },
         ],
       },
     });
@@ -376,8 +445,18 @@ test('app_purge_archived_chats supports dryRun preview and contained disk purge'
     await writeProjectJson(sb.projectsDir, 'p-eps.json', {
       id: 'p-eps',
       name: 'epsilon',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
-      environments: { environments: [{ id: 'e1', name: 'env1', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e1',
+            name: 'env1',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+        ],
+      },
     });
 
     const oldSec = Math.floor((Date.now() - 45 * 86_400_000) / 1000);
@@ -458,12 +537,24 @@ test('list_projects parity includes archived cleanup projects, whitespace projec
     const htmlPath = path.join(sb.rootDir, 'app.html');
     await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
 
-    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'zeta', 'env_clean', { withRemote: true });
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'zeta', 'env_clean', {
+      withRemote: true,
+    });
     await writeProjectJson(sb.projectsDir, 'p-zeta.json', {
       id: 'p-zeta',
       name: 'zeta',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
-      environments: { environments: [{ id: 'e-z1', name: 'env_clean', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e-z1',
+            name: 'env_clean',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+        ],
+      },
     });
 
     const oldSec = Math.floor((Date.now() - 45 * 86_400_000) / 1000);
@@ -527,7 +618,12 @@ test('list_projects parity includes archived cleanup projects, whitespace projec
       assert.equal(whitespaceRes.isError, true);
 
       const partialErrRes = await handlePurgeArchivedConversationsTool(
-        { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir, antigravityDir: sb.rootDir, env: {} },
+        {
+          projectsDir: sb.projectsDir,
+          worktreesDir: sb.worktreesDir,
+          antigravityDir: sb.rootDir,
+          env: {},
+        },
         { projectId: 'p-zeta', amount: 30, unit: 'days', dryRun: false },
         async () => ({
           ok: false,
@@ -541,6 +637,111 @@ test('list_projects parity includes archived cleanup projects, whitespace projec
         partialErrRes.content[0].text,
         /Purged 2 archived conversation\(s\) \(2048 bytes\), with 1 error\(s\): EPERM/,
       );
+    } finally {
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('app_delete_environment forceBranchOnly rejects unregistered repos and symlink escapes while allowing registered repos with null defaultBranch', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const regNoDefault = await createGitRepoWithWorktree(sb, 'reg-null-srv', 'wt_srv_reg');
+    await execFile('git', ['-C', regNoDefault.repoPath, 'checkout', '-b', 'unmerged-ok']);
+    await fs.writeFile(path.join(regNoDefault.repoPath, 'f.txt'), 'unmerged\n');
+    await execFile('git', ['-C', regNoDefault.repoPath, 'add', 'f.txt']);
+    await execFile('git', ['-C', regNoDefault.repoPath, 'commit', '-m', 'unmerged commit']);
+    await execFile('git', ['-C', regNoDefault.repoPath, 'checkout', 'main']);
+
+    const unregRepo = await createGitRepoWithWorktree(sb, 'unreg-srv', 'wt_srv_unreg');
+    await execFile('git', ['-C', unregRepo.repoPath, 'checkout', '-b', 'canary-branch']);
+    await fs.writeFile(path.join(unregRepo.repoPath, 'c.txt'), 'canary\n');
+    await execFile('git', ['-C', unregRepo.repoPath, 'add', 'c.txt']);
+    await execFile('git', ['-C', unregRepo.repoPath, 'commit', '-m', 'canary commit']);
+    await execFile('git', ['-C', unregRepo.repoPath, 'checkout', 'main']);
+
+    const escapeLink = path.join(sb.rootDir, 'unreg-srv-symlink');
+    await fs.symlink(unregRepo.repoPath, escapeLink);
+
+    await writeProjectJson(sb.projectsDir, 'p-srv-reg.json', {
+      id: 'p-srv-reg',
+      name: 'srv-registered',
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(regNoDefault.repoPath) } }],
+      },
+      environments: { environments: [] },
+    });
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+    });
+
+    try {
+      const unregRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath: unregRepo.repoPath,
+          branch: 'canary-branch',
+        },
+      });
+      assert.equal(unregRes.isError, true);
+      assert.equal(unregRes.structuredContent.ok, false);
+      assert.equal(unregRes.structuredContent.deleted, false);
+      assert.equal(unregRes.structuredContent.errorCode, 'UNREGISTERED_REPO');
+      assert.match(unregRes.content[0].text, /not a registered project repository/i);
+
+      const symlinkRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath: escapeLink,
+          branch: 'canary-branch',
+        },
+      });
+      assert.equal(symlinkRes.isError, true);
+      assert.equal(symlinkRes.structuredContent.deleted, false);
+      assert.equal(symlinkRes.structuredContent.errorCode, 'UNREGISTERED_REPO');
+
+      const { stdout: canaryBranch } = await execFile('git', [
+        '-C',
+        unregRepo.repoPath,
+        'branch',
+        '--list',
+        'canary-branch',
+      ]);
+      assert.equal(canaryBranch.trim(), 'canary-branch');
+
+      const protectedRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath: regNoDefault.repoPath,
+          branch: 'main',
+        },
+      });
+      assert.equal(protectedRes.isError ?? false, false);
+      assert.equal(protectedRes.structuredContent.deleted, false);
+      assert.equal(protectedRes.structuredContent.errorCode, 'PROTECTED_BRANCH');
+
+      const regRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath: regNoDefault.repoPath,
+          branch: 'unmerged-ok',
+        },
+      });
+      assert.equal(regRes.isError ?? false, false);
+      assert.equal(regRes.structuredContent.ok, true);
+      assert.equal(regRes.structuredContent.deleted, true);
     } finally {
       await conn.close();
     }

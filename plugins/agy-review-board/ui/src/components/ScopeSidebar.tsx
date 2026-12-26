@@ -190,8 +190,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
   );
 
   const visibleFiles = useMemo(
-    (): DiffFileSummary[] =>
-      scopedView.isValid ? scopedView.files : snapshot.files,
+    (): DiffFileSummary[] => (scopedView.isValid ? scopedView.files : snapshot.files),
     [scopedView.files, scopedView.isValid, snapshot.files],
   );
 
@@ -200,9 +199,8 @@ export const ScopeSidebar = memo(function ScopeSidebar({
 
   const viewedCount = useMemo(
     () =>
-      visibleFiles.filter(
-        (file) => snapshot.viewed[file.path]?.shaOrHash === file.contentHash,
-      ).length,
+      visibleFiles.filter((file) => snapshot.viewed[file.path]?.shaOrHash === file.contentHash)
+        .length,
     [snapshot.viewed, visibleFiles],
   );
 
@@ -262,6 +260,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
       if (file.workerName) titleParts.push(`worktree: ${file.workerName}`);
 
       return (
+        // biome-ignore lint/a11y/useSemanticElements: row contains nested checkbox input which cannot be nested inside <button>
         <div
           key={`file:${node.key}`}
           role="button"
@@ -580,9 +579,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                             <span className={`${styles.scopeTitle} ${styles.mono}`}>
                               {round.roundId}
                             </span>
-                            <span className={styles.pill}>
-                              {formatRoundStatus(round.status)}
-                            </span>
+                            <span className={styles.pill}>{formatRoundStatus(round.status)}</span>
                           </div>
                           <div className={styles.scopeSub}>
                             <span className={styles.mono}>

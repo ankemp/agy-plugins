@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { isWithinRoot, writeJsonAtomic } from '@agy/plugin-utils';
+import { MIME_TYPES, getMimeType, initSseStream } from '@agy/sidecar-server';
 
+import { lruGet, lruSet } from './lru.mjs';
 import { createChangeHub } from './watcher.mjs';
 
 const ALLOWED_PLAN_ARTIFACTS = new Set([
@@ -17,29 +20,8 @@ const MAX_STATIC_ASSET_BYTES = 10 * 1024 * 1024;
 const MIN_STATIC_GZIP_BYTES = 1024;
 const MAX_BATCH_FILE_DIFFS = 30;
 const MAX_GIT_LAYER_CACHE_ENTRIES = 32;
-const COMPRESSIBLE_MIME_RE = /^(?:text\/|application\/javascript|application\/json|image\/svg\+xml)/i;
-
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.avif': 'image/avif',
-  '.bmp': 'image/bmp',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
-  '.ttf': 'font/ttf',
-  '.txt': 'text/plain; charset=utf-8',
-  '.map': 'application/json; charset=utf-8',
-};
+const COMPRESSIBLE_MIME_RE =
+  /^(?:text\/|application\/javascript|application\/json|image\/svg\+xml)/i;
 
 const INACTIVE_SWARM_STATE = {
   active: false,
@@ -206,11 +188,6 @@ export class HttpError extends Error {
   }
 }
 
-function getMimeType(filePath) {
-  const ext = path.extname(filePath).toLowerCase();
-  return MIME_TYPES[ext] ?? 'application/octet-stream';
-}
-
 function jsonResponse(status, payload, headers) {
   const resp = {
     status,
@@ -225,11 +202,6 @@ function jsonResponse(status, payload, headers) {
 
 function sha256Hex(parts) {
   return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-}
-
-function isWithinDir(realTarget, realDir) {
-  if (realDir === path.sep) return realTarget.startsWith(path.sep);
-  return realTarget === realDir || realTarget.startsWith(realDir + path.sep);
 }
 
 function isCompressibleMime(contentType) {
@@ -248,7 +220,13 @@ function readBoundedBuffer(filePath, maxBytes) {
   return body;
 }
 
-function makeStaticHandler(filePath, contentType, cacheControl, preloadedBody = null, gzipBody = null) {
+function makeStaticHandler(
+  filePath,
+  contentType,
+  cacheControl,
+  preloadedBody = null,
+  gzipBody = null,
+) {
   if (preloadedBody !== null) {
     const desc = {
       status: 200,
@@ -283,7 +261,13 @@ function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
   }
   const indexContentType = 'text/html; charset=utf-8';
   const indexGzip = indexBody.length >= MIN_STATIC_GZIP_BYTES ? zlib.gzipSync(indexBody) : null;
-  const indexHandler = makeStaticHandler(indexPath, indexContentType, 'no-store', indexBody, indexGzip);
+  const indexHandler = makeStaticHandler(
+    indexPath,
+    indexContentType,
+    'no-store',
+    indexBody,
+    indexGzip,
+  );
   staticRoutes.set('/review', indexHandler);
   staticRoutes.set('/review/', indexHandler);
 
@@ -297,7 +281,7 @@ function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       const realFullPath = tryRealpathFn(fullPath);
-      if (!realFullPath || !isWithinDir(realFullPath, realDistDir)) continue;
+      if (!realFullPath || !isWithinRoot(realFullPath, realDistDir)) continue;
 
       let stat;
       try {
@@ -332,9 +316,7 @@ function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
           ? zlib.gzipSync(body)
           : null;
       const isHashedAsset = relPosix.startsWith('assets/');
-      const cacheControl = isHashedAsset
-        ? 'public, max-age=31536000, immutable'
-        : 'no-store';
+      const cacheControl = isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-store';
       staticRoutes.set(
         `/review/${relPosix}`,
         makeStaticHandler(realFullPath, contentType, cacheControl, body, gzipBody),
@@ -362,12 +344,15 @@ function requireNonEmptyString(value, fieldName) {
   return value.trim();
 }
 
-function errorToResponse(err) {
+export function errorToResponse(err) {
   if (err instanceof HttpError) {
     return jsonResponse(
       err.status,
       err.details ? { error: err.message, ...err.details } : { error: err.message },
     );
+  }
+  if (typeof err?.status === 'number') {
+    return jsonResponse(err.status, { error: err.message || 'Internal server error' });
   }
   if (err && err.code === 'EACCES_PATH') {
     return jsonResponse(403, { error: err.message || 'Path access denied' });
@@ -395,17 +380,6 @@ const ALLOWED_FILE_STATUSES = new Set(['A', 'M', 'D', 'R', 'C', 'U']);
 const MAX_CONVERSATION_CONTEXTS = 20;
 const MAX_WORKTREE_CACHE_ENTRIES = 32;
 const MAX_PROVENANCE_CACHE_ENTRIES = 64;
-
-function lruSet(map, key, value, maxSize) {
-  if (map.has(key)) {
-    map.delete(key);
-  }
-  map.set(key, value);
-  while (map.size > maxSize) {
-    const oldest = map.keys().next().value;
-    map.delete(oldest);
-  }
-}
 
 function createAbortError() {
   const err = new Error('The operation was aborted');
@@ -526,8 +500,16 @@ export function createReviewRouter({
     const launcherEntries = [
       { route: '/', file: 'index.html', contentType: 'text/html; charset=utf-8' },
       { route: '/launcher.css', file: 'launcher.css', contentType: 'text/css; charset=utf-8' },
-      { route: '/sidecar-ui.js', file: 'sidecar-ui.js', contentType: 'application/javascript; charset=utf-8' },
-      { route: '/launcher.js', file: 'launcher.js', contentType: 'application/javascript; charset=utf-8' },
+      {
+        route: '/sidecar-ui.js',
+        file: 'sidecar-ui.js',
+        contentType: 'application/javascript; charset=utf-8',
+      },
+      {
+        route: '/launcher.js',
+        file: 'launcher.js',
+        contentType: 'application/javascript; charset=utf-8',
+      },
     ];
     for (const item of launcherEntries) {
       const fullPath = path.join(launcherDir, item.file);
@@ -545,7 +527,8 @@ export function createReviewRouter({
   registerDistFiles(staticRoutes, distDir, env.tryRealpath);
 
   // Cache appDataDir once at router initialization.
-  const cachedAppDataDir = typeof env.resolveAppDataDir === 'function' ? env.resolveAppDataDir() : null;
+  const cachedAppDataDir =
+    typeof env.resolveAppDataDir === 'function' ? env.resolveAppDataDir() : null;
   const inFlight = new Map();
   const worktreeCache = new Map();
   const syncedProvenanceSig = new Map();
@@ -567,14 +550,6 @@ export function createReviewRouter({
     repoEpoch.set(repoRoot, (repoEpoch.get(repoRoot) ?? 0) + 1);
     evictRepoGitCaches(repoRoot);
   });
-
-  function lruGet(map, key) {
-    if (!map.has(key)) return undefined;
-    const val = map.get(key);
-    map.delete(key);
-    map.set(key, val);
-    return val;
-  }
 
   async function resolveBaseRefCached(repoRoot, branch, headSha, opts, useGitCache) {
     if (!useGitCache || !hub.hasActiveWatch(repoRoot)) {
@@ -626,24 +601,6 @@ export function createReviewRouter({
     return path.join(cachedAppDataDir, 'brain', conversationId);
   }
 
-  function isAbortError(err) {
-    return Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
-  }
-
-  function writeSseEvent(res, event, data, id) {
-    if (res.writableEnded || res.destroyed) return false;
-    let chunk = '';
-    if (event) chunk += `event: ${event}\n`;
-    if (id !== undefined && id !== null) chunk += `id: ${id}\n`;
-    chunk += `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
-    try {
-      res.write(chunk);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   // Track workspace roots registered via POST /api/context.
   const workspacesByConv = new Map();
   let lastContextKey = '__default__';
@@ -680,11 +637,7 @@ export function createReviewRouter({
       lastContextKey,
       workspacesByConv: Object.fromEntries(workspacesByConv.entries()),
     };
-    const dir = path.dirname(contextPath);
-    fs.mkdirSync(dir, { recursive: true });
-    const tmpPath = `${contextPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(serialized, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmpPath, contextPath);
+    writeJsonAtomic(contextPath, serialized);
   }
 
   hydrateContext();
@@ -764,9 +717,10 @@ export function createReviewRouter({
       }
       const detected = await git.detectGitRoots([realReq]);
       const activeRepo = detected[0] ?? null;
-      const mergedRepos = activeRepo && !repos.some((r) => r.repoRoot === activeRepo.repoRoot)
-        ? [...repos, activeRepo]
-        : repos;
+      const mergedRepos =
+        activeRepo && !repos.some((r) => r.repoRoot === activeRepo.repoRoot)
+          ? [...repos, activeRepo]
+          : repos;
       return { repos: mergedRepos, activeRepo };
     }
 
@@ -785,8 +739,7 @@ export function createReviewRouter({
     if (openEntry && openEntry.repoHash === repoHash && openEntry.branchSlug === branchSlug) {
       const matched = branchState.rounds.find(
         (r) =>
-          r.roundId === openEntry.roundId &&
-          (r.status === 'open' || r.status === 'awaiting_reply'),
+          r.roundId === openEntry.roundId && (r.status === 'open' || r.status === 'awaiting_reply'),
       );
       if (matched) return matched;
     }
@@ -849,7 +802,7 @@ export function createReviewRouter({
     }
     const shaMap = await git.resolveCommitShas(repoRoot, rawCandidates);
     const rawBase = swarmState.provenance.baseSha;
-    const baseSha = rawBase ? shaMap.get(rawBase) ?? null : null;
+    const baseSha = rawBase ? (shaMap.get(rawBase) ?? null) : null;
     const landed = swarmState.provenance.landed
       .filter((item) => item?.sha && shaMap.has(item.sha))
       .map((item) => ({
@@ -972,6 +925,88 @@ export function createReviewRouter({
     });
   }
 
+  function finalizeLauncherSummary({
+    conversationId,
+    repos,
+    activeRepo,
+    baseRefInfo,
+    diffSummary,
+    swarmState,
+    branchState,
+    requestEtag,
+    streamCache = null,
+  }) {
+    const openRound = resolveOpenReviewRound(
+      conversationId,
+      activeRepo.repoRoot,
+      activeRepo.branch,
+      branchState,
+    );
+    const stateSig = state.getStateSignature(activeRepo.repoRoot, activeRepo.branch);
+
+    const etag = sha256Hex([
+      activeRepo.repoRoot,
+      activeRepo.branch,
+      activeRepo.headSha ?? null,
+      repos.map((r) => `${r.repoRoot}:${r.branch}:${r.headSha ?? ''}`),
+      baseRefInfo.baseSha ?? null,
+      baseRefInfo.baseRef ?? null,
+      baseRefInfo.source ?? null,
+      baseRefInfo.availableRefs ?? [],
+      diffSummary.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`),
+      swarmState.signature,
+      stateSig,
+      openRound?.roundId ?? null,
+      openRound?.status ?? null,
+    ]);
+
+    const unchanged = typeof requestEtag === 'string' && requestEtag === etag;
+    const unresolvedCommentCount = branchState.comments.filter((c) => !c.resolved).length;
+    return {
+      activeRepo,
+      etag,
+      unchanged,
+      streamCache,
+      payload: unchanged
+        ? { unchanged: true, etag }
+        : {
+            unchanged: false,
+            etag,
+            conversationId,
+            repos,
+            activeRepo,
+            changedFileCount: diffSummary.files.length,
+            unresolvedCommentCount,
+            swarmSummary: swarmState.summary,
+            openRound,
+          },
+    };
+  }
+
+  function rebuildLauncherSummaryFromCache(data, cached) {
+    if (!cached?.activeRepo?.repoRoot) return null;
+    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
+    const { repos, activeRepo, baseRefInfo, diffSummary, swarmState } = cached;
+    const branchState = state.loadBranchState(activeRepo.repoRoot, activeRepo.branch);
+    if (
+      (branchState.baseRefOverride ?? null) !== cached.baseRefOverride ||
+      (branchState.recordedBaseSha ?? null) !== cached.recordedBaseSha
+    ) {
+      return null;
+    }
+    return finalizeLauncherSummary({
+      conversationId,
+      repos,
+      activeRepo,
+      baseRefInfo,
+      diffSummary,
+      swarmState,
+      branchState,
+      requestEtag: data.etag,
+      streamCache: cached,
+    });
+  }
+
   async function buildLauncherSummary(data, { signal, useGitCache = false } = {}) {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const { repos, activeRepo } = await resolveReposAndActive(conversationId, data.repoRoot);
@@ -979,12 +1014,19 @@ export function createReviewRouter({
 
     if (!activeRepo) {
       const openEntry = conversationId ? state.getOpenRoundForConversation(conversationId) : null;
-      const etag = sha256Hex([null, [], swarmState.signature, 'no-repo', openEntry?.roundId ?? null]);
+      const etag = sha256Hex([
+        null,
+        [],
+        swarmState.signature,
+        'no-repo',
+        openEntry?.roundId ?? null,
+      ]);
       const unchanged = typeof data.etag === 'string' && data.etag === etag;
       return {
         activeRepo: null,
         etag,
         unchanged,
+        streamCache: null,
         payload: unchanged
           ? { unchanged: true, etag }
           : {
@@ -1001,6 +1043,7 @@ export function createReviewRouter({
       };
     }
 
+    const epochBefore = repoEpoch.get(activeRepo.repoRoot) ?? 0;
     const branchState = await syncSwarmProvenance(
       activeRepo.repoRoot,
       activeRepo.branch,
@@ -1044,50 +1087,29 @@ export function createReviewRouter({
       },
       signal,
     );
-    const openRound = resolveOpenReviewRound(
-      conversationId,
-      activeRepo.repoRoot,
-      activeRepo.branch,
-      branchState,
-    );
-    const stateSig = state.getStateSignature(activeRepo.repoRoot, activeRepo.branch);
 
-    const etag = sha256Hex([
-      activeRepo.repoRoot,
-      activeRepo.branch,
-      activeRepo.headSha ?? null,
-      repos.map((r) => `${r.repoRoot}:${r.branch}:${r.headSha ?? ''}`),
-      baseRefInfo.baseSha ?? null,
-      baseRefInfo.baseRef ?? null,
-      baseRefInfo.source ?? null,
-      baseRefInfo.availableRefs ?? [],
-      diffSummary.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`),
-      swarmState.signature,
-      stateSig,
-      openRound?.roundId ?? null,
-      openRound?.status ?? null,
-    ]);
-
-    const unchanged = typeof data.etag === 'string' && data.etag === etag;
-    const unresolvedCommentCount = branchState.comments.filter((c) => !c.resolved).length;
-    return {
+    const streamCache = {
+      repos,
       activeRepo,
-      etag,
-      unchanged,
-      payload: unchanged
-        ? { unchanged: true, etag }
-        : {
-            unchanged: false,
-            etag,
-            conversationId,
-            repos,
-            activeRepo,
-            changedFileCount: diffSummary.files.length,
-            unresolvedCommentCount,
-            swarmSummary: swarmState.summary,
-            openRound,
-          },
+      baseRefInfo,
+      diffSummary,
+      swarmState,
+      baseRefOverride: branchState.baseRefOverride ?? null,
+      recordedBaseSha: branchState.recordedBaseSha ?? null,
+      repoEpoch: epochBefore,
     };
+
+    return finalizeLauncherSummary({
+      conversationId,
+      repos,
+      activeRepo,
+      baseRefInfo,
+      diffSummary,
+      swarmState,
+      branchState,
+      requestEtag: data.etag,
+      streamCache,
+    });
   }
 
   function normalizeCompareRoundPoint(rawValue) {
@@ -1100,6 +1122,185 @@ export function createReviewRouter({
     throw new HttpError(400, 'Invalid compareRoundPoint');
   }
 
+  function finalizeReviewSnapshot({
+    conversationId,
+    compareRoundId,
+    compareRoundPoint,
+    repos,
+    activeRepo,
+    baseRefInfo,
+    rawCommits,
+    diffSummary,
+    worktrees,
+    swarmState,
+    artifacts,
+    branchState,
+    requestEtag,
+    streamCache = null,
+  }) {
+    const openRound = resolveOpenReviewRound(
+      conversationId,
+      activeRepo.repoRoot,
+      activeRepo.branch,
+      branchState,
+    );
+    const stateSig = state.getStateSignature(activeRepo.repoRoot, activeRepo.branch);
+    const etag = sha256Hex([
+      activeRepo.repoRoot,
+      activeRepo.branch,
+      activeRepo.headSha ?? null,
+      repos.map((r) => `${r.repoRoot}:${r.branch}:${r.headSha ?? ''}`),
+      baseRefInfo.baseSha ?? null,
+      baseRefInfo.baseRef ?? null,
+      baseRefInfo.source ?? null,
+      baseRefInfo.availableRefs ?? [],
+      baseRefInfo.localRefs ?? [],
+      baseRefInfo.remoteRefs ?? [],
+      baseRefInfo.autoBase?.baseSha ?? null,
+      baseRefInfo.autoBase?.baseRef ?? null,
+      baseRefInfo.autoBase?.source ?? null,
+      compareRoundId ?? '',
+      compareRoundPoint ?? '',
+      diffSummary.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`),
+      worktrees.map(
+        (w) =>
+          `${w.worktreePath}:${w.headSha ?? ''}:${w.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`).join(',')}`,
+      ),
+      swarmState.signature,
+      stateSig,
+      openRound?.roundId ?? null,
+      openRound?.status ?? null,
+      artifacts,
+    ]);
+
+    const worktreePaths = worktrees.map((w) => w.worktreePath).filter(Boolean);
+    const unchanged = typeof requestEtag === 'string' && requestEtag === etag;
+    if (unchanged) {
+      return {
+        activeRepo,
+        etag,
+        unchanged: true,
+        worktreePaths,
+        streamCache,
+        payload: { unchanged: true, etag },
+      };
+    }
+
+    const commits = rawCommits.map((c) => {
+      const prov = branchState.provenance[c.sha] ?? branchState.provenance[c.sha.toLowerCase()];
+      return {
+        ...c,
+        provenance: prov
+          ? {
+              kind: prov.kind,
+              task: prov.task ?? null,
+              wave: prov.wave ?? null,
+              roundId: prov.roundId ?? null,
+            }
+          : {
+              kind: 'one-off',
+              task: null,
+              wave: null,
+              roundId: null,
+            },
+      };
+    });
+
+    return {
+      activeRepo,
+      etag,
+      unchanged: false,
+      worktreePaths,
+      streamCache,
+      payload: {
+        unchanged: false,
+        etag,
+        conversationId,
+        repos,
+        activeRepo,
+        baseRefInfo,
+        commits,
+        files: diffSummary.files,
+        totalAdditions: diffSummary.totalAdditions,
+        totalDeletions: diffSummary.totalDeletions,
+        worktrees,
+        swarm: swarmState.snapshot,
+        comments: branchState.comments,
+        rounds: branchState.rounds,
+        openRound,
+        viewed: branchState.viewed,
+        artifacts,
+        latestSeq: swarmState.latestSeq,
+        deltaEntries: swarmState.deltaEntries,
+      },
+    };
+  }
+
+  function rebuildReviewSnapshotFromCache(data, cached) {
+    if (!cached?.activeRepo?.repoRoot) return null;
+    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
+    const compareRoundId =
+      typeof data.compareRoundId === 'string' && data.compareRoundId.trim().length > 0
+        ? data.compareRoundId.trim()
+        : null;
+    const compareRoundPoint = normalizeCompareRoundPoint(data.compareRoundPoint);
+
+    if (
+      compareRoundId !== cached.compareRoundId ||
+      compareRoundPoint !== cached.compareRoundPoint
+    ) {
+      return null;
+    }
+
+    const {
+      repos,
+      activeRepo,
+      baseRefInfo,
+      rawCommits,
+      diffSummary,
+      worktrees,
+      swarmState,
+      artifacts,
+    } = cached;
+    const branchState = state.loadBranchState(activeRepo.repoRoot, activeRepo.branch);
+    if (
+      (branchState.baseRefOverride ?? null) !== cached.baseRefOverride ||
+      (branchState.recordedBaseSha ?? null) !== cached.recordedBaseSha
+    ) {
+      return null;
+    }
+
+    if (compareRoundId) {
+      const targetRound = branchState.rounds.find((r) => r.roundId === compareRoundId);
+      if (!targetRound) {
+        return null;
+      }
+      if (
+        (targetRound.preReviewSha ?? null) !== cached.comparedRoundPreReviewSha ||
+        (targetRound.postReviewSha ?? null) !== cached.comparedRoundPostReviewSha
+      ) {
+        return null;
+      }
+    }
+
+    return finalizeReviewSnapshot({
+      conversationId,
+      compareRoundId,
+      compareRoundPoint,
+      repos,
+      activeRepo,
+      baseRefInfo,
+      rawCommits,
+      diffSummary,
+      worktrees,
+      swarmState,
+      artifacts,
+      branchState,
+      requestEtag: data.etag,
+      streamCache: cached,
+    });
+  }
+
   async function buildReviewSnapshot(data, { signal, useGitCache = false } = {}) {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const compareRoundId =
@@ -1107,25 +1308,31 @@ export function createReviewRouter({
         ? data.compareRoundId.trim()
         : null;
     const compareRoundPoint = normalizeCompareRoundPoint(data.compareRoundPoint);
-    const sinceSeq =
-      typeof data.sinceSeq === 'number' && Number.isFinite(data.sinceSeq)
-        ? data.sinceSeq
-        : undefined;
 
     const { repos, activeRepo } = await resolveReposAndActive(conversationId, data.repoRoot);
-    const swarmState = readSwarmSafe(conversationId, sinceSeq !== undefined ? { sinceSeq } : undefined);
+    const swarmState = readSwarmSafe(conversationId, { includeEntries: false });
     const artifacts = conversationId
       ? swarm.listPlanArtifacts(conversationId)
       : { implementationPlan: false, designSpec: false, walkthrough: false };
 
     if (!activeRepo) {
-      const etag = sha256Hex([null, null, compareRoundId ?? '', compareRoundPoint ?? '', [], [], swarmState.signature, 'no-repo']);
+      const etag = sha256Hex([
+        null,
+        null,
+        compareRoundId ?? '',
+        compareRoundPoint ?? '',
+        [],
+        [],
+        swarmState.signature,
+        'no-repo',
+      ]);
       const unchanged = typeof data.etag === 'string' && data.etag === etag;
       return {
         activeRepo: null,
         etag,
         unchanged,
         worktreePaths: [],
+        streamCache: null,
         payload: unchanged
           ? { unchanged: true, etag }
           : {
@@ -1164,6 +1371,7 @@ export function createReviewRouter({
       };
     }
 
+    const epochBefore = repoEpoch.get(activeRepo.repoRoot) ?? 0;
     const branchState = await syncSwarmProvenance(
       activeRepo.repoRoot,
       activeRepo.branch,
@@ -1199,7 +1407,7 @@ export function createReviewRouter({
           const effectivePoint = compareRoundPoint ?? (targetRound.postReviewSha ? 'post' : 'pre');
           const selectedSha =
             effectivePoint === 'post'
-              ? targetRound.postReviewSha ?? targetRound.preReviewSha
+              ? (targetRound.postReviewSha ?? targetRound.preReviewSha)
               : targetRound.preReviewSha;
           resolvedBaseRefInfo = {
             baseRef: `${targetRound.roundId}:${effectivePoint}`,
@@ -1229,7 +1437,12 @@ export function createReviewRouter({
             },
             useGitCache,
           ),
-          collectLiveWorktrees(activeRepo.repoRoot, resolvedBaseRefInfo.baseSha, swarmState, sharedSignal),
+          collectLiveWorktrees(
+            activeRepo.repoRoot,
+            resolvedBaseRefInfo.baseSha,
+            swarmState,
+            sharedSignal,
+          ),
         ]);
 
         return {
@@ -1242,100 +1455,52 @@ export function createReviewRouter({
       signal,
     );
 
-    const openRound = resolveOpenReviewRound(
-      conversationId,
-      activeRepo.repoRoot,
-      activeRepo.branch,
-      branchState,
-    );
-    const stateSig = state.getStateSignature(activeRepo.repoRoot, activeRepo.branch);
-    const etag = sha256Hex([
-      activeRepo.repoRoot,
-      activeRepo.branch,
-      activeRepo.headSha ?? null,
-      repos.map((r) => `${r.repoRoot}:${r.branch}:${r.headSha ?? ''}`),
-      baseRefInfo.baseSha ?? null,
-      baseRefInfo.baseRef ?? null,
-      baseRefInfo.source ?? null,
-      baseRefInfo.availableRefs ?? [],
-      baseRefInfo.localRefs ?? [],
-      baseRefInfo.remoteRefs ?? [],
-      baseRefInfo.autoBase?.baseSha ?? null,
-      baseRefInfo.autoBase?.baseRef ?? null,
-      baseRefInfo.autoBase?.source ?? null,
-      compareRoundId ?? '',
-      compareRoundPoint ?? '',
-      diffSummary.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`),
-      worktrees.map((w) => `${w.worktreePath}:${w.headSha ?? ''}:${w.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`).join(',')}`),
-      swarmState.signature,
-      stateSig,
-      openRound?.roundId ?? null,
-      openRound?.status ?? null,
-      artifacts,
-    ]);
+    const comparedRound = compareRoundId
+      ? (branchState.rounds.find((r) => r.roundId === compareRoundId) ?? null)
+      : null;
 
-    const worktreePaths = worktrees.map((w) => w.worktreePath).filter(Boolean);
-    const unchanged = typeof data.etag === 'string' && data.etag === etag;
-    if (unchanged) {
-      return {
-        activeRepo,
-        etag,
-        unchanged: true,
-        worktreePaths,
-        payload: { unchanged: true, etag },
-      };
-    }
-
-    const commits = rawCommits.map((c) => {
-      const prov = branchState.provenance[c.sha] ?? branchState.provenance[c.sha.toLowerCase()];
-      return {
-        ...c,
-        provenance: prov
-          ? {
-              kind: prov.kind,
-              task: prov.task ?? null,
-              wave: prov.wave ?? null,
-              roundId: prov.roundId ?? null,
-            }
-          : {
-              kind: 'one-off',
-              task: null,
-              wave: null,
-              roundId: null,
-            },
-      };
-    });
-
-    return {
+    const streamCache = {
+      repos,
       activeRepo,
-      etag,
-      unchanged: false,
-      worktreePaths,
-      payload: {
-        unchanged: false,
-        etag,
-        conversationId,
-        repos,
-        activeRepo,
-        baseRefInfo,
-        commits,
-        files: diffSummary.files,
-        totalAdditions: diffSummary.totalAdditions,
-        totalDeletions: diffSummary.totalDeletions,
-        worktrees,
-        swarm: swarmState.snapshot,
-        comments: branchState.comments,
-        rounds: branchState.rounds,
-        openRound,
-        viewed: branchState.viewed,
-        artifacts,
-        latestSeq: swarmState.latestSeq,
-        deltaEntries: swarmState.deltaEntries,
-      },
+      baseRefInfo,
+      rawCommits,
+      diffSummary,
+      worktrees,
+      swarmState,
+      artifacts,
+      baseRefOverride: branchState.baseRefOverride ?? null,
+      recordedBaseSha: branchState.recordedBaseSha ?? null,
+      compareRoundId,
+      compareRoundPoint,
+      comparedRoundPreReviewSha: comparedRound?.preReviewSha ?? null,
+      comparedRoundPostReviewSha: comparedRound?.postReviewSha ?? null,
+      repoEpoch: epochBefore,
     };
+
+    return finalizeReviewSnapshot({
+      conversationId,
+      compareRoundId,
+      compareRoundPoint,
+      repos,
+      activeRepo,
+      baseRefInfo,
+      rawCommits,
+      diffSummary,
+      worktrees,
+      swarmState,
+      artifacts,
+      branchState,
+      requestEtag: data.etag,
+      streamCache,
+    });
   }
 
-  async function resolveValidatedFileDiffItem(realRepoRoot, conversationId, item, sharedContext = {}) {
+  async function resolveValidatedFileDiffItem(
+    realRepoRoot,
+    conversationId,
+    item,
+    sharedContext = {},
+  ) {
     const filePath = requireNonEmptyString(item.filePath, 'filePath');
     if (path.isAbsolute(filePath)) {
       throw new HttpError(403, 'filePath must be relative to the repository root');
@@ -1350,7 +1515,16 @@ export function createReviewRouter({
       if (!path.isAbsolute(requestedWt)) {
         throw new HttpError(403, 'worktreePath must be absolute');
       }
-      const realRequestedWt = env.tryRealpath(requestedWt);
+      if (!sharedContext.realpaths) {
+        sharedContext.realpaths = new Map();
+      }
+      let realRequestedWt;
+      if (sharedContext.realpaths.has(requestedWt)) {
+        realRequestedWt = sharedContext.realpaths.get(requestedWt);
+      } else {
+        realRequestedWt = env.tryRealpath(requestedWt);
+        sharedContext.realpaths.set(requestedWt, realRequestedWt);
+      }
       if (!realRequestedWt) {
         throw new HttpError(404, 'Worktree path does not exist');
       }
@@ -1361,13 +1535,21 @@ export function createReviewRouter({
       if (!sharedContext.allowedShareWorktrees.has(realRequestedWt)) {
         throw new HttpError(403, 'Worktree is not an active share member worktree');
       }
-      if (!sharedContext.verifiedWorktrees) {
-        sharedContext.verifiedWorktrees = await listVerifiedWorktreesCached(realRepoRoot);
+      if (!sharedContext.verifiedWorktreePathsPromise) {
+        sharedContext.verifiedWorktreePathsPromise = listVerifiedWorktreesCached(realRepoRoot).then(
+          (verifiedWorktrees) => {
+            const paths = new Set();
+            for (const wt of verifiedWorktrees) {
+              if (!wt.bare) {
+                paths.add(env.tryRealpath(wt.path) ?? wt.path);
+              }
+            }
+            return paths;
+          },
+        );
       }
-      const matched = sharedContext.verifiedWorktrees.find(
-        (wt) => !wt.bare && (env.tryRealpath(wt.path) ?? wt.path) === realRequestedWt,
-      );
-      if (!matched) {
+      const verifiedWorktreePaths = await sharedContext.verifiedWorktreePathsPromise;
+      if (!verifiedWorktreePaths.has(realRequestedWt)) {
         throw new HttpError(403, 'Worktree is not verified for repository');
       }
       verifiedWorktreePath = realRequestedWt;
@@ -1375,7 +1557,17 @@ export function createReviewRouter({
       scope = 'worktree';
     }
 
-    const guard = makeGuard(conversationId, verifiedWorktreePath ? [verifiedWorktreePath] : [], [realRepoRoot]);
+    if (!sharedContext.guardsByScopeRoot) {
+      sharedContext.guardsByScopeRoot = new Map();
+    }
+    const guardKey = `${scope}\0${targetRoot}`;
+    let guard = sharedContext.guardsByScopeRoot.get(guardKey);
+    if (!guard) {
+      guard = makeGuard(conversationId, verifiedWorktreePath ? [verifiedWorktreePath] : [], [
+        realRepoRoot,
+      ]);
+      sharedContext.guardsByScopeRoot.set(guardKey, guard);
+    }
     guard.assertAllowedPath(path.resolve(targetRoot, filePath), scope);
 
     let oldPath;
@@ -1441,7 +1633,10 @@ export function createReviewRouter({
 
   // 2. POST /api/launcher/summary (bypasses gitLayerCache to preserve direct freshness)
   registerPost('/api/launcher/summary', async (data, reqCtx) => {
-    const { payload } = await buildLauncherSummary(data, { signal: reqCtx.signal, useGitCache: false });
+    const { payload } = await buildLauncherSummary(data, {
+      signal: reqCtx.signal,
+      useGitCache: false,
+    });
     return payload;
   });
 
@@ -1464,7 +1659,10 @@ export function createReviewRouter({
 
   // 4. POST /api/review/snapshot (bypasses gitLayerCache to preserve direct freshness)
   registerPost('/api/review/snapshot', async (data, reqCtx) => {
-    const { payload } = await buildReviewSnapshot(data, { signal: reqCtx.signal, useGitCache: false });
+    const { payload } = await buildReviewSnapshot(data, {
+      signal: reqCtx.signal,
+      useGitCache: false,
+    });
     return payload;
   });
 
@@ -1474,17 +1672,30 @@ export function createReviewRouter({
     const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
     const validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, data);
 
-    const baseSha = typeof data.baseSha === 'string' && data.baseSha.trim().length > 0 ? data.baseSha.trim() : null;
-    const headRef = typeof data.headRef === 'string' && data.headRef.trim().length > 0 ? data.headRef.trim() : 'HEAD';
-    const includeUncommitted = data.includeUncommitted !== undefined ? Boolean(data.includeUncommitted) : true;
+    const baseSha =
+      typeof data.baseSha === 'string' && data.baseSha.trim().length > 0
+        ? data.baseSha.trim()
+        : null;
+    const headRef =
+      typeof data.headRef === 'string' && data.headRef.trim().length > 0
+        ? data.headRef.trim()
+        : 'HEAD';
+    const includeUncommitted =
+      data.includeUncommitted !== undefined ? Boolean(data.includeUncommitted) : true;
 
-    const patchRes = await git.getFilePatch(validated.targetRoot, baseSha, headRef, validated.filePath, {
-      includeUncommitted,
-      signal: reqCtx.signal,
-      ...(validated.oldPath !== undefined ? { oldPath: validated.oldPath } : {}),
-      ...(validated.status !== undefined ? { status: validated.status } : {}),
-      ...(validated.cacheKey !== undefined ? { cacheKey: validated.cacheKey } : {}),
-    });
+    const patchRes = await git.getFilePatch(
+      validated.targetRoot,
+      baseSha,
+      headRef,
+      validated.filePath,
+      {
+        includeUncommitted,
+        signal: reqCtx.signal,
+        ...(validated.oldPath !== undefined ? { oldPath: validated.oldPath } : {}),
+        ...(validated.status !== undefined ? { status: validated.status } : {}),
+        ...(validated.cacheKey !== undefined ? { cacheKey: validated.cacheKey } : {}),
+      },
+    );
 
     return {
       path: patchRes.path,
@@ -1552,7 +1763,10 @@ export function createReviewRouter({
         signal: reqCtx.signal,
       });
     } catch (err) {
-      if (validated.verifiedWorktreePath && git.isVanishedError(err, validated.verifiedWorktreePath)) {
+      if (
+        validated.verifiedWorktreePath &&
+        git.isVanishedError(err, validated.verifiedWorktreePath)
+      ) {
         throw new HttpError(404, 'Worktree vanished while reading image blob', {
           code: 'BLOB_MISSING',
         });
@@ -1595,8 +1809,7 @@ export function createReviewRouter({
       'X-Blob-Byte-Length': String(blobRes.byteLength),
     };
     if (mime === 'image/svg+xml') {
-      headers['Content-Security-Policy'] =
-        "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+      headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
     }
 
     return {
@@ -1621,23 +1834,48 @@ export function createReviewRouter({
       return { diffs: {} };
     }
 
-    const baseSha = typeof data.baseSha === 'string' && data.baseSha.trim().length > 0 ? data.baseSha.trim() : null;
-    const headRef = typeof data.headRef === 'string' && data.headRef.trim().length > 0 ? data.headRef.trim() : 'HEAD';
-    const includeUncommitted = data.includeUncommitted !== undefined ? Boolean(data.includeUncommitted) : true;
+    const baseSha =
+      typeof data.baseSha === 'string' && data.baseSha.trim().length > 0
+        ? data.baseSha.trim()
+        : null;
+    const headRef =
+      typeof data.headRef === 'string' && data.headRef.trim().length > 0
+        ? data.headRef.trim()
+        : 'HEAD';
+    const includeUncommitted =
+      data.includeUncommitted !== undefined ? Boolean(data.includeUncommitted) : true;
 
     const sharedContext = {};
     const groups = new Map();
     const seenKeys = new Set();
     const diffs = {};
 
-    for (const rawItem of data.files) {
-      if (!rawItem || typeof rawItem !== 'object') {
-        throw new HttpError(400, 'Each file entry must be an object');
-      }
-      let validated;
-      try {
-        validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, rawItem, sharedContext);
-      } catch (err) {
+    const validationOutcomes = await Promise.all(
+      data.files.map(async (rawItem) => {
+        if (!rawItem || typeof rawItem !== 'object') {
+          return {
+            ok: false,
+            rawItem,
+            err: new HttpError(400, 'Each file entry must be an object'),
+          };
+        }
+        try {
+          const validated = await resolveValidatedFileDiffItem(
+            realRepoRoot,
+            conversationId,
+            rawItem,
+            sharedContext,
+          );
+          return { ok: true, rawItem, validated };
+        } catch (err) {
+          return { ok: false, rawItem, err };
+        }
+      }),
+    );
+
+    for (const outcome of validationOutcomes) {
+      if (!outcome.ok) {
+        const { rawItem, err } = outcome;
         if (err instanceof HttpError && err.status === 404) {
           const fallbackFilePath =
             typeof rawItem.filePath === 'string' ? rawItem.filePath.trim() : '';
@@ -1660,6 +1898,8 @@ export function createReviewRouter({
         }
         throw err;
       }
+
+      const { validated } = outcome;
       if (seenKeys.has(validated.key)) {
         throw new HttpError(400, `Duplicate file diff key: ${validated.key}`);
       }
@@ -1687,27 +1927,63 @@ export function createReviewRouter({
       });
     }
 
-    for (const group of groups.values()) {
-      const batchRes = await git.getFilePatchesBatch(
-        group.targetRoot,
-        group.baseSha,
-        group.headRef,
-        group.items,
-        {
-          includeUncommitted: group.includeUncommitted,
-          signal: reqCtx.signal,
-        },
-      );
-      for (const item of group.items) {
-        const entry = batchRes[item.key];
-        if (!entry) continue;
-        diffs[item.key] = {
-          path: entry.path,
-          worktreePath: group.verifiedWorktreePath ?? null,
-          patch: entry.patch,
-          isBinary: entry.isBinary,
-          truncated: entry.truncated,
-        };
+    const groupList = Array.from(groups.values());
+    if (groupList.length > 0) {
+      const batchController = new AbortController();
+      const parentSignal = reqCtx.signal;
+      const onParentAbort = () => {
+        batchController.abort(parentSignal.reason);
+      };
+      if (parentSignal) {
+        if (parentSignal.aborted) {
+          batchController.abort(parentSignal.reason);
+        } else {
+          parentSignal.addEventListener('abort', onParentAbort, { once: true });
+        }
+      }
+
+      let groupResults;
+      try {
+        groupResults = await Promise.all(
+          groupList.map(async (group) => {
+            try {
+              const batchRes = await git.getFilePatchesBatch(
+                group.targetRoot,
+                group.baseSha,
+                group.headRef,
+                group.items,
+                {
+                  includeUncommitted: group.includeUncommitted,
+                  signal: batchController.signal,
+                },
+              );
+              return { group, batchRes };
+            } catch (err) {
+              if (!batchController.signal.aborted) {
+                batchController.abort(err);
+              }
+              throw err;
+            }
+          }),
+        );
+      } finally {
+        if (parentSignal) {
+          parentSignal.removeEventListener('abort', onParentAbort);
+        }
+      }
+
+      for (const { group, batchRes } of groupResults) {
+        for (const item of group.items) {
+          const entry = batchRes[item.key];
+          if (!entry) continue;
+          diffs[item.key] = {
+            path: entry.path,
+            worktreePath: group.verifiedWorktreePath ?? null,
+            patch: entry.patch,
+            isBinary: entry.isBinary,
+            truncated: entry.truncated,
+          };
+        }
       }
     }
 
@@ -1756,7 +2032,7 @@ export function createReviewRouter({
     }
 
     const updated = state.saveBaseRefOverride(realRepoRoot, branch, baseRef);
-    hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
+    hub.notifyMutation({ scope: 'git', repoRoot: realRepoRoot });
     return { ok: true, baseRefOverride: updated.baseRefOverride };
   });
 
@@ -1765,7 +2041,8 @@ export function createReviewRouter({
     const realRepoRoot = assertRegisteredRepo(data.repoRoot);
     const branch = requireNonEmptyString(data.branch, 'branch');
     const filePath = requireNonEmptyString(data.filePath, 'filePath');
-    const shaOrHash = typeof data.shaOrHash === 'string' ? data.shaOrHash : String(data.shaOrHash ?? '');
+    const shaOrHash =
+      typeof data.shaOrHash === 'string' ? data.shaOrHash : String(data.shaOrHash ?? '');
     const viewed = Boolean(data.viewed);
 
     const updated = state.setFileViewed(realRepoRoot, branch, filePath, { shaOrHash, viewed });
@@ -1780,7 +2057,8 @@ export function createReviewRouter({
     const body = requireNonEmptyString(data.body, 'body');
     const filePath = typeof data.filePath === 'string' ? data.filePath : '';
     const side = data.side === 'deletions' ? 'deletions' : 'additions';
-    const lineNumber = Number.isInteger(data.lineNumber) && data.lineNumber >= 0 ? data.lineNumber : 0;
+    const lineNumber =
+      Number.isInteger(data.lineNumber) && data.lineNumber >= 0 ? data.lineNumber : 0;
 
     const comment = state.addComment(realRepoRoot, branch, {
       filePath,
@@ -1811,7 +2089,8 @@ export function createReviewRouter({
       patch.body = data.body;
     }
     if (data.resolved !== undefined) {
-      if (typeof data.resolved !== 'boolean') throw new HttpError(400, 'resolved must be a boolean');
+      if (typeof data.resolved !== 'boolean')
+        throw new HttpError(400, 'resolved must be a boolean');
       patch.resolved = data.resolved;
     }
 
@@ -1835,7 +2114,7 @@ export function createReviewRouter({
   });
 
   // 12. POST /api/review/rounds/send
-  registerPost('/api/review/rounds/send', async (data, reqCtx) => {
+  registerPost('/api/review/rounds/send', async (data) => {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
     const branch = requireNonEmptyString(data.branch, 'branch');
@@ -1853,7 +2132,10 @@ export function createReviewRouter({
       let openEntry = state.getOpenRoundForConversation(conversationId);
       if (openEntry?.repoRoot && openEntry?.branch) {
         const currentKey = env.normalizeRepoKey(realRepoRoot, branch);
-        if (openEntry.repoHash !== currentKey.repoHash || openEntry.branchSlug !== currentKey.branchSlug) {
+        if (
+          openEntry.repoHash !== currentKey.repoHash ||
+          openEntry.branchSlug !== currentKey.branchSlug
+        ) {
           state.ingestPendingRoundResults(openEntry.repoRoot, openEntry.branch);
           openEntry = state.getOpenRoundForConversation(conversationId);
         }
@@ -1928,7 +2210,10 @@ export function createReviewRouter({
       let keepShas = Array.isArray(data.keepShas) ? data.keepShas : undefined;
       let postReviewSha = data.postReviewSha;
 
-      if ((existingRound.status === 'open' || existingRound.status === 'awaiting_reply') && keepShas === undefined) {
+      if (
+        (existingRound.status === 'open' || existingRound.status === 'awaiting_reply') &&
+        keepShas === undefined
+      ) {
         const commits = await git.listCommits(realRepoRoot, existingRound.preReviewSha, 'HEAD', {
           signal: reqCtx.signal,
         });
@@ -1961,7 +2246,7 @@ export function createReviewRouter({
     return result;
   });
 
-  function registerSseStream(route, { eventName, buildData, extractMeta }) {
+  function registerSseStream(route, { eventName, buildData, rebuildStateOnly, extractMeta }) {
     streamRoutes.set(route, async (data = {}, ctx) => {
       const { res, signal, startStream } = ctx;
       const body = data && typeof data === 'object' ? data : {};
@@ -1974,7 +2259,8 @@ export function createReviewRouter({
         normalizeCompareRoundPoint(body.compareRoundPoint);
       }
 
-      const lastEtag = typeof body.lastEtag === 'string' && body.lastEtag.length > 0 ? body.lastEtag : null;
+      const lastEtag =
+        typeof body.lastEtag === 'string' && body.lastEtag.length > 0 ? body.lastEtag : null;
       let currentSinceSeq =
         typeof body.sinceSeq === 'number' && Number.isFinite(body.sinceSeq)
           ? body.sinceSeq
@@ -1985,8 +2271,13 @@ export function createReviewRouter({
       let cleanedUp = false;
       let headersSent = false;
       let lastSentEtag = null;
-      let keepaliveTimer = null;
+      let sse = null;
       let inFlightController = null;
+      let inFlightScopes = null;
+      let inFlightDegraded = false;
+      let cachedStreamData = null;
+      const pendingScopes = new Set();
+      let pendingDegraded = false;
       let sub = null;
 
       const onSignalAbort = () => cleanup();
@@ -1994,9 +2285,14 @@ export function createReviewRouter({
       const cleanup = ({ shuttingDown = false } = {}) => {
         if (cleanedUp) return;
         cleanedUp = true;
-        if (keepaliveTimer) {
-          clearInterval(keepaliveTimer);
-          keepaliveTimer = null;
+        cachedStreamData = null;
+        pendingScopes.clear();
+        pendingDegraded = false;
+        inFlightScopes = null;
+        inFlightDegraded = false;
+        if (sse) {
+          sse.close();
+          sse = null;
         }
         if (sub) {
           sub.unsubscribe();
@@ -2018,13 +2314,46 @@ export function createReviewRouter({
         }
       };
 
+      const canRunStateOnly = (scopes, degraded) => {
+        if (typeof rebuildStateOnly !== 'function') return false;
+        if (degraded || !cachedStreamData?.activeRepo?.repoRoot) return false;
+        if (scopes.size === 0) return false;
+        for (const scope of scopes) {
+          if (scope !== 'state') return false;
+        }
+        if (
+          typeof hub.hasActiveWatch !== 'function' ||
+          !hub.hasActiveWatch(cachedStreamData.activeRepo.repoRoot)
+        ) {
+          return false;
+        }
+        const currentEpoch = repoEpoch.get(cachedStreamData.activeRepo.repoRoot) ?? 0;
+        return currentEpoch === cachedStreamData.repoEpoch;
+      };
+
       const scheduleRecompute = () => {
         if (cleanedUp || signal.aborted) return;
         if (inFlightController) {
+          if (inFlightScopes) {
+            for (const scope of inFlightScopes) {
+              pendingScopes.add(scope);
+            }
+          }
+          if (inFlightDegraded) {
+            pendingDegraded = true;
+          }
           inFlightController.abort();
         }
+        const runScopes = new Set(pendingScopes);
+        const runDegraded = pendingDegraded;
+        pendingScopes.clear();
+        pendingDegraded = false;
+
         const ctrl = new AbortController();
         inFlightController = ctrl;
+        inFlightScopes = runScopes;
+        inFlightDegraded = runDegraded;
+
         const reqBody = {
           ...body,
           conversationId,
@@ -2034,9 +2363,19 @@ export function createReviewRouter({
         delete reqBody.etag;
 
         Promise.resolve()
-          .then(() => buildData(reqBody, { signal: ctrl.signal, useGitCache: true }))
+          .then(() => {
+            if (cleanedUp || ctrl.signal.aborted) return null;
+            if (canRunStateOnly(runScopes, runDegraded)) {
+              const fastResult = rebuildStateOnly(reqBody, cachedStreamData);
+              if (fastResult) {
+                return fastResult;
+              }
+            }
+            return buildData(reqBody, { signal: ctrl.signal, useGitCache: true });
+          })
           .then((result) => {
-            if (cleanedUp || ctrl.signal.aborted) return;
+            if (!result || cleanedUp || ctrl.signal.aborted) return;
+            cachedStreamData = result.streamCache ?? null;
             const meta = extractMeta(result, conversationId);
             if (sub) {
               sub.updateTargets({
@@ -2047,7 +2386,7 @@ export function createReviewRouter({
               });
             }
             if (result.etag !== lastSentEtag) {
-              if (!writeSseEvent(res, eventName, result.payload, hub.getRevision())) {
+              if (!sse?.send(eventName, result.payload, hub.getRevision())) {
                 cleanup();
                 return;
               }
@@ -2060,13 +2399,15 @@ export function createReviewRouter({
           .catch((err) => {
             if (cleanedUp || ctrl.signal.aborted) return;
             if (headersSent && !res.writableEnded && !res.destroyed) {
-              writeSseEvent(res, 'error', { error: err?.message || 'Stream error' });
+              sse?.send('error', { error: err?.message || 'Stream error' });
             }
             cleanup();
           })
           .finally(() => {
             if (inFlightController === ctrl) {
               inFlightController = null;
+              inFlightScopes = null;
+              inFlightDegraded = false;
             }
           });
       };
@@ -2083,8 +2424,15 @@ export function createReviewRouter({
           brainDir: resolveBrainDir(conversationId),
           worktreePaths: [],
         },
-        () => {
+        (event) => {
           if (cleanedUp) return;
+          if (event?.degraded || !Array.isArray(event?.scopes) || event.scopes.length === 0) {
+            pendingDegraded = true;
+          } else {
+            for (const scope of event.scopes) {
+              pendingScopes.add(scope);
+            }
+          }
           if (!streamReady) {
             dirtyWhileHydrating = true;
             return;
@@ -2131,6 +2479,8 @@ export function createReviewRouter({
         return;
       }
 
+      cachedStreamData = initialResult.streamCache ?? null;
+
       const initMeta = extractMeta(initialResult, conversationId);
       sub.updateTargets({
         repoRoot: initMeta.repoRoot,
@@ -2139,14 +2489,18 @@ export function createReviewRouter({
         worktreePaths: initMeta.worktreePaths,
       });
 
-      startStream();
+      startStream?.();
+      sse = initSseStream(res, {
+        keepaliveMs: sseKeepaliveMs,
+        onError: () => cleanup(),
+      });
       headersSent = true;
 
       const rev = hub.getRevision();
       const wrote =
         lastEtag !== null && lastEtag === initialResult.etag
-          ? writeSseEvent(res, 'unchanged', { etag: initialResult.etag, rev }, rev)
-          : writeSseEvent(res, eventName, initialResult.payload, rev);
+          ? sse.send('unchanged', { etag: initialResult.etag, rev }, rev)
+          : sse.send(eventName, initialResult.payload, rev);
       if (!wrote) {
         cleanup();
         return;
@@ -2155,19 +2509,6 @@ export function createReviewRouter({
       if (typeof initialResult.payload?.latestSeq === 'number') {
         currentSinceSeq = initialResult.payload.latestSeq;
       }
-
-      keepaliveTimer = setInterval(() => {
-        if (cleanedUp || res.writableEnded || res.destroyed) {
-          cleanup();
-          return;
-        }
-        try {
-          res.write(': keepalive\n\n');
-        } catch {
-          cleanup();
-        }
-      }, sseKeepaliveMs);
-      keepaliveTimer.unref?.();
 
       streamReady = true;
       if (dirtyWhileHydrating) {
@@ -2181,6 +2522,7 @@ export function createReviewRouter({
   registerSseStream('/api/review/stream', {
     eventName: 'snapshot',
     buildData: buildReviewSnapshot,
+    rebuildStateOnly: rebuildReviewSnapshotFromCache,
     extractMeta: (result, conversationId) => ({
       repoRoot: result.activeRepo?.repoRoot ?? null,
       reviewDir: resolveReviewDir(result.activeRepo),
@@ -2193,6 +2535,7 @@ export function createReviewRouter({
   registerSseStream('/api/launcher/stream', {
     eventName: 'summary',
     buildData: buildLauncherSummary,
+    rebuildStateOnly: rebuildLauncherSummaryFromCache,
     extractMeta: (result, conversationId) => ({
       repoRoot: result.activeRepo?.repoRoot ?? null,
       reviewDir: resolveReviewDir(result.activeRepo),

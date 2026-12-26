@@ -13,10 +13,7 @@ if (typeof globalThis.IntersectionObserver === 'undefined') {
     readonly rootMargin: string = '0px';
     readonly thresholds: ReadonlyArray<number> = [0];
 
-    constructor(
-      _callback: IntersectionObserverCallback,
-      options?: IntersectionObserverInit,
-    ) {
+    constructor(_callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
       this.root = options?.root ?? null;
       this.rootMargin = options?.rootMargin ?? '0px';
     }

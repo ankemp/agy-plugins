@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>agy-plugins: Local plugins for Google Antigravity</title>
+    <meta
+      name="description"
+      content="Local plugins for Google Antigravity: code review, project scratchpads, and worktree cleanup. Download release zips with SHA-256 checksums."
+    />
+    <meta property="og:title" content="agy-plugins: Local plugins for Google Antigravity" />
+    <meta
+      property="og:description"
+      content="Review diffs, keep project notes, and clean up worktrees in Google Antigravity without adding files to your git repos. Every release comes with a SHA-256 checksum."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://ankemp.github.io/agy-plugins/" />
+    <meta property="og:image" content="https://ankemp.github.io/agy-plugins/screenshots/agy-review-board-light.webp" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#f6f7f9" />
+    <link rel="icon" type="image/svg+xml" href="%BASE_URL%favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      try {
+        const saved = localStorage.getItem('agy-site-theme');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch {
+        document.documentElement.dataset.theme = 'light';
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

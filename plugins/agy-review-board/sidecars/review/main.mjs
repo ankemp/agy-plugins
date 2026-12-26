@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
 import { createServer } from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   attachHttpRouter,
   createMockPreloadScript,
   hasSidecarEnv as hasHostSidecarEnv,
   isDirectExecution,
   isTokenValid,
+  readRequestBody,
   sendGzippableResponse,
 } from '@agy/sidecar-server';
 
@@ -16,21 +16,17 @@ import * as git from './lib/git.mjs';
 import { createSwarmWatcher } from './lib/swarm.mjs';
 import { createStateStore } from './lib/state.mjs';
 import { createAgentClient } from './lib/agent.mjs';
-import { createReviewRouter } from './lib/router.mjs';
+import { createReviewRouter, errorToResponse } from './lib/router.mjs';
 
 const BIND_HOST = '127.0.0.1';
 const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = import.meta.dirname;
 
 function assertNonEmptyUiToken(uiToken, caller) {
   if (typeof uiToken !== 'string' || uiToken.length === 0) {
     throw new Error(`${caller} requires a non-empty uiToken`);
   }
-}
-
-function buildMockPreloadJs(uiToken) {
-  return createMockPreloadScript({ token: uiToken, includeUi: true, includeAuth: true });
 }
 
 function sendDescriptor(res, desc, req) {
@@ -43,57 +39,42 @@ function sendDescriptor(res, desc, req) {
   });
 }
 
-function readJsonRequestBody(req, res, url, onReady) {
-  const chunks = [];
-  let totalBytes = 0;
-  let aborted = false;
-
-  req.on('error', () => {
-    if (aborted) return;
-    aborted = true;
-    if (!res.headersSent) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Request stream error' }));
-    }
-  });
-
-  req.on('data', (chunk) => {
-    if (aborted) return;
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    totalBytes += buf.length;
-    if (totalBytes > MAX_REQUEST_BODY_BYTES) {
-      aborted = true;
+async function readJsonRequestBody(req, res, url, onReady) {
+  let body;
+  try {
+    body = await readRequestBody(req, { maxBytes: MAX_REQUEST_BODY_BYTES });
+  } catch (err) {
+    if (res.headersSent) return;
+    if (err?.statusCode === 413) {
       res.writeHead(413, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Payload too large' }));
       req.destroy();
       return;
     }
-    chunks.push(buf);
-  });
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Request stream error' }));
+    return;
+  }
 
-  req.on('end', () => {
-    if (aborted) return;
-    const body = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
-    const data = {};
-    for (const [key, value] of url.searchParams.entries()) {
-      if (key.toLowerCase() !== 'token') {
-        data[key] = value;
-      }
+  const data = {};
+  for (const [key, value] of url.searchParams.entries()) {
+    if (key.toLowerCase() !== 'token') {
+      data[key] = value;
     }
-    if (body.length > 0) {
-      try {
-        const parsed = JSON.parse(body);
-        if (parsed && typeof parsed === 'object') {
-          Object.assign(data, parsed);
-        }
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Invalid JSON body' }));
-        return;
+  }
+  if (body.length > 0) {
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object') {
+        Object.assign(data, parsed);
       }
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+      return;
     }
-    onReady(data);
-  });
+  }
+  onReady(data);
 }
 
 /**
@@ -121,133 +102,111 @@ export function attachRouterHttpHandler(server, { router, uiToken, fallbackHandl
     fallbackHandler,
     onClose: () => router.close?.(),
     handler: (req, res, resolvedFallback) => {
-    const hostPort = server.address?.()?.port ?? 0;
-    const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
-    const pathname = url.pathname;
-    const method = (req.method || 'GET').toUpperCase();
+      const hostPort = server.address?.()?.port ?? 0;
+      const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
+      const pathname = url.pathname;
+      const method = (req.method || 'GET').toUpperCase();
 
-    const isStreamRoute = Boolean(router.streamRoutes?.has(pathname));
-    const isPostRoute = router.postRoutes.has(pathname);
+      const isStreamRoute = Boolean(router.streamRoutes?.has(pathname));
+      const isPostRoute = router.postRoutes.has(pathname);
 
-    // 1. GET on POST-only or SSE stream routes returns 405 without leaking data.
-    if ((isStreamRoute || isPostRoute) && method === 'GET') {
-      res.writeHead(405, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
-      return;
-    }
+      // 1. GET on POST-only or SSE stream routes returns 405 without leaking data.
+      if ((isStreamRoute || isPostRoute) && method === 'GET') {
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+      }
 
-    // 2. Global non-GET auth guard (matches sidecar-bridge.md §2).
-    if (method !== 'GET' && !isTokenValid(req, url, uiToken)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'unauthorized' }));
-      return;
-    }
+      // 2. Global non-GET auth guard (matches sidecar-bridge.md §2).
+      if (method !== 'GET' && !isTokenValid(req, url, uiToken)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
 
-    // 3. Authorized non-POST on POST/stream routes returns 405.
-    if ((isStreamRoute || isPostRoute) && method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
-      return;
-    }
+      // 3. Authorized non-POST on POST/stream routes returns 405.
+      if ((isStreamRoute || isPostRoute) && method !== 'POST') {
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+      }
 
-    // 4. POST stream or JSON API routes.
-    if (isStreamRoute || isPostRoute) {
-      const controller = new AbortController();
-      res.on('close', () => {
-        if (!res.writableEnded) {
-          controller.abort();
-        }
-      });
+      // 4. POST stream or JSON API routes.
+      if (isStreamRoute || isPostRoute) {
+        const controller = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            controller.abort();
+          }
+        });
 
-      readJsonRequestBody(req, res, url, async (data) => {
-        if (res.destroyed || res.closed) {
-          controller.abort();
-        }
+        readJsonRequestBody(req, res, url, async (data) => {
+          if (res.destroyed || res.closed) {
+            controller.abort();
+          }
 
-        if (isStreamRoute) {
-          let streamStarted = false;
-          const startStream = () => {
-            if (streamStarted || res.headersSent) return;
-            streamStarted = true;
-            res.writeHead(200, {
-              'Content-Type': 'text/event-stream; charset=utf-8',
-              'Cache-Control': 'no-cache, no-transform',
-              Connection: 'keep-alive',
-              'X-Accel-Buffering': 'no',
-            });
-            res.flushHeaders();
-          };
+          if (isStreamRoute) {
+            try {
+              await router.streamRoutes.get(pathname)(data, {
+                req,
+                res,
+                signal: controller.signal,
+              });
+            } catch (err) {
+              if (!res.headersSent) {
+                sendDescriptor(res, errorToResponse(err), req);
+              } else if (!res.writableEnded) {
+                res.end();
+              }
+            }
+            return;
+          }
+
           try {
-            await router.streamRoutes.get(pathname)(data, {
-              req,
-              res,
+            const result = await router.postRoutes.get(pathname)(data, {
               signal: controller.signal,
-              startStream,
             });
+            if (!res.writableEnded) {
+              sendDescriptor(res, result, req);
+            }
           } catch (err) {
             if (!res.headersSent) {
-              const status =
-                typeof err?.status === 'number'
-                  ? err.status
-                  : err?.code === 'INVALID_REF' || err?.code === 'EINVAL'
-                    ? 400
-                    : err?.code === 'EACCES_PATH'
-                      ? 403
-                      : err?.code === 'ENOENT'
-                        ? 404
-                        : 500;
-              res.writeHead(status, { 'Content-Type': 'application/json' });
+              res.writeHead(500, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
             } else if (!res.writableEnded) {
               res.end();
             }
           }
-          return;
-        }
-
-        try {
-          const result = await router.postRoutes.get(pathname)(data, { signal: controller.signal });
-          if (!res.writableEnded) {
-            sendDescriptor(res, result, req);
-          }
-        } catch (err) {
-          if (!res.headersSent) {
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
-          } else if (!res.writableEnded) {
-            res.end();
-          }
-        }
-      });
-      return;
-    }
-
-    // 5. Static routes (GET only; authorized non-GET returns 405).
-    if (router.staticRoutes.has(pathname)) {
-      if (method !== 'GET') {
-        res.writeHead(405, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        });
         return;
       }
-      try {
-        const desc = router.staticRoutes.get(pathname)();
-        sendDescriptor(res, desc, req);
-      } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end(err?.message || 'Internal server error');
+
+      // 5. Static routes (GET only; authorized non-GET returns 405).
+      if (router.staticRoutes.has(pathname)) {
+        if (method !== 'GET') {
+          res.writeHead(405, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+          return;
+        }
+        try {
+          const desc = router.staticRoutes.get(pathname)();
+          sendDescriptor(res, desc, req);
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(err?.message || 'Internal server error');
+        }
+        return;
       }
-      return;
-    }
 
-    // 6. Delegate everything else (e.g. /preload.js, /_sidecar/*) to fallback.
-    if (typeof resolvedFallback === 'function') {
-      resolvedFallback(req, res);
-      return;
-    }
+      // 6. Delegate everything else (e.g. /preload.js, /_sidecar/*) to fallback.
+      if (typeof resolvedFallback === 'function') {
+        resolvedFallback(req, res);
+        return;
+      }
 
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not found');
-  },
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+    },
   });
 }
 
@@ -269,7 +228,11 @@ export function attachRouterHttpHandler(server, { router, uiToken, fallbackHandl
  */
 export async function createStandaloneServer({ router, uiToken, port = 0 }) {
   assertNonEmptyUiToken(uiToken, 'createStandaloneServer');
-  const mockPreloadJs = buildMockPreloadJs(uiToken);
+  const mockPreloadJs = createMockPreloadScript({
+    token: uiToken,
+    includeUi: true,
+    includeAuth: true,
+  });
   const server = createServer();
 
   attachRouterHttpHandler(server, {
@@ -357,12 +320,9 @@ async function startMain() {
     });
 
     const server = await app.run();
-    const [sdkHandler] = server.listeners('request');
-    server.removeAllListeners('request');
     attachRouterHttpHandler(server, {
       router,
       uiToken,
-      fallbackHandler: sdkHandler,
     });
     const actualPort = server?.address?.()?.port;
     if (typeof actualPort === 'number') {
@@ -373,7 +333,8 @@ async function startMain() {
   }
 
   const port = Number.parseInt(process.env.PORT || '4173', 10);
-  const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || crypto.randomBytes(16).toString('hex');
+  const uiToken =
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || crypto.randomBytes(16).toString('hex');
   const agent = createAgentClient({ fallbackProjectId: process.env.ANTIGRAVITY_PROJECT_ID || '' });
   let boundPort = port;
 

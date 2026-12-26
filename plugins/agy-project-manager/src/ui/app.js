@@ -11,6 +11,7 @@ import {
   formatRelativeTime,
   countArchivedOlderThan,
 } from './project-view-utils.mjs';
+import { createInitialHydrationController } from './hydration.mjs';
 
 const app = new App({ name: 'AGY Project Manager', version: manifest.version }, {});
 
@@ -38,6 +39,20 @@ const state = {
 
 let toastTimer = null;
 let toastSeq = 0;
+
+const initialHydration = createInitialHydrationController({
+  onHydrate(initialState) {
+    state.data = initialState;
+    state.error = null;
+    state.loading = false;
+    state.refreshing = false;
+    syncCruftSelections(state.data?.cruft);
+    render();
+  },
+  onFallbackFetch() {
+    fetchState();
+  },
+});
 
 const dom = {
   summaryPills: document.getElementById('summary-pills'),
@@ -218,6 +233,7 @@ function syncCruftSelections(cruft) {
 }
 
 async function fetchState({ silent = false, preserveError = false } = {}) {
+  initialHydration.markFetched();
   if (!state.data && !silent) {
     state.loading = true;
   } else {
@@ -316,7 +332,14 @@ async function handlePruneMissingEnv(project, env) {
   }
 }
 
-async function submitDeleteEnvironment({ projectId, envId, envName, expectedMtimeMs, force, deleteBranch }) {
+async function submitDeleteEnvironment({
+  projectId,
+  envId,
+  envName,
+  expectedMtimeMs,
+  force,
+  deleteBranch,
+}) {
   const key = `del-env:${projectId}:${envId}`;
   state.busyKey = key;
   state.error = null;
@@ -364,7 +387,8 @@ async function submitDeleteEnvironment({ projectId, envId, envName, expectedMtim
 
     if (res?.isError || (!sc.ok && !sc.jsonUpdated)) {
       state.modal = null;
-      state.error = sc.error || res?.content?.[0]?.text || `Failed to delete environment '${envName}'.`;
+      state.error =
+        sc.error || res?.content?.[0]?.text || `Failed to delete environment '${envName}'.`;
       return;
     }
 
@@ -672,7 +696,14 @@ function renderBranchToggle(policy, checked, onChange, disabled) {
   );
 }
 
-function renderInlineConfirm({ worktrees, deleteBranch, onToggleBranch, onConfirm, onCancel, busy }) {
+function renderInlineConfirm({
+  worktrees,
+  deleteBranch,
+  onToggleBranch,
+  onConfirm,
+  onCancel,
+  busy,
+}) {
   const policy = getBranchDeletePolicy(worktrees);
   return el('div', { className: 'inline-confirm' }, [
     renderBranchToggle(policy, deleteBranch, onToggleBranch, busy),
@@ -714,11 +745,7 @@ function renderEnvironmentRow(project, env) {
   const anyBusy = Boolean(state.busyKey);
 
   const branches = Array.from(
-    new Set(
-      env.worktrees
-        .map((w) => (w.isDetached ? 'detached' : w.branch))
-        .filter(Boolean),
-    ),
+    new Set(env.worktrees.map((w) => (w.isDetached ? 'detached' : w.branch)).filter(Boolean)),
   );
   const allUnlinkedOnly =
     env.worktrees.length > 0 && env.worktrees.every((w) => w.exists && !w.inContainment);
@@ -841,7 +868,9 @@ function renderProjectMetaBar(project) {
   return el('div', { className: 'project-meta-bar' }, [
     el('div', { className: 'project-meta-stats' }, [
       el('span', { className: 'project-meta-item', textContent: convLabel }),
-      archivedLabel ? el('span', { className: 'project-meta-item', textContent: archivedLabel }) : null,
+      archivedLabel
+        ? el('span', { className: 'project-meta-item', textContent: archivedLabel })
+        : null,
       el('span', { className: 'project-meta-item', textContent: tsText }),
     ]),
     convs.archivedCount > 0
@@ -925,8 +954,7 @@ function renderProjectCard(project) {
 
 function renderUnreferencedWorktreeRow(wt) {
   const isConfirming =
-    state.inlineConfirm?.kind === 'unreferenced' &&
-    state.inlineConfirm.worktreePath === wt.path;
+    state.inlineConfirm?.kind === 'unreferenced' && state.inlineConfirm.worktreePath === wt.path;
   const needsForce = unreferencedNeedsForce(wt);
   const busy = state.busyKey === `del-orphan:${wt.path}`;
   const anyBusy = Boolean(state.busyKey);
@@ -1002,12 +1030,8 @@ function renderCruftSection(cruft, needle) {
   const unref = (cruft?.unreferencedWorktrees || []).filter((w) =>
     matchesQuery(needle, w.repoDirName, w.envDirName, w.branch, w.path),
   );
-  const backups = (cruft?.backupFiles || []).filter((b) =>
-    matchesQuery(needle, b.name, b.path),
-  );
-  const emptyDirs = (cruft?.emptyDirs || []).filter((d) =>
-    matchesQuery(needle, d.name, d.path),
-  );
+  const backups = (cruft?.backupFiles || []).filter((b) => matchesQuery(needle, b.name, b.path));
+  const emptyDirs = (cruft?.emptyDirs || []).filter((d) => matchesQuery(needle, d.name, d.path));
 
   const totalCount =
     (cruft?.unreferencedWorktrees?.length || 0) +
@@ -1239,16 +1263,38 @@ function renderHeaderControls() {
 
   const pills = [];
   if (summary) {
-    pills.push(el('span', { className: 'badge badge-info', textContent: `${summary.projectCount} projects` }));
-    pills.push(el('span', { className: 'badge badge-info', textContent: `${summary.environmentCount} envs` }));
+    pills.push(
+      el('span', {
+        className: 'badge badge-info',
+        textContent: `${summary.projectCount} projects`,
+      }),
+    );
+    pills.push(
+      el('span', {
+        className: 'badge badge-info',
+        textContent: `${summary.environmentCount} envs`,
+      }),
+    );
     if (summary.dirtyCount > 0) {
-      pills.push(el('span', { className: 'badge badge-dirty', textContent: `${summary.dirtyCount} dirty` }));
+      pills.push(
+        el('span', { className: 'badge badge-dirty', textContent: `${summary.dirtyCount} dirty` }),
+      );
     }
     if (summary.unpushedCount > 0) {
-      pills.push(el('span', { className: 'badge badge-unpushed', textContent: `${summary.unpushedCount} unpushed` }));
+      pills.push(
+        el('span', {
+          className: 'badge badge-unpushed',
+          textContent: `${summary.unpushedCount} unpushed`,
+        }),
+      );
     }
     if (summary.missingCount > 0) {
-      pills.push(el('span', { className: 'badge badge-missing', textContent: `${summary.missingCount} missing` }));
+      pills.push(
+        el('span', {
+          className: 'badge badge-missing',
+          textContent: `${summary.missingCount} missing`,
+        }),
+      );
     }
   }
   dom.summaryPills.replaceChildren(...pills);
@@ -1455,8 +1501,7 @@ function renderContent() {
 }
 
 function renderPurgeArchivedModal(modal) {
-  const project =
-    state.data?.projects?.find((p) => p.id === modal.project?.id) ?? modal.project;
+  const project = state.data?.projects?.find((p) => p.id === modal.project?.id) ?? modal.project;
   const archivedConversations = project?.conversations?.archivedConversations || [];
   if (!['days', 'weeks', 'months'].includes(modal.unit)) {
     modal.unit = 'days';
@@ -1680,7 +1725,8 @@ function renderModal() {
             : !wt.inContainment && wt.exists
               ? el('div', {
                   className: 'hint-text',
-                  textContent: 'Out-of-containment folder (unlinks from JSON only; folder on disk is kept).',
+                  textContent:
+                    'Out-of-containment folder (unlinks from JSON only; folder on disk is kept).',
                 })
               : wt.state === 'error'
                 ? null
@@ -1829,6 +1875,7 @@ async function init() {
 
   // Register MCP App handlers before calling app.connect() so no initial notification is missed.
   app.ontoolinput = (params) => {
+    initialHydration.handleToolInput();
     const pf = params?.arguments?.projectFilter;
     if (typeof pf === 'string' && !state.userEditedFilter) {
       state.filterText = pf;
@@ -1838,8 +1885,13 @@ async function init() {
 
   app.ontoolresult = (result) => {
     const pf = result?.structuredContent?.projectFilter;
-    if (typeof pf === 'string' && !state.userEditedFilter) {
+    let filterChanged = false;
+    if (typeof pf === 'string' && !state.userEditedFilter && state.filterText !== pf) {
       state.filterText = pf;
+      filterChanged = true;
+    }
+    const hydrated = initialHydration.handleToolResult(result);
+    if (!hydrated && filterChanged) {
       render();
     }
   };
@@ -1851,7 +1903,7 @@ async function init() {
   try {
     await app.connect();
     applyHostThemeContext(app.getHostContext());
-    await fetchState();
+    initialHydration.onConnected();
   } catch (err) {
     state.loading = false;
     state.error = err?.message || 'Failed to connect to MCP Apps host';

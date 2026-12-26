@@ -6,11 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { ValidationError } from '../store.mjs';
-import {
-  openFileInEditor,
-  resolveEditorInvocation,
-  splitCommandArgs,
-} from '../editor.mjs';
+import { openFileInEditor, resolveEditorInvocation, splitCommandArgs } from '../editor.mjs';
 
 test('1. splitCommandArgs parses quoted and unquoted tokens without shell interpolation', () => {
   assert.deepEqual(splitCommandArgs('subl -n'), ['subl', '-n']);
@@ -18,13 +14,21 @@ test('1. splitCommandArgs parses quoted and unquoted tokens without shell interp
     splitCommandArgs('"/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl" --wait'),
     ['/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl', '--wait'],
   );
-  assert.deepEqual(
-    splitCommandArgs("'/Applications/My Editor/bin/ed' --flag='a b'"),
-    ['/Applications/My Editor/bin/ed', '--flag=a b'],
-  );
+  assert.deepEqual(splitCommandArgs("'/Applications/My Editor/bin/ed' --flag='a b'"), [
+    '/Applications/My Editor/bin/ed',
+    '--flag=a b',
+  ]);
   assert.deepEqual(splitCommandArgs('my\\ editor --wait'), ['my editor', '--wait']);
 
-  for (const bad of ['', '   ', null, undefined, 'subl "unclosed', "subl 'unclosed", 'trailing\\']) {
+  for (const bad of [
+    '',
+    '   ',
+    null,
+    undefined,
+    'subl "unclosed',
+    "subl 'unclosed",
+    'trailing\\',
+  ]) {
     assert.throws(
       () => splitCommandArgs(bad),
       (err) => err instanceof ValidationError,
@@ -109,18 +113,18 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
   );
 
   // System default on darwin, linux, win32
-  assert.deepEqual(
-    resolveEditorInvocation(filePath, { editor: 'system', platform: 'darwin' }),
-    { command: 'open', args: [filePath] },
-  );
-  assert.deepEqual(
-    resolveEditorInvocation(filePath, { editor: 'system', platform: 'linux' }),
-    { command: 'xdg-open', args: [filePath] },
-  );
-  assert.deepEqual(
-    resolveEditorInvocation(filePath, { editor: 'system', platform: 'win32' }),
-    { command: 'cmd', args: ['/c', 'start', '', filePath] },
-  );
+  assert.deepEqual(resolveEditorInvocation(filePath, { editor: 'system', platform: 'darwin' }), {
+    command: 'open',
+    args: [filePath],
+  });
+  assert.deepEqual(resolveEditorInvocation(filePath, { editor: 'system', platform: 'linux' }), {
+    command: 'xdg-open',
+    args: [filePath],
+  });
+  assert.deepEqual(resolveEditorInvocation(filePath, { editor: 'system', platform: 'win32' }), {
+    command: 'cmd',
+    args: ['/c', 'start', '', filePath],
+  });
 
   // Non-macOS without CLI throws ValidationError
   assert.throws(

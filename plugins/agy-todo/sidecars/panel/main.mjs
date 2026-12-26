@@ -1,12 +1,11 @@
 import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import {
   createMockPreloadScript,
   hasSidecarEnv,
   isDirectExecution,
-  readRequestBody as readSharedRequestBody,
+  readRequestBody,
 } from '@agy/sidecar-server';
 
 import { NotFoundError, ValidationError, createStore } from './store.mjs';
@@ -16,29 +15,33 @@ import { openFileInEditor } from './editor.mjs';
 const BIND_HOST = '127.0.0.1';
 const DEFAULT_STANDALONE_PORT = 4810;
 const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
-const PANEL_DIR = dirname(fileURLToPath(import.meta.url));
+const PANEL_DIR = import.meta.dirname;
 const LOCAL_PUBLIC_DIR = join(PANEL_DIR, 'public');
 const BUILT_PUBLIC_DIR = join(PANEL_DIR, '../../../../dist/plugins/agy-todo/sidecars/panel/public');
 const PUBLIC_DIR = existsSync(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'))
   ? LOCAL_PUBLIC_DIR
   : BUILT_PUBLIC_DIR;
 
-class PayloadTooLargeError extends Error {
-  constructor(message = `Request body exceeds ${MAX_REQUEST_BODY_BYTES} byte limit`) {
-    super(message);
-    this.name = 'PayloadTooLargeError';
-    this.status = 413;
-  }
-}
-
 const STATIC_ROUTES = [
   { path: '/', file: 'index.html', contentType: 'text/html; charset=utf-8' },
   { path: '/styles.css', file: 'styles.css', contentType: 'text/css; charset=utf-8' },
   { path: '/app.js', file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
   { path: '/helpers.js', file: 'helpers.js', contentType: 'application/javascript; charset=utf-8' },
-  { path: '/notes-editor.js', file: 'notes-editor.js', contentType: 'application/javascript; charset=utf-8' },
-  { path: '/vendor/sidecar-ui.js', file: 'vendor/sidecar-ui.js', contentType: 'application/javascript; charset=utf-8' },
-  { path: '/vendor/cm6-bundle.js', file: 'vendor/cm6-bundle.js', contentType: 'application/javascript; charset=utf-8' },
+  {
+    path: '/notes-editor.js',
+    file: 'notes-editor.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
+  {
+    path: '/vendor/sidecar-ui.js',
+    file: 'vendor/sidecar-ui.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
+  {
+    path: '/vendor/cm6-bundle.js',
+    file: 'vendor/cm6-bundle.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
 ];
 
 const STANDALONE_PRELOAD_JS = createMockPreloadScript({
@@ -60,8 +63,10 @@ const STANDALONE_PRELOAD_JS = createMockPreloadScript({
       '--placeholder': '#9da5ab',
       '--error': '#cb3d3d',
       '--ring': 'rgba(0, 122, 204, 0.70)',
-      '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-      '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+      '--font-family':
+        '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+      '--editor-font-family':
+        '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
     },
     dark: {
       '--background': '#111318',
@@ -78,8 +83,10 @@ const STANDALONE_PRELOAD_JS = createMockPreloadScript({
       '--placeholder': '#69707d',
       '--error': '#ef6461',
       '--ring': 'rgba(59, 158, 255, 0.70)',
-      '--font-family': '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-      '--editor-font-family': '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+      '--font-family':
+        '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+      '--editor-font-family':
+        '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
     },
   },
 });
@@ -96,12 +103,7 @@ function buildResponse(ResponseCtor, status, contentType, body) {
 }
 
 function jsonResponse(ResponseCtor, status, payload) {
-  return buildResponse(
-    ResponseCtor,
-    status,
-    'application/json',
-    JSON.stringify(payload),
-  );
+  return buildResponse(ResponseCtor, status, 'application/json', JSON.stringify(payload));
 }
 
 function wrapApiHandler(ResponseCtor, handler) {
@@ -292,17 +294,6 @@ async function loadSidecarSdk(explicitSdk) {
   }
 }
 
-async function readRequestBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
-  try {
-    return await readSharedRequestBody(req, { maxBytes });
-  } catch (err) {
-    if (err?.statusCode === 413) {
-      throw new PayloadTooLargeError(err.message);
-    }
-    throw err;
-  }
-}
-
 function startStandaloneServer(store, port, fileStore, editorRunner) {
   const staticHandlers = new Map();
   for (const route of STATIC_ROUTES) {
@@ -311,12 +302,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner) {
     );
   }
   staticHandlers.set('/preload.js', () =>
-    buildResponse(
-      null,
-      200,
-      'application/javascript; charset=utf-8',
-      STANDALONE_PRELOAD_JS,
-    ),
+    buildResponse(null, 200, 'application/javascript; charset=utf-8', STANDALONE_PRELOAD_JS),
   );
 
   const apiHandlers = new Map();
@@ -357,9 +343,9 @@ function startStandaloneServer(store, port, fileStore, editorRunner) {
 
         let rawBody;
         try {
-          rawBody = await readRequestBody(req);
+          rawBody = await readRequestBody(req, { maxBytes: MAX_REQUEST_BODY_BYTES });
         } catch (err) {
-          if (err instanceof PayloadTooLargeError) {
+          if (err?.statusCode === 413) {
             res.writeHead(413, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: err.message }));
             return;
@@ -434,12 +420,7 @@ export async function startServer(options = {}) {
 
     for (const route of STATIC_ROUTES) {
       app.page(route.path, () =>
-        buildResponse(
-          ResponseCtor,
-          200,
-          route.contentType,
-          readPublicAsset(route.file),
-        ),
+        buildResponse(ResponseCtor, 200, route.contentType, readPublicAsset(route.file)),
       );
     }
 
@@ -475,9 +456,7 @@ if (isDirectExecution(import.meta.url)) {
   startServer()
     .then(({ mode, port }) => {
       if (mode === 'standalone') {
-        console.log(
-          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}`,
-        );
+        console.log(`[agy-todo] standalone server listening on http://${BIND_HOST}:${port}`);
       }
     })
     .catch((err) => {

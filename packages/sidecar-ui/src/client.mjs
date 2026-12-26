@@ -76,7 +76,8 @@ export function syncScheme({ fallbackColor = '#f7f7f8', useMatchMedia = true } =
     theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
   if (!theme && fallbackColor) {
-    theme = computeThemeFromColor(fallbackColor) || computeThemeFromColor(probeColor(fallbackColor));
+    theme =
+      computeThemeFromColor(fallbackColor) || computeThemeFromColor(probeColor(fallbackColor));
   }
   theme = theme || 'light';
 

@@ -1,11 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import DOMPurify from 'dompurify';
 import { Marked, type Token } from 'marked';
-import type {
-  PlanArtifactFlags,
-  PlanArtifactName,
-  SwarmSnapshot,
-} from '../api/types';
+import type { PlanArtifactFlags, PlanArtifactName, SwarmSnapshot } from '../api/types';
 import styles from './PlanDrawer.module.css';
 
 export interface PlanDrawerProps {
@@ -105,9 +101,7 @@ export function resolvePlanAnchorHeading(
   targetAnchor: string,
   swarm: SwarmSnapshot | null,
 ): HTMLElement | null {
-  const headings = Array.from(
-    container.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'),
-  );
+  const headings = Array.from(container.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'));
   if (headings.length === 0) return null;
 
   // 1. Exact slug match on targetAnchor
@@ -137,9 +131,7 @@ export function resolvePlanAnchorHeading(
     .map((s) => s.toLowerCase());
 
   for (const needle of candidates) {
-    const bySub = headings.find((el) =>
-      (el.textContent ?? '').toLowerCase().includes(needle),
-    );
+    const bySub = headings.find((el) => (el.textContent ?? '').toLowerCase().includes(needle));
     if (bySub) return bySub;
   }
 
@@ -182,6 +174,7 @@ export function PlanDrawer({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, open]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-resolve plan anchor heading after sanitizedHtml updates the DOM
   useEffect(() => {
     if (!open || loading || !contentRef.current) return;
 
@@ -203,18 +196,15 @@ export function PlanDrawer({
   if (!open) return null;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click dismisses drawer; Escape key handled at window level
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape key dismisses drawer at window level
     <div
       className={styles.backdrop}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <aside
-        className={styles.drawer}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Plan artifacts"
-      >
+      <aside className={styles.drawer} role="dialog" aria-modal="true" aria-label="Plan artifacts">
         <div className={styles.header}>
           <div className={styles.titleGroup}>
             <h2 className={styles.title}>Plan &amp; Spec</h2>
@@ -256,11 +246,7 @@ export function PlanDrawer({
             <div className={styles.errorBox} role="alert">
               <div className={styles.errorText}>{error}</div>
               {onRetry ? (
-                <button
-                  type="button"
-                  className={styles.retryBtn}
-                  onClick={onRetry}
-                >
+                <button type="button" className={styles.retryBtn} onClick={onRetry}>
                   Retry
                 </button>
               ) : null}
@@ -270,13 +256,12 @@ export function PlanDrawer({
               No plan artifacts found for this conversation.
             </div>
           ) : !content ? (
-            <div className={styles.statusMessage}>
-              {activeArtifact} is empty.
-            </div>
+            <div className={styles.statusMessage}>{activeArtifact} is empty.</div>
           ) : (
             <div
               ref={contentRef}
               className={styles.markdown}
+              // biome-ignore lint/security/noDangerouslySetInnerHtml: HTML is sanitized via DOMPurify
               dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
             />
           )}

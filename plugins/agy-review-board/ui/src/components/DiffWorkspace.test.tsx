@@ -19,9 +19,7 @@ vi.mock('@pierre/diffs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@pierre/diffs')>();
   return {
     ...actual,
-    parsePatchFiles: (
-      ...args: Parameters<typeof actual.parsePatchFiles>
-    ) => {
+    parsePatchFiles: (...args: Parameters<typeof actual.parsePatchFiles>) => {
       parsePatchFilesSpy(...args);
       return actual.parsePatchFiles(...args);
     },
@@ -34,22 +32,14 @@ vi.mock('@pierre/diffs/react', async (importOriginal) => {
     ...actual,
     FileDiff: (props: { fileDiff: { cacheKey?: string; name?: string } }) => {
       fileDiffRenderSpy(props);
-      return (
-        <div
-          data-testid="mock-file-diff"
-          data-cache-key={props.fileDiff?.cacheKey ?? ''}
-        />
-      );
+      return <div data-testid="mock-file-diff" data-cache-key={props.fileDiff?.cacheKey ?? ''} />;
     },
   };
 });
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeFile(
-  path: string,
-  overrides: Partial<DiffFileSummary> = {},
-): DiffFileSummary {
+function makeFile(path: string, overrides: Partial<DiffFileSummary> = {}): DiffFileSummary {
   return {
     path,
     status: 'M',
@@ -118,6 +108,7 @@ describe('DiffErrorBoundary', () => {
       '+regular',
     ].join('\n');
 
+    // biome-ignore lint/correctness/noComponentHookFactories: test-only helper component for error boundary verification
     function ThrowingChild(): never {
       throw new Error('FileDiff: Provided patch must contain exactly 1 file diff');
     }
@@ -238,10 +229,7 @@ describe('DiffWorkspace', () => {
       observed: Element[] = [];
       disconnect = vi.fn();
 
-      constructor(
-        callback: IntersectionObserverCallback,
-        options?: IntersectionObserverInit,
-      ) {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
         this.callback = callback;
         this.options = options;
         observerInstances.push(this);
@@ -270,9 +258,7 @@ describe('DiffWorkspace', () => {
   });
 
   it('attaches IntersectionObserver even when lazyMode is false (20-file branch)', async () => {
-    const files = Array.from({ length: 20 }, (_, i) =>
-      makeFile(`src/file-${i + 1}.ts`),
-    );
+    const files = Array.from({ length: 20 }, (_, i) => makeFile(`src/file-${i + 1}.ts`));
     const onRequestPatch = vi.fn();
     const onRequestPatches = vi.fn();
 
@@ -387,12 +373,7 @@ describe('DiffWorkspace', () => {
     expect(fileDiffRenderSpy).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      root.render(
-        <DiffWorkspace
-          {...baseProps}
-          activeFileKey={getFileSelectionKey(file)}
-        />,
-      );
+      root.render(<DiffWorkspace {...baseProps} activeFileKey={getFileSelectionKey(file)} />);
     });
     expect(fileDiffRenderSpy).toHaveBeenCalledTimes(1);
   });
@@ -577,7 +558,8 @@ describe('DiffWorkspace', () => {
             [patchKey]: {
               path: file.path,
               worktreePath: null,
-              patch: 'diff --git a/src/evicted.ts b/src/evicted.ts\n--- a/src/evicted.ts\n+++ b/src/evicted.ts\n@@ -1 +1 @@\n-a\n+b',
+              patch:
+                'diff --git a/src/evicted.ts b/src/evicted.ts\n--- a/src/evicted.ts\n+++ b/src/evicted.ts\n@@ -1 +1 @@\n-a\n+b',
               isBinary: false,
               truncated: false,
             },
@@ -721,9 +703,7 @@ describe('DiffWorkspace', () => {
     });
 
     expect(
-      container.querySelector(
-        '[aria-label="Orphaned Comments (Removed / Reverted Files)"]',
-      ),
+      container.querySelector('[aria-label="Orphaned Comments (Removed / Reverted Files)"]'),
     ).toBeNull();
   });
 
@@ -850,7 +830,7 @@ describe('DiffWorkspace', () => {
     );
     expect(cardObservers.length).toBe(1);
     expect(cardObservers[0].options?.root).toBeInstanceOf(Element);
-    expect((cardObservers[0].options?.root as Element).className).toContain(
+    expect((cardObservers[0].options?.root as Element | undefined)?.className).toContain(
       'virtualizerRoot',
     );
   });
@@ -987,10 +967,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
       disconnect = vi.fn(() => {
         this.observed = [];
       });
-      constructor(
-        callback: IntersectionObserverCallback,
-        options?: IntersectionObserverInit,
-      ) {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
         this.callback = callback;
         this.options = options;
         observerInstances.push(this);
@@ -1062,7 +1039,11 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
     vi.useFakeTimers();
     try {
       const pngFile = makeFile('assets/logo.png', { isBinary: true, additions: 0, deletions: 0 });
-      const binFile = makeFile('assets/archive.zip', { isBinary: true, additions: 0, deletions: 0 });
+      const binFile = makeFile('assets/archive.zip', {
+        isBinary: true,
+        additions: 0,
+        deletions: 0,
+      });
       const pngKey = getFilePatchKey('base123', pngFile);
       const onRequestPatches = vi.fn();
       const onRequestImages = vi.fn();
@@ -1083,12 +1064,16 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
       expect(binCard).not.toBeNull();
 
       // Modified raster image is auto-expanded with "image" pill
-      expect(pngCard!.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('true');
+      expect(pngCard!.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+        'true',
+      );
       expect(pngCard!.textContent).toContain('image');
       expect(pngCard!.textContent).not.toContain('binary');
 
       // Non-image binary stays auto-collapsed as Binary
-      expect(binCard!.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+      expect(binCard!.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+        'false',
+      );
       expect(binCard!.textContent).toContain('Binary');
 
       // IntersectionObserver observes only logo.png, never archive.zip
@@ -1127,20 +1112,14 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
       });
       expect(binCard!.textContent).toContain('Binary file');
       expect(
-        loaderObserver.observed.find(
-          (el) => el.getAttribute('data-file-key') === binSelectionKey,
-        ),
+        loaderObserver.observed.find((el) => el.getAttribute('data-file-key') === binSelectionKey),
       ).toBeUndefined();
 
       // Loaded image renders ImageDiffViewer in Split side-by-side mode
       const imageDiff = makeLoadedImageDiff();
       await act(async () => {
         root.render(
-          <DiffWorkspace
-            {...props}
-            imagesByKey={{ [pngKey]: imageDiff }}
-            viewStyle="split"
-          />,
+          <DiffWorkspace {...props} imagesByKey={{ [pngKey]: imageDiff }} viewStyle="split" />,
         );
       });
       expect(pngCard!.querySelectorAll('img').length).toBe(2);
@@ -1149,11 +1128,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
       // Unified viewStyle renders reveal slider
       await act(async () => {
         root.render(
-          <DiffWorkspace
-            {...props}
-            imagesByKey={{ [pngKey]: imageDiff }}
-            viewStyle="unified"
-          />,
+          <DiffWorkspace {...props} imagesByKey={{ [pngKey]: imageDiff }} viewStyle="unified" />,
         );
       });
       expect(pngCard!.querySelector('input[type="range"]')).not.toBeNull();
@@ -1309,9 +1284,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
     });
 
     const card = container.querySelector('section[aria-label="assets/badge.svg"]')!;
-    expect(card.textContent).toContain(
-      '2 line comments — switch to Code to view inline',
-    );
+    expect(card.textContent).toContain('2 line comments — switch to Code to view inline');
     expect(card.textContent).not.toContain('load diff to anchor inline');
 
     const viewCodeBtn = Array.from(card.querySelectorAll('button')).find(
@@ -1360,12 +1333,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
     expect(initialRenders).toBe(1);
 
     await act(async () => {
-      root.render(
-        <DiffWorkspace
-          {...props}
-          imagesByKey={{ [pngKey]: makeLoadedImageDiff() }}
-        />,
-      );
+      root.render(<DiffWorkspace {...props} imagesByKey={{ [pngKey]: makeLoadedImageDiff() }} />);
     });
     expect(fileDiffRenderSpy.mock.calls.length).toBe(initialRenders);
   });
@@ -1395,8 +1363,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
     });
 
     const card = container.querySelector('section[aria-label="assets/removed.svg"]')!;
-    const expandBtn = () =>
-      card.querySelector('button[aria-expanded]') as HTMLButtonElement;
+    const expandBtn = () => card.querySelector('button[aria-expanded]') as HTMLButtonElement;
     expect(expandBtn().getAttribute('aria-expanded')).toBe('false');
 
     // Clicking View Code expands card, switches to Code mode, and requests patch
@@ -1523,9 +1490,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
     });
 
     expect(card.textContent).toContain('1 orphaned / modified comment');
-    expect(card.textContent).toContain(
-      '1 line comment — switch to Code to view inline',
-    );
+    expect(card.textContent).toContain('1 line comment — switch to Code to view inline');
   });
 
   it('surfaces line comments on binary-flagged .svg and LFS raster .png in orphanedBanner', async () => {
@@ -1588,9 +1553,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
       );
     });
 
-    const card = container.querySelector(
-      'section[aria-label="assets/binary-response.svg"]',
-    )!;
+    const card = container.querySelector('section[aria-label="assets/binary-response.svg"]')!;
     const codeBtn = Array.from(card.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Code',
     )!;
@@ -1598,9 +1561,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
       codeBtn.click();
     });
 
-    expect(card.textContent).toContain(
-      'Binary file — inline diff preview is unavailable.',
-    );
+    expect(card.textContent).toContain('Binary file — inline diff preview is unavailable.');
     expect(card.querySelector('[data-testid="mock-file-diff"]')).toBeNull();
     expect(fileDiffRenderSpy).not.toHaveBeenCalled();
   });
@@ -1627,9 +1588,7 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
         root.render(<DiffWorkspace {...props} />);
       });
 
-      const observer1 = observerInstances.find(
-        (inst) => inst.options?.rootMargin === '300px 0px',
-      )!;
+      const observer1 = observerInstances.find((inst) => inst.options?.rootMargin === '300px 0px')!;
       const codeTarget = observer1.observed.find(
         (el) => el.getAttribute('data-file-key') === getFileSelectionKey(codeFile),
       )!;

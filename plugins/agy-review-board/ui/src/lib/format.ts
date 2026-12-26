@@ -1,20 +1,8 @@
-import type {
-  DiffFileSummary,
-  ReviewComment,
-  ReviewRound,
-} from '../api/types';
+import type { DiffFileSummary, ReviewComment, ReviewRound } from '../api/types';
 
-export type StatusBadgeKey =
-  | 'statusA'
-  | 'statusM'
-  | 'statusD'
-  | 'statusR'
-  | 'statusC'
-  | 'statusU';
+export type StatusBadgeKey = 'statusA' | 'statusM' | 'statusD' | 'statusR' | 'statusC' | 'statusU';
 
-export function statusBadgeKey(
-  status: DiffFileSummary['status'],
-): StatusBadgeKey {
+export function statusBadgeKey(status: DiffFileSummary['status']): StatusBadgeKey {
   switch (status) {
     case 'A':
       return 'statusA';
@@ -68,10 +56,7 @@ export function buildCodeFence(text: string): string {
 }
 
 export function formatCommentLocation(
-  comment: Pick<
-    ReviewComment,
-    'filePath' | 'side' | 'lineNumber' | 'endLineNumber'
-  >,
+  comment: Pick<ReviewComment, 'filePath' | 'side' | 'lineNumber' | 'endLineNumber'>,
 ): string {
   if (!comment.filePath) return 'General comment';
   if (comment.lineNumber <= 0) return `${comment.filePath} (file)`;
@@ -91,11 +76,7 @@ export function buildRoundMarkdownPreview(opts: {
   generalNote: string;
 }): string {
   const { comments, generalNote } = opts;
-  const lines: string[] = [
-    '# Review Feedback Preview',
-    '',
-    `- **Comments:** ${comments.length}`,
-  ];
+  const lines: string[] = ['# Review Feedback Preview', '', `- **Comments:** ${comments.length}`];
 
   const trimmedNote = generalNote.trim();
   if (trimmedNote) {
@@ -104,10 +85,7 @@ export function buildRoundMarkdownPreview(opts: {
 
   const general = comments
     .filter((c) => !c.filePath)
-    .sort(
-      (a, b) =>
-        compareStrings(a.createdAt, b.createdAt) || compareStrings(a.id, b.id),
-    );
+    .sort((a, b) => compareStrings(a.createdAt, b.createdAt) || compareStrings(a.id, b.id));
   const fileLevel = comments
     .filter((c) => c.filePath && c.lineNumber <= 0)
     .sort(

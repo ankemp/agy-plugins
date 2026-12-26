@@ -11,10 +11,7 @@ export interface CommentItemProps {
   variant?: CommentItemVariant;
   meta?: ReactNode;
   beforeBody?: ReactNode;
-  onUpdate: (
-    id: string,
-    patch: { body?: string; resolved?: boolean },
-  ) => Promise<void> | void;
+  onUpdate: (id: string, patch: { body?: string; resolved?: boolean }) => Promise<void> | void;
   onDelete: (id: string) => Promise<void> | void;
 }
 
@@ -98,46 +95,26 @@ export function CommentItem({
 
   const containerClass =
     variant === 'thread'
-      ? `${threadStyles.commentItem} ${
-          comment.resolved ? threadStyles.commentItemResolved : ''
-        }`
+      ? `${threadStyles.commentItem} ${comment.resolved ? threadStyles.commentItemResolved : ''}`
       : variant === 'orphan'
         ? workspaceStyles.orphanedCard
         : `${workspaceStyles.simpleCommentCard} ${
             comment.resolved ? workspaceStyles.simpleCommentCardResolved : ''
           }`;
 
-  const metaRowClass = isThread
-    ? threadStyles.commentMetaRow
-    : workspaceStyles.simpleCommentMeta;
-  const metaLeftClass = isThread
-    ? threadStyles.commentMetaLeft
-    : workspaceStyles.metaLeft;
-  const actionsClass = isThread
-    ? threadStyles.commentActions
-    : workspaceStyles.panelActions;
-  const actionBtnClass = isThread
-    ? threadStyles.actionBtn
-    : workspaceStyles.actionBtn;
+  const metaRowClass = isThread ? threadStyles.commentMetaRow : workspaceStyles.simpleCommentMeta;
+  const metaLeftClass = isThread ? threadStyles.commentMetaLeft : workspaceStyles.metaLeft;
+  const actionsClass = isThread ? threadStyles.commentActions : workspaceStyles.panelActions;
+  const actionBtnClass = isThread ? threadStyles.actionBtn : workspaceStyles.actionBtn;
   const actionBtnDangerClass = isThread
     ? threadStyles.actionBtnDanger
     : workspaceStyles.actionBtnDanger;
-  const bodyClass = isThread
-    ? threadStyles.commentBody
-    : workspaceStyles.commentBody;
-  const editBoxClass = isThread
-    ? threadStyles.editBox
-    : workspaceStyles.composerCard;
-  const textareaClass = isThread
-    ? threadStyles.textarea
-    : workspaceStyles.composerTextarea;
+  const bodyClass = isThread ? threadStyles.commentBody : workspaceStyles.commentBody;
+  const editBoxClass = isThread ? threadStyles.editBox : workspaceStyles.composerCard;
+  const textareaClass = isThread ? threadStyles.textarea : workspaceStyles.composerTextarea;
   const btnClass = isThread ? threadStyles.btn : workspaceStyles.btn;
-  const btnPrimaryClass = isThread
-    ? threadStyles.btnPrimary
-    : workspaceStyles.btnPrimary;
-  const errorClass = isThread
-    ? threadStyles.errorText
-    : workspaceStyles.errorText;
+  const btnPrimaryClass = isThread ? threadStyles.btnPrimary : workspaceStyles.btnPrimary;
+  const errorClass = isThread ? threadStyles.errorText : workspaceStyles.errorText;
 
   return (
     <div className={containerClass}>
@@ -154,12 +131,7 @@ export function CommentItem({
             >
               {comment.resolved ? 'Reopen' : 'Resolve'}
             </button>
-            <button
-              type="button"
-              className={actionBtnClass}
-              disabled={busy}
-              onClick={startEdit}
-            >
+            <button type="button" className={actionBtnClass} disabled={busy} onClick={startEdit}>
               Edit
             </button>
             {confirmDelete ? (
@@ -204,18 +176,14 @@ export function CommentItem({
             value={editBody}
             aria-label="Edit comment"
             disabled={busy}
+            // biome-ignore lint/a11y/noAutofocus: focuses inline comment editor immediately after user clicks Edit
             autoFocus
             onChange={(e) => setEditBody(e.target.value)}
             onKeyDown={handleEditKeyDown}
           />
           {isThread ? (
             <div className={threadStyles.editActions}>
-              <button
-                type="button"
-                className={btnClass}
-                disabled={busy}
-                onClick={cancelEdit}
-              >
+              <button type="button" className={btnClass} disabled={busy} onClick={cancelEdit}>
                 Cancel
               </button>
               <button
@@ -229,16 +197,9 @@ export function CommentItem({
             </div>
           ) : (
             <div className={workspaceStyles.composerFooter}>
-              <span className={workspaceStyles.composerHint}>
-                Cmd/Ctrl+Enter to save
-              </span>
+              <span className={workspaceStyles.composerHint}>Cmd/Ctrl+Enter to save</span>
               <div className={workspaceStyles.composerActions}>
-                <button
-                  type="button"
-                  className={btnClass}
-                  disabled={busy}
-                  onClick={cancelEdit}
-                >
+                <button type="button" className={btnClass} disabled={busy} onClick={cancelEdit}>
                   Cancel
                 </button>
                 <button

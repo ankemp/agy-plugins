@@ -8,8 +8,6 @@ import {
   type FileBlobRequest,
   type FileBlobResult,
   type FileBlobSide,
-  type FileDiffRequest,
-  type FileDiffResponse,
   type FileDiffsBatchRequest,
   type FileDiffsBatchResponse,
   type FileImageDiffState,
@@ -41,12 +39,7 @@ export class ApiError extends Error {
   readonly code?: string;
   readonly details?: Record<string, unknown>;
 
-  constructor(
-    status: number,
-    message: string,
-    code?: string,
-    details?: Record<string, unknown>,
-  ) {
+  constructor(status: number, message: string, code?: string, details?: Record<string, unknown>) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
@@ -117,12 +110,8 @@ function toApiError(res: Response, text: string): ApiError {
       parsed = null;
     }
   }
-  const obj =
-    parsed && typeof parsed === 'object'
-      ? (parsed as Record<string, unknown>)
-      : null;
-  const serverMessage =
-    obj && typeof obj.error === 'string' ? obj.error : null;
+  const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  const serverMessage = obj && typeof obj.error === 'string' ? obj.error : null;
   const code = obj && typeof obj.code === 'string' ? obj.code : undefined;
   return new ApiError(
     res.status,
@@ -172,7 +161,7 @@ export async function apiPost<TReq, TRes>(
   return parsed as TRes;
 }
 
-export async function apiPostBlob<TReq>(
+async function apiPostBlob<TReq>(
   path: string,
   body: TReq,
   opts?: ApiRequestOptions,
@@ -191,15 +180,11 @@ export async function apiPostBlob<TReq>(
 
   const blob = await res.blob();
   const rawLen = res.headers.get('X-Blob-Byte-Length');
-  const parsedLen =
-    rawLen !== null && rawLen.trim() !== '' ? Number(rawLen) : Number.NaN;
-  const byteLength =
-    Number.isFinite(parsedLen) && parsedLen >= 0 ? parsedLen : blob.size;
+  const parsedLen = rawLen !== null && rawLen.trim() !== '' ? Number(rawLen) : Number.NaN;
+  const byteLength = Number.isFinite(parsedLen) && parsedLen >= 0 ? parsedLen : blob.size;
   const rawMime = res.headers.get('Content-Type');
   const mimeType =
-    (rawMime ? rawMime.split(';')[0]?.trim() : '') ||
-    blob.type ||
-    'application/octet-stream';
+    (rawMime ? rawMime.split(';')[0]?.trim() : '') || blob.type || 'application/octet-stream';
 
   return { blob, byteLength, mimeType };
 }
@@ -227,9 +212,7 @@ function makeAbortError(): Error {
   return err;
 }
 
-export function revokeImageDiffUrls(
-  diff: FileImageDiffState | undefined,
-): void {
+export function revokeImageDiffUrls(diff: FileImageDiffState | undefined): void {
   if (!diff) return;
   if (diff.old.status === 'ok') {
     URL.revokeObjectURL(diff.old.objectUrl);
@@ -252,13 +235,11 @@ export async function fetchFileImageDiff(
 ): Promise<FileImageDiffState> {
   const { file, baseSha } = params;
   const hasBase = Boolean(baseSha && baseSha !== EMPTY_TREE_SHA);
-  const shouldFetchOld =
-    file.status !== 'A' && file.status !== 'U' && hasBase;
+  const shouldFetchOld = file.status !== 'A' && file.status !== 'U' && hasBase;
   const shouldFetchNew = file.status !== 'D';
 
   type RawImageSideState =
-    | { status: 'raw_ok'; result: FileBlobResult }
-    | Exclude<ImageSideState, { status: 'ok' }>;
+    { status: 'raw_ok'; result: FileBlobResult } | Exclude<ImageSideState, { status: 'ok' }>;
 
   const fetchSide = async (side: FileBlobSide): Promise<RawImageSideState> => {
     const req: FileBlobRequest = {
@@ -267,18 +248,13 @@ export async function fetchFileImageDiff(
       filePath: file.path,
       status: file.status,
       side,
-      ...(file.worktreePath !== undefined
-        ? { worktreePath: file.worktreePath }
-        : {}),
-      ...(params.conversationId
-        ? { conversationId: params.conversationId }
-        : {}),
+      ...(file.worktreePath !== undefined ? { worktreePath: file.worktreePath } : {}),
+      ...(params.conversationId ? { conversationId: params.conversationId } : {}),
       ...(params.headRef !== undefined ? { headRef: params.headRef } : {}),
       ...(params.includeUncommitted !== undefined
         ? { includeUncommitted: params.includeUncommitted }
         : {}),
-      ...((file.status === 'R' || file.status === 'C') &&
-      file.oldPath !== undefined
+      ...((file.status === 'R' || file.status === 'C') && file.oldPath !== undefined
         ? { oldPath: file.oldPath }
         : {}),
     };
@@ -299,13 +275,8 @@ export async function fetchFileImageDiff(
         }
         if (err.code === 'BLOB_TOO_LARGE' || err.status === 413) {
           const byteLength =
-            typeof err.details?.byteLength === 'number'
-              ? err.details.byteLength
-              : 0;
-          const maxBytes =
-            typeof err.details?.maxBytes === 'number'
-              ? err.details.maxBytes
-              : 0;
+            typeof err.details?.byteLength === 'number' ? err.details.byteLength : 0;
+          const maxBytes = typeof err.details?.maxBytes === 'number' ? err.details.maxBytes : 0;
           return {
             status: 'too_large',
             byteLength,
@@ -329,12 +300,8 @@ export async function fetchFileImageDiff(
   };
 
   const [oldRaw, newRaw] = await Promise.all([
-    shouldFetchOld
-      ? fetchSide('old')
-      : Promise.resolve<RawImageSideState>({ status: 'missing' }),
-    shouldFetchNew
-      ? fetchSide('new')
-      : Promise.resolve<RawImageSideState>({ status: 'missing' }),
+    shouldFetchOld ? fetchSide('old') : Promise.resolve<RawImageSideState>({ status: 'missing' }),
+    shouldFetchNew ? fetchSide('new') : Promise.resolve<RawImageSideState>({ status: 'missing' }),
   ]);
 
   if (opts?.signal?.aborted) {
@@ -372,22 +339,7 @@ export function fetchSnapshot(
   req: ReviewSnapshotRequest,
   opts?: ApiRequestOptions,
 ): Promise<ReviewSnapshotResponse> {
-  return apiPost<ReviewSnapshotRequest, ReviewSnapshotResponse>(
-    '/api/review/snapshot',
-    req,
-    opts,
-  );
-}
-
-export function fetchFileDiff(
-  req: FileDiffRequest,
-  opts?: ApiRequestOptions,
-): Promise<FileDiffResponse> {
-  return apiPost<FileDiffRequest, FileDiffResponse>(
-    '/api/review/file-diff',
-    req,
-    opts,
-  );
+  return apiPost<ReviewSnapshotRequest, ReviewSnapshotResponse>('/api/review/snapshot', req, opts);
 }
 
 export function fetchFileDiffs(
@@ -479,10 +431,7 @@ export async function openReviewStream(
         serverMessage = null;
       }
     }
-    throw new ApiError(
-      res.status,
-      serverMessage || res.statusText || `HTTP ${res.status}`,
-    );
+    throw new ApiError(res.status, serverMessage || res.statusText || `HTTP ${res.status}`);
   }
 
   handlers.onOpen?.();
@@ -570,67 +519,32 @@ export async function openReviewStream(
   }
 }
 
-export function fetchPlanArtifact(
-  req: PlanArtifactRequest,
-): Promise<PlanArtifactResponse> {
-  return apiPost<PlanArtifactRequest, PlanArtifactResponse>(
-    '/api/review/plan-artifact',
-    req,
-  );
+export function fetchPlanArtifact(req: PlanArtifactRequest): Promise<PlanArtifactResponse> {
+  return apiPost<PlanArtifactRequest, PlanArtifactResponse>('/api/review/plan-artifact', req);
 }
 
-export function setBaseRef(
-  req: SetBaseRefRequest,
-): Promise<SetBaseRefResponse> {
-  return apiPost<SetBaseRefRequest, SetBaseRefResponse>(
-    '/api/review/base-ref',
-    req,
-  );
+export function setBaseRef(req: SetBaseRefRequest): Promise<SetBaseRefResponse> {
+  return apiPost<SetBaseRefRequest, SetBaseRefResponse>('/api/review/base-ref', req);
 }
 
-export function setFileViewed(
-  req: SetFileViewedRequest,
-): Promise<SetFileViewedResponse> {
-  return apiPost<SetFileViewedRequest, SetFileViewedResponse>(
-    '/api/review/viewed',
-    req,
-  );
+export function setFileViewed(req: SetFileViewedRequest): Promise<SetFileViewedResponse> {
+  return apiPost<SetFileViewedRequest, SetFileViewedResponse>('/api/review/viewed', req);
 }
 
-export function addComment(
-  req: AddCommentRequest,
-): Promise<AddCommentResponse> {
-  return apiPost<AddCommentRequest, AddCommentResponse>(
-    '/api/review/comments/add',
-    req,
-  );
+export function addComment(req: AddCommentRequest): Promise<AddCommentResponse> {
+  return apiPost<AddCommentRequest, AddCommentResponse>('/api/review/comments/add', req);
 }
 
-export function updateComment(
-  req: UpdateCommentRequest,
-): Promise<UpdateCommentResponse> {
-  return apiPost<UpdateCommentRequest, UpdateCommentResponse>(
-    '/api/review/comments/update',
-    req,
-  );
+export function updateComment(req: UpdateCommentRequest): Promise<UpdateCommentResponse> {
+  return apiPost<UpdateCommentRequest, UpdateCommentResponse>('/api/review/comments/update', req);
 }
 
-export function deleteComment(
-  req: DeleteCommentRequest,
-): Promise<DeleteCommentResponse> {
-  return apiPost<DeleteCommentRequest, DeleteCommentResponse>(
-    '/api/review/comments/delete',
-    req,
-  );
+export function deleteComment(req: DeleteCommentRequest): Promise<DeleteCommentResponse> {
+  return apiPost<DeleteCommentRequest, DeleteCommentResponse>('/api/review/comments/delete', req);
 }
 
-export function sendReviewRound(
-  req: SendReviewRoundRequest,
-): Promise<SendReviewRoundResponse> {
-  return apiPost<SendReviewRoundRequest, SendReviewRoundResponse>(
-    '/api/review/rounds/send',
-    req,
-  );
+export function sendReviewRound(req: SendReviewRoundRequest): Promise<SendReviewRoundResponse> {
+  return apiPost<SendReviewRoundRequest, SendReviewRoundResponse>('/api/review/rounds/send', req);
 }
 
 export function updateReviewRound(

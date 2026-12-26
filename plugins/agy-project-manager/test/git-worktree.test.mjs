@@ -19,8 +19,16 @@ const execFile = promisify(execFileCb);
 test('inspectWorktree detects clean, dirty, unpushed, missing, and non-git states', async () => {
   const sb = await createTestSandbox();
   try {
-    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(sb, 'pulse', 'env_clean', { withRemote: true });
-    const clean = await inspectWorktree(worktreePath, { worktreesDir: sb.worktreesDir, projectRepos: [{ fsPath: repoPath, defaultBranch: 'main' }] });
+    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(
+      sb,
+      'pulse',
+      'env_clean',
+      { withRemote: true },
+    );
+    const clean = await inspectWorktree(worktreePath, {
+      worktreesDir: sb.worktreesDir,
+      projectRepos: [{ fsPath: repoPath, defaultBranch: 'main' }],
+    });
     assert.equal(clean.state, 'clean');
     assert.equal(clean.branch, branch);
     assert.equal(clean.isProtectedBranch, false);
@@ -44,11 +52,19 @@ test('inspectWorktree detects clean, dirty, unpushed, missing, and non-git state
     assert.equal(unpushed.aheadCount, 1);
 
     // Local-only branch without upstream -> still detects unpushed commits via rev-list
-    const { repoPath: noRemoteRepo, worktreePath: noRemoteWt } = await createGitRepoWithWorktree(sb, 'localonly', 'env_local', { withRemote: false });
+    const { repoPath: noRemoteRepo, worktreePath: noRemoteWt } = await createGitRepoWithWorktree(
+      sb,
+      'localonly',
+      'env_local',
+      { withRemote: false },
+    );
     await fs.writeFile(path.join(noRemoteWt, 'local.txt'), 'data');
     await execFile('git', ['-C', noRemoteWt, 'add', 'local.txt']);
     await execFile('git', ['-C', noRemoteWt, 'commit', '-m', 'unpushed local']);
-    const noUpstream = await inspectWorktree(noRemoteWt, { worktreesDir: sb.worktreesDir, projectRepos: [{ fsPath: noRemoteRepo, defaultBranch: 'main' }] });
+    const noUpstream = await inspectWorktree(noRemoteWt, {
+      worktreesDir: sb.worktreesDir,
+      projectRepos: [{ fsPath: noRemoteRepo, defaultBranch: 'main' }],
+    });
     assert.equal(noUpstream.hasUpstream, false);
     assert.equal(noUpstream.state, 'unpushed');
     assert.ok(noUpstream.aheadCount >= 1);
@@ -61,7 +77,10 @@ test('inspectWorktree detects clean, dirty, unpushed, missing, and non-git state
     assert.equal(detached.isProtectedBranch, false);
 
     // Missing path -> missing (with parentRepo fallback from projectRepos)
-    const missing = await inspectWorktree(path.join(sb.worktreesDir, 'pulse', 'gone'), { worktreesDir: sb.worktreesDir, projectRepos: [{ fsPath: repoPath, defaultBranch: 'main' }] });
+    const missing = await inspectWorktree(path.join(sb.worktreesDir, 'pulse', 'gone'), {
+      worktreesDir: sb.worktreesDir,
+      projectRepos: [{ fsPath: repoPath, defaultBranch: 'main' }],
+    });
     assert.equal(missing.state, 'missing');
     assert.equal(missing.exists, false);
     assert.equal(missing.parentRepoPath, await fs.realpath(repoPath));
@@ -79,7 +98,9 @@ test('inspectWorktree detects clean, dirty, unpushed, missing, and non-git state
     await fs.mkdir(relWt, { recursive: true });
     const relGitDir = path.relative(relWt, path.join(repoPath, '.git', 'worktrees', 'env_clean'));
     await fs.writeFile(path.join(relWt, '.git'), `gitdir: ${relGitDir}\n`, 'utf8');
-    const resolvedRel = await resolveParentRepo(relWt, [{ fsPath: repoPath, defaultBranch: 'main' }]);
+    const resolvedRel = await resolveParentRepo(relWt, [
+      { fsPath: repoPath, defaultBranch: 'main' },
+    ]);
     assert.equal(resolvedRel.parentRepoPath, await fs.realpath(repoPath));
     assert.equal(resolvedRel.defaultBranch, 'main');
   } finally {
@@ -93,7 +114,12 @@ test('deleteLocalBranch protects main/master/defaultBranch and distinguishes -d 
     assert.equal(PROTECTED_BRANCHES.has('main'), true);
     assert.equal(PROTECTED_BRANCHES.has('master'), true);
 
-    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(sb, 'pulse', 'env_unmerged', { withRemote: true });
+    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(
+      sb,
+      'pulse',
+      'env_unmerged',
+      { withRemote: true },
+    );
     await fs.writeFile(path.join(worktreePath, 'f.txt'), 'work');
     await execFile('git', ['-C', worktreePath, 'add', 'f.txt']);
     await execFile('git', ['-C', worktreePath, 'commit', '-m', 'unmerged']);
@@ -105,19 +131,31 @@ test('deleteLocalBranch protects main/master/defaultBranch and distinguishes -d 
     assert.equal(prot.deleted, false);
     assert.equal(prot.errorCode, 'PROTECTED_BRANCH');
 
-    const protMaster = await deleteLocalBranch(repoPath, 'master', { force: true, defaultBranch: 'main' });
+    const protMaster = await deleteLocalBranch(repoPath, 'master', {
+      force: true,
+      defaultBranch: 'main',
+    });
     assert.equal(protMaster.deleted, false);
     assert.equal(protMaster.errorCode, 'PROTECTED_BRANCH');
 
-    const protCustomDefault = await deleteLocalBranch(repoPath, 'develop', { force: true, defaultBranch: 'develop' });
+    const protCustomDefault = await deleteLocalBranch(repoPath, 'develop', {
+      force: true,
+      defaultBranch: 'develop',
+    });
     assert.equal(protCustomDefault.deleted, false);
     assert.equal(protCustomDefault.errorCode, 'PROTECTED_BRANCH');
 
-    const safeDel = await deleteLocalBranch(repoPath, branch, { force: false, defaultBranch: 'main' });
+    const safeDel = await deleteLocalBranch(repoPath, branch, {
+      force: false,
+      defaultBranch: 'main',
+    });
     assert.equal(safeDel.deleted, false);
     assert.equal(safeDel.errorCode, 'UNMERGED_BRANCH');
 
-    const forceDel = await deleteLocalBranch(repoPath, branch, { force: true, defaultBranch: 'main' });
+    const forceDel = await deleteLocalBranch(repoPath, branch, {
+      force: true,
+      defaultBranch: 'main',
+    });
     assert.equal(forceDel.deleted, true);
 
     const pruned = await pruneRepoWorktrees(repoPath);
@@ -161,7 +199,9 @@ test('resolveParentRepo handles bare parent repo and rejects non-worktree gitdir
     assert.equal(subRes.parentRepoPath, null);
 
     // Detached HEAD with local commit -> unpushed
-    const { worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'det_wt', { withRemote: true });
+    const { worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'det_wt', {
+      withRemote: true,
+    });
     await execFile('git', ['-C', worktreePath, 'checkout', '--detach']);
     await fs.writeFile(path.join(worktreePath, 'd.txt'), 'detached commit');
     await execFile('git', ['-C', worktreePath, 'add', 'd.txt']);

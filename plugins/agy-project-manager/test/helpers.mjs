@@ -120,7 +120,7 @@ export function createConversationDb(antigravityDir, rows = [], parentRows = [])
         row.last_modified_time ?? '',
         row.last_user_input_time ?? '',
         row.status ?? '',
-        row.not_fully_idle ?? 0
+        row.not_fully_idle ?? 0,
       );
     }
 

@@ -20,8 +20,7 @@ export interface CommentThreadProps {
 
 function formatRangeBadge(comment: AnchoredComment): string {
   const start = comment.resolvedLineNumber || comment.lineNumber;
-  const end =
-    comment.resolvedEndLineNumber || comment.endLineNumber || start;
+  const end = comment.resolvedEndLineNumber || comment.endLineNumber || start;
   return end > start ? `L${start}\u2013L${end}` : `L${start}`;
 }
 
@@ -52,8 +51,7 @@ export function CommentThread({
   const [replyBusy, setReplyBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const allResolved =
-    thread.comments.length > 0 && thread.comments.every((c) => c.resolved);
+  const allResolved = thread.comments.length > 0 && thread.comments.every((c) => c.resolved);
 
   const submitReply = async () => {
     const trimmed = replyBody.trim();
@@ -90,32 +88,23 @@ export function CommentThread({
         <div className={styles.headerMeta}>
           <span
             className={`${styles.sideBadge} ${
-              thread.side === 'additions'
-                ? styles.sideAdditions
-                : styles.sideDeletions
+              thread.side === 'additions' ? styles.sideAdditions : styles.sideDeletions
             }`}
           >
             {thread.side === 'additions' ? '+' : '\u2212'}
           </span>
           <span className={styles.lineBadge}>L{thread.lineNumber}</span>
           <span>
-            {thread.comments.length === 1
-              ? '1 comment'
-              : `${thread.comments.length} comments`}
+            {thread.comments.length === 1 ? '1 comment' : `${thread.comments.length} comments`}
           </span>
-          {allResolved ? (
-            <span className={styles.resolvedBadge}>Resolved</span>
-          ) : null}
+          {allResolved ? <span className={styles.resolvedBadge}>Resolved</span> : null}
         </div>
       </div>
 
       <div className={styles.commentList}>
         {thread.comments.map((comment) => {
           const startLine = comment.resolvedLineNumber || comment.lineNumber;
-          const endLine =
-            comment.resolvedEndLineNumber ||
-            comment.endLineNumber ||
-            startLine;
+          const endLine = comment.resolvedEndLineNumber || comment.endLineNumber || startLine;
           const isRange = endLine > startLine;
           const timeLabel = formatTimestamp(comment.createdAt);
 
@@ -127,9 +116,7 @@ export function CommentThread({
               meta={
                 <>
                   {isRange || thread.comments.length > 1 ? (
-                    <span className={styles.lineBadge}>
-                      {formatRangeBadge(comment)}
-                    </span>
+                    <span className={styles.lineBadge}>{formatRangeBadge(comment)}</span>
                   ) : null}
                   {comment.shifted ? (
                     <span
@@ -142,9 +129,7 @@ export function CommentThread({
                   {comment.roundId ? (
                     <span className={styles.roundBadge}>{comment.roundId}</span>
                   ) : null}
-                  {comment.resolved ? (
-                    <span className={styles.resolvedBadge}>Resolved</span>
-                  ) : null}
+                  {comment.resolved ? <span className={styles.resolvedBadge}>Resolved</span> : null}
                   {timeLabel ? <span>{timeLabel}</span> : null}
                 </>
               }

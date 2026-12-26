@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import {
   HOST_THEME_VARS,
@@ -11,7 +10,7 @@ import {
   startPreview,
 } from '../scripts/preview.mjs';
 
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const TEST_DIR = import.meta.dirname;
 const REPO_ROOT = path.resolve(TEST_DIR, '../../..');
 const BUILT_APP_HTML_PATH = path.join(REPO_ROOT, 'dist/plugins/agy-project-manager/ui/app.html');
 
@@ -161,7 +160,9 @@ describe('agy-project-manager preview RPC handler', () => {
     assert.equal(initLight.result.protocolVersion, '2026-01-26');
     assert.ok(initLight.result.hostInfo?.name);
     assert.ok(initLight.result.hostInfo?.version);
-    assert.ok(initLight.result.hostCapabilities && typeof initLight.result.hostCapabilities === 'object');
+    assert.ok(
+      initLight.result.hostCapabilities && typeof initLight.result.hostCapabilities === 'object',
+    );
     assert.equal(initLight.result.hostContext.theme, 'light');
     assert.deepEqual(initLight.result.hostContext.styles.variables, HOST_THEME_VARS.light);
 
@@ -179,12 +180,21 @@ describe('agy-project-manager preview RPC handler', () => {
 
     assert.equal(rpc({ jsonrpc: '2.0', method: 'ui/notifications/initialized' }), null);
     assert.equal(
-      rpc({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { width: 420, height: 600 } }),
+      rpc({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/size-changed',
+        params: { width: 420, height: 600 },
+      }),
       null,
     );
 
     assert.deepEqual(
-      rpc({ jsonrpc: '2.0', id: 3, method: 'ui/open-link', params: { url: 'https://example.com' } }),
+      rpc({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'ui/open-link',
+        params: { url: 'https://example.com' },
+      }),
       { jsonrpc: '2.0', id: 3, result: {} },
     );
     assert.deepEqual(rpc({ jsonrpc: '2.0', id: 4, method: 'ping' }), {
@@ -286,7 +296,9 @@ describe('agy-project-manager preview RPC handler', () => {
     assert.equal(afterDelete.summary.environmentCount, initial.summary.environmentCount - 1);
     assert.equal(afterDelete.summary.dirtyCount, initial.summary.dirtyCount - 1);
     assert.equal(
-      afterDelete.projects.find((p) => p.id === 'agy-plugins').environments.some((e) => e.id === 'feat-ui-audit'),
+      afterDelete.projects
+        .find((p) => p.id === 'agy-plugins')
+        .environments.some((e) => e.id === 'feat-ui-audit'),
       false,
     );
   });

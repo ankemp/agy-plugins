@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
@@ -22,8 +21,9 @@ import {
 
 export { APP_MIME_TYPE };
 export const APP_RESOURCE_URI = 'ui://project-manager/app.html';
+export const OPEN_MANAGER_MAX_PAYLOAD_BYTES = 512 * 1024;
 
-const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_DIR = import.meta.dirname;
 const BUNDLED_APP_HTML_PATH = path.resolve(SERVER_DIR, '../ui/app.html');
 const LEGACY_APP_HTML_PATH = path.resolve(SERVER_DIR, '../../dist/app.html');
 
@@ -87,6 +87,13 @@ async function handleDeleteEnvironmentTool(config, args) {
     const text = res.deleted
       ? `Force deleted branch "${args.branch}".`
       : res.message || `Failed to force delete branch "${args.branch}".`;
+    if (res.errorCode === 'UNREGISTERED_REPO') {
+      return {
+        isError: true,
+        content: [{ type: 'text', text }],
+        structuredContent: { ok: false, ...res },
+      };
+    }
     return toolResult(text, { ok: res.deleted, ...res });
   }
 
@@ -204,8 +211,7 @@ export async function handlePurgeArchivedConversationsTool(
       text = `Purged ${res.deletedCount} archived conversation(s) (${res.freedBytes} bytes), with ${errCount} error(s): ${res.errors?.[0]?.message || 'unknown error'}`;
     } else {
       text =
-        res.errors?.[0]?.message ||
-        `Failed to purge archived conversations for ${args.projectId}.`;
+        res.errors?.[0]?.message || `Failed to purge archived conversations for ${args.projectId}.`;
     }
   } else if (res.dryRun) {
     text = `Preview: ${res.matchedCount} archived conversation(s) matched (${res.matchedBytes} bytes).`;
@@ -229,12 +235,16 @@ export async function handlePurgeArchivedConversationsTool(
  *   worktreesDir?: string,
  *   antigravityDir?: string,
  *   appHtmlPath?: string,
- *   env?: Record<string, string | undefined>
+ *   env?: Record<string, string | undefined>,
+ *   maxInitialStateBytes?: number,
  * }} [options]
  * @returns {McpServer}
  */
 export function createMcpServer(options = {}) {
   const defaults = getDefaultConfigPaths();
+  const maxInitialStateBytes = isFiniteNumber(options.maxInitialStateBytes)
+    ? options.maxInitialStateBytes
+    : OPEN_MANAGER_MAX_PAYLOAD_BYTES;
   const config = {
     projectsDir: options.projectsDir || defaults.projectsDir,
     worktreesDir: options.worktreesDir || defaults.worktreesDir,
@@ -262,7 +272,8 @@ export function createMcpServer(options = {}) {
     'open_project_manager',
     {
       title: 'Projects',
-      description: 'Open the AGY Project Manager UI and return a lightweight summary of projects, environments, and cruft.',
+      description:
+        'Open the AGY Project Manager UI and return a lightweight summary of projects, environments, and cruft.',
       inputSchema: {
         projectFilter: z.string().optional(),
       },
@@ -272,10 +283,19 @@ export function createMcpServer(options = {}) {
     async (args) => {
       const state = await getFullState(config);
       const projectFilter = args?.projectFilter ?? null;
-      return toolResult(formatSummaryText(state.summary), {
+      const text = formatSummaryText(state.summary);
+      const baseStructuredContent = {
         summary: state.summary,
         projectFilter,
+      };
+      const hydratedResult = toolResult(text, {
+        ...baseStructuredContent,
+        initialState: state,
       });
+      if (Buffer.byteLength(JSON.stringify(hydratedResult), 'utf8') <= maxInitialStateBytes) {
+        return hydratedResult;
+      }
+      return toolResult(text, baseStructuredContent);
     },
   );
 
@@ -290,7 +310,7 @@ export function createMcpServer(options = {}) {
       annotations: { readOnlyHint: true },
     },
     async (args) => {
-      const state = await getFullState(config);
+      const state = await getFullState(config, { includeCruftDetails: false });
       const includeClean = args?.includeClean ?? true;
       const projects = state.projects
         .map((project) => {
@@ -343,7 +363,8 @@ export function createMcpServer(options = {}) {
     'app_delete_environment',
     {
       title: 'Delete Environment',
-      description: 'Delete an environment and its worktrees (or force-delete an unmerged branch) from the MCP App UI.',
+      description:
+        'Delete an environment and its worktrees (or force-delete an unmerged branch) from the MCP App UI.',
       inputSchema: {
         projectId: z.string().optional(),
         envId: z.string().optional(),
@@ -365,7 +386,8 @@ export function createMcpServer(options = {}) {
     'app_prune_orphans',
     {
       title: 'Prune Orphans',
-      description: 'Prune missing environment references or remove unreferenced disk worktrees from the MCP App UI.',
+      description:
+        'Prune missing environment references or remove unreferenced disk worktrees from the MCP App UI.',
       inputSchema: {
         mode: z.enum(['missing-env', 'unreferenced-worktree']),
         projectId: z.string().optional(),
@@ -385,7 +407,8 @@ export function createMcpServer(options = {}) {
     'app_cleanup_cruft',
     {
       title: 'Cleanup Cruft',
-      description: 'Delete selected project JSON backup files and empty worktree directories from the MCP App UI.',
+      description:
+        'Delete selected project JSON backup files and empty worktree directories from the MCP App UI.',
       inputSchema: {
         backupPaths: z.array(z.string().min(1)).optional(),
         emptyDirPaths: z.array(z.string().min(1)).optional(),
@@ -400,7 +423,8 @@ export function createMcpServer(options = {}) {
     'app_purge_archived_chats',
     {
       title: 'Purge Archived Conversations',
-      description: 'Preview or permanently delete archived conversations older than a threshold for a project from the MCP App UI.',
+      description:
+        'Preview or permanently delete archived conversations older than a threshold for a project from the MCP App UI.',
       inputSchema: {
         projectId: z.string().trim().min(1),
         amount: z.number().int().min(1).max(3650),

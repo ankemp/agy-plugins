@@ -1,12 +1,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  CommitInfo,
-  ReviewComment,
-  ReviewRound,
-  SendReviewRoundResponse,
-} from '../api/types';
+import type { CommitInfo, ReviewComment, ReviewRound, SendReviewRoundResponse } from '../api/types';
 import { ReclassifyRoundModal } from './ReclassifyRoundModal';
 import { SendReviewModal } from './SendReviewModal';
 
@@ -61,10 +56,7 @@ function makeCommit(sha: string, subject: string): CommitInfo {
 }
 
 function setTextareaValue(el: HTMLTextAreaElement, value: string): void {
-  const setter = Object.getOwnPropertyDescriptor(
-    HTMLTextAreaElement.prototype,
-    'value',
-  )?.set;
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
   setter?.call(el, value);
   el.dispatchEvent(new Event('input', { bubbles: true }));
 }
@@ -144,7 +136,8 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     expect(container.querySelector<HTMLTextAreaElement>('#general-review-note')!.value).toBe(
       'Keep this draft note intact',
     );
-    const updatedCheckboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    const updatedCheckboxes =
+      container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     expect(updatedCheckboxes[0].checked).toBe(true);
     expect(updatedCheckboxes[1].checked).toBe(false);
   });
@@ -154,7 +147,8 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
       makeComment({ id: 'c-1', body: 'Export me' }),
       makeComment({ id: 'c-2', body: 'Keep me unselected', lineNumber: 25 }),
     ];
-    const serverMarkdown = '# Review Round round-7\n\n- **Branch:** feat/copy\n- **Pre-review SHA:** deadbee';
+    const serverMarkdown =
+      '# Review Round round-7\n\n- **Branch:** feat/copy\n- **Pre-review SHA:** deadbee';
     const response: SendReviewRoundResponse = {
       round: makeRound({ roundId: 'round-7', index: 7, mode: 'copy', status: 'exported' }),
       markdown: serverMarkdown,

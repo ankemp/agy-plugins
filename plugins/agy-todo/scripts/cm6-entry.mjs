@@ -32,9 +32,7 @@ export {
   syntaxHighlighting,
 } from '@codemirror/language';
 
-export {
-  markdown,
-} from '@codemirror/lang-markdown';
+export { markdown } from '@codemirror/lang-markdown';
 
 export {
   Strikethrough,
@@ -42,6 +40,4 @@ export {
   Autolink,
 } from '@lezer/markdown';
 
-export {
-  tags,
-} from '@lezer/highlight';
+export { tags } from '@lezer/highlight';

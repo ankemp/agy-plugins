@@ -141,7 +141,8 @@
       json = null;
     }
     if (!res.ok) {
-      const message = json && typeof json.error === 'string' ? json.error : `${route}: ${res.status}`;
+      const message =
+        json && typeof json.error === 'string' ? json.error : `${route}: ${res.status}`;
       const err = new Error(message);
       err.status = res.status;
       throw err;
@@ -331,7 +332,8 @@
 
     renderRepos(repos, activeRepo);
 
-    const branchText = activeRepo.branch || (activeRepo.headSha ? activeRepo.headSha.slice(0, 7) : 'HEAD');
+    const branchText =
+      activeRepo.branch || (activeRepo.headSha ? activeRepo.headSha.slice(0, 7) : 'HEAD');
     el.branchPill.textContent = branchText;
     el.branchPill.title = branchText;
 
@@ -339,7 +341,9 @@
     el.changedCount.textContent = String(changed);
     el.changedLabel.textContent = changed === 1 ? 'changed file' : 'changed files';
 
-    const unresolved = Number.isFinite(data.unresolvedCommentCount) ? data.unresolvedCommentCount : 0;
+    const unresolved = Number.isFinite(data.unresolvedCommentCount)
+      ? data.unresolvedCommentCount
+      : 0;
     el.commentCount.textContent = String(unresolved);
     el.commentLabel.textContent = 'unresolved';
 
@@ -451,7 +455,7 @@
     const delay =
       delayOverride !== null
         ? delayOverride
-        : Math.min(MAX_BACKOFF_MS, BASE_RECONNECT_MS * (2 ** Math.max(0, state.errorStreak - 1)));
+        : Math.min(MAX_BACKOFF_MS, BASE_RECONNECT_MS * 2 ** Math.max(0, state.errorStreak - 1));
     state.reconnectTimer = setTimeout(() => {
       state.reconnectTimer = null;
       if (isPaneHidden()) {
@@ -607,7 +611,11 @@
         ...(controller ? { signal: controller.signal } : {}),
       });
 
-      if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
+      if (
+        gen !== state.contextGen ||
+        state.streamAbortController !== controller ||
+        controller?.signal.aborted
+      ) {
         return;
       }
 
@@ -630,13 +638,21 @@
       await readSseStream(res, {
         signal: controller?.signal,
         onKeepalive: () => {
-          if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
+          if (
+            gen !== state.contextGen ||
+            state.streamAbortController !== controller ||
+            controller?.signal.aborted
+          ) {
             return;
           }
           state.lastOk = Date.now();
         },
         onEvent: ({ event, data }) => {
-          if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
+          if (
+            gen !== state.contextGen ||
+            state.streamAbortController !== controller ||
+            controller?.signal.aborted
+          ) {
             return;
           }
           if (checkConversationSwitch()) {
@@ -689,7 +705,11 @@
         throw streamError;
       }
 
-      if (gen !== state.contextGen || state.streamAbortController !== controller || controller?.signal.aborted) {
+      if (
+        gen !== state.contextGen ||
+        state.streamAbortController !== controller ||
+        controller?.signal.aborted
+      ) {
         return;
       }
       // Server closed stream unexpectedly without error while visible.
@@ -698,11 +718,17 @@
       scheduleReconnect();
     } catch (err) {
       const effectiveErr = streamError || err;
-      if (!streamError && ((err && err.name === 'AbortError') || controller?.signal.aborted)) return;
+      if (!streamError && ((err && err.name === 'AbortError') || controller?.signal.aborted))
+        return;
       if (gen !== state.contextGen || state.streamAbortController !== controller) return;
 
       state.streamAbortController = null;
-      if (!streamError && effectiveErr && effectiveErr.status === 403 && state.workspaceUris.length > 0) {
+      if (
+        !streamError &&
+        effectiveErr &&
+        effectiveErr.status === 403 &&
+        state.workspaceUris.length > 0
+      ) {
         state.contextReady = false;
         if (Date.now() >= state.nextReRegisterAt) {
           const nextBackoff =

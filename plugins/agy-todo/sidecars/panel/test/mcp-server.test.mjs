@@ -94,7 +94,11 @@ function createMcpClient(t, { dataDir, extraArgs = [], env = {} } = {}) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(new Error(`Timed out waiting for response to ${method} (id=${id}). stderr=${stderrChunks.join('')}`));
+        reject(
+          new Error(
+            `Timed out waiting for response to ${method} (id=${id}). stderr=${stderrChunks.join('')}`,
+          ),
+        );
       }, 5000);
       pending.set(id, {
         resolve: (msg) => {
@@ -127,7 +131,9 @@ function createMcpClient(t, { dataDir, extraArgs = [], env = {} } = {}) {
       }
       await new Promise((r) => setTimeout(r, 15));
     }
-    throw new Error(`Timed out waiting for null-id parse error response. stderr=${stderrChunks.join('')}`);
+    throw new Error(
+      `Timed out waiting for null-id parse error response. stderr=${stderrChunks.join('')}`,
+    );
   }
 
   function assertAllStdoutLinesValidJson() {
@@ -149,7 +155,11 @@ function createMcpClient(t, { dataDir, extraArgs = [], env = {} } = {}) {
 }
 
 function parseToolResult(rpcResponse) {
-  assert.equal(rpcResponse.error, undefined, `Unexpected JSON-RPC error: ${JSON.stringify(rpcResponse.error)}`);
+  assert.equal(
+    rpcResponse.error,
+    undefined,
+    `Unexpected JSON-RPC error: ${JSON.stringify(rpcResponse.error)}`,
+  );
   assert.ok(rpcResponse.result, 'Expected JSON-RPC result');
   assert.ok(Array.isArray(rpcResponse.result.content), 'Expected result.content array');
   assert.equal(rpcResponse.result.content[0]?.type, 'text');
@@ -266,10 +276,10 @@ test('MCP server handles initialize, ping, tools/list, files, scratchpad, and er
     }),
   );
   assert.equal(listedProject.isError, false);
-  assert.deepEqual(
-    listedProject.data.files.map((f) => f.name).sort(),
-    ['architecture-notes-2.md', 'architecture-notes.md'],
-  );
+  assert.deepEqual(listedProject.data.files.map((f) => f.name).sort(), [
+    'architecture-notes-2.md',
+    'architecture-notes.md',
+  ]);
 
   const readProject = parseToolResult(
     await client.request('tools/call', {
@@ -711,7 +721,10 @@ test('MCP server supports --data-dir CLI argument', async (t) => {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cliDataDir = join(root, 'cli-data');
 
-  const client = createMcpClient(t, { extraArgs: ['--data-dir', cliDataDir], env: { AGY_TODO_DATA_DIR: '' } });
+  const client = createMcpClient(t, {
+    extraArgs: ['--data-dir', cliDataDir],
+    env: { AGY_TODO_DATA_DIR: '' },
+  });
 
   await client.request('initialize', {
     protocolVersion: '2024-11-05',

@@ -1,6 +1,5 @@
-import { realpathSync } from 'node:fs';
 import { extname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isDirectExecution } from '@agy/sidecar-server';
 
 import manifest from '../plugin.json' with { type: 'json' };
 import {
@@ -37,11 +36,13 @@ const TOOLS = [
           type: 'string',
           enum: ['project', 'global'],
           default: 'project',
-          description: 'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
+          description:
+            'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
         },
         workspaceUri: {
           type: 'string',
-          description: 'Workspace filesystem path or file:// URI (required when scope is "project").',
+          description:
+            'Workspace filesystem path or file:// URI (required when scope is "project").',
         },
         encoding: {
           type: 'string',
@@ -52,7 +53,8 @@ const TOOLS = [
         overwrite: {
           type: 'boolean',
           default: false,
-          description: 'Replace an existing file with the same name when true; otherwise auto-rename.',
+          description:
+            'Replace an existing file with the same name when true; otherwise auto-rename.',
         },
         append: {
           type: 'boolean',
@@ -87,11 +89,13 @@ const TOOLS = [
           type: 'string',
           enum: ['project', 'global'],
           default: 'project',
-          description: 'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
+          description:
+            'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
         },
         workspaceUri: {
           type: 'string',
-          description: 'Workspace filesystem path or file:// URI (required when scope is "project").',
+          description:
+            'Workspace filesystem path or file:// URI (required when scope is "project").',
         },
       },
       required: ['filename', 'target', 'replacement'],
@@ -111,7 +115,8 @@ const TOOLS = [
         },
         workspaceUri: {
           type: 'string',
-          description: 'Workspace filesystem path or file:// URI (required when scope is "project").',
+          description:
+            'Workspace filesystem path or file:// URI (required when scope is "project").',
         },
       },
     },
@@ -134,7 +139,8 @@ const TOOLS = [
         },
         workspaceUri: {
           type: 'string',
-          description: 'Workspace filesystem path or file:// URI (required when scope is "project").',
+          description:
+            'Workspace filesystem path or file:// URI (required when scope is "project").',
         },
         encoding: {
           type: 'string',
@@ -217,7 +223,8 @@ const TOOLS = [
   },
   {
     name: 'append_notes',
-    description: 'Append to or replace the Markdown scratchpad notes in AGY Todo for a project workspace.',
+    description:
+      'Append to or replace the Markdown scratchpad notes in AGY Todo for a project workspace.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -233,7 +240,8 @@ const TOOLS = [
           type: 'string',
           enum: ['append', 'replace'],
           default: 'append',
-          description: '"append" joins to existing non-empty notes with a blank line; "replace" overwrites.',
+          description:
+            '"append" joins to existing non-empty notes with a blank line; "replace" overwrites.',
         },
       },
       required: ['workspaceUri', 'text'],
@@ -241,7 +249,8 @@ const TOOLS = [
   },
   {
     name: 'add_link',
-    description: 'Add a quick link (http/https URL) to the AGY Todo scratchpad for a project workspace.',
+    description:
+      'Add a quick link (http/https URL) to the AGY Todo scratchpad for a project workspace.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -600,10 +609,6 @@ function runStdioServer() {
   });
 }
 
-const isDirectExecution =
-  Boolean(process.argv[1]) &&
-  realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
-
-if (isDirectExecution) {
+if (isDirectExecution(import.meta.url)) {
   runStdioServer();
 }

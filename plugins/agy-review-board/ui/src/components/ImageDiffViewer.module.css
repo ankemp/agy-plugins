@@ -100,11 +100,8 @@
 /* Checkerboard Backdrop */
 
 .checkerboard {
-  background: repeating-conic-gradient(
-      var(--ui-checker-a) 0% 25%,
-      var(--ui-checker-b) 0% 50%
-    )
-    50% / 16px 16px;
+  background:
+    repeating-conic-gradient(var(--ui-checker-a) 0% 25%, var(--ui-checker-b) 0% 50%) 50% / 16px 16px;
 }
 
 /* Split View */

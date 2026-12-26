@@ -9,9 +9,13 @@
     "./client": "./src/client.mjs"
   },
   "scripts": {
+    "lint": "biome lint .",
+    "format:check": "biome format .",
     "test": "node --test test/*.test.mjs"
   },
   "nx": {
-    "tags": ["type:lib"]
+    "tags": [
+      "type:lib"
+    ]
   }
 }

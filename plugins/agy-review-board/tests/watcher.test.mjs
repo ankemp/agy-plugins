@@ -551,11 +551,16 @@ describe('watcher.mjs', () => {
       fs.writeFileSync(path.join(mainRepo, 'init.txt'), 'init\n');
       execFileSync('git', ['add', 'init.txt'], { cwd: mainRepo });
       execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo });
-      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: mainRepo, encoding: 'utf8' }).trim();
+      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: mainRepo,
+        encoding: 'utf8',
+      }).trim();
       execFileSync('git', ['worktree', 'add', '-b', 'wt-branch', wtDir], { cwd: mainRepo });
 
       const events = [];
-      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 5000, degradedFallbackMs: 5000 }));
+      const hub = trackHub(
+        createChangeHub({ debounceMs: 40, idleGraceMs: 5000, degradedFallbackMs: 5000 }),
+      );
       const sub = hub.subscribe({ repoRoot: wtDir }, (ev) => {
         events.push(ev);
       });

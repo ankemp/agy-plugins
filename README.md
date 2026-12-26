@@ -53,7 +53,13 @@ pnpm plugins:link -- --unlink
 
 ### Installing from a Release Zip
 
-Download and unpack a plugin archive from GitHub Releases (each archive has `plugin.json` at its root and zero `node_modules/`), then install it:
+Download a plugin archive from GitHub Releases and verify its signed build provenance attestation with the GitHub CLI:
+
+```bash
+gh attestation verify <plugin>-v<version>.zip --repo ankemp/agy-plugins
+```
+
+Unpack the verified archive (each archive has `plugin.json` at its root and zero `node_modules/`), then install it:
 
 ```bash
 agy plugin install ./<unpacked-plugin-dir>
@@ -77,8 +83,9 @@ Pushing `<plugin>-v<version>` (or running the **Release** workflow via `workflow
 
 1. Typecheck, build, test, and bundle-validate the targeted plugin.
 2. Package `dist/releases/<plugin>-v<version>.zip`, `SHA256SUMS.txt`, and `manifest.json`.
-3. Merge the updated plugin entry into `marketplace.json` without clobbering untouched plugins.
-4. Publish the GitHub Release assets and commit the merged `marketplace.json` back to `main` (`[skip ci]`).
+3. Generate and publish signed GitHub Artifact Attestations (`actions/attest-build-provenance`) for every packaged release zip archive.
+4. Merge the updated plugin entry into `marketplace.json` without clobbering untouched plugins.
+5. Publish the GitHub Release assets and commit the merged `marketplace.json` back to `main` (`[skip ci]`).
 
 Validate the published catalog anytime after pulling `main`:
 

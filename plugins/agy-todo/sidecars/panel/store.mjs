@@ -1,21 +1,17 @@
-import {
-  existsSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  mkdirSync,
-} from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, promises as fsp, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   resolveGitRepoRoot,
+  resolveGitRepoRootAsync,
   sha256Prefix,
   tryRealpath,
   withFileLock,
   workspaceUriToPath,
-  writeJsonAtomic,
+  writeJsonAtomicAsync,
 } from '@agy/plugin-utils';
+
+import { createKeyedQueue, quarantineCorruptFile, resolveDataDir } from './store-utils.mjs';
 
 export { withFileLock };
 
@@ -65,6 +61,7 @@ export function normalizeLinkUrl(rawUrl) {
     throw new ValidationError('Link URL must be a string');
   }
   const trimmed = rawUrl.trim();
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in link URLs
   if (!trimmed || /[\r\n\t\u0000-\u001f\u007f]/.test(trimmed) || trimmed.startsWith('/')) {
     throw new ValidationError('Link URL is invalid or empty');
   }
@@ -80,8 +77,7 @@ export function normalizeLinkUrl(rawUrl) {
       const prefix = colonMatch[1].toLowerCase();
       const rest = colonMatch[2];
       const isHostPort =
-        (prefix === 'localhost' || prefix.includes('.')) &&
-        /^\d{1,5}(?:[/?#]|$)/.test(rest);
+        (prefix === 'localhost' || prefix.includes('.')) && /^\d{1,5}(?:[/?#]|$)/.test(rest);
       if (!isHostPort) {
         throw new ValidationError('Only http and https URLs are allowed');
       }
@@ -113,25 +109,28 @@ export function normalizeLinkUrl(rawUrl) {
   return parsed.toString();
 }
 
-/**
- * Resolve a workspace URI or filesystem path to a canonical repository key.
- * Linked Git worktrees resolve to the shared main repository root.
- */
-export function resolveProject(workspaceInput) {
+function parseWorkspaceInput(workspaceInput) {
   if (typeof workspaceInput !== 'string' || workspaceInput.trim() === '') {
     throw new ValidationError('Workspace path or URI is required');
   }
 
   const raw = workspaceInput.trim();
-  let fsPath;
   try {
-    fsPath = workspaceUriToPath(raw);
+    return workspaceUriToPath(raw);
   } catch {
     if (/^file:/i.test(raw)) {
       throw new ValidationError('Invalid file:// workspace URI');
     }
     throw new ValidationError('Unsupported workspace URI scheme');
   }
+}
+
+/**
+ * Resolve a workspace URI or filesystem path to a canonical repository key.
+ * Linked Git worktrees resolve to the shared main repository root.
+ */
+export function resolveProject(workspaceInput) {
+  const fsPath = parseWorkspaceInput(workspaceInput);
 
   let dir = safeRealpath(fsPath);
   try {
@@ -149,16 +148,34 @@ export function resolveProject(workspaceInput) {
   return { projectKey, canonicalPath, displayName };
 }
 
-function defaultDataDir() {
-  return join(
-    homedir(),
-    '.gemini',
-    'antigravity',
-    'sidecar_data',
-    'agy-todo',
-    'panel',
-    'data',
-  );
+/**
+ * Asynchronously resolve a workspace URI or filesystem path to a canonical repository key
+ * using non-blocking fs metadata checks and cached async git root resolution.
+ */
+export async function resolveProjectAsync(workspaceInput) {
+  const fsPath = parseWorkspaceInput(workspaceInput);
+
+  let dir;
+  try {
+    dir = await fsp.realpath(fsPath);
+  } catch {
+    dir = resolve(fsPath);
+  }
+
+  try {
+    const st = await fsp.stat(dir);
+    if (st.isFile()) {
+      dir = dirname(dir);
+    }
+  } catch {
+    // Keep resolved path if stat fails.
+  }
+
+  const canonicalPath = (await resolveGitRepoRootAsync(dir)) || dir;
+  const projectKey = sha256Prefix(canonicalPath, 16);
+  const displayName = basename(canonicalPath) || canonicalPath;
+
+  return { projectKey, canonicalPath, displayName };
 }
 
 function emptyScratchpad(project) {
@@ -187,16 +204,6 @@ function normalizeScratchpad(raw, project) {
   };
 }
 
-function quarantineCorruptFile(filePath, baseName) {
-  const dir = dirname(filePath);
-  const ts = Date.now();
-  let target = join(dir, `${baseName}.corrupt.${ts}.json`);
-  if (existsSync(target)) {
-    target = join(dir, `${baseName}.corrupt.${ts}.${randomUUID().slice(0, 8)}.json`);
-  }
-  renameSync(filePath, target);
-}
-
 function requireNonEmptyString(value, fieldName) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new ValidationError(`${fieldName} is required`);
@@ -208,47 +215,39 @@ function requireNonEmptyString(value, fieldName) {
  * Create an atomic, per-project serialized JSON scratchpad store.
  */
 export function createStore(options = {}) {
-  const dataDir =
-    options.dataDir ||
-    process.env.AGY_TODO_DATA_DIR ||
-    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
-    defaultDataDir();
+  const dataDir = resolveDataDir(options);
 
   const projectsDir = join(dataDir, 'projects');
   const indexFile = join(dataDir, 'index.json');
-  const projectQueues = new Map();
+  const enqueueProject = createKeyedQueue();
   let indexQueue = Promise.resolve();
 
   function projectFilePath(projectKey) {
     return join(projectsDir, `${projectKey}.json`);
   }
 
-  function enqueueProject(projectKey, task) {
-    const prev = projectQueues.get(projectKey) ?? Promise.resolve();
-    const next = prev.then(task);
-    const tail = next.catch(() => {}).finally(() => {
-      if (projectQueues.get(projectKey) === tail) {
-        projectQueues.delete(projectKey);
-      }
-    });
-    projectQueues.set(projectKey, tail);
-    return next;
-  }
-
   function enqueueIndexUpdate(project, updatedAt) {
     const run = indexQueue.then(() =>
-      withFileLock(`${indexFile}.lock`, () => {
+      withFileLock(`${indexFile}.lock`, async () => {
         let indexData = {};
-        if (existsSync(indexFile)) {
+        let rawIndex = null;
+        try {
+          rawIndex = await fsp.readFile(indexFile, 'utf8');
+        } catch (error) {
+          if (!error || error.code !== 'ENOENT') {
+            await quarantineCorruptFile(indexFile, 'index');
+          }
+        }
+        if (rawIndex !== null) {
           try {
-            const parsed = JSON.parse(readFileSync(indexFile, 'utf8'));
+            const parsed = JSON.parse(rawIndex);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
               indexData = parsed;
             } else {
-              quarantineCorruptFile(indexFile, 'index');
+              await quarantineCorruptFile(indexFile, 'index');
             }
           } catch {
-            quarantineCorruptFile(indexFile, 'index');
+            await quarantineCorruptFile(indexFile, 'index');
           }
         }
         indexData[project.projectKey] = {
@@ -256,39 +255,46 @@ export function createStore(options = {}) {
           displayName: project.displayName,
           updatedAt,
         };
-        writeJsonAtomic(indexFile, indexData);
+        await writeJsonAtomicAsync(indexFile, indexData);
       }),
     );
     indexQueue = run.catch(() => {});
     return run;
   }
 
-  function loadProjectScratchpad(project) {
+  async function loadProjectScratchpad(project) {
     const filePath = projectFilePath(project.projectKey);
-    if (!existsSync(filePath)) {
+    let rawText;
+    try {
+      rawText = await fsp.readFile(filePath, 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        return emptyScratchpad(project);
+      }
+      await quarantineCorruptFile(filePath, project.projectKey);
       return emptyScratchpad(project);
     }
 
     try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+      const parsed = JSON.parse(rawText);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new SyntaxError('Scratchpad JSON root must be an object');
       }
       return normalizeScratchpad(parsed, project);
     } catch {
-      quarantineCorruptFile(filePath, project.projectKey);
+      await quarantineCorruptFile(filePath, project.projectKey);
       return emptyScratchpad(project);
     }
   }
 
   async function mutateProject(workspaceUri, mutator) {
-    const project = resolveProject(workspaceUri);
+    const project = await resolveProjectAsync(workspaceUri);
     return enqueueProject(project.projectKey, () =>
       withFileLock(`${projectFilePath(project.projectKey)}.lock`, async () => {
-        const pad = loadProjectScratchpad(project);
+        const pad = await loadProjectScratchpad(project);
         mutator(pad, project);
         pad.updatedAt = new Date().toISOString();
-        writeJsonAtomic(projectFilePath(project.projectKey), pad);
+        await writeJsonAtomicAsync(projectFilePath(project.projectKey), pad);
         await enqueueIndexUpdate(project, pad.updatedAt);
         return pad;
       }),
@@ -298,9 +304,10 @@ export function createStore(options = {}) {
   return {
     dataDir,
     resolveProject,
+    resolveProjectAsync,
 
     async getScratchpad(workspaceUri) {
-      const project = resolveProject(workspaceUri);
+      const project = await resolveProjectAsync(workspaceUri);
       return enqueueProject(project.projectKey, () => loadProjectScratchpad(project));
     },
 
@@ -374,8 +381,7 @@ export function createStore(options = {}) {
     async addLink(workspaceUri, label, url) {
       const normalizedUrl = normalizeLinkUrl(url);
       const hostname = new URL(normalizedUrl).hostname;
-      const cleanLabel =
-        typeof label === 'string' && label.trim() !== '' ? label.trim() : hostname;
+      const cleanLabel = typeof label === 'string' && label.trim() !== '' ? label.trim() : hostname;
 
       return mutateProject(workspaceUri, (pad) => {
         pad.links.push({

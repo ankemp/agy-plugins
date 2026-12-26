@@ -1,9 +1,5 @@
 import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import type {
-  DiffViewStyle,
-  FileImageDiffState,
-  ImageSideState,
-} from '../api/types';
+import type { DiffViewStyle, FileImageDiffState, ImageSideState } from '../api/types';
 import { formatByteSize, getImageFormatLabel } from '../lib/imageFiles';
 import styles from './ImageDiffViewer.module.css';
 
@@ -63,8 +59,7 @@ function formatByteDelta(
     };
   }
   const pct = (diff / oldBytes) * 100;
-  const pctStr =
-    Math.abs(pct) >= 10 || Number.isInteger(pct) ? pct.toFixed(0) : pct.toFixed(1);
+  const pctStr = Math.abs(pct) >= 10 || Number.isInteger(pct) ? pct.toFixed(0) : pct.toFixed(1);
   return {
     label: `${sign}${absFormatted} (${diff > 0 ? '+' : ''}${pctStr}%)`,
     kind: diff > 0 ? 'increased' : 'decreased',
@@ -164,20 +159,21 @@ export function ImageDiffViewer({
   const newDims = formatDimensions(newMedia);
   const dimsDiffer = Boolean(oldDims && newDims && oldDims !== newDims);
 
-  const handleLoad = (side: SideKey, url: string) => (e: React.SyntheticEvent<HTMLImageElement>) => {
-    const el = e.currentTarget;
-    const next: SideMediaState = {
-      url,
-      width: el.naturalWidth,
-      height: el.naturalHeight,
-      decodeError: false,
+  const handleLoad =
+    (side: SideKey, url: string) => (e: React.SyntheticEvent<HTMLImageElement>) => {
+      const el = e.currentTarget;
+      const next: SideMediaState = {
+        url,
+        width: el.naturalWidth,
+        height: el.naturalHeight,
+        decodeError: false,
+      };
+      if (side === 'old') {
+        setOldMediaState(next);
+      } else {
+        setNewMediaState(next);
+      }
     };
-    if (side === 'old') {
-      setOldMediaState(next);
-    } else {
-      setNewMediaState(next);
-    }
-  };
 
   const handleError = (side: SideKey, url: string) => () => {
     const next: SideMediaState = {
@@ -267,9 +263,7 @@ export function ImageDiffViewer({
           <span className={badgeClass}>{badgeLabel}</span>
           <div className={styles.paneMeta}>
             <span>{formatLabel}</span>
-            {sideState.status === 'ok' ? (
-              <span>{formatByteSize(sideState.byteLength)}</span>
-            ) : null}
+            {sideState.status === 'ok' ? <span>{formatByteSize(sideState.byteLength)}</span> : null}
             {dims ? <span>{dims}</span> : null}
           </div>
         </div>
@@ -292,11 +286,7 @@ export function ImageDiffViewer({
 
   // Both sides missing
   if (oldSide.status === 'missing' && newSide.status === 'missing') {
-    return (
-      <div className={styles.root}>
-        {renderNoticeBlock(oldSide, false)}
-      </div>
-    );
+    return <div className={styles.root}>{renderNoticeBlock(oldSide, false)}</div>;
   }
 
   // Single-side Added (old missing, new present)
@@ -331,11 +321,7 @@ export function ImageDiffViewer({
       oldSide.status !== 'too_large';
 
     if (identicalNonOk) {
-      return (
-        <div className={styles.root}>
-          {renderNoticeBlock(newSide, false)}
-        </div>
-      );
+      return <div className={styles.root}>{renderNoticeBlock(newSide, false)}</div>;
     }
 
     return (
@@ -413,10 +399,14 @@ export function ImageDiffViewer({
             draggingRef.current = false;
           }}
         >
-          <span className={`${styles.badge} ${styles.badgeDeleted} ${styles.floatingBadge} ${styles.floatingBadgeLeft}`}>
+          <span
+            className={`${styles.badge} ${styles.badgeDeleted} ${styles.floatingBadge} ${styles.floatingBadgeLeft}`}
+          >
             Before
           </span>
-          <span className={`${styles.badge} ${styles.badgeAdded} ${styles.floatingBadge} ${styles.floatingBadgeRight}`}>
+          <span
+            className={`${styles.badge} ${styles.badgeAdded} ${styles.floatingBadge} ${styles.floatingBadgeRight}`}
+          >
             After
           </span>
 

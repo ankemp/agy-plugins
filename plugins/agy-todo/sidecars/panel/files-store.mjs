@@ -1,38 +1,16 @@
-import { randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-} from 'node:fs';
+import { createReadStream, existsSync, promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeBufferAtomic, writeJsonAtomic } from '@agy/plugin-utils';
+import { writeBufferAtomicAsync, writeJsonAtomicAsync } from '@agy/plugin-utils';
 
-import { NotFoundError, ValidationError, resolveProject, withFileLock } from './store.mjs';
+import { createKeyedQueue, quarantineCorruptFile, resolveDataDir } from './store-utils.mjs';
+import { NotFoundError, ValidationError, resolveProjectAsync, withFileLock } from './store.mjs';
 
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_READ_LINES = 800;
 export const DEFAULT_MAX_READ_BYTES = 46080;
 export const VALID_EDITORS = ['system', 'subl', 'code', 'cursor', 'agy', 'custom'];
-
-function defaultDataDir() {
-  return join(
-    homedir(),
-    '.gemini',
-    'antigravity',
-    'sidecar_data',
-    'agy-todo',
-    'panel',
-    'data',
-  );
-}
 
 /**
  * Validate and normalize a single-segment managed filename.
@@ -46,6 +24,7 @@ export function sanitizeFileName(rawName) {
   if (!trimmed || trimmed === '.' || trimmed === '..') {
     throw new ValidationError('Filename is invalid or empty');
   }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in filenames
   if (/[/\\]/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) {
     throw new ValidationError('Filename contains forbidden path separators or control characters');
   }
@@ -76,14 +55,31 @@ export function resolveUniqueFileName(dirPath, desiredName) {
   }
 }
 
-function quarantineCorruptFile(filePath, baseName) {
-  const dir = dirname(filePath);
-  const ts = Date.now();
-  let target = join(dir, `${baseName}.corrupt.${ts}.json`);
-  if (existsSync(target)) {
-    target = join(dir, `${baseName}.corrupt.${ts}.${randomUUID().slice(0, 8)}.json`);
+async function pathExistsAsync(targetPath) {
+  try {
+    await fsp.access(targetPath);
+    return true;
+  } catch {
+    return false;
   }
-  renameSync(filePath, target);
+}
+
+async function resolveUniqueFileNameAsync(dirPath, desiredName) {
+  const clean = sanitizeFileName(desiredName);
+  if (!(await pathExistsAsync(join(dirPath, clean)))) {
+    return clean;
+  }
+
+  const ext = extname(clean);
+  const stem = ext ? clean.slice(0, -ext.length) : clean;
+  let counter = 2;
+  while (true) {
+    const candidate = `${stem}-${counter}${ext}`;
+    if (!(await pathExistsAsync(join(dirPath, candidate)))) {
+      return candidate;
+    }
+    counter += 1;
+  }
 }
 
 function resolveImportSourcePath(sourcePath) {
@@ -91,6 +87,7 @@ function resolveImportSourcePath(sourcePath) {
     throw new ValidationError('Source file path is required');
   }
   const raw = sourcePath.trim();
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in import paths
   if (/[\u0000-\u001f\u007f]/.test(raw)) {
     throw new ValidationError('Source file path contains invalid control characters');
   }
@@ -114,11 +111,10 @@ function resolveImportSourcePath(sourcePath) {
   return resolve(raw);
 }
 
-function assertContainedPath(scopeDir, targetPath) {
-  let exists = false;
+async function assertContainedPathAsync(scopeDir, targetPath, precomputedRealDir = null) {
+  let lst;
   try {
-    lstatSync(targetPath);
-    exists = true;
+    lst = await fsp.lstat(targetPath);
   } catch (error) {
     if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
       throw new NotFoundError(`File not found: ${basename(targetPath)}`);
@@ -126,42 +122,57 @@ function assertContainedPath(scopeDir, targetPath) {
     throw error;
   }
 
-  if (!exists || !existsSync(scopeDir)) {
-    throw new NotFoundError(`File not found: ${basename(targetPath)}`);
+  let realDir = precomputedRealDir;
+  if (!realDir) {
+    try {
+      realDir = await fsp.realpath(scopeDir);
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+        throw new NotFoundError(`File not found: ${basename(targetPath)}`);
+      }
+      throw new ValidationError('Managed file path cannot be resolved inside storage');
+    }
   }
 
-  let realDir;
+  const prefix = realDir.endsWith(sep) ? realDir : `${realDir}${sep}`;
+  const name = basename(targetPath);
+  if (!lst.isSymbolicLink() && dirname(targetPath) === scopeDir && name !== '.' && name !== '..') {
+    if (!lst.isFile()) {
+      throw new ValidationError('Managed path is not a regular file');
+    }
+    return { realPath: `${prefix}${name}`, stat: lst };
+  }
+
   let realTarget;
   try {
-    realDir = realpathSync(scopeDir);
-    realTarget = realpathSync(targetPath);
+    realTarget = await fsp.realpath(targetPath);
   } catch {
     throw new ValidationError('Managed file path cannot be resolved inside storage');
   }
 
-  const prefix = realDir.endsWith(sep) ? realDir : `${realDir}${sep}`;
   if (!realTarget.startsWith(prefix)) {
     throw new ValidationError('Managed file path escapes storage directory');
   }
 
-  const st = statSync(realTarget);
+  const st = await fsp.stat(realTarget);
   if (!st.isFile()) {
     throw new ValidationError('Managed path is not a regular file');
   }
 
-  return realTarget;
+  return { realPath: realTarget, stat: st };
 }
 
-function resolveExistingContainedPath(scopeDir, targetPath) {
+async function resolveExistingContainedPathAsync(scopeDir, targetPath) {
   try {
-    lstatSync(targetPath);
+    await fsp.lstat(targetPath);
   } catch (error) {
     if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
       return null;
     }
     throw error;
   }
-  return assertContainedPath(scopeDir, targetPath);
+  const { realPath } = await assertContainedPathAsync(scopeDir, targetPath);
+  return realPath;
 }
 
 function validateReadSliceOptions({ encoding, startLine, endLine, byteOffset }) {
@@ -205,6 +216,82 @@ function sliceUtf8Buffer(buf, startByte, maxBytes) {
   };
 }
 
+const READ_STREAM_HIGH_WATER_MARK = 64 * 1024;
+const LIST_CONCURRENCY = 16;
+
+async function readUtf8LineSliceStream(filePath, { effectiveStart, maxPossibleEnd }) {
+  const stream = createReadStream(filePath, { highWaterMark: READ_STREAM_HIGH_WATER_MARK });
+  const selectedChunks = [];
+  let totalBytes = 0;
+  let lastByte = -1;
+  let newlineCount = 0;
+  let currentLine = 1;
+
+  for await (const chunk of stream) {
+    if (chunk.length === 0) {
+      continue;
+    }
+    totalBytes += chunk.length;
+    lastByte = chunk[chunk.length - 1];
+
+    if (currentLine > maxPossibleEnd) {
+      let nl = chunk.indexOf(0x0a, 0);
+      while (nl !== -1) {
+        newlineCount += 1;
+        nl = chunk.indexOf(0x0a, nl + 1);
+      }
+      continue;
+    }
+
+    let sliceStart = currentLine >= effectiveStart ? 0 : -1;
+    let sliceEnd = -1;
+    let pos = 0;
+
+    while (pos < chunk.length) {
+      const nl = chunk.indexOf(0x0a, pos);
+      if (nl === -1) {
+        if (currentLine >= effectiveStart && currentLine <= maxPossibleEnd) {
+          if (sliceStart === -1) {
+            sliceStart = pos;
+          }
+          sliceEnd = chunk.length;
+        }
+        break;
+      }
+
+      newlineCount += 1;
+      if (currentLine >= effectiveStart && currentLine <= maxPossibleEnd) {
+        if (sliceStart === -1) {
+          sliceStart = pos;
+        }
+        sliceEnd = nl + 1;
+      }
+      currentLine += 1;
+      pos = nl + 1;
+
+      if (currentLine === effectiveStart && pos < chunk.length) {
+        sliceStart = pos;
+      }
+      if (currentLine > maxPossibleEnd) {
+        let remNl = chunk.indexOf(0x0a, pos);
+        while (remNl !== -1) {
+          newlineCount += 1;
+          remNl = chunk.indexOf(0x0a, remNl + 1);
+        }
+        break;
+      }
+    }
+
+    if (sliceStart !== -1 && sliceEnd > sliceStart) {
+      selectedChunks.push(chunk.subarray(sliceStart, sliceEnd));
+    }
+  }
+
+  const totalLines = totalBytes === 0 ? 0 : lastByte === 0x0a ? newlineCount : newlineCount + 1;
+  const selectedBuf = selectedChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(selectedChunks);
+  return { totalLines, selectedBuf };
+}
+
 function buildFileEntry(name, filePath, stat, scope) {
   return {
     name,
@@ -233,11 +320,7 @@ function normalizeSettings(raw) {
  * Create a serialized per-project and global file store with editor settings persistence.
  */
 export function createFileStore(options = {}) {
-  const dataDir =
-    options.dataDir ||
-    process.env.AGY_TODO_DATA_DIR ||
-    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
-    defaultDataDir();
+  const dataDir = resolveDataDir(options);
 
   const maxFileBytes =
     typeof options.maxFileBytes === 'number' && options.maxFileBytes > 0
@@ -257,20 +340,8 @@ export function createFileStore(options = {}) {
   const filesRoot = join(dataDir, 'files');
   const locksRoot = join(dataDir, 'locks', 'files');
   const settingsFile = join(dataDir, 'settings.json');
-  const scopeQueues = new Map();
+  const enqueueScope = createKeyedQueue();
   let settingsQueue = Promise.resolve();
-
-  function enqueueScope(scopeKey, task) {
-    const prev = scopeQueues.get(scopeKey) ?? Promise.resolve();
-    const next = prev.then(task);
-    const tail = next.catch(() => {}).finally(() => {
-      if (scopeQueues.get(scopeKey) === tail) {
-        scopeQueues.delete(scopeKey);
-      }
-    });
-    scopeQueues.set(scopeKey, tail);
-    return next;
-  }
 
   function scopeLockPath(scopeInfo) {
     return join(
@@ -289,7 +360,7 @@ export function createFileStore(options = {}) {
     return run;
   }
 
-  function resolveScope(scope, workspaceUri) {
+  async function resolveScope(scope, workspaceUri) {
     if (scope !== 'project' && scope !== 'global') {
       throw new ValidationError('scope must be "project" or "global"');
     }
@@ -301,7 +372,7 @@ export function createFileStore(options = {}) {
         directory: join(filesRoot, 'global'),
       };
     }
-    const project = resolveProject(workspaceUri);
+    const project = await resolveProjectAsync(workspaceUri);
     return {
       scope: 'project',
       projectKey: project.projectKey,
@@ -310,41 +381,68 @@ export function createFileStore(options = {}) {
     };
   }
 
-  function readFilesList(scopeInfo) {
-    if (!existsSync(scopeInfo.directory)) {
-      return [];
+  async function readFilesList(scopeInfo) {
+    let entries;
+    let realDir;
+    try {
+      [entries, realDir] = await Promise.all([
+        fsp.readdir(scopeInfo.directory, { withFileTypes: true }),
+        fsp.realpath(scopeInfo.directory),
+      ]);
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+        return [];
+      }
+      throw error;
     }
-    const entries = readdirSync(scopeInfo.directory, { withFileTypes: true });
+
+    const candidates = entries.filter((entry) => !entry.name.includes('.tmp.'));
     const files = [];
-    for (const entry of entries) {
-      if (entry.name.includes('.tmp.')) {
-        continue;
-      }
-      const candidate = join(scopeInfo.directory, entry.name);
-      try {
-        const realPath = assertContainedPath(scopeInfo.directory, candidate);
-        const st = statSync(realPath);
-        files.push(buildFileEntry(entry.name, candidate, st, scopeInfo.scope));
-      } catch {
-        // Ignore non-regular or escaped entries when listing.
+    let nextIdx = 0;
+
+    async function worker() {
+      while (nextIdx < candidates.length) {
+        const entry = candidates[nextIdx];
+        nextIdx += 1;
+        const candidate = join(scopeInfo.directory, entry.name);
+        try {
+          const { stat } = await assertContainedPathAsync(scopeInfo.directory, candidate, realDir);
+          files.push(buildFileEntry(entry.name, candidate, stat, scopeInfo.scope));
+        } catch {
+          // Ignore non-regular or escaped entries when listing.
+        }
       }
     }
+
+    const workerCount = Math.min(LIST_CONCURRENCY, candidates.length);
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    }
+
     files.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name));
     return files;
   }
 
-  function loadSettingsSync() {
-    if (!existsSync(settingsFile)) {
+  async function loadSettingsAsync() {
+    let rawText;
+    try {
+      rawText = await fsp.readFile(settingsFile, 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        return { defaultEditor: 'system', customEditorCommand: '' };
+      }
+      await quarantineCorruptFile(settingsFile, 'settings');
       return { defaultEditor: 'system', customEditorCommand: '' };
     }
+
     try {
-      const parsed = JSON.parse(readFileSync(settingsFile, 'utf8'));
+      const parsed = JSON.parse(rawText);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new SyntaxError('Settings JSON root must be an object');
       }
       return normalizeSettings(parsed);
     } catch {
-      quarantineCorruptFile(settingsFile, 'settings');
+      await quarantineCorruptFile(settingsFile, 'settings');
       return { defaultEditor: 'system', customEditorCommand: '' };
     }
   }
@@ -353,12 +451,12 @@ export function createFileStore(options = {}) {
     dataDir,
 
     async listFiles(scope, workspaceUri) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
-      return enqueueScope(scopeInfo.scopeKey, () => ({
+      const scopeInfo = await resolveScope(scope, workspaceUri);
+      return enqueueScope(scopeInfo.scopeKey, async () => ({
         scope: scopeInfo.scope,
         projectKey: scopeInfo.projectKey,
         directory: scopeInfo.directory,
-        files: readFilesList(scopeInfo),
+        files: await readFilesList(scopeInfo),
       }));
     },
 
@@ -371,7 +469,7 @@ export function createFileStore(options = {}) {
       overwrite = false,
       append = false,
     } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
 
       if (typeof content !== 'string') {
@@ -395,8 +493,8 @@ export function createFileStore(options = {}) {
         throw new ValidationError(`File exceeds maximum size of ${maxFileBytes} bytes`);
       }
 
-      return runScopeMutation(scopeInfo, () => {
-        mkdirSync(scopeInfo.directory, { recursive: true });
+      return runScopeMutation(scopeInfo, async () => {
+        await fsp.mkdir(scopeInfo.directory, { recursive: true });
         let targetName;
         let destPath;
         let writeBuf = buffer;
@@ -405,11 +503,14 @@ export function createFileStore(options = {}) {
         if (append || overwrite) {
           targetName = cleanName;
           destPath = join(scopeInfo.directory, targetName);
-          const existingRealPath = resolveExistingContainedPath(scopeInfo.directory, destPath);
+          const existingRealPath = await resolveExistingContainedPathAsync(
+            scopeInfo.directory,
+            destPath,
+          );
           if (existingRealPath !== null) {
             existedBefore = true;
             if (append) {
-              const existingBuf = readFileSync(existingRealPath);
+              const existingBuf = await fsp.readFile(existingRealPath);
               writeBuf = Buffer.concat([existingBuf, buffer]);
               if (writeBuf.length > maxFileBytes) {
                 throw new ValidationError(`File exceeds maximum size of ${maxFileBytes} bytes`);
@@ -417,16 +518,16 @@ export function createFileStore(options = {}) {
             }
           }
         } else {
-          targetName = resolveUniqueFileName(scopeInfo.directory, cleanName);
+          targetName = await resolveUniqueFileNameAsync(scopeInfo.directory, cleanName);
           destPath = join(scopeInfo.directory, targetName);
         }
 
-        writeBufferAtomic(destPath, writeBuf);
-        const st = statSync(destPath);
+        await writeBufferAtomicAsync(destPath, writeBuf);
+        const st = await fsp.stat(destPath);
         const savedFile = buildFileEntry(targetName, destPath, st, scopeInfo.scope);
         return {
           scope: scopeInfo.scope,
-          files: readFilesList(scopeInfo),
+          files: await readFilesList(scopeInfo),
           savedFile,
           existedBefore,
         };
@@ -434,7 +535,7 @@ export function createFileStore(options = {}) {
     },
 
     async editFile({ scope, workspaceUri, filename, target, replacement } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
 
       if (typeof target !== 'string' || target.length === 0) {
@@ -444,10 +545,10 @@ export function createFileStore(options = {}) {
         throw new ValidationError('replacement must be a string');
       }
 
-      return runScopeMutation(scopeInfo, () => {
+      return runScopeMutation(scopeInfo, async () => {
         const targetPath = join(scopeInfo.directory, cleanName);
-        const realPath = assertContainedPath(scopeInfo.directory, targetPath);
-        const existingBuf = readFileSync(realPath);
+        const { realPath } = await assertContainedPathAsync(scopeInfo.directory, targetPath);
+        const existingBuf = await fsp.readFile(realPath);
         if (existingBuf.includes(0)) {
           throw new ValidationError('Cannot edit binary file containing NUL bytes');
         }
@@ -472,8 +573,8 @@ export function createFileStore(options = {}) {
           throw new ValidationError(`File exceeds maximum size of ${maxFileBytes} bytes`);
         }
 
-        writeBufferAtomic(targetPath, nextBuf);
-        const st = statSync(targetPath);
+        await writeBufferAtomicAsync(targetPath, nextBuf);
+        const st = await fsp.stat(targetPath);
         return {
           scope: scopeInfo.scope,
           file: buildFileEntry(cleanName, targetPath, st, scopeInfo.scope),
@@ -483,12 +584,12 @@ export function createFileStore(options = {}) {
     },
 
     async importFileFromPath({ scope, workspaceUri, sourcePath } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const resolvedSource = resolveImportSourcePath(sourcePath);
 
       let st;
       try {
-        st = statSync(resolvedSource);
+        st = await fsp.stat(resolvedSource);
       } catch (error) {
         if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
           throw new NotFoundError(`Source file not found: ${resolvedSource}`);
@@ -504,79 +605,79 @@ export function createFileStore(options = {}) {
       }
 
       const cleanName = sanitizeFileName(basename(resolvedSource));
-      const buffer = readFileSync(resolvedSource);
+      const buffer = await fsp.readFile(resolvedSource);
       if (buffer.length > maxFileBytes) {
         throw new ValidationError(`File exceeds maximum size of ${maxFileBytes} bytes`);
       }
 
-      return runScopeMutation(scopeInfo, () => {
-        mkdirSync(scopeInfo.directory, { recursive: true });
-        const uniqueName = resolveUniqueFileName(scopeInfo.directory, cleanName);
+      return runScopeMutation(scopeInfo, async () => {
+        await fsp.mkdir(scopeInfo.directory, { recursive: true });
+        const uniqueName = await resolveUniqueFileNameAsync(scopeInfo.directory, cleanName);
         const destPath = join(scopeInfo.directory, uniqueName);
-        writeBufferAtomic(destPath, buffer);
-        const savedStat = statSync(destPath);
+        await writeBufferAtomicAsync(destPath, buffer);
+        const savedStat = await fsp.stat(destPath);
         const savedFile = buildFileEntry(uniqueName, destPath, savedStat, scopeInfo.scope);
         return {
           scope: scopeInfo.scope,
-          files: readFilesList(scopeInfo),
+          files: await readFilesList(scopeInfo),
           savedFile,
         };
       });
     },
 
     async renameFile({ scope, workspaceUri, filename, newFilename } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanOld = sanitizeFileName(filename);
       const cleanNew = sanitizeFileName(newFilename);
 
-      return runScopeMutation(scopeInfo, () => {
+      return runScopeMutation(scopeInfo, async () => {
         const oldPath = join(scopeInfo.directory, cleanOld);
-        assertContainedPath(scopeInfo.directory, oldPath);
+        const { stat: oldStat } = await assertContainedPathAsync(scopeInfo.directory, oldPath);
 
         if (cleanOld === cleanNew) {
-          const st = statSync(oldPath);
           return {
             scope: scopeInfo.scope,
-            files: readFilesList(scopeInfo),
-            renamedFile: buildFileEntry(cleanOld, oldPath, st, scopeInfo.scope),
+            files: await readFilesList(scopeInfo),
+            renamedFile: buildFileEntry(cleanOld, oldPath, oldStat, scopeInfo.scope),
           };
         }
 
-        const uniqueNew = resolveUniqueFileName(scopeInfo.directory, cleanNew);
+        const uniqueNew = await resolveUniqueFileNameAsync(scopeInfo.directory, cleanNew);
         const newPath = join(scopeInfo.directory, uniqueNew);
-        renameSync(oldPath, newPath);
-        const st = statSync(newPath);
+        await fsp.rename(oldPath, newPath);
+        const st = await fsp.stat(newPath);
         const renamedFile = buildFileEntry(uniqueNew, newPath, st, scopeInfo.scope);
         return {
           scope: scopeInfo.scope,
-          files: readFilesList(scopeInfo),
+          files: await readFilesList(scopeInfo),
           renamedFile,
         };
       });
     },
 
     async deleteFile({ scope, workspaceUri, filename } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
 
-      return runScopeMutation(scopeInfo, () => {
+      return runScopeMutation(scopeInfo, async () => {
         const targetPath = join(scopeInfo.directory, cleanName);
-        assertContainedPath(scopeInfo.directory, targetPath);
-        unlinkSync(targetPath);
+        await assertContainedPathAsync(scopeInfo.directory, targetPath);
+        await fsp.unlink(targetPath);
         return {
           scope: scopeInfo.scope,
-          files: readFilesList(scopeInfo),
+          files: await readFilesList(scopeInfo),
         };
       });
     },
 
     async resolveManagedFilePath({ scope, workspaceUri, filename } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
 
-      return enqueueScope(scopeInfo.scopeKey, () => {
+      return enqueueScope(scopeInfo.scopeKey, async () => {
         const targetPath = join(scopeInfo.directory, cleanName);
-        return assertContainedPath(scopeInfo.directory, targetPath);
+        const { realPath } = await assertContainedPathAsync(scopeInfo.directory, targetPath);
+        return realPath;
       });
     },
 
@@ -589,21 +690,23 @@ export function createFileStore(options = {}) {
       endLine,
       byteOffset,
     } = {}) {
-      const scopeInfo = resolveScope(scope, workspaceUri);
+      const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
       if (encoding !== 'utf8' && encoding !== 'base64') {
         throw new ValidationError('encoding must be "utf8" or "base64"');
       }
       validateReadSliceOptions({ encoding, startLine, endLine, byteOffset });
 
-      return enqueueScope(scopeInfo.scopeKey, () => {
+      return enqueueScope(scopeInfo.scopeKey, async () => {
         const targetPath = join(scopeInfo.directory, cleanName);
-        const realPath = assertContainedPath(scopeInfo.directory, targetPath);
-        const st = statSync(realPath);
-        const buf = readFileSync(realPath);
+        const { realPath, stat: st } = await assertContainedPathAsync(
+          scopeInfo.directory,
+          targetPath,
+        );
         const file = buildFileEntry(cleanName, targetPath, st, scopeInfo.scope);
 
         if (encoding === 'base64') {
+          const buf = await fsp.readFile(realPath);
           return {
             scope: scopeInfo.scope,
             file,
@@ -612,9 +715,15 @@ export function createFileStore(options = {}) {
           };
         }
 
-        const fullText = buf.toString('utf8');
-        const lines = fullText.match(/[^\n]*\n|[^\n]+/g) || [];
-        const totalLines = lines.length;
+        const effectiveStart = startLine ?? 1;
+        const maxPossibleEnd =
+          endLine === undefined
+            ? effectiveStart + maxReadLines - 1
+            : Math.min(endLine, effectiveStart + maxReadLines - 1);
+        const { totalLines, selectedBuf } = await readUtf8LineSliceStream(realPath, {
+          effectiveStart,
+          maxPossibleEnd,
+        });
         const startByte = byteOffset ?? 0;
 
         if (totalLines === 0) {
@@ -636,7 +745,6 @@ export function createFileStore(options = {}) {
           };
         }
 
-        const effectiveStart = startLine ?? 1;
         if (effectiveStart > totalLines) {
           throw new ValidationError(
             `startLine (${effectiveStart}) exceeds total lines (${totalLines})`,
@@ -646,8 +754,6 @@ export function createFileStore(options = {}) {
         const cappedEnd = Math.min(requestedEnd, effectiveStart + maxReadLines - 1);
         const truncatedByLines = cappedEnd < requestedEnd;
 
-        const selectedText = lines.slice(effectiveStart - 1, cappedEnd).join('');
-        const selectedBuf = Buffer.from(selectedText, 'utf8');
         if (startByte >= selectedBuf.length) {
           throw new ValidationError(
             `byteOffset (${startByte}) exceeds selected byte length (${selectedBuf.length})`,
@@ -672,14 +778,12 @@ export function createFileStore(options = {}) {
     },
 
     async getSettings() {
-      return enqueueSettings(() => loadSettingsSync());
+      return enqueueSettings(() => loadSettingsAsync());
     },
 
     async saveSettings({ defaultEditor, customEditorCommand = '' } = {}) {
       if (typeof defaultEditor !== 'string' || !VALID_EDITORS.includes(defaultEditor)) {
-        throw new ValidationError(
-          `defaultEditor must be one of: ${VALID_EDITORS.join(', ')}`,
-        );
+        throw new ValidationError(`defaultEditor must be one of: ${VALID_EDITORS.join(', ')}`);
       }
       if (customEditorCommand !== undefined && typeof customEditorCommand !== 'string') {
         throw new ValidationError('customEditorCommand must be a string');
@@ -693,8 +797,8 @@ export function createFileStore(options = {}) {
         defaultEditor,
         customEditorCommand: trimmedCustom,
       };
-      return enqueueSettings(() => {
-        writeJsonAtomic(settingsFile, nextSettings);
+      return enqueueSettings(async () => {
+        await writeJsonAtomicAsync(settingsFile, nextSettings);
         return { ...nextSettings };
       });
     },

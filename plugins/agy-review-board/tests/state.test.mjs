@@ -97,7 +97,13 @@ describe('state.mjs', () => {
       preReviewSha: '1111111',
     });
     const { repoHash, branchSlug } = normalizeRepoKey(targetRepo, branch);
-    const resultPath = path.join(dataDir, 'reviews', repoHash, branchSlug, `${round.roundId}-result.json`);
+    const resultPath = path.join(
+      dataDir,
+      'reviews',
+      repoHash,
+      branchSlug,
+      `${round.roundId}-result.json`,
+    );
     fs.writeFileSync(
       resultPath,
       JSON.stringify({
@@ -533,7 +539,10 @@ describe('state.mjs', () => {
     const firstIngest = store.ingestPendingRoundResults(targetRepo, branch);
     assert.equal(firstIngest.ingestedCount, 1);
     assert.equal(fs.existsSync(openEntry.resultPath), false);
-    assert.ok(store.getOpenRoundForConversation(convId), 'open-rounds entry must remain on awaiting_reply');
+    assert.ok(
+      store.getOpenRoundForConversation(convId),
+      'open-rounds entry must remain on awaiting_reply',
+    );
 
     let state = store.loadBranchState(targetRepo, branch);
     assert.equal(state.rounds.find((r) => r.roundId === round.roundId).status, 'awaiting_reply');
@@ -659,7 +668,11 @@ describe('state.mjs', () => {
 
     store.mergeSwarmProvenance(targetRepo, branch, convId, payload);
     const mtimeAfter = fs.statSync(statePath).mtimeMs;
-    assert.equal(mtimeAfter, mtimeBefore, 'branch-state.json should not be rewritten on identical duplicate SHA merge');
+    assert.equal(
+      mtimeAfter,
+      mtimeBefore,
+      'branch-state.json should not be rewritten on identical duplicate SHA merge',
+    );
   });
 
   it('closeOrReclassifyRound closes awaiting_reply rounds and rejects missing/invalid reclassifyKind with EINVAL', () => {
@@ -685,7 +698,8 @@ describe('state.mjs', () => {
     );
     store.ingestPendingRoundResults(targetRepo, branch);
     assert.equal(
-      store.loadBranchState(targetRepo, branch).rounds.find((r) => r.roundId === round.roundId).status,
+      store.loadBranchState(targetRepo, branch).rounds.find((r) => r.roundId === round.roundId)
+        .status,
       'awaiting_reply',
     );
 
@@ -805,7 +819,13 @@ describe('state.mjs', () => {
             repoHash: 'oldhash',
             branchSlug: 'old-branch',
             preReviewSha: '1111111',
-            resultPath: path.join(dataDir, 'reviews', 'oldhash', 'old-branch', 'round-1-result.json'),
+            resultPath: path.join(
+              dataDir,
+              'reviews',
+              'oldhash',
+              'old-branch',
+              'round-1-result.json',
+            ),
             createdAt: fifteenDaysAgo,
           },
           [recentConvId]: {
@@ -816,7 +836,13 @@ describe('state.mjs', () => {
             repoHash: 'rechash',
             branchSlug: 'recent-branch',
             preReviewSha: '2222222',
-            resultPath: path.join(dataDir, 'reviews', 'rechash', 'recent-branch', 'round-1-result.json'),
+            resultPath: path.join(
+              dataDir,
+              'reviews',
+              'rechash',
+              'recent-branch',
+              'round-1-result.json',
+            ),
             createdAt: oneDayAgo,
           },
         },
@@ -868,7 +894,13 @@ describe('state.mjs', () => {
     });
     assert.equal(store.loadBranchState(targetRepo, branch).rounds[0].status, 'open');
 
-    const resultPath = path.join(dataDir, 'reviews', repoHash, branchSlug, `${round.roundId}-result.json`);
+    const resultPath = path.join(
+      dataDir,
+      'reviews',
+      repoHash,
+      branchSlug,
+      `${round.roundId}-result.json`,
+    );
     fs.writeFileSync(
       resultPath,
       JSON.stringify({

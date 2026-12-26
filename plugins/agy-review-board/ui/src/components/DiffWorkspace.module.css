@@ -416,7 +416,9 @@
 
 .fileCardActive {
   border-color: var(--ui-primary);
-  box-shadow: 0 0 0 1px var(--ui-ring), var(--shadow-sm);
+  box-shadow:
+    0 0 0 1px var(--ui-ring),
+    var(--shadow-sm);
 }
 
 .fileHeader {

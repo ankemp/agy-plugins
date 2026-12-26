@@ -162,7 +162,9 @@
   color: var(--ui-fg);
   scroll-margin-top: var(--space-4);
   border-radius: var(--r-sm);
-  transition: background-color 200ms ease, box-shadow 200ms ease;
+  transition:
+    background-color 200ms ease,
+    box-shadow 200ms ease;
 }
 
 .markdown h1 {

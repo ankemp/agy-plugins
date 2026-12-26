@@ -294,8 +294,8 @@ describe('ImageDiffViewer', () => {
       stage.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 200 }));
     });
 
-    const decreasedDeltaEl = Array.from(container.querySelectorAll('span')).find(
-      (el) => el.textContent?.includes('-50%'),
+    const decreasedDeltaEl = Array.from(container.querySelectorAll('span')).find((el) =>
+      el.textContent?.includes('-50%'),
     );
     expect(decreasedDeltaEl?.className).toContain('deltaDecreased');
   });

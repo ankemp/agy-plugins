@@ -14,7 +14,6 @@ import {
   filterFilesByCommits,
   isSameScope,
   resolveScopedView,
-  scopeSelectionKey,
 } from './scope';
 import {
   buildCodeFence,
@@ -37,9 +36,7 @@ function makeFile(overrides: Partial<DiffFileSummary> & { path: string }): DiffF
   };
 }
 
-function makeCommit(
-  overrides: Partial<CommitInfo> & { sha: string; files: string[] },
-): CommitInfo {
+function makeCommit(overrides: Partial<CommitInfo> & { sha: string; files: string[] }): CommitInfo {
   return {
     shortSha: overrides.sha.slice(0, 7),
     subject: 'commit',
@@ -392,7 +389,7 @@ describe('scope helpers', () => {
     });
   });
 
-  it('isSameScope and scopeSelectionKey handle every discriminated union variant', () => {
+  it('isSameScope handles every discriminated union variant', () => {
     const cases: ScopeSelection[] = [
       { kind: 'all' },
       { kind: 'wave', waveId: 'wave-1' },
@@ -405,7 +402,6 @@ describe('scope helpers', () => {
       for (let j = 0; j < cases.length; j += 1) {
         if (i !== j) {
           expect(isSameScope(cases[i], cases[j])).toBe(false);
-          expect(scopeSelectionKey(cases[i])).not.toBe(scopeSelectionKey(cases[j]));
         }
       }
     }

@@ -6,10 +6,16 @@
   "exports": {
     ".": "./src/index.mjs"
   },
+  "scripts": {
+    "lint": "biome lint .",
+    "format:check": "biome format ."
+  },
   "dependencies": {
     "esbuild": "0.28.2"
   },
   "nx": {
-    "tags": ["type:lib"]
+    "tags": [
+      "type:lib"
+    ]
   }
 }

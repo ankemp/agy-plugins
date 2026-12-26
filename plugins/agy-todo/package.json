@@ -8,6 +8,8 @@
     "node": ">=22.20.0"
   },
   "scripts": {
+    "lint": "biome lint .",
+    "format:check": "biome format .",
     "build": "node scripts/build.mjs",
     "test": "node --test sidecars/panel/test/*.test.mjs",
     "validate": "node scripts/validate.mjs",
@@ -29,6 +31,8 @@
     "@lezer/markdown": "1.8.2"
   },
   "nx": {
-    "tags": ["type:plugin"]
+    "tags": [
+      "type:plugin"
+    ]
   }
 }

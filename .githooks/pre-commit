@@ -1,0 +1,10 @@
+#!/usr/bin/env sh
+set -eu
+
+if ! pnpm exec biome check --staged --no-errors-on-unmatched; then
+  echo ""
+  echo "Pre-commit check failed. Fix formatting/lint issues with:"
+  echo "  pnpm format"
+  echo "  pnpm lint"
+  exit 1
+fi

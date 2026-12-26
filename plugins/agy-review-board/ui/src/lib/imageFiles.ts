@@ -44,15 +44,11 @@ export function isPreviewableImagePath(filePath: string): boolean {
   return isRasterImagePath(filePath) || isSvgPath(filePath);
 }
 
-export function isPreviewableRasterFile(
-  file: Pick<DiffFileSummary, 'path' | 'isBinary'>,
-): boolean {
+export function isPreviewableRasterFile(file: Pick<DiffFileSummary, 'path' | 'isBinary'>): boolean {
   return isRasterImagePath(file.path) || (isSvgPath(file.path) && file.isBinary);
 }
 
-export function isToggleableSvgFile(
-  file: Pick<DiffFileSummary, 'path' | 'isBinary'>,
-): boolean {
+export function isToggleableSvgFile(file: Pick<DiffFileSummary, 'path' | 'isBinary'>): boolean {
   return isSvgPath(file.path) && !file.isBinary;
 }
 

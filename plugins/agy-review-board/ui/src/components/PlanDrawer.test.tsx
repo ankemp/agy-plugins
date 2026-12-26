@@ -78,11 +78,7 @@ describe('PlanDrawer', () => {
     const markdownRoot = h1?.parentElement;
     expect(markdownRoot).not.toBeNull();
     const h2s = Array.from(markdownRoot!.querySelectorAll('h2'));
-    expect(h2s.map((el) => el.id)).toEqual([
-      'task-1-setup-environment',
-      'notes',
-      'notes-1',
-    ]);
+    expect(h2s.map((el) => el.id)).toEqual(['task-1-setup-environment', 'notes', 'notes-1']);
 
     // Checklists are preserved.
     const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');

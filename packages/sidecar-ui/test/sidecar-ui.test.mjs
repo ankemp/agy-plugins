@@ -11,14 +11,17 @@ import {
   syncScheme,
 } from '../src/index.mjs';
 
-function withMockBrowserEnv({
-  probeResolver = () => 'rgb(247, 247, 248)',
-  prefersDark = false,
-  hasMatchMedia = true,
-  search = '',
-  sidecar = undefined,
-  fetchImpl = undefined,
-} = {}, fn) {
+function withMockBrowserEnv(
+  {
+    probeResolver = () => 'rgb(247, 247, 248)',
+    prefersDark = false,
+    hasMatchMedia = true,
+    search = '',
+    sidecar = undefined,
+    fetchImpl = undefined,
+  } = {},
+  fn,
+) {
   const prev = {
     document: globalThis.document,
     window: globalThis.window,
@@ -273,7 +276,10 @@ describe('@agy/sidecar-ui createSidecarClient', () => {
       async () => {
         const client = createSidecarClient();
         assert.equal(client.conversationId, 'conv-42');
-        await client.fetch('/api/context', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+        await client.fetch('/api/context', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        });
         assert.equal(calls.length, 1);
         assert.equal(calls[0].headers.get('X-Sidecar-Token'), 'tok-secret');
         assert.equal(calls[0].headers.get('Content-Type'), 'application/json');
@@ -363,9 +369,18 @@ describe('@agy/sidecar-ui tokens.css & exports', () => {
 
     // Dark theme and scoped OS dark fallback
     assert.match(css, /:root\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;/);
-    assert.match(css, /:root\[data-theme="dark"\][^}]*--ui-hover:\s*color-mix\(in srgb,\s*var\(--ui-fg\)\s*6%,\s*transparent\);/);
-    assert.match(css, /:root\[data-theme="dark"\][^}]*--ui-press:\s*color-mix\(in srgb,\s*var\(--ui-fg\)\s*11%,\s*transparent\);/);
-    assert.match(css, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)/);
+    assert.match(
+      css,
+      /:root\[data-theme="dark"\][^}]*--ui-hover:\s*color-mix\(in srgb,\s*var\(--ui-fg\)\s*6%,\s*transparent\);/,
+    );
+    assert.match(
+      css,
+      /:root\[data-theme="dark"\][^}]*--ui-press:\s*color-mix\(in srgb,\s*var\(--ui-fg\)\s*11%,\s*transparent\);/,
+    );
+    assert.match(
+      css,
+      /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)/,
+    );
 
     // Body !important overrides
     assert.match(css, /body\s*\{[^}]*background:\s*var\(--ui-bg\)\s*!important;/s);

@@ -1,18 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  buildAgentApiInvocation,
-  createAgentClient,
-} from '../sidecars/review/lib/agent.mjs';
+import { buildAgentApiInvocation, createAgentClient } from '../sidecars/review/lib/agent.mjs';
 
 describe('agent.mjs', () => {
   describe('buildAgentApiInvocation', () => {
     it('uses ANTIGRAVITY_AGENTAPI_EXE when set', () => {
-      const result = buildAgentApiInvocation(
-        ['get-conversation-metadata', 'conv-123'],
-        { ANTIGRAVITY_AGENTAPI_EXE: '/opt/agy/bin/antigravity' },
-      );
+      const result = buildAgentApiInvocation(['get-conversation-metadata', 'conv-123'], {
+        ANTIGRAVITY_AGENTAPI_EXE: '/opt/agy/bin/antigravity',
+      });
       assert.deepEqual(result, {
         file: '/opt/agy/bin/antigravity',
         args: ['agentapi', 'get-conversation-metadata', 'conv-123'],
@@ -311,7 +307,9 @@ describe('agent.mjs', () => {
           if (args[0] === 'get-conversation-metadata') {
             return { stdout: JSON.stringify({ response: {} }), stderr: '' };
           }
-          const err = new Error('Command failed: agentapi send-message conv-err Read the review feedback SECRET_PROMPT_TEXT');
+          const err = new Error(
+            'Command failed: agentapi send-message conv-err Read the review feedback SECRET_PROMPT_TEXT',
+          );
           err.stdout = JSON.stringify({ error: 'rate limit exceeded' });
           throw err;
         },

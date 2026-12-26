@@ -250,9 +250,7 @@ export async function openFileInEditor(filePath, options = {}) {
       settled = true;
       cleanup();
       rejectPromise(
-        new ValidationError(
-          `Failed to launch editor "${command}": ${err?.message || String(err)}`,
-        ),
+        new ValidationError(`Failed to launch editor "${command}": ${err?.message || String(err)}`),
       );
     };
 

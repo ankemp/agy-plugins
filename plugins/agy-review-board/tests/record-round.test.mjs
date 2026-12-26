@@ -4,9 +4,8 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = import.meta.dirname;
 const HOOK_SCRIPT = path.resolve(__dirname, '..', 'hooks', 'record-round.mjs');
 const PLUGIN_DIR_NAME = path.basename(path.resolve(__dirname, '..'));
 
@@ -73,7 +72,13 @@ describe('hooks/record-round.mjs', () => {
     brainConvDir = path.join(appDataDir, 'brain', convId);
     dataDir = path.join(appDataDir, 'sidecar_data', PLUGIN_DIR_NAME, 'review', 'data');
     openRoundsPath = path.join(dataDir, 'open-rounds.json');
-    resultPath = path.join(dataDir, 'reviews', 'deadbeef1234', 'main-000000', 'round-1-result.json');
+    resultPath = path.join(
+      dataDir,
+      'reviews',
+      'deadbeef1234',
+      'main-000000',
+      'round-1-result.json',
+    );
     repoDir = path.join(tmpRoot, 'repo');
 
     fs.mkdirSync(brainConvDir, { recursive: true });

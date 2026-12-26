@@ -74,7 +74,9 @@ export async function resolveParentRepo(worktreePath, projectRepos = []) {
   } catch (err) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
       const parentDirName = path.basename(path.dirname(path.resolve(worktreePath)));
-      const matched = repos.find((repo) => repo?.fsPath && path.basename(repo.fsPath) === parentDirName);
+      const matched = repos.find(
+        (repo) => repo?.fsPath && path.basename(repo.fsPath) === parentDirName,
+      );
       if (!matched) {
         return { parentRepoPath: null, defaultBranch: null };
       }

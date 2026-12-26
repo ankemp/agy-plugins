@@ -225,16 +225,9 @@ describe('reanchorComments', () => {
   });
 
   it('tiebreaks equal-scoring duplicate quotes by strictly unique closest distance', () => {
-    const dupPatch = [
-      '@@ -1,7 +1,7 @@',
-      ' x1',
-      '+dup',
-      ' x2',
-      ' x3',
-      ' x4',
-      '+dup',
-      ' x5',
-    ].join('\n');
+    const dupPatch = ['@@ -1,7 +1,7 @@', ' x1', '+dup', ' x2', ' x3', ' x4', '+dup', ' x5'].join(
+      '\n',
+    );
 
     // Original line 5 is distance 3 from line 2 and distance 1 from line 6
     const comment = makeComment({
@@ -251,16 +244,9 @@ describe('reanchorComments', () => {
   });
 
   it('marks ambiguous equidistant ties and deleted/modified quotes as orphaned', () => {
-    const dupPatch = [
-      '@@ -1,7 +1,7 @@',
-      ' x1',
-      '+dup',
-      ' x2',
-      ' x3',
-      ' x4',
-      '+dup',
-      ' x5',
-    ].join('\n');
+    const dupPatch = ['@@ -1,7 +1,7 @@', ' x1', '+dup', ' x2', ' x3', ' x4', '+dup', ' x5'].join(
+      '\n',
+    );
 
     // Original line 4 is distance 2 from BOTH line 2 and line 6 with equal score 0
     const tied = makeComment({
@@ -284,7 +270,12 @@ describe('reanchorComments', () => {
   it('separates file-level comments, ignores general comments, and orphans line comments when patch is null or empty', () => {
     const general = makeComment({ id: 'gen', filePath: '', lineNumber: 0 });
     const fileLevel = makeComment({ id: 'fl', filePath: 'src/app.ts', lineNumber: 0 });
-    const line = makeComment({ id: 'ln', filePath: 'src/app.ts', lineNumber: 5, quote: 'const updated = 30;' });
+    const line = makeComment({
+      id: 'ln',
+      filePath: 'src/app.ts',
+      lineNumber: 5,
+      quote: 'const updated = 30;',
+    });
 
     const nullRes = reanchorComments([general, fileLevel, line], null);
     expect(nullRes.anchored).toEqual([]);

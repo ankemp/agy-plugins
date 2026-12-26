@@ -30,17 +30,13 @@ export function ReclassifyRoundModal({
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
-  const completedRounds = useMemo(
-    () => rounds.filter((r) => r.status === 'completed'),
-    [rounds],
-  );
+  const completedRounds = useMemo(() => rounds.filter((r) => r.status === 'completed'), [rounds]);
   const [reclassifyTab, setReclassifyTab] = useState<'close' | 'reclassify'>('close');
   const [selectedRoundId, setSelectedRoundId] = useState<string>('');
   const [keptShas, setKeptShas] = useState<Set<string>>(() => new Set());
   const [reclassifyKind, setReclassifyKind] = useState<'one-off' | 'plan'>('one-off');
 
-  const isActiveOpenRound =
-    openRound?.status === 'open' || openRound?.status === 'awaiting_reply';
+  const isActiveOpenRound = openRound?.status === 'open' || openRound?.status === 'awaiting_reply';
 
   const commitsBySha = useMemo(() => {
     const map = new Map<string, CommitInfo>();
@@ -60,9 +56,7 @@ export function ReclassifyRoundModal({
 
   const activeCompletedRound = useMemo(
     () =>
-      completedRounds.find((r) => r.roundId === selectedRoundId) ??
-      completedRounds.at(-1) ??
-      null,
+      completedRounds.find((r) => r.roundId === selectedRoundId) ?? completedRounds.at(-1) ?? null,
     [completedRounds, selectedRoundId],
   );
 
@@ -90,6 +84,7 @@ export function ReclassifyRoundModal({
     return [...orderedFromLog, ...extras];
   }, [activeCompletedRound, commits]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: initialize modal state only when modal opens or open round changes
   useEffect(() => {
     if (!open) return;
     setError(null);
@@ -105,8 +100,9 @@ export function ReclassifyRoundModal({
       setKeptShas(new Set());
     }
     setReclassifyKind('one-off');
-  }, [open, openRound?.roundId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, openRound?.roundId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset kept SHAs only when tab, active completed round, or open state changes
   useEffect(() => {
     if (!open) return;
     if (reclassifyTab === 'close') {
@@ -114,7 +110,7 @@ export function ReclassifyRoundModal({
     } else if (activeCompletedRound) {
       setKeptShas(new Set(activeCompletedRound.reportedShas));
     }
-  }, [reclassifyTab, activeCompletedRound?.roundId, open]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [reclassifyTab, activeCompletedRound?.roundId, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -145,9 +141,7 @@ export function ReclassifyRoundModal({
     setSubmitting(true);
     try {
       if (reclassifyTab === 'close' && openRound && isActiveOpenRound) {
-        const keepShas = openRoundCandidates
-          .filter((c) => keptShas.has(c.sha))
-          .map((c) => c.sha);
+        const keepShas = openRoundCandidates.filter((c) => keptShas.has(c.sha)).map((c) => c.sha);
         await onCloseOrReclassify({
           roundId: openRound.roundId,
           action: 'close',
@@ -159,9 +153,7 @@ export function ReclassifyRoundModal({
       }
 
       if (reclassifyTab === 'reclassify' && activeCompletedRound) {
-        const keepShas = completedRoundCommits
-          .filter((c) => keptShas.has(c.sha))
-          .map((c) => c.sha);
+        const keepShas = completedRoundCommits.filter((c) => keptShas.has(c.sha)).map((c) => c.sha);
         await onCloseOrReclassify({
           roundId: activeCompletedRound.roundId,
           action: 'reclassify',
@@ -180,6 +172,8 @@ export function ReclassifyRoundModal({
   };
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click dismisses modal; Escape key handled at window level
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape key dismisses modal at window level
     <div
       className={styles.backdrop}
       onClick={(e) => {
@@ -220,9 +214,7 @@ export function ReclassifyRoundModal({
               type="button"
               role="tab"
               aria-selected={reclassifyTab === 'reclassify'}
-              className={`${styles.tab} ${
-                reclassifyTab === 'reclassify' ? styles.tabActive : ''
-              }`}
+              className={`${styles.tab} ${reclassifyTab === 'reclassify' ? styles.tabActive : ''}`}
               onClick={() => setReclassifyTab('reclassify')}
             >
               Reclassify completed round
@@ -358,20 +350,14 @@ export function ReclassifyRoundModal({
         </div>
 
         <div className={styles.footer}>
-          <button
-            type="button"
-            className={styles.btn}
-            disabled={submitting}
-            onClick={onClose}
-          >
+          <button type="button" className={styles.btn} disabled={submitting} onClick={onClose}>
             Cancel
           </button>
           <button
             type="button"
             className={`${styles.btn} ${styles.btnPrimary}`}
             disabled={
-              submitting ||
-              (reclassifyTab === 'close' ? !isActiveOpenRound : !activeCompletedRound)
+              submitting || (reclassifyTab === 'close' ? !isActiveOpenRound : !activeCompletedRound)
             }
             onClick={() => void handleSubmit()}
           >

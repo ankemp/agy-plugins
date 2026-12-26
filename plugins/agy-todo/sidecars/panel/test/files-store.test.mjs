@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -23,7 +32,19 @@ function makeTempDir(prefix = 'agy-todo-files-') {
 
 test('1. sanitizeFileName rejects traversal, separators, empty names, and control chars', () => {
   assert.equal(sanitizeFileName('  notes.md  '), 'notes.md');
-  for (const bad of ['', '   ', '.', '..', '../secret.md', 'a/b.md', 'a\\b.md', 'bad\0.md', 'bad\n.md', null, 123]) {
+  for (const bad of [
+    '',
+    '   ',
+    '.',
+    '..',
+    '../secret.md',
+    'a/b.md',
+    'a\\b.md',
+    'bad\0.md',
+    'bad\n.md',
+    null,
+    123,
+  ]) {
     assert.throws(
       () => sanitizeFileName(bad),
       (err) => err instanceof ValidationError,
@@ -84,12 +105,18 @@ test('2. Project vs Global file lifecycle, duplicate auto-rename, and Git worktr
   const gitWorktree = join(root, 'git-wt');
   mkdirSync(gitRepo, { recursive: true });
   execFileSync('git', ['init'], { cwd: gitRepo, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], {
+    cwd: gitRepo,
+    stdio: 'ignore',
+  });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitRepo, stdio: 'ignore' });
   writeFileSync(join(gitRepo, 'README.md'), 'init\n', 'utf8');
   execFileSync('git', ['add', 'README.md'], { cwd: gitRepo, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'init'], { cwd: gitRepo, stdio: 'ignore' });
-  execFileSync('git', ['worktree', 'add', gitWorktree, '-b', 'wt-branch'], { cwd: gitRepo, stdio: 'ignore' });
+  execFileSync('git', ['worktree', 'add', gitWorktree, '-b', 'wt-branch'], {
+    cwd: gitRepo,
+    stdio: 'ignore',
+  });
 
   await store.saveFile({
     scope: 'project',
@@ -112,7 +139,10 @@ test('2. Project vs Global file lifecycle, duplicate auto-rename, and Git worktr
   assert.equal(existsSync(join(dataDir, 'files', 'global', 'other.md')), false);
 
   const afterDel = await store.deleteFile({ scope: 'global', filename: 'prompt-3.md' });
-  assert.equal(afterDel.files.some((f) => f.name === 'prompt-3.md'), false);
+  assert.equal(
+    afterDel.files.some((f) => f.name === 'prompt-3.md'),
+    false,
+  );
 });
 
 test('3. importFileFromPath handles file:// URIs, missing files, directories, and 10 MB limit', async (t) => {
@@ -146,7 +176,13 @@ test('3. importFileFromPath handles file:// URIs, missing files, directories, an
     (err) => err instanceof ValidationError,
   );
   await assert.rejects(
-    () => store.saveFile({ scope: 'global', filename: 'too-big.txt', content: 'a'.repeat(65), encoding: 'utf8' }),
+    () =>
+      store.saveFile({
+        scope: 'global',
+        filename: 'too-big.txt',
+        content: 'a'.repeat(65),
+        encoding: 'utf8',
+      }),
     (err) => err instanceof ValidationError,
   );
   assert.equal(MAX_FILE_BYTES, 10 * 1024 * 1024);
@@ -245,7 +281,8 @@ test('7. saveFile supports opt-in overwrite while preserving default unique rena
 
   // Non-boolean overwrite is rejected
   await assert.rejects(
-    () => store.saveFile({ scope: 'global', filename: 'plan.md', content: 'bad', overwrite: 'yes' }),
+    () =>
+      store.saveFile({ scope: 'global', filename: 'plan.md', content: 'bad', overwrite: 'yes' }),
     (err) => err instanceof ValidationError,
   );
 
@@ -254,7 +291,8 @@ test('7. saveFile supports opt-in overwrite while preserving default unique rena
   writeFileSync(outsideFile, 'untouched', 'utf8');
   symlinkSync(outsideFile, join(dataDir, 'files', 'global', 'escape.md'));
   await assert.rejects(
-    () => store.saveFile({ scope: 'global', filename: 'escape.md', content: 'pwned', overwrite: true }),
+    () =>
+      store.saveFile({ scope: 'global', filename: 'escape.md', content: 'pwned', overwrite: true }),
     (err) => err instanceof ValidationError,
   );
   assert.equal(readFileSync(outsideFile, 'utf8'), 'untouched');
@@ -322,10 +360,12 @@ test('9. file store serializes mutations across store instances via locks outsid
   assert.deepEqual(savedNames, ['race-2.md', 'race-3.md', 'race-4.md', 'race.md']);
 
   const listed = await storeA.listFiles('global');
-  assert.deepEqual(
-    listed.files.map((f) => f.name).sort(),
-    ['race-2.md', 'race-3.md', 'race-4.md', 'race.md'],
-  );
+  assert.deepEqual(listed.files.map((f) => f.name).sort(), [
+    'race-2.md',
+    'race-3.md',
+    'race-4.md',
+    'race.md',
+  ]);
 
   // Project scope also serializes across store instances without polluting the project files dir
   const projDir = join(root, 'proj');
@@ -335,10 +375,7 @@ test('9. file store serializes mutations across store instances via locks outsid
     storeA.saveFile({ scope: 'project', workspaceUri, filename: 'spec.md', content: 'p1' }),
     storeB.saveFile({ scope: 'project', workspaceUri, filename: 'spec.md', content: 'p2' }),
   ]);
-  assert.deepEqual(
-    projResults.map((r) => r.savedFile.name).sort(),
-    ['spec-2.md', 'spec.md'],
-  );
+  assert.deepEqual(projResults.map((r) => r.savedFile.name).sort(), ['spec-2.md', 'spec.md']);
   const projListed = await storeA.listFiles('project', workspaceUri);
   assert.equal(
     readdirSync(projListed.directory).some((n) => n.endsWith('.lock')),
@@ -399,7 +436,13 @@ test('10. editFile replaces exact single/multiple occurrences literally and reje
 
   // Target not found -> ValidationError
   await assert.rejects(
-    () => store.editFile({ scope: 'global', filename: 'notes.md', target: 'nonexistent', replacement: 'x' }),
+    () =>
+      store.editFile({
+        scope: 'global',
+        filename: 'notes.md',
+        target: 'nonexistent',
+        replacement: 'x',
+      }),
     (err) => err instanceof ValidationError,
   );
   // Empty target / non-string replacement -> ValidationError
@@ -408,20 +451,31 @@ test('10. editFile replaces exact single/multiple occurrences literally and reje
     (err) => err instanceof ValidationError,
   );
   await assert.rejects(
-    () => store.editFile({ scope: 'global', filename: 'notes.md', target: 'item', replacement: 42 }),
+    () =>
+      store.editFile({ scope: 'global', filename: 'notes.md', target: 'item', replacement: 42 }),
     (err) => err instanceof ValidationError,
   );
   // Missing file -> NotFoundError
   await assert.rejects(
-    () => store.editFile({ scope: 'global', filename: 'missing.md', target: 'a', replacement: 'b' }),
+    () =>
+      store.editFile({ scope: 'global', filename: 'missing.md', target: 'a', replacement: 'b' }),
     (err) => err instanceof NotFoundError,
   );
   // Oversized resulting file -> ValidationError (original untouched)
   await assert.rejects(
-    () => store.editFile({ scope: 'global', filename: 'notes.md', target: 'item', replacement: 'x'.repeat(100) }),
+    () =>
+      store.editFile({
+        scope: 'global',
+        filename: 'notes.md',
+        target: 'item',
+        replacement: 'x'.repeat(100),
+      }),
     (err) => err instanceof ValidationError,
   );
-  assert.equal((await store.readFile({ scope: 'global', filename: 'notes.md' })).content, after.content);
+  assert.equal(
+    (await store.readFile({ scope: 'global', filename: 'notes.md' })).content,
+    after.content,
+  );
 
   // Binary (NUL byte) and invalid UTF-8 files rejected
   await store.saveFile({
@@ -441,7 +495,8 @@ test('10. editFile replaces exact single/multiple occurrences literally and reje
     encoding: 'base64',
   });
   await assert.rejects(
-    () => store.editFile({ scope: 'global', filename: 'badutf8.dat', target: 'a', replacement: 'z' }),
+    () =>
+      store.editFile({ scope: 'global', filename: 'badutf8.dat', target: 'a', replacement: 'z' }),
     (err) => err instanceof ValidationError,
   );
 
@@ -450,7 +505,13 @@ test('10. editFile replaces exact single/multiple occurrences literally and reje
   writeFileSync(outsideFile, 'secret text', 'utf8');
   symlinkSync(outsideFile, join(dataDir, 'files', 'global', 'escape-edit.md'));
   await assert.rejects(
-    () => store.editFile({ scope: 'global', filename: 'escape-edit.md', target: 'secret', replacement: 'pwned' }),
+    () =>
+      store.editFile({
+        scope: 'global',
+        filename: 'escape-edit.md',
+        target: 'secret',
+        replacement: 'pwned',
+      }),
     (err) => err instanceof ValidationError,
   );
   assert.equal(readFileSync(outsideFile, 'utf8'), 'secret text');
@@ -479,7 +540,10 @@ test('11. saveFile with append creates missing file, appends verbatim to existin
   });
   assert.equal(appended.savedFile.name, 'log.md');
   assert.equal(appended.existedBefore, true);
-  assert.equal((await store.readFile({ scope: 'global', filename: 'log.md' })).content, 'line1\nline2\n');
+  assert.equal(
+    (await store.readFile({ scope: 'global', filename: 'log.md' })).content,
+    'line1\nline2\n',
+  );
 
   // overwrite=true sets existedBefore accurately for new vs existing files
   const overwriteNew = await store.saveFile({
@@ -499,7 +563,14 @@ test('11. saveFile with append creates missing file, appends verbatim to existin
 
   // Cannot combine overwrite and append
   await assert.rejects(
-    () => store.saveFile({ scope: 'global', filename: 'log.md', content: 'x', overwrite: true, append: true }),
+    () =>
+      store.saveFile({
+        scope: 'global',
+        filename: 'log.md',
+        content: 'x',
+        overwrite: true,
+        append: true,
+      }),
     (err) => err instanceof ValidationError,
   );
   // Non-boolean append rejected
@@ -509,17 +580,32 @@ test('11. saveFile with append creates missing file, appends verbatim to existin
   );
   // Combined size > maxFileBytes rejected and original untouched
   await assert.rejects(
-    () => store.saveFile({ scope: 'global', filename: 'log.md', content: 'z'.repeat(25), append: true }),
+    () =>
+      store.saveFile({
+        scope: 'global',
+        filename: 'log.md',
+        content: 'z'.repeat(25),
+        append: true,
+      }),
     (err) => err instanceof ValidationError,
   );
-  assert.equal((await store.readFile({ scope: 'global', filename: 'log.md' })).content, 'line1\nline2\n');
+  assert.equal(
+    (await store.readFile({ scope: 'global', filename: 'log.md' })).content,
+    'line1\nline2\n',
+  );
 
   // Symlink escape rejected
   const outsideFile = join(root, 'outside-append.md');
   writeFileSync(outsideFile, 'untouched', 'utf8');
   symlinkSync(outsideFile, join(dataDir, 'files', 'global', 'escape-append.md'));
   await assert.rejects(
-    () => store.saveFile({ scope: 'global', filename: 'escape-append.md', content: 'pwned', append: true }),
+    () =>
+      store.saveFile({
+        scope: 'global',
+        filename: 'escape-append.md',
+        content: 'pwned',
+        append: true,
+      }),
     (err) => err instanceof ValidationError,
   );
   assert.equal(readFileSync(outsideFile, 'utf8'), 'untouched');
@@ -575,7 +661,12 @@ test('12. readFile supports startLine/endLine/byteOffset, preserves CRLF/no-trai
   assert.equal(cappedLines.truncated, true);
 
   // Explicit range clamped at totalLines
-  const tailSlice = await store.readFile({ scope: 'global', filename: 'lines.txt', startLine: 4, endLine: 99 });
+  const tailSlice = await store.readFile({
+    scope: 'global',
+    filename: 'lines.txt',
+    startLine: 4,
+    endLine: 99,
+  });
   assert.equal(tailSlice.content, 'd\r\ne');
   assert.equal(tailSlice.startLine, 4);
   assert.equal(tailSlice.endLine, 5);
@@ -584,7 +675,12 @@ test('12. readFile supports startLine/endLine/byteOffset, preserves CRLF/no-trai
 
   // Multi-byte UTF-8 (each emoji is 4 bytes; maxReadBytes = 10 -> cuts cleanly at 8 bytes = 2 emojis)
   await store.saveFile({ scope: 'global', filename: 'emoji.txt', content: '😀😁😂😃' });
-  const chunk1 = await store.readFile({ scope: 'global', filename: 'emoji.txt', startLine: 1, endLine: 1 });
+  const chunk1 = await store.readFile({
+    scope: 'global',
+    filename: 'emoji.txt',
+    startLine: 1,
+    endLine: 1,
+  });
   assert.equal(chunk1.content, '😀😁');
   assert.equal(chunk1.truncated, true);
   assert.equal(chunk1.nextByteOffset, 8);
@@ -634,7 +730,8 @@ test('12. readFile supports startLine/endLine/byteOffset, preserves CRLF/no-trai
     (err) => err instanceof ValidationError,
   );
   await assert.rejects(
-    () => store.readFile({ scope: 'global', filename: 'lines.txt', encoding: 'base64', startLine: 1 }),
+    () =>
+      store.readFile({ scope: 'global', filename: 'lines.txt', encoding: 'base64', startLine: 1 }),
     (err) => err instanceof ValidationError,
   );
 });
