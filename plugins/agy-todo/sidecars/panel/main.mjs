@@ -5,7 +5,7 @@ import {
   createMockPreloadScript,
   hasSidecarEnv,
   isDirectExecution,
-  readRequestBody as readSharedRequestBody,
+  readRequestBody,
 } from '@agy/sidecar-server';
 
 import { NotFoundError, ValidationError, createStore } from './store.mjs';
@@ -21,14 +21,6 @@ const BUILT_PUBLIC_DIR = join(PANEL_DIR, '../../../../dist/plugins/agy-todo/side
 const PUBLIC_DIR = existsSync(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'))
   ? LOCAL_PUBLIC_DIR
   : BUILT_PUBLIC_DIR;
-
-class PayloadTooLargeError extends Error {
-  constructor(message = `Request body exceeds ${MAX_REQUEST_BODY_BYTES} byte limit`) {
-    super(message);
-    this.name = 'PayloadTooLargeError';
-    this.status = 413;
-  }
-}
 
 const STATIC_ROUTES = [
   { path: '/', file: 'index.html', contentType: 'text/html; charset=utf-8' },
@@ -302,17 +294,6 @@ async function loadSidecarSdk(explicitSdk) {
   }
 }
 
-async function readRequestBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
-  try {
-    return await readSharedRequestBody(req, { maxBytes });
-  } catch (err) {
-    if (err?.statusCode === 413) {
-      throw new PayloadTooLargeError(err.message);
-    }
-    throw err;
-  }
-}
-
 function startStandaloneServer(store, port, fileStore, editorRunner) {
   const staticHandlers = new Map();
   for (const route of STATIC_ROUTES) {
@@ -362,9 +343,9 @@ function startStandaloneServer(store, port, fileStore, editorRunner) {
 
         let rawBody;
         try {
-          rawBody = await readRequestBody(req);
+          rawBody = await readRequestBody(req, { maxBytes: MAX_REQUEST_BODY_BYTES });
         } catch (err) {
-          if (err instanceof PayloadTooLargeError) {
+          if (err?.statusCode === 413) {
             res.writeHead(413, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: err.message }));
             return;
