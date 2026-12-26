@@ -23,6 +23,29 @@ const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+function getSingleHeader(req, name) {
+  const raw = req.headers?.[name];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function isAllowedLoopbackOrigin(origin, port) {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:') return false;
+    const effectivePort = parsed.port || '80';
+    if (effectivePort !== String(port)) return false;
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
 function buildMockPreloadJs(uiToken = '') {
   return createMockPreloadScript({ token: uiToken, includeUi: true, includeAuth: true });
 }
@@ -75,6 +98,13 @@ function readJsonRequestBody(req, res, url, onReady) {
       }
     }
     if (body.length > 0) {
+      const contentType = getSingleHeader(req, 'content-type').toLowerCase();
+      const mediaType = contentType.split(';')[0].trim();
+      if (mediaType !== 'application/json') {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unsupported Media Type: expected application/json' }));
+        return;
+      }
       try {
         const parsed = JSON.parse(body);
         if (parsed && typeof parsed === 'object') {
@@ -129,11 +159,23 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
         return;
       }
 
-      // 2. Global non-GET auth guard (matches sidecar-bridge.md §2).
-      if (method !== 'GET' && !isTokenValid(req, url, uiToken)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unauthorized' }));
-        return;
+      // 2. Global non-GET CSRF (Origin / Sec-Fetch-Site) and header-only auth guard.
+      if (method !== 'GET') {
+        const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
+        const origin = getSingleHeader(req, 'origin');
+        if (
+          secFetchSite === 'cross-site' ||
+          (origin && !isAllowedLoopbackOrigin(origin, hostPort))
+        ) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden' }));
+          return;
+        }
+        if (!isTokenValid(req, url, uiToken, { allowQuery: false })) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
       }
 
       // 3. Authorized non-POST on POST/stream routes returns 405.
@@ -274,9 +316,26 @@ export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
       const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
       const method = (req.method || 'GET').toUpperCase();
       if (method === 'GET' && url.pathname === '/preload.js') {
+        const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
+        const origin = getSingleHeader(req, 'origin');
+        if (
+          (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') ||
+          (origin && !isAllowedLoopbackOrigin(origin, hostPort))
+        ) {
+          res.writeHead(403, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end('Forbidden');
+          return;
+        }
         res.writeHead(200, {
           'Content-Type': 'application/javascript; charset=utf-8',
           'Cache-Control': 'no-store',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(mockPreloadJs);
         return;

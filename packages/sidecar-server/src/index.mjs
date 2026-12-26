@@ -100,17 +100,26 @@ export function getMimeType(filePath) {
 }
 
 /**
- * Constant-time check for `X-Sidecar-Token` header or `?token=` query param.
+ * Constant-time check for `X-Sidecar-Token` header (and optionally `?token=` query param).
+ * By default, `?token=` query authentication is only accepted on `GET` requests so
+ * state-changing `POST` endpoints require the `X-Sidecar-Token` header.
  * Returns true if `expectedToken` is empty/unset.
  * @param {import('node:http').IncomingMessage} req
  * @param {URL} url
  * @param {string} expectedToken
+ * @param {{ allowQuery?: boolean }} [options]
  */
-export function isTokenValid(req, url, expectedToken) {
+export function isTokenValid(
+  req,
+  url,
+  expectedToken,
+  { allowQuery = (req.method || 'GET').toUpperCase() === 'GET' } = {},
+) {
   if (!expectedToken) return true;
   const rawHeader = req.headers['x-sidecar-token'];
   const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-  const candidate = String(headerVal || url.searchParams.get('token') || '');
+  const queryVal = allowQuery ? url.searchParams.get('token') : '';
+  const candidate = String(headerVal || queryVal || '');
   const a = Buffer.from(candidate, 'utf8');
   const b = Buffer.from(expectedToken, 'utf8');
   if (a.length !== b.length) return false;
@@ -223,7 +232,18 @@ export function createMockPreloadScript({
       }
       const activeToken =
         new URLSearchParams(window.location.search).get('token') || DEFAULT_TOKEN;
-      if (activeToken && !headers.has('X-Sidecar-Token')) {
+      let isSameOrigin = false;
+      try {
+        const rawUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : url?.url;
+        if (typeof rawUrl === 'string') {
+          const pageOrigin = window.location.origin || new URL(window.location.href).origin;
+          const resolved = new URL(rawUrl, window.location.href);
+          isSameOrigin = pageOrigin !== 'null' && resolved.origin === pageOrigin;
+        }
+      } catch {
+        isSameOrigin = false;
+      }
+      if (isSameOrigin && activeToken && !headers.has('X-Sidecar-Token')) {
         headers.set('X-Sidecar-Token', activeToken);
       }
       return window.fetch(url, { ...options, headers });
