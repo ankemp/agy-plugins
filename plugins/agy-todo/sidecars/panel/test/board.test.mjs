@@ -197,7 +197,11 @@ class MockElement extends MockEventTarget {
   appendChild(child) {
     if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
-    child.isConnected = true;
+    const markConnected = (node, connected) => {
+      node.isConnected = connected;
+      for (const c of node.children) markConnected(c, connected);
+    };
+    markConnected(child, this.isConnected);
     this.children.push(child);
     return child;
   }
@@ -206,7 +210,11 @@ class MockElement extends MockEventTarget {
     if (idx !== -1) {
       this.children.splice(idx, 1);
       child.parentNode = null;
-      child.isConnected = false;
+      const markConnected = (node, connected) => {
+        node.isConnected = connected;
+        for (const c of node.children) markConnected(c, connected);
+      };
+      markConnected(child, false);
     }
     return child;
   }
@@ -1041,4 +1049,333 @@ test('clicking a kanban card body or title opens the detail modal while interact
   } finally {
     MockElement.prototype.closest = savedClosest;
   }
+});
+
+test('modal mountEl includes notes-editor and survives throwing notesEditorFactory', () => {
+  const h = createMockHarness({
+    notesEditorFactory: () => {
+      throw new Error('CM6 init failed');
+    },
+  });
+  h.controller.render(makeScratchpad());
+
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const editBtn = firstCard
+    .querySelector('.kanban-card-footer')
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('aria-label') === 'Edit card');
+  editBtn.focus();
+  editBtn.click();
+
+  const backdrop = h.doc.body.querySelector('.kanban-modal-backdrop');
+  assert.ok(backdrop);
+  const mountEl = backdrop.querySelector('.kanban-modal-editor');
+  assert.ok(mountEl);
+  assert.equal(mountEl.classList.contains('notes-editor'), true);
+  assert.equal(mountEl.classList.contains('kanban-modal-editor'), true);
+
+  const fallbackEl = backdrop.querySelector('.kanban-modal-fallback');
+  assert.ok(fallbackEl);
+  assert.equal(fallbackEl.hidden, false);
+  assert.equal(fallbackEl.disabled, false);
+
+  // Close via Escape
+  const escEv = h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(escEv.defaultPrevented, true);
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.doc.activeElement, editBtn);
+
+  // Close via Close button
+  editBtn.click();
+  const backdrop2 = h.doc.body.querySelector('.kanban-modal-backdrop');
+  assert.ok(backdrop2);
+  const closeBtn = backdrop2.querySelector('[aria-label="Close"]');
+  closeBtn.click();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(h.controller.isInteractionActive(), false);
+});
+
+test('toolkit button classes use btn/btn-xs/icon-btn without legacy sm class', () => {
+  const h = createMockHarness();
+  h.controller.render(makeScratchpad());
+
+  // Card buttons
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const cardBtns = firstCard.querySelector('.kanban-card-footer').querySelectorAll('button');
+  const cardEdit = cardBtns.find((b) => b.textContent === 'Edit');
+  const cardDelete = cardBtns.find((b) => b.textContent === 'Delete');
+  for (const btn of [cardEdit, cardDelete]) {
+    assert.equal(btn.classList.contains('btn'), true);
+    assert.equal(btn.classList.contains('btn-ghost'), true);
+    assert.equal(btn.classList.contains('btn-xs'), true);
+    assert.equal(btn.classList.contains('sm'), false);
+  }
+
+  // Composer buttons
+  h.boardEl.querySelectorAll('.kanban-lane')[0].querySelector('.kanban-add-btn').click();
+  const composerBtns = h.boardEl
+    .querySelectorAll('.kanban-lane')[0]
+    .querySelector('.kanban-add-form')
+    .querySelectorAll('button');
+  const addCardBtn = composerBtns.find((b) => b.textContent === 'Add card');
+  const cancelComposerBtn = composerBtns.find((b) => b.textContent === 'Cancel');
+  assert.equal(addCardBtn.classList.contains('btn'), true);
+  assert.equal(addCardBtn.classList.contains('btn-primary'), true);
+  assert.equal(addCardBtn.classList.contains('btn-xs'), true);
+  assert.equal(addCardBtn.classList.contains('sm'), false);
+  assert.equal(cancelComposerBtn.classList.contains('btn'), true);
+  assert.equal(cancelComposerBtn.classList.contains('btn-ghost'), true);
+  assert.equal(cancelComposerBtn.classList.contains('btn-xs'), true);
+  assert.equal(cancelComposerBtn.classList.contains('sm'), false);
+  cancelComposerBtn.click();
+
+  // Drawer buttons
+  h.controller.toggleLanesDrawer(true);
+  const firstRowActions = h.drawerEl
+    .querySelector('.kanban-lane-row')
+    .querySelector('.kanban-lane-actions')
+    .querySelectorAll('button');
+  assert.equal(firstRowActions[0].classList.contains('icon-btn'), true);
+  assert.equal(firstRowActions[0].classList.contains('sm'), false);
+  assert.equal(firstRowActions[1].classList.contains('icon-btn'), true);
+  assert.equal(firstRowActions[1].classList.contains('sm'), false);
+  assert.equal(firstRowActions[2].classList.contains('btn'), true);
+  assert.equal(firstRowActions[2].classList.contains('btn-ghost'), true);
+  assert.equal(firstRowActions[2].classList.contains('btn-xs'), true);
+  assert.equal(firstRowActions[2].classList.contains('sm'), false);
+  const addLaneBtn = h.drawerEl.querySelector('.kanban-lane-add-form').querySelector('button');
+  assert.equal(addLaneBtn.classList.contains('btn'), true);
+  assert.equal(addLaneBtn.classList.contains('btn-secondary'), true);
+  assert.equal(addLaneBtn.classList.contains('btn-xs'), true);
+  assert.equal(addLaneBtn.classList.contains('sm'), false);
+
+  // Modal buttons
+  h.boardEl.querySelectorAll('.kanban-card')[0].querySelector('[aria-label="Edit card"]').click();
+  const modal = h.doc.body.querySelector('.kanban-modal');
+  const modeToggleEl = modal.querySelector('.kanban-modal-mode-btn');
+  const modalFooterBtns = modal.querySelector('.kanban-modal-footer').querySelectorAll('button');
+  const modalDeleteBtn = modalFooterBtns.find((b) => b.textContent === 'Delete');
+  const modalCancelBtn = modalFooterBtns.find((b) => b.textContent === 'Cancel');
+  const modalSaveBtn = modalFooterBtns.find((b) => b.textContent === 'Save');
+  for (const btn of [modeToggleEl, modalDeleteBtn, modalCancelBtn]) {
+    assert.equal(btn.classList.contains('btn'), true);
+    assert.equal(btn.classList.contains('btn-ghost'), true);
+    assert.equal(btn.classList.contains('btn-xs'), true);
+    assert.equal(btn.classList.contains('sm'), false);
+  }
+  assert.equal(modalDeleteBtn.classList.contains('kanban-modal-delete-btn'), true);
+  assert.equal(modalSaveBtn.classList.contains('btn'), true);
+  assert.equal(modalSaveBtn.classList.contains('btn-primary'), true);
+  assert.equal(modalSaveBtn.classList.contains('btn-xs'), true);
+  assert.equal(modalSaveBtn.classList.contains('sm'), false);
+  h.controller.closeCardModal();
+});
+
+test('drag safety: mid-drag render ends drag, orphan drop is ignored, and window dragend clears activeDrag', () => {
+  const h = createMockHarness();
+  const pad = makeScratchpad();
+  h.controller.render(pad);
+
+  const lanes = h.boardEl.querySelectorAll('.kanban-lane');
+  const card0 = lanes[0].querySelectorAll('.kanban-card')[0];
+
+  // Orphan drop when activeDrag === null does not preventDefault or call onMoveCard
+  const orphanDrop = lanes[1].dispatchEvent({ type: 'drop', target: lanes[1] });
+  assert.equal(orphanDrop.defaultPrevented, false);
+  assert.equal(h.calls.moveCard.length, 0);
+
+  // Mid-drag render terminates activeDrag and stops auto-scroll rAF
+  card0.dispatchEvent({ type: 'dragstart', target: card0 });
+  lanes[0].dispatchEvent({ type: 'dragover', target: lanes[0], clientX: 355, clientY: 20 });
+  assert.equal(h.controller.isInteractionActive(), true);
+  assert.ok(h.pendingRafCount() > 0);
+
+  h.controller.render(makeScratchpad());
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.pendingRafCount(), 0);
+
+  // Window dragend fallback clears activeDrag if card dragend never fires
+  const newCard0 = h.boardEl.querySelectorAll('.kanban-card')[0];
+  newCard0.dispatchEvent({ type: 'dragstart', target: newCard0 });
+  assert.equal(h.controller.isInteractionActive(), true);
+  h.win.dispatchEvent({ type: 'dragend', target: h.win });
+  assert.equal(h.controller.isInteractionActive(), false);
+});
+
+test('scroll preservation, card tabIndex, fresh todo lookup, omitted unchanged laneId, and re-rendered focus restoration', async () => {
+  let h;
+  h = createMockHarness({
+    onUpdateCard: async () => {
+      // Simulate host re-rendering board before save resolves, detaching original editBtn
+      h.controller.render(
+        makeScratchpad({
+          todos: [
+            {
+              id: 't1',
+              text: 'Fresh server title',
+              description: 'Updated',
+              laneId: 'lane_todo',
+              order: 0,
+              done: false,
+            },
+            { id: 't2', text: 'Second card', laneId: 'lane_todo', order: 1, done: false },
+            { id: 't3', text: 'Shipped item', laneId: 'lane_done', order: 0, done: true },
+          ],
+        }),
+      );
+    },
+  });
+  const initialPad = makeScratchpad();
+  h.controller.render(initialPad);
+
+  // ScrollLeft is preserved across re-render
+  h.boardEl.scrollLeft = 240;
+  h.controller.render(initialPad);
+  assert.equal(h.boardEl.scrollLeft, 240);
+
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  assert.equal(firstCard.tabIndex, -1);
+
+  // Re-render with updated todo text before opening modal with stale todo reference
+  h.controller.render(
+    makeScratchpad({
+      todos: [
+        {
+          id: 't1',
+          text: 'Latest title',
+          description: 'Latest desc',
+          laneId: 'lane_todo',
+          order: 0,
+          done: false,
+        },
+      ],
+    }),
+  );
+
+  const latestCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const editBtn = latestCard.querySelector('[aria-label="Edit card"]');
+  editBtn.focus();
+  h.controller.openCardModal(initialPad.todos[0], initialPad.board, editBtn);
+
+  const modal = h.doc.body.querySelector('.kanban-modal');
+  assert.equal(modal.querySelector('.kanban-modal-title-input').value, 'Latest title');
+  assert.equal(h.calls.editorCalls[0].opts.initialValue, 'Latest desc');
+
+  // Save without changing laneSelect omits laneId
+  modal.querySelector('.kanban-modal-title-input').value = 'Renamed only';
+  const saveBtn = modal
+    .querySelector('.kanban-modal-footer')
+    .querySelectorAll('button')
+    .find((b) => b.textContent === 'Save');
+  saveBtn.click();
+  await flushMicrotasks();
+
+  assert.deepEqual(h.calls.updateCard[0], [
+    't1',
+    { text: 'Renamed only', description: 'Latest desc' },
+  ]);
+
+  // Original editBtn was detached by re-render; focus restores to re-rendered card element
+  const rerenderedCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  assert.equal(editBtn.isConnected, false);
+  assert.equal(h.doc.activeElement, rerenderedCard);
+});
+
+test('drawer polish: single-lane done radio disabled, rejected done radio reverts, rename blur/escape/no-double-commit, and focusedDrawerEl reset notifies false', async () => {
+  const rejectDone = true;
+  const h = createMockHarness({
+    onConfigureBoard: async (cfg) => {
+      if (rejectDone && cfg.setDoneLane) {
+        throw new Error('Cannot set done lane');
+      }
+    },
+  });
+  h.controller.render(makeScratchpad());
+  h.controller.toggleLanesDrawer(true);
+
+  // Re-rendering an open drawer while a drawer input is focused notifies interaction false
+  let rows = h.drawerEl.querySelectorAll('.kanban-lane-row');
+  const rename0 = rows[0].querySelector('.kanban-lane-rename-input');
+  rename0.dispatchEvent({ type: 'focus', target: rename0 });
+  assert.equal(h.controller.isInteractionActive(), true);
+  h.controller.render(makeScratchpad());
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.calls.interactionChanges.at(-1), false);
+
+  // Rejecting done radio re-syncs checked state back to previous done lane
+  rows = h.drawerEl.querySelectorAll('.kanban-lane-row');
+  const inProgRadio = rows[1].querySelector('.kanban-lane-done-label').querySelector('input');
+  inProgRadio.checked = true;
+  inProgRadio.dispatchEvent({ type: 'change', target: inProgRadio });
+  await flushMicrotasks();
+  const resyncedRows = h.drawerEl.querySelectorAll('.kanban-lane-row');
+  assert.equal(
+    resyncedRows[1].querySelector('.kanban-lane-done-label').querySelector('input').checked,
+    false,
+  );
+  assert.equal(
+    resyncedRows[2].querySelector('.kanban-lane-done-label').querySelector('input').checked,
+    true,
+  );
+
+  // renameInput reverts on Escape without committing
+  const renameEsc = resyncedRows[0].querySelector('.kanban-lane-rename-input');
+  const countBeforeEsc = h.calls.configureBoard.length;
+  renameEsc.value = 'Temp Name';
+  renameEsc.dispatchEvent({ type: 'keydown', key: 'Escape', target: renameEsc });
+  assert.equal(renameEsc.value, 'To Do');
+  assert.equal(h.calls.configureBoard.length, countBeforeEsc);
+
+  // renameInput commits once on blur when changed
+  renameEsc.value = 'Committed On Blur';
+  renameEsc.dispatchEvent({ type: 'blur', target: renameEsc });
+  await flushMicrotasks();
+  assert.equal(h.calls.configureBoard.length, countBeforeEsc + 1);
+  assert.deepEqual(h.calls.configureBoard.at(-1), [
+    { renameLane: { lane: 'lane_todo', title: 'Committed On Blur' } },
+  ]);
+
+  // Enter followed by blur does NOT double-commit
+  renameEsc.value = 'Enter Then Blur';
+  renameEsc.dispatchEvent({ type: 'keydown', key: 'Enter', target: renameEsc });
+  renameEsc.dispatchEvent({ type: 'blur', target: renameEsc });
+  await flushMicrotasks();
+  assert.equal(h.calls.configureBoard.length, countBeforeEsc + 2);
+  assert.deepEqual(h.calls.configureBoard.at(-1), [
+    { renameLane: { lane: 'lane_todo', title: 'Enter Then Blur' } },
+  ]);
+
+  // Single lane disables doneRadio
+  h.controller.render(
+    makeScratchpad({
+      board: { mode: 'kanban', lanes: [{ id: 'only', title: 'Only', role: 'default' }] },
+      todos: [],
+    }),
+  );
+  const singleDoneRadio = h.drawerEl
+    .querySelector('.kanban-lane-row')
+    .querySelector('.kanban-lane-done-label')
+    .querySelector('input');
+  assert.equal(singleDoneRadio.disabled, true);
+});
+
+test('destroy() with open composer does not trigger redundant board re-render and removes window dragend listener', () => {
+  const h = createMockHarness();
+  h.controller.render(makeScratchpad());
+
+  // Open composer
+  h.boardEl.querySelectorAll('.kanban-lane')[0].querySelector('.kanban-add-btn').click();
+  assert.ok(h.boardEl.querySelector('.kanban-add-form'));
+
+  let appendCalls = 0;
+  const origAppend = h.boardEl.appendChild.bind(h.boardEl);
+  h.boardEl.appendChild = (child) => {
+    appendCalls += 1;
+    return origAppend(child);
+  };
+
+  h.controller.destroy();
+  assert.equal(appendCalls, 0);
+  assert.equal((h.win._listeners.get('dragend:bub') || []).length, 0);
 });

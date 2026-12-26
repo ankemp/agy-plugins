@@ -116,6 +116,7 @@
     let openComposerLaneId = null;
     let shouldFocusComposer = false;
     let focusedDrawerEl = null;
+    let drawerBusy = false;
     let activeDrag = null;
     let autoScrollDir = 0;
     let autoScrollHandle = null;
@@ -206,7 +207,7 @@
 
     function applyAutoScrollStep(dir) {
       if (!boardEl || dir === 0) {
-        return;
+        return false;
       }
       const current = typeof boardEl.scrollLeft === 'number' ? boardEl.scrollLeft : 0;
       const scrollWidth = typeof boardEl.scrollWidth === 'number' ? boardEl.scrollWidth : 0;
@@ -219,6 +220,7 @@
         next = maxScroll;
       }
       boardEl.scrollLeft = next;
+      return next !== current;
     }
 
     function stopAutoScroll() {
@@ -234,7 +236,10 @@
       if (!activeDrag || autoScrollDir === 0 || destroyed) {
         return;
       }
-      applyAutoScrollStep(autoScrollDir);
+      if (!applyAutoScrollStep(autoScrollDir)) {
+        autoScrollDir = 0;
+        return;
+      }
       autoScrollHandle = scheduleFrame(tickAutoScroll);
     }
 
@@ -376,6 +381,9 @@
     }
 
     function handleDrop(targetLaneId, targetCardId, position, event) {
+      if (!activeDrag) {
+        return;
+      }
       if (event) {
         if (typeof event.preventDefault === 'function') {
           event.preventDefault();
@@ -442,9 +450,18 @@
       }
     }
 
+    function onWindowDragEnd() {
+      if (activeDrag) {
+        endDrag();
+      }
+    }
+
     if (boardEl && typeof boardEl.addEventListener === 'function') {
       boardEl.addEventListener('dragover', onBoardDragOver);
       boardEl.addEventListener('dragleave', onBoardDragLeave);
+    }
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('dragend', onWindowDragEnd);
     }
 
     function closeCardModal(closeOpts) {
@@ -475,12 +492,13 @@
       syncInteractionState();
 
       const restoreFocus = closeOpts?.restoreFocus !== false;
-      if (
-        restoreFocus &&
-        isElementConnected(state.returnFocusEl) &&
-        typeof state.returnFocusEl.focus === 'function'
-      ) {
-        state.returnFocusEl.focus();
+      if (restoreFocus) {
+        const target = isElementConnected(state.returnFocusEl)
+          ? state.returnFocusEl
+          : cardElsById.get(state.todoId) || boardEl;
+        if (target && typeof target.focus === 'function') {
+          target.focus();
+        }
       }
     }
 
@@ -490,15 +508,17 @@
       }
       closeCardModal({ restoreFocus: false });
 
+      const currentTodo = (lastScratchpad?.todos || []).find((t) => t.id === todo.id) || todo;
       const h = getHelpers();
       const effectiveBoard =
         board && Array.isArray(board.lanes) && board.lanes.length > 0
           ? board
           : lastBoard || (h ? h.getEffectiveBoard(lastScratchpad) : { mode: 'kanban', lanes: [] });
       const lanes = effectiveBoard.lanes || [];
-      const currentLaneId = h ? h.resolveTodoLaneId(todo, lanes) : todo.laneId || '';
+      const currentLaneId = h ? h.resolveTodoLaneId(currentTodo, lanes) : currentTodo.laneId || '';
       const returnFocusEl = triggerEl || doc.activeElement || null;
-      const initialDesc = typeof todo.description === 'string' ? todo.description : '';
+      const initialDesc =
+        typeof currentTodo.description === 'string' ? currentTodo.description : '';
 
       modalIdSeq += 1;
       const titleId = `kanban-modal-title-${modalIdSeq}`;
@@ -525,7 +545,7 @@
       const titleLabel = makeEl(doc, 'label', 'kanban-modal-label', 'Title');
       const titleInput = makeEl(doc, 'input', 'kanban-modal-title-input');
       titleInput.type = 'text';
-      titleInput.value = typeof todo.text === 'string' ? todo.text : '';
+      titleInput.value = typeof currentTodo.text === 'string' ? currentTodo.text : '';
       titleInput.setAttribute('aria-label', 'Card title');
       titleLabel.appendChild(titleInput);
       bodyEl.appendChild(titleLabel);
@@ -545,14 +565,19 @@
 
       const descHeader = makeEl(doc, 'div', 'kanban-modal-desc-header');
       const descLabel = makeEl(doc, 'span', 'kanban-modal-label-text', 'Description');
-      const modeToggleEl = makeEl(doc, 'button', 'ghost-btn sm kanban-modal-mode-btn', 'Source');
+      const modeToggleEl = makeEl(
+        doc,
+        'button',
+        'btn btn-ghost btn-xs kanban-modal-mode-btn',
+        'Source',
+      );
       modeToggleEl.type = 'button';
       modeToggleEl.setAttribute('aria-pressed', 'false');
       descHeader.appendChild(descLabel);
       descHeader.appendChild(modeToggleEl);
       bodyEl.appendChild(descHeader);
 
-      const mountEl = makeEl(doc, 'div', 'kanban-modal-editor');
+      const mountEl = makeEl(doc, 'div', 'notes-editor kanban-modal-editor');
       const fallbackEl = makeEl(doc, 'textarea', 'kanban-modal-fallback');
       fallbackEl.setAttribute('aria-label', 'Card description');
       fallbackEl.placeholder = 'Add description (Markdown supported)…';
@@ -562,12 +587,17 @@
 
       // Footer
       const footerEl = makeEl(doc, 'div', 'kanban-modal-footer');
-      const deleteBtn = makeEl(doc, 'button', 'ghost-btn sm kanban-modal-delete-btn', 'Delete');
+      const deleteBtn = makeEl(
+        doc,
+        'button',
+        'btn btn-ghost btn-xs kanban-modal-delete-btn',
+        'Delete',
+      );
       deleteBtn.type = 'button';
       const spacerEl = makeEl(doc, 'span', 'spacer');
-      const cancelBtn = makeEl(doc, 'button', 'ghost-btn sm', 'Cancel');
+      const cancelBtn = makeEl(doc, 'button', 'btn btn-ghost btn-xs', 'Cancel');
       cancelBtn.type = 'button';
-      const saveBtn = makeEl(doc, 'button', 'btn-primary sm', 'Save');
+      const saveBtn = makeEl(doc, 'button', 'btn btn-primary btn-xs', 'Save');
       saveBtn.type = 'button';
       footerEl.appendChild(deleteBtn);
       footerEl.appendChild(spacerEl);
@@ -580,28 +610,14 @@
       backdropEl.appendChild(modalEl);
       doc.body.appendChild(backdropEl);
 
-      const editor = notesEditorFactory
-        ? notesEditorFactory({
-            mountEl,
-            fallbackEl,
-            modeToggleEl,
-            initialValue: initialDesc,
-            placeholderText: 'Add description (Markdown supported)…',
-            ariaLabel: 'Card description',
-            storage: null,
-            openUrl,
-          })
-        : null;
-      if (editor && typeof editor.setValue === 'function') {
-        editor.setValue(initialDesc);
-      }
-
+      let editor = null;
       let saving = false;
 
       function setModalBusy(busy) {
         saving = busy;
         titleInput.disabled = busy;
         laneSelect.disabled = busy;
+        modeToggleEl.disabled = busy;
         deleteBtn.disabled = busy;
         cancelBtn.disabled = busy;
         saveBtn.disabled = busy;
@@ -615,6 +631,9 @@
 
       function onKeyDown(event) {
         if (event && event.key === 'Escape') {
+          if (saving) {
+            return;
+          }
           if (typeof event.preventDefault === 'function') {
             event.preventDefault();
           }
@@ -654,15 +673,16 @@
             ? String(editor.getValue() || '')
             : String(fallbackEl.value || '');
         const nextLaneId = laneSelect.value || currentLaneId;
+        const patch = {
+          text: nextText,
+          description: nextDescription,
+        };
+        if (nextLaneId !== currentLaneId) {
+          patch.laneId = nextLaneId;
+        }
         setModalBusy(true);
         const currentState = modalState;
-        invokeAction(() =>
-          onUpdateCard(todo.id, {
-            text: nextText,
-            description: nextDescription,
-            laneId: nextLaneId,
-          }),
-        )
+        invokeAction(() => onUpdateCard(currentTodo.id, patch))
           .then(() => {
             if (modalState === currentState) {
               closeCardModal();
@@ -682,7 +702,7 @@
         }
         setModalBusy(true);
         const currentState = modalState;
-        invokeAction(() => onDeleteCard(todo.id))
+        invokeAction(() => onDeleteCard(currentTodo.id))
           .then(() => {
             if (modalState === currentState) {
               closeCardModal();
@@ -702,24 +722,52 @@
 
       modalState = {
         backdropEl,
-        editor,
+        editor: null,
         onKeyDown,
         returnFocusEl,
+        todoId: currentTodo.id,
       };
       syncInteractionState();
+
+      if (notesEditorFactory) {
+        try {
+          editor = notesEditorFactory({
+            mountEl,
+            fallbackEl,
+            modeToggleEl,
+            initialValue: initialDesc,
+            placeholderText: 'Add description (Markdown supported)…',
+            ariaLabel: 'Card description',
+            storage: null,
+            openUrl,
+          });
+          if (editor && typeof editor.setValue === 'function') {
+            editor.setValue(initialDesc);
+          }
+          if (modalState && modalState.backdropEl === backdropEl) {
+            modalState.editor = editor;
+          }
+        } catch (_err) {
+          editor = null;
+          fallbackEl.hidden = false;
+        }
+      }
     }
 
     function runConfigureBoard(config, onSuccess, onError) {
-      if (!onConfigureBoard) {
+      if (!onConfigureBoard || drawerBusy) {
         return;
       }
+      drawerBusy = true;
       invokeAction(() => onConfigureBoard(config))
         .then((result) => {
+          drawerBusy = false;
           if (typeof onSuccess === 'function') {
             onSuccess(result);
           }
         })
         .catch((err) => {
+          drawerBusy = false;
           if (typeof onError === 'function') {
             onError(err);
           }
@@ -786,7 +834,10 @@
         return;
       }
       drawerEl.hidden = false;
-      focusedDrawerEl = null;
+      if (focusedDrawerEl !== null) {
+        focusedDrawerEl = null;
+        syncInteractionState();
+      }
       clearChildren(drawerEl);
 
       for (let index = 0; index < lanes.length; index += 1) {
@@ -800,16 +851,22 @@
         renameInput.setAttribute('aria-label', `Rename lane ${lane.title}`);
         bindDrawerInputFocus(renameInput);
 
+        let lastCommittedTitle = lane.title;
         const commitRename = () => {
+          if (drawerBusy) {
+            return;
+          }
           const nextTitle = String(renameInput.value || '').trim();
           if (!nextTitle) {
             notifyToast('Lane title cannot be empty');
-            renameInput.value = lane.title;
+            renameInput.value = lastCommittedTitle;
             return;
           }
-          if (nextTitle === lane.title) {
+          if (nextTitle === lastCommittedTitle) {
             return;
           }
+          const prevTitle = lastCommittedTitle;
+          lastCommittedTitle = nextTitle;
           renameInput.disabled = true;
           runConfigureBoard(
             { renameLane: { lane: lane.id, title: nextTitle } },
@@ -817,6 +874,8 @@
               renameInput.disabled = false;
             },
             () => {
+              lastCommittedTitle = prevTitle;
+              renameInput.value = prevTitle;
               renameInput.disabled = false;
             },
           );
@@ -828,7 +887,15 @@
               event.preventDefault();
             }
             commitRename();
+          } else if (event && event.key === 'Escape') {
+            if (typeof event.preventDefault === 'function') {
+              event.preventDefault();
+            }
+            renameInput.value = lastCommittedTitle;
           }
+        });
+        renameInput.addEventListener('blur', () => {
+          commitRename();
         });
 
         const doneLabel = makeEl(doc, 'label', 'kanban-lane-done-label');
@@ -836,22 +903,25 @@
         doneRadio.type = 'radio';
         doneRadio.name = 'kanban-done-lane';
         doneRadio.checked = lane.role === 'done';
+        doneRadio.disabled = lanes.length <= 1;
         doneRadio.setAttribute('aria-label', `Set ${lane.title} as Done lane`);
         doneRadio.addEventListener('change', () => {
           if (doneRadio.checked) {
-            runConfigureBoard({ setDoneLane: lane.id });
+            runConfigureBoard({ setDoneLane: lane.id }, undefined, () => {
+              renderDrawer(lastBoard?.lanes || []);
+            });
           }
         });
         doneLabel.appendChild(doneRadio);
         doneLabel.appendChild(makeEl(doc, 'span', '', 'Done'));
 
         const actions = makeEl(doc, 'div', 'kanban-lane-actions');
-        const leftBtn = makeEl(doc, 'button', 'icon-btn sm', '←');
+        const leftBtn = makeEl(doc, 'button', 'icon-btn', '←');
         leftBtn.type = 'button';
         leftBtn.disabled = index === 0;
         leftBtn.setAttribute('aria-label', `Move ${lane.title} left`);
         leftBtn.addEventListener('click', () => {
-          if (index === 0) {
+          if (index === 0 || drawerBusy) {
             return;
           }
           const ids = lanes.map((l) => l.id);
@@ -861,12 +931,12 @@
           runConfigureBoard({ reorderLanes: ids });
         });
 
-        const rightBtn = makeEl(doc, 'button', 'icon-btn sm', '→');
+        const rightBtn = makeEl(doc, 'button', 'icon-btn', '→');
         rightBtn.type = 'button';
         rightBtn.disabled = index === lanes.length - 1;
         rightBtn.setAttribute('aria-label', `Move ${lane.title} right`);
         rightBtn.addEventListener('click', () => {
-          if (index >= lanes.length - 1) {
+          if (index >= lanes.length - 1 || drawerBusy) {
             return;
           }
           const ids = lanes.map((l) => l.id);
@@ -876,12 +946,12 @@
           runConfigureBoard({ reorderLanes: ids });
         });
 
-        const deleteBtn = makeEl(doc, 'button', 'ghost-btn sm', 'Delete');
+        const deleteBtn = makeEl(doc, 'button', 'btn btn-ghost btn-xs', 'Delete');
         deleteBtn.type = 'button';
         deleteBtn.disabled = lanes.length <= 1;
         deleteBtn.setAttribute('aria-label', `Delete lane ${lane.title}`);
         deleteBtn.addEventListener('click', () => {
-          if (lanes.length <= 1) {
+          if (lanes.length <= 1 || drawerBusy) {
             return;
           }
           runConfigureBoard({ deleteLane: lane.id });
@@ -904,12 +974,15 @@
       addInput.setAttribute('aria-label', 'New lane title');
       bindDrawerInputFocus(addInput);
 
-      const addBtn = makeEl(doc, 'button', 'btn-secondary sm', 'Add lane');
+      const addBtn = makeEl(doc, 'button', 'btn btn-secondary btn-xs', 'Add lane');
       addBtn.type = 'submit';
 
       addForm.addEventListener('submit', (event) => {
         if (event && typeof event.preventDefault === 'function') {
           event.preventDefault();
+        }
+        if (drawerBusy) {
+          return;
         }
         const title = String(addInput.value || '').trim();
         if (!title) {
@@ -942,6 +1015,7 @@
 
     function createCardElement(todo, lane, lanes, board, helpers) {
       const cardEl = makeEl(doc, 'div', `kanban-card${todo.done ? ' is-done' : ''}`);
+      cardEl.tabIndex = -1;
       cardEl.draggable = true;
       cardEl.setAttribute('draggable', 'true');
       setDataAttr(cardEl, 'todoId', 'data-todo-id', todo.id);
@@ -976,14 +1050,14 @@
         });
       });
 
-      const editBtn = makeEl(doc, 'button', 'ghost-btn sm', 'Edit');
+      const editBtn = makeEl(doc, 'button', 'btn btn-ghost btn-xs', 'Edit');
       editBtn.type = 'button';
       editBtn.setAttribute('aria-label', 'Edit card');
       editBtn.addEventListener('click', () => {
         openCardModal(todo, board, editBtn);
       });
 
-      const deleteBtn = makeEl(doc, 'button', 'ghost-btn sm', 'Delete');
+      const deleteBtn = makeEl(doc, 'button', 'btn btn-ghost btn-xs', 'Delete');
       deleteBtn.type = 'button';
       deleteBtn.setAttribute('aria-label', 'Delete card');
       deleteBtn.addEventListener('click', () => {
@@ -1066,9 +1140,9 @@
       descInput.setAttribute('aria-label', 'New card description');
 
       const actions = makeEl(doc, 'div', 'kanban-add-actions');
-      const submitBtn = makeEl(doc, 'button', 'btn-primary sm', 'Add card');
+      const submitBtn = makeEl(doc, 'button', 'btn btn-primary btn-xs', 'Add card');
       submitBtn.type = 'submit';
-      const cancelBtn = makeEl(doc, 'button', 'ghost-btn sm', 'Cancel');
+      const cancelBtn = makeEl(doc, 'button', 'btn btn-ghost btn-xs', 'Cancel');
       cancelBtn.type = 'button';
 
       let submitting = false;
@@ -1134,6 +1208,10 @@
       if (!boardEl || !doc) {
         return;
       }
+      if (activeDrag) {
+        endDrag();
+      }
+      const prevScrollLeft = boardEl.scrollLeft;
       clearChildren(boardEl);
       laneElsById.clear();
       cardElsById.clear();
@@ -1215,6 +1293,7 @@
         laneElsById.set(lane.id, laneEl);
         boardEl.appendChild(laneEl);
       }
+      boardEl.scrollLeft = prevScrollLeft;
     }
 
     function renderInternal() {
@@ -1294,11 +1373,14 @@
       if (destroyed) {
         return;
       }
-      resetTransientState({ closeDrawer: true });
       destroyed = true;
+      resetTransientState({ closeDrawer: true });
       if (boardEl && typeof boardEl.removeEventListener === 'function') {
         boardEl.removeEventListener('dragover', onBoardDragOver);
         boardEl.removeEventListener('dragleave', onBoardDragLeave);
+      }
+      if (win && typeof win.removeEventListener === 'function') {
+        win.removeEventListener('dragend', onWindowDragEnd);
       }
       pillElsById.clear();
       laneElsById.clear();
