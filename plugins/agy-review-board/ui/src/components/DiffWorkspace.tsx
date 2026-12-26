@@ -48,9 +48,10 @@ import { isPreviewableRasterFile, isToggleableSvgFile } from '../lib/imageFiles'
 import { buildBaseDiffOptions } from '../lib/pierreConfig';
 import { CommentItem } from './CommentItem';
 import { CommentThread } from './CommentThread';
+import controls from './controls.module.css';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
-import { ImageDiffViewer } from './ImageDiffViewer';
 import styles from './DiffWorkspace.module.css';
+import { ImageDiffViewer } from './ImageDiffViewer';
 
 export interface ActiveBriefInfo {
   workerName: string;
@@ -252,12 +253,17 @@ function CommentComposer({
       <div className={styles.composerFooter}>
         <span className={styles.composerHint}>Cmd/Ctrl+Enter to submit &middot; Esc to cancel</span>
         <div className={styles.composerActions}>
-          <button type="button" className={styles.btn} disabled={busy} onClick={onCancel}>
+          <button
+            type="button"
+            className={`${controls.btn} ${controls.btnSm}`}
+            disabled={busy}
+            onClick={onCancel}
+          >
             Cancel
           </button>
           <button
             type="button"
-            className={`${styles.btn} ${styles.btnPrimary}`}
+            className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
             disabled={busy || !body.trim()}
             onClick={() => void handleSubmit()}
           >
@@ -808,7 +814,7 @@ const FileDiffCard = memo(function FileDiffCard({
 
           <button
             type="button"
-            className={styles.btn}
+            className={`${controls.btn} ${controls.btnSm}`}
             onClick={() => setFileComposerOpen((prev) => !prev)}
           >
             Comment on File
@@ -912,7 +918,7 @@ const FileDiffCard = memo(function FileDiffCard({
           </span>
           <button
             type="button"
-            className={styles.btn}
+            className={`${controls.btn} ${controls.btnSm}`}
             onClick={() => {
               if (!isExpanded) onToggleExpand(selectionKey, true);
               setSvgMode('code');
@@ -958,7 +964,11 @@ const FileDiffCard = memo(function FileDiffCard({
                   ? 'Diff deferred for large review. Scroll into view or load on demand.'
                   : 'Diff not loaded yet.'}
               </span>
-              <button type="button" className={styles.btn} onClick={() => onRequestPatch(file)}>
+              <button
+                type="button"
+                className={`${controls.btn} ${controls.btnSm}`}
+                onClick={() => onRequestPatch(file)}
+              >
                 Load diff
               </button>
             </div>
@@ -1382,7 +1392,7 @@ export function DiffWorkspace({
           <div className={styles.panelActions}>
             <button
               type="button"
-              className={styles.btn}
+              className={`${controls.btn} ${controls.btnSm}`}
               onClick={() => {
                 setGeneralExpanded(true);
                 setGeneralComposerOpen(true);
@@ -1465,7 +1475,7 @@ export function DiffWorkspace({
               {activeBrief ? (
                 <button
                   type="button"
-                  className={styles.btn}
+                  className={`${controls.btn} ${controls.btnSm}`}
                   onClick={() => onJumpToPlan(activeBrief.workerName)}
                 >
                   View in Plan

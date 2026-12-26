@@ -10,6 +10,7 @@ import type {
 } from '../api/types';
 import { formatRoundStatus } from '../lib/format';
 import { BaseRefCombobox } from './BaseRefCombobox';
+import controls from './controls.module.css';
 import styles from './TopBar.module.css';
 
 export interface TopBarProps {
@@ -242,14 +243,14 @@ export const TopBar = memo(function TopBar({
           {theme === 'dark' ? '☀' : '☾'}
         </button>
 
-        <button type="button" className={styles.btn} onClick={onOpenPlan}>
+        <button type="button" className={`${controls.btn} ${controls.btnMd}`} onClick={onOpenPlan}>
           Plan
         </button>
 
         {showCloseOrReclassify ? (
           <button
             type="button"
-            className={`${styles.btn} ${openRound ? styles.btnWarning : ''}`}
+            className={`${controls.btn} ${controls.btnMd} ${openRound ? controls.btnWarning : ''}`}
             onClick={onOpenCloseRound}
           >
             {openRound ? <span className={styles.openDot} aria-hidden="true" /> : null}
@@ -265,7 +266,7 @@ export const TopBar = memo(function TopBar({
 
         <button
           type="button"
-          className={`${styles.btn} ${styles.btnPrimary}`}
+          className={`${controls.btn} ${controls.btnMd} ${controls.btnPrimary}`}
           onClick={onOpenSendReview}
         >
           <span>Send Review</span>

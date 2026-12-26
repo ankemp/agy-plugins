@@ -2,6 +2,7 @@ import { useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { ReviewComment } from '../api/types';
 import { getErrorMessage } from '../lib/format';
 import threadStyles from './CommentThread.module.css';
+import controls from './controls.module.css';
 import workspaceStyles from './DiffWorkspace.module.css';
 
 export type CommentItemVariant = 'thread' | 'card' | 'orphan';
@@ -112,8 +113,6 @@ export function CommentItem({
   const bodyClass = isThread ? threadStyles.commentBody : workspaceStyles.commentBody;
   const editBoxClass = isThread ? threadStyles.editBox : workspaceStyles.composerCard;
   const textareaClass = isThread ? threadStyles.textarea : workspaceStyles.composerTextarea;
-  const btnClass = isThread ? threadStyles.btn : workspaceStyles.btn;
-  const btnPrimaryClass = isThread ? threadStyles.btnPrimary : workspaceStyles.btnPrimary;
   const errorClass = isThread ? threadStyles.errorText : workspaceStyles.errorText;
 
   return (
@@ -183,12 +182,17 @@ export function CommentItem({
           />
           {isThread ? (
             <div className={threadStyles.editActions}>
-              <button type="button" className={btnClass} disabled={busy} onClick={cancelEdit}>
+              <button
+                type="button"
+                className={`${controls.btn} ${controls.btnSm}`}
+                disabled={busy}
+                onClick={cancelEdit}
+              >
                 Cancel
               </button>
               <button
                 type="button"
-                className={`${btnClass} ${btnPrimaryClass}`}
+                className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
                 disabled={busy || !editBody.trim()}
                 onClick={() => void handleSave()}
               >
@@ -199,12 +203,17 @@ export function CommentItem({
             <div className={workspaceStyles.composerFooter}>
               <span className={workspaceStyles.composerHint}>Cmd/Ctrl+Enter to save</span>
               <div className={workspaceStyles.composerActions}>
-                <button type="button" className={btnClass} disabled={busy} onClick={cancelEdit}>
+                <button
+                  type="button"
+                  className={`${controls.btn} ${controls.btnSm}`}
+                  disabled={busy}
+                  onClick={cancelEdit}
+                >
                   Cancel
                 </button>
                 <button
                   type="button"
-                  className={`${btnClass} ${btnPrimaryClass}`}
+                  className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
                   disabled={busy || !editBody.trim()}
                   onClick={() => void handleSave()}
                 >
