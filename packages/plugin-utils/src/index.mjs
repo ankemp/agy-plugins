@@ -58,6 +58,51 @@ export function writeJsonAtomic(filePath, data, spaces = 2) {
 }
 
 /**
+ * Atomically write a UTF-8 string or Buffer via async temp file + rename.
+ * @param {string} filePath
+ * @param {string | Buffer} content
+ * @returns {Promise<void>}
+ */
+export async function writeBufferAtomicAsync(filePath, content) {
+  const dir = path.dirname(filePath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpPath = path.join(dir, `${path.basename(filePath)}.tmp.${process.pid}.${randomUUID()}`);
+  try {
+    await fs.promises.writeFile(tmpPath, content);
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (err) {
+    try {
+      await fs.promises.unlink(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
+/**
+ * Atomically write UTF-8 text via async temp file + rename.
+ * @param {string} filePath
+ * @param {string} text
+ * @returns {Promise<void>}
+ */
+export async function writeTextAtomicAsync(filePath, text) {
+  await writeBufferAtomicAsync(filePath, Buffer.from(text, 'utf8'));
+}
+
+/**
+ * Atomically serialize and write JSON via async temp file + rename.
+ * @param {string} filePath
+ * @param {unknown} data
+ * @param {number} [spaces=2]
+ * @returns {Promise<void>}
+ */
+export async function writeJsonAtomicAsync(filePath, data, spaces = 2) {
+  const serialized = `${JSON.stringify(data, null, spaces)}\n`;
+  await writeTextAtomicAsync(filePath, serialized);
+}
+
+/**
  * Acquire an exclusive advisory lockfile with stale eviction and inode-verified release.
  * @template T
  * @param {string} lockPath
@@ -66,21 +111,29 @@ export function writeJsonAtomic(filePath, data, spaces = 2) {
  * @returns {Promise<T>}
  */
 export async function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
-  let fd = null;
+  let handle = null;
   let acquiredIno = null;
 
-  while (fd === null) {
+  while (handle === null) {
     try {
-      fd = fs.openSync(lockPath, 'wx');
-      acquiredIno = fs.fstatSync(fd).ino;
+      handle = await fs.promises.open(lockPath, 'wx');
+      acquiredIno = (await handle.stat()).ino;
     } catch (err) {
+      if (handle !== null) {
+        try {
+          await handle.close();
+        } catch {
+          // ignore close errors
+        }
+        handle = null;
+      }
       if (err?.code !== 'EEXIST') throw err;
       try {
-        const st = fs.statSync(lockPath);
+        const st = await fs.promises.stat(lockPath);
         if (Date.now() - st.mtimeMs > staleMs) {
-          fs.unlinkSync(lockPath);
+          await fs.promises.unlink(lockPath);
           continue;
         }
       } catch (statErr) {
@@ -97,14 +150,14 @@ export async function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 1
     return await fn();
   } finally {
     try {
-      fs.closeSync(fd);
+      await handle.close();
     } catch {
       // ignore close errors
     }
     try {
-      const current = fs.statSync(lockPath);
+      const current = await fs.promises.stat(lockPath);
       if (current.ino === acquiredIno) {
-        fs.unlinkSync(lockPath);
+        await fs.promises.unlink(lockPath);
       }
     } catch {
       // already unlinked

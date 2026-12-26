@@ -1,4 +1,4 @@
-import { act } from 'react';
+import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetAuthTokenForTests } from './api/client';
@@ -14,6 +14,42 @@ import {
   type SendReviewRoundResponse,
 } from './api/types';
 import { App } from './App';
+import * as autoCollapseLib from './lib/autoCollapse';
+import * as imageFilesLib from './lib/imageFiles';
+
+const fileDiffRenderSpy = vi.fn();
+
+vi.mock('@pierre/diffs/react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@pierre/diffs/react')>();
+  return {
+    ...actual,
+    FileDiff: (props: {
+      fileDiff?: { cacheKey?: string; name?: string };
+      lineAnnotations?: Array<{ side: string; lineNumber: number; metadata: unknown }>;
+      renderAnnotation?: (annotation: {
+        side: string;
+        lineNumber: number;
+        metadata: unknown;
+      }) => ReactNode;
+      options?: Record<string, unknown>;
+    }) => {
+      fileDiffRenderSpy(props);
+      return (
+        <div
+          data-testid="mock-file-diff"
+          data-file-name={props.fileDiff?.name ?? ''}
+          data-cache-key={props.fileDiff?.cacheKey ?? ''}
+        >
+          {props.lineAnnotations?.map((ann) => (
+            <div key={`${ann.side}:${ann.lineNumber}`} data-testid="mock-line-annotation">
+              {props.renderAnnotation?.(ann)}
+            </div>
+          ))}
+        </div>
+      );
+    },
+  };
+});
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -2092,5 +2128,626 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
     // f5 and f6 were queued behind MAX_CONCURRENT_IMAGE_LOADS=4 and must NOT be fetched after 401
     expect(blobCalls).not.toContain('assets/f5.png');
     expect(blobCalls).not.toContain('assets/f6.png');
+  });
+});
+
+function setNativeTextareaValue(textarea: HTMLTextAreaElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(
+    window.HTMLTextAreaElement.prototype,
+    'value',
+  )?.set;
+  setter?.call(textarea, value);
+  textarea.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+describe('App SSE diff memoization & stable callbacks', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    fileDiffRenderSpy.mockClear();
+    resetAuthTokenForTests();
+    window.sessionStorage.clear();
+    window.history.replaceState({}, '', '/?conversationId=c1&repo=/repo');
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: false,
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAuthTokenForTests();
+  });
+
+  it('keeps <FileDiff> re-renders at O(1) across 15 mounted files on SSE no-op, viewed toggle, and single-file comment pushes', async () => {
+    const files: DiffFileSummary[] = Array.from({ length: 15 }, (_, idx) =>
+      makeFile({
+        path: `src/file-${idx}.ts`,
+        contentHash: `hash-${idx}`,
+      }),
+    );
+
+    let stream!: MockSseStream;
+    let fileDiffFetchCount = 0;
+    const fileDiffCardRenderSpy = vi.spyOn(imageFilesLib, 'isToggleableSvgFile');
+    const eagerLoadScanSpy = vi.spyOn(autoCollapseLib, 'shouldUseLazyLoading');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          stream = createMockSseStream(init?.signal);
+          stream.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-init',
+              files,
+            }),
+          );
+          return stream.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          fileDiffFetchCount += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks(24);
+
+    // All 15 <FileDiff> components should now be mounted with loaded patches.
+    expect(container.querySelectorAll('[data-testid="mock-file-diff"]').length).toBe(15);
+    const initialDiffFetches = fileDiffFetchCount;
+    expect(initialDiffFetches).toBeGreaterThan(0);
+
+    // 1. No-op SSE push (fresh JSON snapshot object, unchanged files/viewed/comments) -> 0 / 15 re-renders
+    fileDiffRenderSpy.mockClear();
+    fileDiffCardRenderSpy.mockClear();
+    eagerLoadScanSpy.mockClear();
+    await act(async () => {
+      stream.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-noop',
+          files: files.map((f) => ({ ...f })),
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(fileDiffRenderSpy.mock.calls.length).toBe(0);
+    expect(fileDiffCardRenderSpy.mock.calls.length).toBe(0);
+    expect(eagerLoadScanSpy.mock.calls.length).toBe(0);
+    expect(fileDiffFetchCount).toBe(initialDiffFetches);
+
+    // 2. Single-file viewed toggle SSE push -> 0 / 15 <FileDiff> re-renders (only 1 FileDiffCard header updates)
+    const viewedEntry = {
+      shaOrHash: 'hash-0',
+      viewedAt: '2026-12-25T00:00:00Z',
+    };
+    fileDiffRenderSpy.mockClear();
+    fileDiffCardRenderSpy.mockClear();
+    eagerLoadScanSpy.mockClear();
+    await act(async () => {
+      stream.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-viewed',
+          files: files.map((f) => ({ ...f })),
+          viewed: { 'src/file-0.ts': viewedEntry },
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(
+      (
+        container.querySelector(
+          'section[aria-label="src/file-0.ts"] input[type="checkbox"]',
+        ) as HTMLInputElement | null
+      )?.checked,
+    ).toBe(true);
+    expect(fileDiffRenderSpy.mock.calls.length).toBe(0);
+    expect(fileDiffCardRenderSpy.mock.calls.length).toBe(1);
+    expect(eagerLoadScanSpy.mock.calls.length).toBe(0);
+    expect(fileDiffFetchCount).toBe(initialDiffFetches);
+
+    // 3. Single-file inline comment added SSE push -> 1 / 15 <FileDiff> re-render (only src/file-3.ts)
+    const comment1 = makeComment({
+      id: 'c-inline-1',
+      filePath: 'src/file-3.ts',
+      side: 'additions',
+      lineNumber: 1,
+      quote: 'const a = 1;',
+      body: 'Initial inline comment',
+    });
+    fileDiffRenderSpy.mockClear();
+    fileDiffCardRenderSpy.mockClear();
+    eagerLoadScanSpy.mockClear();
+    await act(async () => {
+      stream.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-comment-add',
+          files: files.map((f) => ({ ...f })),
+          viewed: { 'src/file-0.ts': viewedEntry },
+          comments: [comment1],
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(fileDiffRenderSpy.mock.calls.length).toBe(1);
+    expect(fileDiffCardRenderSpy.mock.calls.length).toBe(1);
+    expect(eagerLoadScanSpy.mock.calls.length).toBe(0);
+    expect(
+      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff?.name,
+    ).toBe('src/file-3.ts');
+
+    // 4. Single-file inline comment edited SSE push -> 1 / 15 <FileDiff> re-render
+    fileDiffRenderSpy.mockClear();
+    fileDiffCardRenderSpy.mockClear();
+    eagerLoadScanSpy.mockClear();
+    await act(async () => {
+      stream.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-comment-edit',
+          files: files.map((f) => ({ ...f })),
+          viewed: { 'src/file-0.ts': viewedEntry },
+          comments: [{ ...comment1, body: 'Edited inline comment' }],
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(fileDiffRenderSpy.mock.calls.length).toBe(1);
+    expect(fileDiffCardRenderSpy.mock.calls.length).toBe(1);
+    expect(eagerLoadScanSpy.mock.calls.length).toBe(0);
+    expect(
+      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff?.name,
+    ).toBe('src/file-3.ts');
+
+    // 5. Single-file inline comment deleted SSE push -> 1 / 15 <FileDiff> re-render
+    fileDiffRenderSpy.mockClear();
+    fileDiffCardRenderSpy.mockClear();
+    eagerLoadScanSpy.mockClear();
+    await act(async () => {
+      stream.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-comment-delete',
+          files: files.map((f) => ({ ...f })),
+          viewed: { 'src/file-0.ts': viewedEntry },
+          comments: [],
+        }),
+      );
+    });
+    await flushMicrotasks();
+    expect(fileDiffRenderSpy.mock.calls.length).toBe(1);
+    expect(fileDiffCardRenderSpy.mock.calls.length).toBe(1);
+    expect(eagerLoadScanSpy.mock.calls.length).toBe(0);
+    expect(
+      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff?.name,
+    ).toBe('src/file-3.ts');
+  });
+
+  it('directs viewed and comment API mutations to the newly active repoRoot and branch after repo switch and branch change', async () => {
+    const repoA = {
+      name: 'repo-a',
+      repoRoot: '/repo-a',
+      branch: 'feat/alpha',
+      headSha: 'aaaaaaa111111111111111111111111111111111',
+    };
+    const repoB = {
+      name: 'repo-b',
+      repoRoot: '/repo-b',
+      branch: 'feat/beta',
+      headSha: 'bbbbbbb222222222222222222222222222222222',
+    };
+    const repoBUpdatedBranch = {
+      ...repoB,
+      branch: 'feat/beta-v2',
+    };
+
+    const streams: MockSseStream[] = [];
+    const viewedPayloads: Array<{
+      repoRoot: string;
+      branch: string;
+      filePath: string;
+      viewed: boolean;
+    }> = [];
+    const addCommentPayloads: Array<{
+      repoRoot: string;
+      branch: string;
+      filePath: string;
+      body: string;
+    }> = [];
+
+    window.history.replaceState({}, '', '/?conversationId=c1&repo=/repo-a');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const reqBody = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+          const s = createMockSseStream(init?.signal);
+          streams.push(s);
+          const isRepoB = reqBody.repoRoot === '/repo-b';
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: isRepoB ? 'etag-b1' : 'etag-a1',
+              repos: [repoA, repoB],
+              activeRepo: isRepoB ? repoB : repoA,
+              files: [
+                makeFile({
+                  path: isRepoB ? 'src/b.ts' : 'src/a.ts',
+                  contentHash: isRepoB ? 'hash-b' : 'hash-a',
+                }),
+              ],
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/viewed') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            repoRoot: string;
+            branch: string;
+            filePath: string;
+            shaOrHash: string;
+            viewed: boolean;
+          };
+          viewedPayloads.push({
+            repoRoot: body.repoRoot,
+            branch: body.branch,
+            filePath: body.filePath,
+            viewed: body.viewed,
+          });
+          return jsonResponse({
+            viewed: body.viewed
+              ? {
+                  [body.filePath]: {
+                    shaOrHash: body.shaOrHash,
+                    viewedAt: '2026-12-25T00:00:00Z',
+                  },
+                }
+              : {},
+          });
+        }
+        if (url === '/api/review/comments/add') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            repoRoot: string;
+            branch: string;
+            filePath: string;
+            body: string;
+          };
+          addCommentPayloads.push({
+            repoRoot: body.repoRoot,
+            branch: body.branch,
+            filePath: body.filePath,
+            body: body.body,
+          });
+          return jsonResponse({
+            comment: makeComment({
+              id: `c-${addCommentPayloads.length}`,
+              filePath: body.filePath,
+              body: body.body,
+            }),
+          });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Switch repository to /repo-b via TopBar repo selector
+    const repoSelect = container.querySelector(
+      'select[aria-label="Repository"]',
+    ) as HTMLSelectElement | null;
+    expect(repoSelect).not.toBeNull();
+    await act(async () => {
+      repoSelect!.value = '/repo-b';
+      repoSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    // Toggle viewed on src/b.ts -> must target /repo-b and feat/beta
+    const viewedCheckbox = container.querySelector(
+      'section[aria-label="src/b.ts"] input[type="checkbox"]',
+    ) as HTMLInputElement | null;
+    expect(viewedCheckbox).not.toBeNull();
+    await act(async () => {
+      viewedCheckbox!.click();
+    });
+    await flushMicrotasks();
+
+    expect(viewedPayloads).toEqual([
+      {
+        repoRoot: '/repo-b',
+        branch: 'feat/beta',
+        filePath: 'src/b.ts',
+        viewed: true,
+      },
+    ]);
+
+    // Push a branch change over SSE on /repo-b (feat/beta -> feat/beta-v2)
+    const activeStream = streams[streams.length - 1];
+    await act(async () => {
+      activeStream.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-b2',
+          repos: [repoA, repoBUpdatedBranch],
+          activeRepo: repoBUpdatedBranch,
+          files: [makeFile({ path: 'src/b.ts', contentHash: 'hash-b' })],
+          viewed: {
+            'src/b.ts': {
+              shaOrHash: 'hash-b',
+              viewedAt: '2026-12-25T00:00:00Z',
+            },
+          },
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // Add a file-level comment on src/b.ts -> must target /repo-b and feat/beta-v2
+    const commentBtn = Array.from(
+      container.querySelectorAll('section[aria-label="src/b.ts"] button'),
+    ).find((b) => b.textContent?.trim() === 'Comment on File') as HTMLButtonElement | undefined;
+    expect(commentBtn).toBeDefined();
+    await act(async () => {
+      commentBtn!.click();
+    });
+    const textarea = container.querySelector(
+      'section[aria-label="src/b.ts"] textarea',
+    ) as HTMLTextAreaElement | null;
+    expect(textarea).not.toBeNull();
+    await act(async () => {
+      setNativeTextareaValue(textarea!, 'Comment on updated branch');
+    });
+    const submitBtn = Array.from(
+      container.querySelectorAll('section[aria-label="src/b.ts"] button'),
+    ).find((b) => b.textContent?.trim() === 'Add file comment') as HTMLButtonElement | undefined;
+    expect(submitBtn).toBeDefined();
+    await act(async () => {
+      submitBtn!.click();
+    });
+    await flushMicrotasks();
+
+    expect(addCommentPayloads).toEqual([
+      {
+        repoRoot: '/repo-b',
+        branch: 'feat/beta-v2',
+        filePath: 'src/b.ts',
+        body: 'Comment on updated branch',
+      },
+    ]);
+  });
+
+  it('supports adding, editing, resolving, and deleting inline comments without stale closures', async () => {
+    const addCalls: Array<{ repoRoot: string; branch: string; body: string }> = [];
+    const updateCalls: Array<{
+      repoRoot: string;
+      branch: string;
+      id: string;
+      body?: string;
+      resolved?: boolean;
+    }> = [];
+    const deleteCalls: Array<{ repoRoot: string; branch: string; id: string }> = [];
+
+    let storedComment: ReviewComment | null = null;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-c1',
+              files: [makeFile({ path: 'src/a.ts', contentHash: 'hash-a' })],
+              comments: [],
+            }),
+          );
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/comments/add') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            repoRoot: string;
+            branch: string;
+            filePath: string;
+            side: 'additions' | 'deletions';
+            lineNumber: number;
+            body: string;
+          };
+          addCalls.push({ repoRoot: body.repoRoot, branch: body.branch, body: body.body });
+          storedComment = makeComment({
+            id: 'c-life-1',
+            filePath: body.filePath,
+            side: body.side,
+            lineNumber: body.lineNumber,
+            quote: 'const a = 1;',
+            body: body.body,
+            resolved: false,
+          });
+          return jsonResponse({ comment: storedComment });
+        }
+        if (url === '/api/review/comments/update') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            repoRoot: string;
+            branch: string;
+            id: string;
+            body?: string;
+            resolved?: boolean;
+          };
+          updateCalls.push(body);
+          storedComment = {
+            ...(storedComment ?? makeComment({ id: body.id })),
+            ...(body.body !== undefined ? { body: body.body } : {}),
+            ...(body.resolved !== undefined ? { resolved: body.resolved } : {}),
+          };
+          return jsonResponse({ comment: storedComment });
+        }
+        if (url === '/api/review/comments/delete') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            repoRoot: string;
+            branch: string;
+            id: string;
+          };
+          deleteCalls.push(body);
+          storedComment = null;
+          return jsonResponse({ deleted: true });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    // Trigger inline line selection via FileDiff options.onLineSelectionEnd
+    const lastRenderProps = fileDiffRenderSpy.mock.calls[
+      fileDiffRenderSpy.mock.calls.length - 1
+    ]?.[0] as {
+      options?: {
+        onLineSelectionEnd?: (range: {
+          side: 'additions' | 'deletions';
+          start: number;
+          end: number;
+        }) => void;
+      };
+    };
+    expect(lastRenderProps?.options?.onLineSelectionEnd).toBeTypeOf('function');
+
+    await act(async () => {
+      lastRenderProps.options!.onLineSelectionEnd!({
+        side: 'additions',
+        start: 1,
+        end: 1,
+      });
+    });
+
+    // Submit inline comment
+    const composerTextarea = container.querySelector(
+      '[data-testid="mock-line-annotation"] textarea',
+    ) as HTMLTextAreaElement | null;
+    expect(composerTextarea).not.toBeNull();
+    await act(async () => {
+      setNativeTextareaValue(composerTextarea!, 'First inline note');
+    });
+    const addBtn = Array.from(
+      container.querySelectorAll('[data-testid="mock-line-annotation"] button'),
+    ).find((b) => b.textContent?.trim() === 'Add comment') as HTMLButtonElement | undefined;
+    expect(addBtn).toBeDefined();
+    await act(async () => {
+      addBtn!.click();
+    });
+    await flushMicrotasks();
+
+    expect(addCalls).toEqual([
+      { repoRoot: '/repo', branch: 'feat/test', body: 'First inline note' },
+    ]);
+    expect(container.textContent).toContain('First inline note');
+
+    // Edit inline comment
+    const editBtn = Array.from(
+      container.querySelectorAll('[data-testid="mock-line-annotation"] button'),
+    ).find((b) => b.textContent?.trim() === 'Edit') as HTMLButtonElement | undefined;
+    expect(editBtn).toBeDefined();
+    await act(async () => {
+      editBtn!.click();
+    });
+    const editTextarea = container.querySelector(
+      'textarea[aria-label="Edit comment"]',
+    ) as HTMLTextAreaElement | null;
+    expect(editTextarea).not.toBeNull();
+    await act(async () => {
+      setNativeTextareaValue(editTextarea!, 'Updated inline note');
+    });
+    const saveBtn = Array.from(
+      container.querySelectorAll('[data-testid="mock-line-annotation"] button'),
+    ).find((b) => b.textContent?.trim() === 'Save') as HTMLButtonElement | undefined;
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      saveBtn!.click();
+    });
+    await flushMicrotasks();
+
+    expect(updateCalls[0]).toEqual({
+      repoRoot: '/repo',
+      branch: 'feat/test',
+      id: 'c-life-1',
+      body: 'Updated inline note',
+    });
+    expect(container.textContent).toContain('Updated inline note');
+
+    // Resolve inline comment
+    const resolveBtn = Array.from(
+      container.querySelectorAll('[data-testid="mock-line-annotation"] button'),
+    ).find((b) => b.textContent?.trim() === 'Resolve') as HTMLButtonElement | undefined;
+    expect(resolveBtn).toBeDefined();
+    await act(async () => {
+      resolveBtn!.click();
+    });
+    await flushMicrotasks();
+
+    expect(updateCalls[1]).toEqual({
+      repoRoot: '/repo',
+      branch: 'feat/test',
+      id: 'c-life-1',
+      resolved: true,
+    });
+    expect(container.textContent).toContain('Resolved');
+
+    // Delete inline comment
+    const deleteBtn = Array.from(
+      container.querySelectorAll('[data-testid="mock-line-annotation"] button'),
+    ).find((b) => b.textContent?.trim() === 'Delete') as HTMLButtonElement | undefined;
+    expect(deleteBtn).toBeDefined();
+    await act(async () => {
+      deleteBtn!.click();
+    });
+    const confirmBtn = Array.from(
+      container.querySelectorAll('[data-testid="mock-line-annotation"] button'),
+    ).find((b) => b.textContent?.trim() === 'Confirm') as HTMLButtonElement | undefined;
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn!.click();
+    });
+    await flushMicrotasks();
+
+    expect(deleteCalls).toEqual([{ repoRoot: '/repo', branch: 'feat/test', id: 'c-life-1' }]);
+    expect(container.textContent).not.toContain('Updated inline note');
   });
 });
