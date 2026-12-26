@@ -167,7 +167,7 @@
    */
   function groupTodosByLane(todos, lanes) {
     const laneList = Array.isArray(lanes) && lanes.length > 0 ? lanes : DEFAULT_BOARD_LANES;
-    const buckets = {};
+    const buckets = Object.create(null);
     for (const lane of laneList) {
       buckets[lane.id] = [];
     }
@@ -178,7 +178,7 @@
         continue;
       }
       const laneId = resolveTodoLaneId(todo, laneList);
-      if (Object.prototype.hasOwnProperty.call(buckets, laneId)) {
+      if (buckets[laneId]) {
         buckets[laneId].push({ todo, index: i });
       }
     }
@@ -196,9 +196,53 @@
         }
         return a.index - b.index;
       });
-      grouped[lane.id] = entries.map((entry) => entry.todo);
+      Object.defineProperty(grouped, lane.id, {
+        value: entries.map((entry) => entry.todo),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return grouped;
+  }
+
+  function stripInlineLinksAndImages(input) {
+    let out = '';
+    let i = 0;
+    let nextBracket = -1;
+    let nextParen = -1;
+    const len = input.length;
+    while (i < len) {
+      const isImage = input[i] === '!' && i + 1 < len && input[i + 1] === '[';
+      if (isImage || input[i] === '[') {
+        const labelStart = isImage ? i + 2 : i + 1;
+        if (nextBracket < labelStart) {
+          nextBracket = input.indexOf(']', labelStart);
+        }
+        if (nextBracket === -1) {
+          out += input.slice(i);
+          break;
+        }
+        if (nextBracket + 1 < len && input[nextBracket + 1] === '(') {
+          const urlStart = nextBracket + 2;
+          if (nextParen < urlStart) {
+            nextParen = input.indexOf(')', urlStart);
+          }
+          if (nextParen === -1) {
+            out += input.slice(i);
+            break;
+          }
+          if (isImage || nextBracket > labelStart) {
+            out += input.slice(labelStart, nextBracket);
+            i = nextParen + 1;
+            continue;
+          }
+        }
+      }
+      out += input[i];
+      i += 1;
+    }
+    return out;
   }
 
   /**
@@ -210,7 +254,10 @@
     if (typeof markdown !== 'string') {
       return '';
     }
-    const lines = markdown.split(/\r?\n/);
+    const MAX_PREVIEW_INPUT = 4000;
+    const sample =
+      markdown.length > MAX_PREVIEW_INPUT ? markdown.slice(0, MAX_PREVIEW_INPUT) : markdown;
+    const lines = sample.split(/\r?\n/);
     const cleaned = [];
     for (const rawLine of lines) {
       let line = rawLine;
@@ -218,13 +265,20 @@
         continue;
       }
       line = line.replace(/^\s*(?:>\s*)+/, '');
-      line = line.replace(/^\s{0,3}#{1,6}[ \t]+/, '').replace(/[ \t]+#+\s*$/, '');
+      if (/^\s{0,3}#{1,6}[ \t]+/.test(line)) {
+        line = line.replace(/^\s{0,3}#{1,6}[ \t]+/, '').trimEnd();
+        let end = line.length;
+        while (end > 0 && line[end - 1] === '#') {
+          end -= 1;
+        }
+        if (end < line.length && (end === 0 || line[end - 1] === ' ' || line[end - 1] === '\t')) {
+          line = line.slice(0, end).trimEnd();
+        }
+      }
       line = line.replace(/^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s+/, '');
       cleaned.push(line);
     }
-    let text = cleaned.join(' ');
-    text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
-    text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    let text = stripInlineLinksAndImages(cleaned.join(' '));
     text = text.replace(/`([^`\n]+)`/g, '$1').replace(/`/g, '');
     text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, '$1');
     text = text.replace(/___([^_\n]+)___/g, '$1');

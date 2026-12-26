@@ -203,6 +203,25 @@ test('groupTodosByLane groups into plain object sorted by numeric order then ori
   assert.deepEqual(groupTodosByLane([], lanes), { todo: [], doing: [], done: [] });
 });
 
+test('groupTodosByLane safely handles __proto__ lane ID without mutating prototypes', () => {
+  const lanes = [
+    { id: '__proto__', title: 'Proto Lane', role: 'default' },
+    { id: 'done', title: 'Done', role: 'done' },
+  ];
+  const todos = [{ id: 'p1', text: 'In proto lane', done: false, laneId: '__proto__', order: 0 }];
+
+  const protoSnapshot = Object.keys(Object.prototype);
+  const grouped = groupTodosByLane(todos, lanes);
+
+  assert.equal(Object.getPrototypeOf(grouped), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(grouped, '__proto__'), true);
+  assert.deepEqual(
+    grouped['__proto__'].map((t) => t.id),
+    ['p1'],
+  );
+  assert.deepEqual(Object.keys(Object.prototype), protoSnapshot);
+});
+
 test('stripMarkdownPreview strips common Markdown syntax into clean single-line text', () => {
   assert.equal(stripMarkdownPreview('# Heading One'), 'Heading One');
   assert.equal(stripMarkdownPreview('### Subheading ###'), 'Subheading');
@@ -243,6 +262,27 @@ test('stripMarkdownPreview strips common Markdown syntax into clean single-line 
   assert.equal(stripMarkdownPreview(null), '');
   assert.equal(stripMarkdownPreview(undefined), '');
   assert.equal(stripMarkdownPreview(42), '');
+});
+
+test('stripMarkdownPreview preserves trailing # on non-headings and stays linear on adversarial inputs', () => {
+  assert.equal(stripMarkdownPreview('C# and F #'), 'C# and F #');
+  assert.equal(stripMarkdownPreview('### Subheading ###'), 'Subheading');
+
+  const hashBomb = ' '.repeat(30000) + '#'.repeat(5000) + 'x';
+  const t0 = performance.now();
+  const hashResult = stripMarkdownPreview(hashBomb);
+  const hashMs = performance.now() - t0;
+  assert.ok(hashMs < 50, `hashBomb took ${hashMs.toFixed(2)}ms`);
+  assert.equal(typeof hashResult, 'string');
+  assert.ok(hashResult.length <= 4000);
+
+  const linkBomb = '!['.repeat(15000);
+  const t1 = performance.now();
+  const linkResult = stripMarkdownPreview(linkBomb);
+  const linkMs = performance.now() - t1;
+  assert.ok(linkMs < 50, `linkBomb took ${linkMs.toFixed(2)}ms`);
+  assert.equal(typeof linkResult, 'string');
+  assert.ok(linkResult.length <= 4000);
 });
 
 test('formatMarkdown preserves v1 flat output in list mode and indents descriptions', () => {
