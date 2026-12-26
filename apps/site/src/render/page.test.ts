@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { AgyCatalog, CatalogPlugin } from 'virtual:agy-catalog';
 import { renderPage } from './page';
 
-function makePlugin(overrides: Partial<CatalogPlugin> & Pick<CatalogPlugin, 'name'>): CatalogPlugin {
+function makePlugin(
+  overrides: Partial<CatalogPlugin> & Pick<CatalogPlugin, 'name'>,
+): CatalogPlugin {
   const version = overrides.version ?? '1.0.0';
   const archiveName = `${overrides.name}-v${version}.zip`;
   const zipUrl = `https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/${archiveName}`;
@@ -32,8 +34,7 @@ const sampleCatalog: AgyCatalog = {
   owner: 'ankemp',
   repositoryUrl: 'https://github.com/ankemp/agy-plugins',
   releasesUrl: 'https://github.com/ankemp/agy-plugins/releases',
-  marketplaceRawUrl:
-    'https://raw.githubusercontent.com/ankemp/agy-plugins/main/marketplace.json',
+  marketplaceRawUrl: 'https://raw.githubusercontent.com/ankemp/agy-plugins/main/marketplace.json',
   plugins: [
     makePlugin({
       name: 'agy-project-manager',
@@ -118,11 +119,7 @@ describe('renderPage', () => {
   it('renders all 3 plugin deep-dive sections in canonical order with logos, theme-switched screenshots, metadata, and flat-archive CLI install blocks', () => {
     const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins/', 'light'));
     const sections = Array.from(doc.querySelectorAll('section.plugin-section'));
-    expect(sections.map((el) => el.id)).toEqual([
-      'review-board',
-      'todo',
-      'project-manager',
-    ]);
+    expect(sections.map((el) => el.id)).toEqual(['review-board', 'todo', 'project-manager']);
 
     const expected = [
       {
@@ -232,13 +229,15 @@ describe('renderPage', () => {
     const rows = Array.from(installSection.querySelectorAll('tbody tr'));
     expect(rows.length).toBe(3);
 
-    const targets = ['#install-agy-review-board', '#install-agy-todo', '#install-agy-project-manager'];
+    const targets = [
+      '#install-agy-review-board',
+      '#install-agy-todo',
+      '#install-agy-project-manager',
+    ];
     rows.forEach((row, index) => {
-      const plugin = [
-        sampleCatalog.plugins[2],
-        sampleCatalog.plugins[1],
-        sampleCatalog.plugins[0],
-      ][index];
+      const plugin = [sampleCatalog.plugins[2], sampleCatalog.plugins[1], sampleCatalog.plugins[0]][
+        index
+      ];
       expect(row.textContent).toContain(plugin.displayName);
       expect(row.textContent).toContain(`v${plugin.version}`);
       expect(row.querySelector(`a[href="${plugin.zipUrl}"]`)).not.toBeNull();

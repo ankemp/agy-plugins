@@ -203,8 +203,7 @@ export async function handlePurgeArchivedConversationsTool(
       text = `Purged ${res.deletedCount} archived conversation(s) (${res.freedBytes} bytes), with ${errCount} error(s): ${res.errors?.[0]?.message || 'unknown error'}`;
     } else {
       text =
-        res.errors?.[0]?.message ||
-        `Failed to purge archived conversations for ${args.projectId}.`;
+        res.errors?.[0]?.message || `Failed to purge archived conversations for ${args.projectId}.`;
     }
   } else if (res.dryRun) {
     text = `Preview: ${res.matchedCount} archived conversation(s) matched (${res.matchedBytes} bytes).`;
@@ -261,7 +260,8 @@ export function createMcpServer(options = {}) {
     'open_project_manager',
     {
       title: 'Projects',
-      description: 'Open the AGY Project Manager UI and return a lightweight summary of projects, environments, and cruft.',
+      description:
+        'Open the AGY Project Manager UI and return a lightweight summary of projects, environments, and cruft.',
       inputSchema: {
         projectFilter: z.string().optional(),
       },
@@ -342,7 +342,8 @@ export function createMcpServer(options = {}) {
     'app_delete_environment',
     {
       title: 'Delete Environment',
-      description: 'Delete an environment and its worktrees (or force-delete an unmerged branch) from the MCP App UI.',
+      description:
+        'Delete an environment and its worktrees (or force-delete an unmerged branch) from the MCP App UI.',
       inputSchema: {
         projectId: z.string().optional(),
         envId: z.string().optional(),
@@ -364,7 +365,8 @@ export function createMcpServer(options = {}) {
     'app_prune_orphans',
     {
       title: 'Prune Orphans',
-      description: 'Prune missing environment references or remove unreferenced disk worktrees from the MCP App UI.',
+      description:
+        'Prune missing environment references or remove unreferenced disk worktrees from the MCP App UI.',
       inputSchema: {
         mode: z.enum(['missing-env', 'unreferenced-worktree']),
         projectId: z.string().optional(),
@@ -384,7 +386,8 @@ export function createMcpServer(options = {}) {
     'app_cleanup_cruft',
     {
       title: 'Cleanup Cruft',
-      description: 'Delete selected project JSON backup files and empty worktree directories from the MCP App UI.',
+      description:
+        'Delete selected project JSON backup files and empty worktree directories from the MCP App UI.',
       inputSchema: {
         backupPaths: z.array(z.string().min(1)).optional(),
         emptyDirPaths: z.array(z.string().min(1)).optional(),
@@ -399,7 +402,8 @@ export function createMcpServer(options = {}) {
     'app_purge_archived_chats',
     {
       title: 'Purge Archived Conversations',
-      description: 'Preview or permanently delete archived conversations older than a threshold for a project from the MCP App UI.',
+      description:
+        'Preview or permanently delete archived conversations older than a threshold for a project from the MCP App UI.',
       inputSchema: {
         projectId: z.string().trim().min(1),
         amount: z.number().int().min(1).max(3650),

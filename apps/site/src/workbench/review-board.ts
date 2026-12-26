@@ -39,7 +39,11 @@ const PIVOT_VIEWS: Record<ReviewPivot, PivotView> = {
     label: 'Worker',
     summary: 'Worker workbench-core: 2 files in progress (+48 / -10)',
     files: [
-      { path: 'src/workbench/index.ts', delta: '+20 / -6', note: 'Tab switching and mount cleanup' },
+      {
+        path: 'src/workbench/index.ts',
+        delta: '+20 / -6',
+        note: 'Tab switching and mount cleanup',
+      },
       { path: 'src/lib/theme.ts', delta: '+28 / -4', note: 'Safe localStorage fallback' },
     ],
   },
@@ -57,7 +61,11 @@ const PIVOT_VIEWS: Record<ReviewPivot, PivotView> = {
     label: 'Round',
     summary: 'Round 2: 2 files changed since the Stop hook review (+16 / -4)',
     files: [
-      { path: 'src/styles/tokens.css', delta: '+10 / -2', note: 'Muted text contrast in dark mode' },
+      {
+        path: 'src/styles/tokens.css',
+        delta: '+10 / -2',
+        note: 'Muted text contrast in dark mode',
+      },
       { path: 'assets/header-after.svg', delta: '+6 / -2', note: 'Aligned divider baseline' },
     ],
   },

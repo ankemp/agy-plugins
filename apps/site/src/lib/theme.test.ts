@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bindCopyButtons, copyText } from './clipboard';
-import {
-  THEME_STORAGE_KEY,
-  applyTheme,
-  initThemeController,
-  readStoredTheme,
-} from './theme';
+import { THEME_STORAGE_KEY, applyTheme, initThemeController, readStoredTheme } from './theme';
 
 function createMemoryStorage(initial?: Record<string, string>) {
   const map = new Map<string, string>(Object.entries(initial ?? {}));

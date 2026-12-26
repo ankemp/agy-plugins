@@ -124,7 +124,9 @@
   font-size: var(--text-xs);
   font-weight: 500;
   white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 
 .pivotTab:hover {
@@ -192,7 +194,9 @@
   font-size: var(--text-xs);
   font-weight: 500;
   white-space: nowrap;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
 }
 
 .btn:hover {

@@ -62,7 +62,9 @@ function resolveNextVersion(currentVersion, requested) {
 
   if (BUMP_KEYWORDS.has(requested)) {
     if (cur.pre) {
-      fail(`Cannot apply "${requested}" bump to prerelease version "${currentVersion}"; pass an explicit semver.`);
+      fail(
+        `Cannot apply "${requested}" bump to prerelease version "${currentVersion}"; pass an explicit semver.`,
+      );
     }
     if (requested === 'patch') return `${cur.major}.${cur.minor}.${cur.patch + 1}`;
     if (requested === 'minor') return `${cur.major}.${cur.minor + 1}.0`;
@@ -74,7 +76,9 @@ function resolveNextVersion(currentVersion, requested) {
     fail(`Invalid --version "${requested}". Use X.Y.Z (e.g. 1.0.1) or patch|minor|major.`);
   }
   if (compareSemver(normalized, currentVersion) <= 0) {
-    fail(`Target version "${normalized}" must be strictly greater than current version "${currentVersion}".`);
+    fail(
+      `Target version "${normalized}" must be strictly greater than current version "${currentVersion}".`,
+    );
   }
   return normalized;
 }
@@ -161,10 +165,7 @@ function parseArgs(argv, knownPlugins) {
 }
 
 function collectVersionFiles(pluginDir) {
-  const files = [
-    path.join(pluginDir, 'plugin.json'),
-    path.join(pluginDir, 'package.json'),
-  ];
+  const files = [path.join(pluginDir, 'plugin.json'), path.join(pluginDir, 'package.json')];
   const sidecarsDir = path.join(pluginDir, 'sidecars');
   if (fs.existsSync(sidecarsDir)) {
     for (const entry of fs.readdirSync(sidecarsDir, { withFileTypes: true })) {
@@ -266,7 +267,9 @@ console.log(`  Files:`);
 for (const f of filesToUpdate) {
   console.log(`    - ${path.relative(repoRoot, f)}`);
 }
-console.log(`  Verify:  pnpm nx run-many -p ${opts.plugin} -t typecheck,build,test,validate --output-style=stream`);
+console.log(
+  `  Verify:  pnpm nx run-many -p ${opts.plugin} -t typecheck,build,test,validate --output-style=stream`,
+);
 console.log(`  Package: node scripts/zip-plugins.mjs ${opts.plugin}`);
 console.log(`  Commit:  chore(release): bump ${opts.plugin} to ${nextVersion}`);
 console.log(`  Push:    ${opts.noPush ? 'skipped (--no-push)' : `origin main ${tag}`}`);
@@ -290,7 +293,15 @@ delete verifyEnv.AGY_SKIP_CLI_VALIDATE;
 
 runInherit(
   'pnpm',
-  ['nx', 'run-many', '-p', opts.plugin, '-t', 'typecheck,build,test,validate', '--output-style=stream'],
+  [
+    'nx',
+    'run-many',
+    '-p',
+    opts.plugin,
+    '-t',
+    'typecheck,build,test,validate',
+    '--output-style=stream',
+  ],
   { env: verifyEnv },
 );
 

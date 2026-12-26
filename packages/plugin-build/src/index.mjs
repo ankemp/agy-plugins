@@ -155,9 +155,7 @@ export function validateSelfContainedHtml(htmlPath, options = {}) {
     errors.push(`HTML file is empty: ${htmlPath}`);
   }
   if (buf.length >= maxBytes) {
-    errors.push(
-      `HTML file exceeds ${maxBytes} bytes (${buf.length} bytes): ${htmlPath}`,
-    );
+    errors.push(`HTML file exceeds ${maxBytes} bytes (${buf.length} bytes): ${htmlPath}`);
   }
   const html = buf.toString('utf8');
   if (/<script\b[^>]*\bsrc\s*=/i.test(html)) {
@@ -215,7 +213,9 @@ export async function buildInlineHtml({
 
   const byteSize = Buffer.byteLength(outputHtml, 'utf8');
   if (byteSize === 0 || byteSize >= maxBytes) {
-    throw new Error(`Built HTML byte size out of bounds (0 < ${byteSize} < ${maxBytes}): ${outPath}`);
+    throw new Error(
+      `Built HTML byte size out of bounds (0 < ${byteSize} < ${maxBytes}): ${outPath}`,
+    );
   }
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
@@ -343,7 +343,11 @@ export function validatePluginBundle(pluginDir, options = {}) {
       errors.push(`Invalid JSON in mcp_config.json: ${err.message}`);
     }
     if (mcp !== undefined) {
-      if (!isPlainObject(mcp) || !isPlainObject(mcp.mcpServers) || Object.keys(mcp.mcpServers).length === 0) {
+      if (
+        !isPlainObject(mcp) ||
+        !isPlainObject(mcp.mcpServers) ||
+        Object.keys(mcp.mcpServers).length === 0
+      ) {
         errors.push('mcp_config.json must contain a non-empty mcpServers object');
       } else {
         const serialized = JSON.stringify(mcp);
@@ -359,7 +363,9 @@ export function validatePluginBundle(pluginDir, options = {}) {
             for (const [k, v] of Object.entries(def.env)) {
               if (/(TOKEN|SECRET|PASSWORD)/i.test(k)) {
                 if (typeof v !== 'string' || !/^\$\{[A-Z0-9_]+\}$/.test(v)) {
-                  errors.push(`mcp_config.json server "${serverName}" env "${k}" must reference a \${VAR} placeholder`);
+                  errors.push(
+                    `mcp_config.json server "${serverName}" env "${k}" must reference a \${VAR} placeholder`,
+                  );
                 }
               }
             }

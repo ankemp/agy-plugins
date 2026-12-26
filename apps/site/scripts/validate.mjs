@@ -65,7 +65,9 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
       continue;
     }
     if (!rawRef.startsWith(base)) {
-      fail(`Local asset ref "${rawRef}" in dist/site/index.html does not start with base "${base}"`);
+      fail(
+        `Local asset ref "${rawRef}" in dist/site/index.html does not start with base "${base}"`,
+      );
       continue;
     }
     const cleanRef = rawRef.split(/[?#]/, 1)[0];
@@ -99,7 +101,9 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
     combinedHtmlAndJs += `\n${content}`;
 
     if (/["'`]\/(?:screenshots|assets)\//.test(content)) {
-      fail(`Unprefixed root-absolute /screenshots/ or /assets/ literal found in ${path.relative(repoRoot, jsFile)}`);
+      fail(
+        `Unprefixed root-absolute /screenshots/ or /assets/ literal found in ${path.relative(repoRoot, jsFile)}`,
+      );
     }
   }
 
@@ -145,7 +149,9 @@ for (const filePath of authoredFiles) {
     fail(`Em-dash (\\u2014) found in authored source: ${path.relative(repoRoot, filePath)}`);
   }
   if (source.includes(' \u2013 ')) {
-    fail(`Spaced en-dash ( \\u2013 ) found in authored source: ${path.relative(repoRoot, filePath)}`);
+    fail(
+      `Spaced en-dash ( \\u2013 ) found in authored source: ${path.relative(repoRoot, filePath)}`,
+    );
   }
 }
 

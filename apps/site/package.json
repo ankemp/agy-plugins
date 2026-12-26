@@ -7,6 +7,8 @@
     "node": ">=22.20.0"
   },
   "scripts": {
+    "lint": "biome lint .",
+    "format:check": "biome format .",
     "build": "vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test scripts/*.test.mjs && vitest run",
@@ -21,17 +23,23 @@
     "vitest": "5.1.2"
   },
   "nx": {
-    "tags": ["type:app"],
+    "tags": [
+      "type:app"
+    ],
     "targets": {
       "build": {
         "dependsOn": [],
-        "outputs": ["{workspaceRoot}/dist/site"],
+        "outputs": [
+          "{workspaceRoot}/dist/site"
+        ],
         "inputs": [
           "production",
           "{workspaceRoot}/marketplace.json",
           "{workspaceRoot}/plugins/*/plugin.json",
           "{workspaceRoot}/plugins/*/assets/logo.svg",
-          { "env": "SITE_BASE" }
+          {
+            "env": "SITE_BASE"
+          }
         ]
       },
       "test": {
@@ -41,18 +49,27 @@
           "{workspaceRoot}/marketplace.json",
           "{workspaceRoot}/plugins/*/plugin.json",
           "{workspaceRoot}/plugins/*/assets/logo.svg",
-          { "env": "SITE_BASE" }
+          {
+            "env": "SITE_BASE"
+          }
         ]
       },
       "validate": {
-        "dependsOn": ["build"],
+        "dependsOn": [
+          "build"
+        ],
         "inputs": [
           "production",
           "{workspaceRoot}/marketplace.json",
           "{workspaceRoot}/plugins/*/plugin.json",
           "{workspaceRoot}/plugins/*/assets/logo.svg",
-          { "env": "SITE_BASE" },
-          { "dependentTasksOutputFiles": "**/*", "transitive": false }
+          {
+            "env": "SITE_BASE"
+          },
+          {
+            "dependentTasksOutputFiles": "**/*",
+            "transitive": false
+          }
         ]
       }
     }

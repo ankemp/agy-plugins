@@ -6,10 +6,7 @@ import type { BaseRefInfo } from '../api/types';
 import { BaseRefCombobox } from './BaseRefCombobox';
 
 function setInputValue(input: HTMLInputElement, value: string): void {
-  const nativeSetter = Object.getOwnPropertyDescriptor(
-    HTMLInputElement.prototype,
-    'value',
-  )?.set;
+  const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
   nativeSetter?.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
@@ -75,7 +72,11 @@ describe('BaseRefCombobox', () => {
 
     await act(async () => {
       root.render(
-        <BaseRefCombobox baseRefInfo={info} currentBranch="feat/child" onChangeBaseRef={onChange} />,
+        <BaseRefCombobox
+          baseRefInfo={info}
+          currentBranch="feat/child"
+          onChangeBaseRef={onChange}
+        />,
       );
     });
 
@@ -119,7 +120,11 @@ describe('BaseRefCombobox', () => {
 
     await act(async () => {
       root.render(
-        <BaseRefCombobox baseRefInfo={info} currentBranch="feat/auth-ui" onChangeBaseRef={onChange} />,
+        <BaseRefCombobox
+          baseRefInfo={info}
+          currentBranch="feat/auth-ui"
+          onChangeBaseRef={onChange}
+        />,
       );
     });
 
@@ -306,11 +311,15 @@ describe('BaseRefCombobox', () => {
       setInputValue(input, 'dev');
     });
 
-    const clearBtn = container.querySelector('button[aria-label="Clear search"]') as HTMLButtonElement;
+    const clearBtn = container.querySelector(
+      'button[aria-label="Clear search"]',
+    ) as HTMLButtonElement;
     expect(clearBtn).not.toBeNull();
     expect(clearBtn.tabIndex).toBe(-1);
 
-    const options = Array.from(container.querySelectorAll('[role="option"]')) as HTMLButtonElement[];
+    const options = Array.from(
+      container.querySelectorAll('[role="option"]'),
+    ) as HTMLButtonElement[];
     expect(options.length).toBeGreaterThan(0);
     for (const opt of options) {
       expect(opt.tabIndex).toBe(-1);
@@ -353,7 +362,9 @@ describe('BaseRefCombobox', () => {
     document.body.appendChild(externalBtn);
     externalBtn.focus();
     await act(async () => {
-      document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, target: externalBtn } as MouseEventInit));
+      document.dispatchEvent(
+        new MouseEvent('mousedown', { bubbles: true, target: externalBtn } as MouseEventInit),
+      );
     });
     expect(comboboxRoot.getAttribute('data-combobox-open')).toBeNull();
 

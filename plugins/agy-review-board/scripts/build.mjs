@@ -1,12 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  bundleBrowserEntry,
-  bundleNodeEntry,
-  cleanDir,
-  copyFiltered,
-} from '@agy/plugin-build';
+import { bundleBrowserEntry, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
 import { CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(import.meta.dirname, '..');

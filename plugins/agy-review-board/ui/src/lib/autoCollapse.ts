@@ -6,12 +6,7 @@ export const LAZY_LINE_THRESHOLD = 4000;
 export const MAX_EAGER_FILES = 15;
 export const LARGE_FILE_LINE_THRESHOLD = 800;
 
-export type AutoCollapseReason =
-  | 'deleted'
-  | 'lockfile'
-  | 'generated'
-  | 'binary'
-  | 'large';
+export type AutoCollapseReason = 'deleted' | 'lockfile' | 'generated' | 'binary' | 'large';
 
 export interface AutoCollapseResult {
   collapsed: boolean;

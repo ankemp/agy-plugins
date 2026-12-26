@@ -47,7 +47,8 @@ const WORKTREES: readonly WorktreeItem[] = [
     state: 'missing',
     detail: 'Directory missing on disk',
     actionLabel: 'Prune',
-    consequence: 'This sample worktree directory is missing on disk, so pruning removes its stale git entry.',
+    consequence:
+      'This sample worktree directory is missing on disk, so pruning removes its stale git entry.',
   },
 ];
 

@@ -4,11 +4,7 @@ import { mountTodoDemo, renderTodoMarkup } from './todo';
 
 type WorkbenchTabId = 'review-board' | 'todo' | 'project-manager';
 
-const TAB_ORDER: readonly WorkbenchTabId[] = [
-  'review-board',
-  'todo',
-  'project-manager',
-];
+const TAB_ORDER: readonly WorkbenchTabId[] = ['review-board', 'todo', 'project-manager'];
 
 const TAB_LABELS: Record<WorkbenchTabId, string> = {
   'review-board': 'Review Board',

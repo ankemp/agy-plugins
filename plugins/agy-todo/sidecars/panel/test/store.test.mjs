@@ -92,18 +92,9 @@ test('2. Encoded file:// URIs decode spaces/UTF-8 and empty workspaceInput throw
 });
 
 test('3. Link URL normalization auto-prefixes schemes and rejects dangerous/invalid URLs', () => {
-  assert.equal(
-    normalizeLinkUrl('staging.example.com/app'),
-    'https://staging.example.com/app',
-  );
-  assert.equal(
-    normalizeLinkUrl('localhost:4800/graphql'),
-    'http://localhost:4800/graphql',
-  );
-  assert.equal(
-    normalizeLinkUrl('127.0.0.1:9229'),
-    'http://127.0.0.1:9229/',
-  );
+  assert.equal(normalizeLinkUrl('staging.example.com/app'), 'https://staging.example.com/app');
+  assert.equal(normalizeLinkUrl('localhost:4800/graphql'), 'http://localhost:4800/graphql');
+  assert.equal(normalizeLinkUrl('127.0.0.1:9229'), 'http://127.0.0.1:9229/');
   assert.equal(
     normalizeLinkUrl('https://docs.example.com/path?x=1#top'),
     'https://docs.example.com/path?x=1#top',

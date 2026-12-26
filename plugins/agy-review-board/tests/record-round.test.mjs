@@ -72,7 +72,13 @@ describe('hooks/record-round.mjs', () => {
     brainConvDir = path.join(appDataDir, 'brain', convId);
     dataDir = path.join(appDataDir, 'sidecar_data', PLUGIN_DIR_NAME, 'review', 'data');
     openRoundsPath = path.join(dataDir, 'open-rounds.json');
-    resultPath = path.join(dataDir, 'reviews', 'deadbeef1234', 'main-000000', 'round-1-result.json');
+    resultPath = path.join(
+      dataDir,
+      'reviews',
+      'deadbeef1234',
+      'main-000000',
+      'round-1-result.json',
+    );
     repoDir = path.join(tmpRoot, 'repo');
 
     fs.mkdirSync(brainConvDir, { recursive: true });

@@ -4,7 +4,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createTestSandbox, createGitRepoWithWorktree, writeProjectJson, createConversationDb, writeAnnotationPbtxt } from './helpers.mjs';
+import {
+  createTestSandbox,
+  createGitRepoWithWorktree,
+  writeProjectJson,
+  createConversationDb,
+  writeAnnotationPbtxt,
+} from './helpers.mjs';
 import { pathToFileUri } from '../src/core/paths.mjs';
 import { scanCruft } from '../src/core/cruft-scanner.mjs';
 import {
@@ -27,17 +33,26 @@ test('scanCruft finds unreferenced worktrees, .bak files, and empty dirs while i
     await fs.mkdir(path.join(sb.worktreesDir, 'has-hidden'), { recursive: true });
     await fs.writeFile(path.join(sb.worktreesDir, 'has-hidden', '.env'), 'SECRET=1');
 
-    const state = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
+    const state = await getFullState({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
     assert.equal(state.cruft.unreferencedWorktrees.length, 1);
     assert.equal(state.cruft.unreferencedWorktrees[0].repoDirName, 'butler');
     assert.equal(state.cruft.unreferencedWorktrees[0].envDirName, 'orphan_wt');
     assert.equal(state.cruft.backupFiles.length, 1);
-    assert.deepEqual(state.cruft.emptyDirs.map((d) => d.name), ['empty-uuid-1']);
+    assert.deepEqual(
+      state.cruft.emptyDirs.map((d) => d.name),
+      ['empty-uuid-1'],
+    );
     assert.equal(state.summary.cruftCount, 3);
 
     const cleaned = await cleanupCruft(
       { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
-      { backupPaths: [state.cruft.backupFiles[0].path], emptyDirPaths: [state.cruft.emptyDirs[0].path] },
+      {
+        backupPaths: [state.cruft.backupFiles[0].path],
+        emptyDirPaths: [state.cruft.emptyDirs[0].path],
+      },
     );
     assert.equal(cleaned.deleted.length, 2);
     assert.equal(cleaned.errors.length, 0);
@@ -65,19 +80,34 @@ test('scanCruft finds unreferenced worktrees, .bak files, and empty dirs while i
 test('mixed-state multi-repo env (1 missing + 1 dirty) requires force and succeeds cleanly with force: true', async () => {
   const sb = await createTestSandbox();
   try {
-    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'poc-dev', 'audit_env', { withRemote: true });
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'poc-dev', 'audit_env', {
+      withRemote: true,
+    });
     await fs.writeFile(path.join(worktreePath, 'dirty.txt'), 'uncommitted');
     const missingUri = pathToFileUri(path.join(sb.worktreesDir, 'poc-hosting', 'audit_env'));
     const { filePath, mtimeMs } = await writeProjectJson(sb.projectsDir, 'p1.json', {
       id: 'p1',
       name: 'poc-hosting',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
       environments: {
-        environments: [{ id: 'e1', name: 'audit_env', resources: { resources: [{ folderUri: missingUri }, { folderUri: pathToFileUri(worktreePath) }] } }],
+        environments: [
+          {
+            id: 'e1',
+            name: 'audit_env',
+            resources: {
+              resources: [{ folderUri: missingUri }, { folderUri: pathToFileUri(worktreePath) }],
+            },
+          },
+        ],
       },
     });
 
-    const state = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
+    const state = await getFullState({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
     assert.equal(state.projects[0].environments[0].state, 'partial-missing');
     assert.equal(state.projects[0].environments[0].requiresForce, true);
 
@@ -123,8 +153,16 @@ test('out-of-containment folderUri unlinks from JSON without deleting disk; in-c
       name: 'mixed',
       environments: {
         environments: [
-          { id: 'e_out', name: 'outside', resources: { resources: [{ folderUri: pathToFileUri(outsideDir) }] } },
-          { id: 'e_in', name: 'inside_nogit', resources: { resources: [{ folderUri: pathToFileUri(insideNonGit) }] } },
+          {
+            id: 'e_out',
+            name: 'outside',
+            resources: { resources: [{ folderUri: pathToFileUri(outsideDir) }] },
+          },
+          {
+            id: 'e_in',
+            name: 'inside_nogit',
+            resources: { resources: [{ folderUri: pathToFileUri(insideNonGit) }] },
+          },
         ],
       },
     });
@@ -138,7 +176,10 @@ test('out-of-containment folderUri unlinks from JSON without deleting disk; in-c
     assert.equal(outRes.results[0].unlinkedOnly, true);
     await fs.access(outsideDir); // still exists on disk!
 
-    const afterState = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
+    const afterState = await getFullState({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
     const newMtime = afterState.projects[0].mtimeMs;
 
     const noForce = await deleteEnvironment(
@@ -162,7 +203,9 @@ test('out-of-containment folderUri unlinks from JSON without deleting disk; in-c
 test('unreferenced worktree with missing parent repo requires force and falls back to contained rm -rf', async () => {
   const sb = await createTestSandbox();
   try {
-    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'dead-repo', 'orphan1', { withRemote: true });
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'dead-repo', 'orphan1', {
+      withRemote: true,
+    });
     await fs.rm(repoPath, { recursive: true, force: true }); // parent repo gone!
 
     const blocked = await pruneOrphans(
@@ -188,7 +231,12 @@ test('unmerged branch partial-failure recovery in deleteEnvironment and pruneOrp
   const sb = await createTestSandbox();
   try {
     // Repo 1: clean worktree with pushed-but-unmerged commit on branch, custom defaultBranch 'develop'
-    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(sb, 'svc', 'feat_unmerged', { withRemote: true });
+    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(
+      sb,
+      'svc',
+      'feat_unmerged',
+      { withRemote: true },
+    );
     await execFile('git', ['-C', repoPath, 'branch', 'develop', 'main']);
     await fs.writeFile(path.join(worktreePath, 'feature.txt'), 'unmerged work');
     await execFile('git', ['-C', worktreePath, 'add', 'feature.txt']);
@@ -199,9 +247,19 @@ test('unmerged branch partial-failure recovery in deleteEnvironment and pruneOrp
     const { mtimeMs } = await writeProjectJson(sb.projectsDir, 'p_unmerged.json', {
       id: 'p_unmerged',
       name: 'svc',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'develop' } }] },
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'develop' } },
+        ],
+      },
       environments: {
-        environments: [{ id: 'e_unmerged', name: 'feat_unmerged', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }],
+        environments: [
+          {
+            id: 'e_unmerged',
+            name: 'feat_unmerged',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+        ],
       },
     });
 
@@ -241,7 +299,16 @@ test('unmerged branch partial-failure recovery in deleteEnvironment and pruneOrp
 
     // Now test unreferenced-worktree pruneOrphans partial-failure recovery with unmerged branch
     const orphanWtPath = path.join(sb.worktreesDir, 'svc', 'orphan_unmerged');
-    await execFile('git', ['-C', repoPath, 'worktree', 'add', '-b', 'orphan_unmerged', orphanWtPath, 'main']);
+    await execFile('git', [
+      '-C',
+      repoPath,
+      'worktree',
+      'add',
+      '-b',
+      'orphan_unmerged',
+      orphanWtPath,
+      'main',
+    ]);
     await execFile('git', ['-C', orphanWtPath, 'push', '-u', 'origin', 'orphan_unmerged']);
     await fs.writeFile(path.join(orphanWtPath, 'o.txt'), 'unmerged orphan');
     await execFile('git', ['-C', orphanWtPath, 'add', 'o.txt']);
@@ -276,16 +343,28 @@ test('unmerged branch partial-failure recovery in deleteEnvironment and pruneOrp
 test('deleteEnvironment rejects stale mtimeMs with MTIME_CONFLICT before touching disk or JSON; pruneOrphans missing-env cleans stale JSON', async () => {
   const sb = await createTestSandbox();
   try {
-    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'app', 'clean_env', { withRemote: true });
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'app', 'clean_env', {
+      withRemote: true,
+    });
     const missingUri = pathToFileUri(path.join(sb.worktreesDir, 'app', 'gone_env'));
     const { mtimeMs } = await writeProjectJson(sb.projectsDir, 'p_ops.json', {
       id: 'p_ops',
       name: 'app',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
       environments: {
         environments: [
-          { id: 'e_clean', name: 'clean_env', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } },
-          { id: 'e_missing', name: 'gone_env', resources: { resources: [{ folderUri: missingUri }] } },
+          {
+            id: 'e_clean',
+            name: 'clean_env',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+          {
+            id: 'e_missing',
+            name: 'gone_env',
+            resources: { resources: [{ folderUri: missingUri }] },
+          },
         ],
       },
     });
@@ -337,18 +416,39 @@ test('active empty env dir is excluded from cruft.emptyDirs; non-numeric .bak is
     const activeEmpty = path.join(sb.worktreesDir, 'repoA', 'active_empty');
     await fs.mkdir(activeEmpty, { recursive: true });
     await writeProjectJson(sb.projectsDir, 'p_empty.json', {
-      id: 'p_empty', name: 'empty-proj',
-      environments: { environments: [{ id: 'e1', name: 'active_empty', resources: { resources: [{ folderUri: pathToFileUri(activeEmpty) }] } }] }
+      id: 'p_empty',
+      name: 'empty-proj',
+      environments: {
+        environments: [
+          {
+            id: 'e1',
+            name: 'active_empty',
+            resources: { resources: [{ folderUri: pathToFileUri(activeEmpty) }] },
+          },
+        ],
+      },
     });
     await fs.writeFile(path.join(sb.projectsDir, 'p_empty.json.bak.manual'), '{}');
     const pnpmSub = path.join(sb.worktreesDir, '.pnpm-store', 'empty-sub');
     await fs.mkdir(pnpmSub, { recursive: true });
 
-    const state = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
-    assert.equal(state.cruft.emptyDirs.some(d => d.path === activeEmpty), false);
-    assert.equal(state.cruft.backupFiles.some(b => b.name === 'p_empty.json.bak.manual'), true);
+    const state = await getFullState({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
+    assert.equal(
+      state.cruft.emptyDirs.some((d) => d.path === activeEmpty),
+      false,
+    );
+    assert.equal(
+      state.cruft.backupFiles.some((b) => b.name === 'p_empty.json.bak.manual'),
+      true,
+    );
 
-    const res = await cleanupCruft({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { emptyDirPaths: [pnpmSub] });
+    const res = await cleanupCruft(
+      { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
+      { emptyDirPaths: [pnpmSub] },
+    );
     assert.equal(res.deleted.length, 0);
     assert.equal(res.errors.length, 1);
     await fs.access(pnpmSub);
@@ -360,37 +460,66 @@ test('active empty env dir is excluded from cruft.emptyDirs; non-numeric .bak is
 test('out-of-containment dirty repo unlinks with force: false; pruneUnreferencedWorktree refuses active worktree; forceDeleteBranch enforces project defaultBranch; summary.missingCount includes partial-missing', async () => {
   const sb = await createTestSandbox();
   try {
-    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'active_wt', { withRemote: true });
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'active_wt', {
+      withRemote: true,
+    });
     await fs.writeFile(path.join(repoPath, 'dirty.txt'), 'dirty');
     const missingUri = pathToFileUri(path.join(sb.worktreesDir, 'other', 'gone'));
     const { mtimeMs } = await writeProjectJson(sb.projectsDir, 'p1.json', {
-      id: 'p1', name: 'pulse',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'develop' } }] },
+      id: 'p1',
+      name: 'pulse',
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'develop' } },
+        ],
+      },
       environments: {
         environments: [
-          { id: 'e_out_dirty', name: 'out_dirty', resources: { resources: [{ folderUri: pathToFileUri(repoPath) }] } },
-          { id: 'e_partial', name: 'partial', resources: { resources: [{ folderUri: missingUri }, { folderUri: pathToFileUri(worktreePath) }] } }
-        ]
-      }
+          {
+            id: 'e_out_dirty',
+            name: 'out_dirty',
+            resources: { resources: [{ folderUri: pathToFileUri(repoPath) }] },
+          },
+          {
+            id: 'e_partial',
+            name: 'partial',
+            resources: {
+              resources: [{ folderUri: missingUri }, { folderUri: pathToFileUri(worktreePath) }],
+            },
+          },
+        ],
+      },
     });
 
-    const state = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
+    const state = await getFullState({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
     assert.equal(state.summary.missingCount, 1);
 
     // pruneUnreferencedWorktree must refuse active_wt
-    const refused = await pruneOrphans({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { mode: 'unreferenced-worktree', worktreePath, force: true });
+    const refused = await pruneOrphans(
+      { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
+      { mode: 'unreferenced-worktree', worktreePath, force: true },
+    );
     assert.equal(refused.ok, false);
     assert.equal(refused.removed, false);
     await fs.access(worktreePath);
 
     // out-of-containment dirty repo must unlink with force: false without touching disk
-    const outRes = await deleteEnvironment({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { projectId: 'p1', envId: 'e_out_dirty', expectedMtimeMs: mtimeMs, force: false });
+    const outRes = await deleteEnvironment(
+      { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
+      { projectId: 'p1', envId: 'e_out_dirty', expectedMtimeMs: mtimeMs, force: false },
+    );
     assert.equal(outRes.ok, true);
     assert.equal(outRes.envRemoved, true);
     await fs.access(repoPath);
 
     // forceDeleteBranch must still protect project's defaultBranch ('develop') even if caller passes 'other'
-    const protRes = await forceDeleteBranch({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir }, { repoPath, branch: 'develop', defaultBranch: 'other' });
+    const protRes = await forceDeleteBranch(
+      { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir },
+      { repoPath, branch: 'develop', defaultBranch: 'other' },
+    );
     assert.equal(protRes.deleted, false);
     assert.equal(protRes.errorCode, 'PROTECTED_BRANCH');
   } finally {
@@ -449,7 +578,10 @@ test('getFullState attaches per-project conversations, timestamps, hasCleanup, a
     await fs.writeFile(path.join(sb.rootDir, 'conversations', 'c-arch.db'), Buffer.alloc(1500));
 
     // Omit antigravityDir to verify default path.dirname(worktreesDir) isolation
-    const state = await getFullState({ projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir });
+    const state = await getFullState({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
     const withConv = state.projects.find((p) => p.id === 'p_with_conv');
     const noConv = state.projects.find((p) => p.id === 'p_no_conv');
 
@@ -460,10 +592,11 @@ test('getFullState attaches per-project conversations, timestamps, hasCleanup, a
     assert.ok(withConv.conversations.archivedBytes >= 1500);
     assert.equal(withConv.conversations.archivedConversations.length, 1);
     assert.equal('descendantIds' in withConv.conversations.archivedConversations[0], false);
-    assert.deepEqual(
-      Object.keys(withConv.conversations.archivedConversations[0]).sort(),
-      ['archivedAtMs', 'diskBytes', 'isRunning'],
-    );
+    assert.deepEqual(Object.keys(withConv.conversations.archivedConversations[0]).sort(), [
+      'archivedAtMs',
+      'diskBytes',
+      'isRunning',
+    ]);
     assert.equal(withConv.lastUpdatedMs, Date.parse('2026-12-08T10:00:00.000Z'));
     assert.equal(withConv.lastPromptedMs, Date.parse('2026-12-08T09:45:00.000Z'));
     assert.equal(withConv.hasCleanup, true);

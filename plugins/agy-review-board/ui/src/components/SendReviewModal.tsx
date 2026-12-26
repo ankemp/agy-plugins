@@ -1,15 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type {
-  ReviewComment,
-  ReviewRound,
-  RoundMode,
-  SendReviewRoundResponse,
-} from '../api/types';
-import {
-  buildRoundMarkdownPreview,
-  formatCommentLocation,
-  getErrorMessage,
-} from '../lib/format';
+import type { ReviewComment, ReviewRound, RoundMode, SendReviewRoundResponse } from '../api/types';
+import { buildRoundMarkdownPreview, formatCommentLocation, getErrorMessage } from '../lib/format';
 import styles from './SendReviewModal.module.css';
 
 export interface SendReviewModalProps {
@@ -66,17 +57,16 @@ export function SendReviewModal({
   const [toast, setToast] = useState<string | null>(null);
 
   // Initialize draft state only when the modal opens (never reset on background openRound updates).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: initialize draft state only when modal opens (never reset on background updates)
   useEffect(() => {
     if (!open) return;
     setError(null);
     setToast(null);
-    const defaults = comments
-      .filter((c) => !c.resolved && c.roundId === null)
-      .map((c) => c.id);
+    const defaults = comments.filter((c) => !c.resolved && c.roundId === null).map((c) => c.id);
     setSelectedCommentIds(new Set(defaults));
     setGeneralNote('');
     setShowOtherComments(false);
-  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open]);
 
   // Prune deleted/missing comment IDs when comments list changes.
   useEffect(() => {
@@ -176,18 +166,15 @@ export function SendReviewModal({
   };
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click dismisses modal; Escape key handled at window level
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape key dismisses modal at window level
     <div
       className={styles.backdrop}
       onClick={(e) => {
         if (e.target === e.currentTarget && !submittingRef.current) onClose();
       }}
     >
-      <div
-        className={styles.modal}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Send review"
-      >
+      <div className={styles.modal} role="dialog" aria-modal="true" aria-label="Send review">
         <div className={styles.header}>
           <h2 className={styles.title}>Send Review Round</h2>
           <button

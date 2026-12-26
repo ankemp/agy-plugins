@@ -7,7 +7,10 @@ import vm from 'node:vm';
 
 const panelDir = join(import.meta.dirname, '..');
 const publicDir = join(panelDir, 'public');
-const builtVendorBundle = join(panelDir, '../../../../dist/plugins/agy-todo/sidecars/panel/public/vendor/cm6-bundle.js');
+const builtVendorBundle = join(
+  panelDir,
+  '../../../../dist/plugins/agy-todo/sidecars/panel/public/vendor/cm6-bundle.js',
+);
 const vendorBundlePath = existsSync(builtVendorBundle)
   ? builtVendorBundle
   : join(publicDir, 'vendor', 'cm6-bundle.js');
@@ -85,7 +88,11 @@ function loadNotesEditor() {
 
 test('vendor/cm6-bundle.js parses as classic script, has no unsafe HTML sinks, and exposes all 27 CodeMirror 6 + Markdown exports', () => {
   const { code, cm } = loadVendorBundle();
-  assert.equal(UNSAFE_HTML_SINK_RE.test(code), false, 'Expected zero unsafe HTML sinks in cm6-bundle.js');
+  assert.equal(
+    UNSAFE_HTML_SINK_RE.test(code),
+    false,
+    'Expected zero unsafe HTML sinks in cm6-bundle.js',
+  );
   assert.ok(cm && typeof cm === 'object', 'Expected AGYCodeMirror global');
   for (const name of REQUIRED_CM6_EXPORTS) {
     assert.ok(cm[name] !== undefined, `Expected AGYCodeMirror.${name}`);
@@ -99,9 +106,19 @@ test('vendor/cm6-bundle.js parses as classic script, has no unsafe HTML sinks, a
 
 test('notes-editor.js parses as classic UMD script without unsafe HTML sinks', () => {
   const { code, browserGlobal, cjsExports } = loadNotesEditor();
-  assert.equal(UNSAFE_HTML_SINK_RE.test(code), false, 'Expected zero unsafe HTML sinks in notes-editor.js');
-  assert.ok(browserGlobal && typeof browserGlobal === 'object', 'Expected window.AGYNotesEditor object');
-  assert.ok(cjsExports && typeof cjsExports === 'object', 'Expected CommonJS module.exports object');
+  assert.equal(
+    UNSAFE_HTML_SINK_RE.test(code),
+    false,
+    'Expected zero unsafe HTML sinks in notes-editor.js',
+  );
+  assert.ok(
+    browserGlobal && typeof browserGlobal === 'object',
+    'Expected window.AGYNotesEditor object',
+  );
+  assert.ok(
+    cjsExports && typeof cjsExports === 'object',
+    'Expected CommonJS module.exports object',
+  );
 });
 
 function createMarkdownState(cm, doc, anchor = 0, head = anchor) {
@@ -213,14 +230,24 @@ test('computeLivePreviewSpecs formats ATX headings # through ###### and reveals 
   assert.ok(offSpecs.some((s) => s.kind === 'hide' && s.from === 0 && s.to === 2));
   assert.ok(offSpecs.some((s) => s.kind === 'hide' && s.from === 6 && s.to === 9));
   assert.ok(offSpecs.some((s) => s.kind === 'hide' && s.from === 13 && s.to === 20));
-  assert.equal(offSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-syntax'), false);
+  assert.equal(
+    offSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-syntax'),
+    false,
+  );
 
   const onH2State = createMarkdownState(cm, doc, doc.indexOf('Two'));
   const onH2Specs = editor.computeLivePreviewSpecs(onH2State, cm);
 
   assert.ok(onH2Specs.some((s) => s.kind === 'line' && s.pos === 6 && s.className === 'cm-md-h2'));
-  assert.ok(onH2Specs.some((s) => s.kind === 'mark' && s.from === 6 && s.to === 9 && s.className === 'cm-md-syntax'));
-  assert.equal(onH2Specs.some((s) => s.kind === 'hide' && s.from === 6 && s.to === 9), false);
+  assert.ok(
+    onH2Specs.some(
+      (s) => s.kind === 'mark' && s.from === 6 && s.to === 9 && s.className === 'cm-md-syntax',
+    ),
+  );
+  assert.equal(
+    onH2Specs.some((s) => s.kind === 'hide' && s.from === 6 && s.to === 9),
+    false,
+  );
   // Heading 1 & 6 remain hidden while editing Heading 2
   assert.ok(onH2Specs.some((s) => s.kind === 'hide' && s.from === 0 && s.to === 2));
   assert.ok(onH2Specs.some((s) => s.kind === 'hide' && s.from === 13 && s.to === 20));
@@ -233,13 +260,37 @@ test('computeLivePreviewSpecs hides inline delimiters off-cursor and enforces no
   const plainState = createMarkdownState(cm, plainDoc, plainDoc.indexOf('other'));
   const plainSpecs = editor.computeLivePreviewSpecs(plainState, cm);
 
-  const hiddenTexts = plainSpecs.filter((s) => s.kind === 'hide').map((s) => sliceSpec(plainDoc, s));
+  const hiddenTexts = plainSpecs
+    .filter((s) => s.kind === 'hide')
+    .map((s) => sliceSpec(plainDoc, s));
   assert.deepEqual(toPlain(hiddenTexts), ['**', '**', '*', '*', '_', '_', '~~', '~~', '`', '`']);
-  assert.ok(plainSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-strong' && sliceSpec(plainDoc, s) === 'bold'));
-  assert.ok(plainSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-em' && sliceSpec(plainDoc, s) === 'italic'));
-  assert.ok(plainSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-em' && sliceSpec(plainDoc, s) === 'under'));
-  assert.ok(plainSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-strike' && sliceSpec(plainDoc, s) === 'strike'));
-  assert.ok(plainSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-code' && sliceSpec(plainDoc, s) === 'code'));
+  assert.ok(
+    plainSpecs.some(
+      (s) =>
+        s.kind === 'mark' && s.className === 'cm-md-strong' && sliceSpec(plainDoc, s) === 'bold',
+    ),
+  );
+  assert.ok(
+    plainSpecs.some(
+      (s) => s.kind === 'mark' && s.className === 'cm-md-em' && sliceSpec(plainDoc, s) === 'italic',
+    ),
+  );
+  assert.ok(
+    plainSpecs.some(
+      (s) => s.kind === 'mark' && s.className === 'cm-md-em' && sliceSpec(plainDoc, s) === 'under',
+    ),
+  );
+  assert.ok(
+    plainSpecs.some(
+      (s) =>
+        s.kind === 'mark' && s.className === 'cm-md-strike' && sliceSpec(plainDoc, s) === 'strike',
+    ),
+  );
+  assert.ok(
+    plainSpecs.some(
+      (s) => s.kind === 'mark' && s.className === 'cm-md-code' && sliceSpec(plainDoc, s) === 'code',
+    ),
+  );
 
   const rfDoc = '- [x] **Initialize:** Run `npx create`\n  - _This creates `apps/shell` now._';
 
@@ -248,58 +299,122 @@ test('computeLivePreviewSpecs hides inline delimiters off-cursor and enforces no
   const initSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, rfDoc, initCursor), cm);
 
   assert.ok(
-    initSpecs.some((s) => s.kind === 'widget' && s.widget === 'checkbox' && s.checked === true && s.markerFrom === 0 && s.markerTo === 5),
+    initSpecs.some(
+      (s) =>
+        s.kind === 'widget' &&
+        s.widget === 'checkbox' &&
+        s.checked === true &&
+        s.markerFrom === 0 &&
+        s.markerTo === 5,
+    ),
     'Expected checked checkbox widget to stay rendered when cursor is on bold span',
   );
-  const initSyntax = initSpecs.filter((s) => s.kind === 'mark' && s.className === 'cm-md-syntax').map((s) => sliceSpec(rfDoc, s));
+  const initSyntax = initSpecs
+    .filter((s) => s.kind === 'mark' && s.className === 'cm-md-syntax')
+    .map((s) => sliceSpec(rfDoc, s));
   assert.deepEqual(toPlain(initSyntax), ['**', '**']);
 
   const codeStart = rfDoc.indexOf('`npx create`');
-  assert.ok(initSpecs.some((s) => s.kind === 'hide' && s.from === codeStart && s.to === codeStart + 1));
-  assert.ok(initSpecs.some((s) => s.kind === 'hide' && s.from === codeStart + 11 && s.to === codeStart + 12));
+  assert.ok(
+    initSpecs.some((s) => s.kind === 'hide' && s.from === codeStart && s.to === codeStart + 1),
+  );
+  assert.ok(
+    initSpecs.some(
+      (s) => s.kind === 'hide' && s.from === codeStart + 11 && s.to === codeStart + 12,
+    ),
+  );
 
   // Cursor inside _This creates `apps/shell` now._ -> reveals both enclosing _ and nested `...` while keeping bullet & indent guide
   const createsCursor = rfDoc.indexOf('creates') + 2;
-  const createsSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, rfDoc, createsCursor), cm);
+  const createsSpecs = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, rfDoc, createsCursor),
+    cm,
+  );
 
-  const createsSyntax = createsSpecs.filter((s) => s.kind === 'mark' && s.className === 'cm-md-syntax').map((s) => sliceSpec(rfDoc, s));
+  const createsSyntax = createsSpecs
+    .filter((s) => s.kind === 'mark' && s.className === 'cm-md-syntax')
+    .map((s) => sliceSpec(rfDoc, s));
   assert.deepEqual(toPlain(createsSyntax), ['_', '`', '`', '_']);
   assert.ok(createsSpecs.some((s) => s.kind === 'widget' && s.widget === 'bullet'));
   assert.ok(createsSpecs.some((s) => s.kind === 'widget' && s.widget === 'indent-guide'));
   assert.ok(createsSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-em'));
-  assert.ok(createsSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-code' && sliceSpec(rfDoc, s) === 'apps/shell'));
+  assert.ok(
+    createsSpecs.some(
+      (s) =>
+        s.kind === 'mark' && s.className === 'cm-md-code' && sliceSpec(rfDoc, s) === 'apps/shell',
+    ),
+  );
 });
 
 test('computeLivePreviewSpecs handles task checkboxes, done styling, and raw prefix reveal when cursor is inside checkbox', () => {
   const { cm, editor } = loadEditorWithCmInContext();
 
   const openDoc = '- [ ] Buy milk';
-  const openSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, openDoc, openDoc.indexOf('Buy')), cm);
-  assert.ok(
-    openSpecs.some((s) => s.kind === 'widget' && s.widget === 'checkbox' && s.checked === false && s.markerFrom === 0 && s.markerTo === 5),
+  const openSpecs = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, openDoc, openDoc.indexOf('Buy')),
+    cm,
   );
-  assert.equal(openSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-task-done'), false);
+  assert.ok(
+    openSpecs.some(
+      (s) =>
+        s.kind === 'widget' &&
+        s.widget === 'checkbox' &&
+        s.checked === false &&
+        s.markerFrom === 0 &&
+        s.markerTo === 5,
+    ),
+  );
+  assert.equal(
+    openSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-task-done'),
+    false,
+  );
 
   const doneDoc = '- [x] Done item';
-  const doneSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doneDoc, doneDoc.indexOf('Done')), cm);
-  assert.ok(
-    doneSpecs.some((s) => s.kind === 'widget' && s.widget === 'checkbox' && s.checked === true && s.markerFrom === 0 && s.markerTo === 5),
+  const doneSpecs = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, doneDoc, doneDoc.indexOf('Done')),
+    cm,
   );
   assert.ok(
-    doneSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-task-done' && sliceSpec(doneDoc, s) === 'Done item'),
+    doneSpecs.some(
+      (s) =>
+        s.kind === 'widget' &&
+        s.widget === 'checkbox' &&
+        s.checked === true &&
+        s.markerFrom === 0 &&
+        s.markerTo === 5,
+    ),
+  );
+  assert.ok(
+    doneSpecs.some(
+      (s) =>
+        s.kind === 'mark' &&
+        s.className === 'cm-md-task-done' &&
+        sliceSpec(doneDoc, s) === 'Done item',
+    ),
   );
 
   // Cursor specifically inside `- [x]` prefix -> NO checkbox widget; raw prefix gets cm-md-syntax
   const prefixSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doneDoc, 3), cm);
-  assert.equal(prefixSpecs.some((s) => s.kind === 'widget' && s.widget === 'checkbox'), false);
-  assert.ok(prefixSpecs.some((s) => s.kind === 'mark' && s.from === 0 && s.to === 5 && s.className === 'cm-md-syntax'));
+  assert.equal(
+    prefixSpecs.some((s) => s.kind === 'widget' && s.widget === 'checkbox'),
+    false,
+  );
+  assert.ok(
+    prefixSpecs.some(
+      (s) => s.kind === 'mark' && s.from === 0 && s.to === 5 && s.className === 'cm-md-syntax',
+    ),
+  );
 });
 
 test('computeLivePreviewSpecs handles bullets, ordered list numbers, and nested indent guides', () => {
   const { cm, editor } = loadEditorWithCmInContext();
-  const doc = '- parent\n  - child\n    - grandchild\n\t- tab child\n* star\n+ plus\n1. first\n2. second';
+  const doc =
+    '- parent\n  - child\n    - grandchild\n\t- tab child\n* star\n+ plus\n1. first\n2. second';
 
-  const specs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, doc.indexOf('first')), cm);
+  const specs = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, doc, doc.indexOf('first')),
+    cm,
+  );
 
   const bulletWidgets = specs.filter((s) => s.kind === 'widget' && s.widget === 'bullet');
   assert.equal(bulletWidgets.length, 6);
@@ -308,79 +423,173 @@ test('computeLivePreviewSpecs handles bullets, ordered list numbers, and nested 
   const line3From = doc.indexOf('    - grandchild');
   const line4From = doc.indexOf('\t- tab child');
 
-  const line2Guides = specs.filter((s) => s.kind === 'widget' && s.widget === 'indent-guide' && s.from >= line2From && s.from < line3From);
+  const line2Guides = specs.filter(
+    (s) =>
+      s.kind === 'widget' &&
+      s.widget === 'indent-guide' &&
+      s.from >= line2From &&
+      s.from < line3From,
+  );
   assert.equal(line2Guides.length, 1);
 
-  const line3Guides = specs.filter((s) => s.kind === 'widget' && s.widget === 'indent-guide' && s.from >= line3From && s.from < line4From);
+  const line3Guides = specs.filter(
+    (s) =>
+      s.kind === 'widget' &&
+      s.widget === 'indent-guide' &&
+      s.from >= line3From &&
+      s.from < line4From,
+  );
   assert.equal(line3Guides.length, 2);
 
-  const line4Guides = specs.filter((s) => s.kind === 'widget' && s.widget === 'indent-guide' && s.from >= line4From && s.from < doc.indexOf('* star'));
+  const line4Guides = specs.filter(
+    (s) =>
+      s.kind === 'widget' &&
+      s.widget === 'indent-guide' &&
+      s.from >= line4From &&
+      s.from < doc.indexOf('* star'),
+  );
   assert.equal(line4Guides.length, 1);
 
-  const listNums = specs.filter((s) => s.kind === 'mark' && s.className === 'cm-md-list-num').map((s) => sliceSpec(doc, s));
+  const listNums = specs
+    .filter((s) => s.kind === 'mark' && s.className === 'cm-md-list-num')
+    .map((s) => sliceSpec(doc, s));
   assert.deepEqual(toPlain(listNums), ['1.', '2.']);
 
   // Cursor inside bullet '-' reveals syntax instead of bullet widget
   const bulletCursorSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, 0), cm);
-  assert.ok(bulletCursorSpecs.some((s) => s.kind === 'mark' && s.from === 0 && s.to === 1 && s.className === 'cm-md-syntax'));
-  assert.equal(bulletCursorSpecs.some((s) => s.kind === 'widget' && s.widget === 'bullet' && s.from === 0), false);
+  assert.ok(
+    bulletCursorSpecs.some(
+      (s) => s.kind === 'mark' && s.from === 0 && s.to === 1 && s.className === 'cm-md-syntax',
+    ),
+  );
+  assert.equal(
+    bulletCursorSpecs.some((s) => s.kind === 'widget' && s.widget === 'bullet' && s.from === 0),
+    false,
+  );
 });
 
 test('computeLivePreviewSpecs renders safe links, reveals link syntax on cursor, and blocks unsafe URL schemes (Review Focus #2)', () => {
   const { cm, editor } = loadEditorWithCmInContext();
-  const doc = '[Docs](https://example.com) and [Bad](javascript:alert(1)) and [Data](data:text/html,x) and https://example.com/bare and [plain]';
+  const doc =
+    '[Docs](https://example.com) and [Bad](javascript:alert(1)) and [Data](data:text/html,x) and https://example.com/bare and [plain]';
 
-  const offSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, doc.indexOf('[plain]')), cm);
+  const offSpecs = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, doc, doc.indexOf('[plain]')),
+    cm,
+  );
 
-  const docsMark = offSpecs.find((s) => s.kind === 'mark' && s.className === 'cm-md-link' && sliceSpec(doc, s) === 'Docs');
+  const docsMark = offSpecs.find(
+    (s) => s.kind === 'mark' && s.className === 'cm-md-link' && sliceSpec(doc, s) === 'Docs',
+  );
   assert.ok(docsMark);
   assert.deepEqual(toPlain(docsMark.attrs), {
     'data-md-href': 'https://example.com',
     title: 'Cmd/Ctrl+Click to open https://example.com',
   });
   assert.ok(offSpecs.some((s) => s.kind === 'hide' && sliceSpec(doc, s) === '['));
-  assert.ok(offSpecs.some((s) => s.kind === 'hide' && sliceSpec(doc, s) === '](https://example.com)'));
+  assert.ok(
+    offSpecs.some((s) => s.kind === 'hide' && sliceSpec(doc, s) === '](https://example.com)'),
+  );
 
-  const bareMark = offSpecs.find((s) => s.kind === 'mark' && s.className === 'cm-md-link' && sliceSpec(doc, s) === 'https://example.com/bare');
+  const bareMark = offSpecs.find(
+    (s) =>
+      s.kind === 'mark' &&
+      s.className === 'cm-md-link' &&
+      sliceSpec(doc, s) === 'https://example.com/bare',
+  );
   assert.ok(bareMark);
   assert.equal(bareMark.attrs?.['data-md-href'], 'https://example.com/bare');
 
   // Unsafe URLs NEVER receive data-md-href or title
   const anyUnsafeAttr = offSpecs.some(
-    (s) => s.attrs && (String(s.attrs['data-md-href'] || '').includes('javascript:') || String(s.attrs['data-md-href'] || '').includes('data:') || String(s.attrs.title || '').includes('javascript:')),
+    (s) =>
+      s.attrs &&
+      (String(s.attrs['data-md-href'] || '').includes('javascript:') ||
+        String(s.attrs['data-md-href'] || '').includes('data:') ||
+        String(s.attrs.title || '').includes('javascript:')),
   );
   assert.equal(anyUnsafeAttr, false);
 
   // Plain bracket text is not hidden
-  assert.equal(offSpecs.some((s) => s.kind === 'hide' && s.from === doc.indexOf('[plain]')), false);
+  assert.equal(
+    offSpecs.some((s) => s.kind === 'hide' && s.from === doc.indexOf('[plain]')),
+    false,
+  );
 
   // Cursor inside [Docs](https://example.com) reveals syntax & URL
-  const onLinkSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, doc.indexOf('Docs') + 1), cm);
-  assert.ok(onLinkSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && s.from === 0 && s.to === 1));
-  assert.ok(onLinkSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && sliceSpec(doc, s) === ']('));
-  assert.ok(onLinkSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-link-url' && sliceSpec(doc, s) === 'https://example.com'));
-  assert.ok(onLinkSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && s.from === 26 && s.to === 27));
+  const onLinkSpecs = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, doc, doc.indexOf('Docs') + 1),
+    cm,
+  );
+  assert.ok(
+    onLinkSpecs.some(
+      (s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && s.from === 0 && s.to === 1,
+    ),
+  );
+  assert.ok(
+    onLinkSpecs.some(
+      (s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && sliceSpec(doc, s) === '](',
+    ),
+  );
+  assert.ok(
+    onLinkSpecs.some(
+      (s) =>
+        s.kind === 'mark' &&
+        s.className === 'cm-md-link-url' &&
+        sliceSpec(doc, s) === 'https://example.com',
+    ),
+  );
+  assert.ok(
+    onLinkSpecs.some(
+      (s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && s.from === 26 && s.to === 27,
+    ),
+  );
 });
 
 test('computeLivePreviewSpecs handles blockquotes and horizontal rules', () => {
   const { cm, editor } = loadEditorWithCmInContext();
   const doc = '> Quoted\n> Second\n\n---\n***\n___';
 
-  const offSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, doc.indexOf('***')), cm);
-  assert.ok(offSpecs.some((s) => s.kind === 'line' && s.pos === 0 && s.className === 'cm-md-quote'));
-  assert.ok(offSpecs.some((s) => s.kind === 'line' && s.pos === 9 && s.className === 'cm-md-quote'));
+  const offSpecs = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, doc, doc.indexOf('***')),
+    cm,
+  );
+  assert.ok(
+    offSpecs.some((s) => s.kind === 'line' && s.pos === 0 && s.className === 'cm-md-quote'),
+  );
+  assert.ok(
+    offSpecs.some((s) => s.kind === 'line' && s.pos === 9 && s.className === 'cm-md-quote'),
+  );
   assert.ok(offSpecs.some((s) => s.kind === 'hide' && s.from === 0 && s.to === 2));
   assert.ok(offSpecs.some((s) => s.kind === 'hide' && s.from === 9 && s.to === 11));
 
   const hr1From = doc.indexOf('---');
-  assert.ok(offSpecs.some((s) => s.kind === 'widget' && s.widget === 'hr' && s.from === hr1From && s.to === hr1From + 3));
+  assert.ok(
+    offSpecs.some(
+      (s) => s.kind === 'widget' && s.widget === 'hr' && s.from === hr1From && s.to === hr1From + 3,
+    ),
+  );
 
   const hr2From = doc.indexOf('***');
-  assert.ok(offSpecs.some((s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && s.from === hr2From && s.to === hr2From + 3));
+  assert.ok(
+    offSpecs.some(
+      (s) =>
+        s.kind === 'mark' &&
+        s.className === 'cm-md-syntax' &&
+        s.from === hr2From &&
+        s.to === hr2From + 3,
+    ),
+  );
 
   const onQuoteSpecs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, 3), cm);
-  assert.ok(onQuoteSpecs.some((s) => s.kind === 'line' && s.pos === 0 && s.className === 'cm-md-quote'));
-  assert.ok(onQuoteSpecs.some((s) => s.kind === 'mark' && s.from === 0 && s.to === 2 && s.className === 'cm-md-syntax'));
+  assert.ok(
+    onQuoteSpecs.some((s) => s.kind === 'line' && s.pos === 0 && s.className === 'cm-md-quote'),
+  );
+  assert.ok(
+    onQuoteSpecs.some(
+      (s) => s.kind === 'mark' && s.from === 0 && s.to === 2 && s.className === 'cm-md-syntax',
+    ),
+  );
   assert.ok(onQuoteSpecs.some((s) => s.kind === 'hide' && s.from === 9 && s.to === 11));
 });
 
@@ -397,10 +606,18 @@ function buildDecorationSet(cm, specs) {
     } else if (spec.kind === 'hide') {
       builder.add(spec.from, spec.to, cm.Decoration.replace({}));
     } else if (spec.kind === 'mark') {
-      builder.add(spec.from, spec.to, cm.Decoration.mark({ class: spec.className, attributes: spec.attrs }));
+      builder.add(
+        spec.from,
+        spec.to,
+        cm.Decoration.mark({ class: spec.className, attributes: spec.attrs }),
+      );
     } else if (spec.kind === 'widget') {
       if (spec.from === spec.to) {
-        builder.add(spec.from, spec.to, cm.Decoration.widget({ widget: new DummyWidget(), side: -1 }));
+        builder.add(
+          spec.from,
+          spec.to,
+          cm.Decoration.widget({ widget: new DummyWidget(), side: -1 }),
+        );
       } else {
         builder.add(spec.from, spec.to, cm.Decoration.replace({ widget: new DummyWidget() }));
       }
@@ -450,16 +667,36 @@ test('computeLivePreviewSpecs handles empty docs, autolinks, angle-bracket links
     '```',
   ].join('\n');
 
-  const specs = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, doc.indexOf('Not a heading')), cm);
-  assert.ok(specs.some((s) => s.kind === 'mark' && s.className === 'cm-md-link' && s.attrs?.['data-md-href'] === 'https://example.com/auto'));
-  assert.ok(specs.some((s) => s.kind === 'mark' && s.className === 'cm-md-link' && s.attrs?.['data-md-href'] === 'https://example.com/angle'));
+  const specs = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, doc, doc.indexOf('Not a heading')),
+    cm,
+  );
+  assert.ok(
+    specs.some(
+      (s) =>
+        s.kind === 'mark' &&
+        s.className === 'cm-md-link' &&
+        s.attrs?.['data-md-href'] === 'https://example.com/auto',
+    ),
+  );
+  assert.ok(
+    specs.some(
+      (s) =>
+        s.kind === 'mark' &&
+        s.className === 'cm-md-link' &&
+        s.attrs?.['data-md-href'] === 'https://example.com/angle',
+    ),
+  );
   assert.ok(specs.some((s) => s.kind === 'line' && s.className === 'cm-md-quote'));
   assert.ok(specs.some((s) => s.kind === 'line' && s.className === 'cm-md-h2'));
   assert.ok(specs.some((s) => s.kind === 'widget' && s.widget === 'indent-guide'));
   assert.ok(specs.some((s) => s.kind === 'widget' && s.widget === 'hr'));
 
   const fencedStart = doc.indexOf('```js');
-  assert.equal(specs.some((s) => (s.kind === 'line' ? s.pos : s.from) >= fencedStart), false);
+  assert.equal(
+    specs.some((s) => (s.kind === 'line' ? s.pos : s.from) >= fencedStart),
+    false,
+  );
   assert.ok(buildDecorationSet(cm, specs).size > 0);
 });
 
@@ -522,11 +759,17 @@ test('computeSmartEnter continues tasks, bullets, ordered lists, blockquotes, ex
   assert.equal(orderedNext.doc.toString(), '1. First\n2. ');
 
   const parenOrderedState = createMarkdownState(cm, '9) Ninth', '9) Ninth'.length);
-  const parenOrderedNext = applySpec(parenOrderedState, editor.computeSmartEnter(parenOrderedState));
+  const parenOrderedNext = applySpec(
+    parenOrderedState,
+    editor.computeSmartEnter(parenOrderedState),
+  );
   assert.equal(parenOrderedNext.doc.toString(), '9) Ninth\n10) ');
 
   const emptyOrderedState = createMarkdownState(cm, '2. ', 3);
-  const emptyOrderedNext = applySpec(emptyOrderedState, editor.computeSmartEnter(emptyOrderedState));
+  const emptyOrderedNext = applySpec(
+    emptyOrderedState,
+    editor.computeSmartEnter(emptyOrderedState),
+  );
   assert.equal(emptyOrderedNext.doc.toString(), '');
 
   // Blockquote continuation and exit
@@ -549,7 +792,10 @@ test('computeSmartEnter continues tasks, bullets, ordered lists, blockquotes, ex
   assert.equal(editor.computeSmartEnter(createMarkdownState(cm, '- - -', 5)), null);
   assert.equal(editor.computeSmartEnter(createMarkdownState(cm, '- Item', 0)), null);
   const fencedDoc = '```md\n- inside code\n```';
-  assert.equal(editor.computeSmartEnter(createMarkdownState(cm, fencedDoc, fencedDoc.indexOf('code') + 4)), null);
+  assert.equal(
+    editor.computeSmartEnter(createMarkdownState(cm, fencedDoc, fencedDoc.indexOf('code') + 4)),
+    null,
+  );
 });
 
 test('computeSmartTab indents/outdents list lines and returns null on non-list lines for Tab focus traversal (Review Focus #5)', () => {
@@ -608,7 +854,10 @@ test('computeToggleInlineWrap wraps/unwraps selections and centers empty cursor 
     const startState = createMarkdownState(cm, 'hello', 0, 5);
     const wrapped = applySpec(startState, editor.computeToggleInlineWrap(startState, marker));
     assert.equal(wrapped.doc.toString(), `${marker}hello${marker}`);
-    assert.equal(wrapped.doc.sliceString(wrapped.selection.main.from, wrapped.selection.main.to), 'hello');
+    assert.equal(
+      wrapped.doc.sliceString(wrapped.selection.main.from, wrapped.selection.main.to),
+      'hello',
+    );
 
     const unwrapped = applySpec(wrapped, editor.computeToggleInlineWrap(wrapped, marker));
     assert.equal(unwrapped.doc.toString(), 'hello');
@@ -641,10 +890,18 @@ test('computeInsertLink handles text selection, safe http(s) URL selection, unsa
   const { cm, editor } = loadEditorWithCmInContext();
 
   const textDoc = 'Read Docs now';
-  const textState = createMarkdownState(cm, textDoc, textDoc.indexOf('Docs'), textDoc.indexOf('Docs') + 4);
+  const textState = createMarkdownState(
+    cm,
+    textDoc,
+    textDoc.indexOf('Docs'),
+    textDoc.indexOf('Docs') + 4,
+  );
   const textLinked = applySpec(textState, editor.computeInsertLink(textState));
   assert.equal(textLinked.doc.toString(), 'Read [Docs](url) now');
-  assert.equal(textLinked.doc.sliceString(textLinked.selection.main.from, textLinked.selection.main.to), 'url');
+  assert.equal(
+    textLinked.doc.sliceString(textLinked.selection.main.from, textLinked.selection.main.to),
+    'url',
+  );
 
   const urlDoc = 'https://example.com';
   const urlState = createMarkdownState(cm, urlDoc, 0, urlDoc.length);
@@ -658,7 +915,10 @@ test('computeInsertLink handles text selection, safe http(s) URL selection, unsa
   const unsafeState = createMarkdownState(cm, unsafeDoc, 0, unsafeDoc.length);
   const unsafeLinked = applySpec(unsafeState, editor.computeInsertLink(unsafeState));
   assert.equal(unsafeLinked.doc.toString(), '[javascript:alert(1)](url)');
-  assert.equal(unsafeLinked.doc.sliceString(unsafeLinked.selection.main.from, unsafeLinked.selection.main.to), 'url');
+  assert.equal(
+    unsafeLinked.doc.sliceString(unsafeLinked.selection.main.from, unsafeLinked.selection.main.to),
+    'url',
+  );
 
   // Empty selection places cursor inside []
   const emptyState = createMarkdownState(cm, 'ab', 1);
@@ -675,7 +935,13 @@ test('computeDelimiterWrap wraps non-empty selections on *, _, `, ~, [ and retur
   const to = from + 4;
   const state = createMarkdownState(cm, baseDoc, from, to);
 
-  for (const [open, close] of [['*', '*'], ['_', '_'], ['`', '`'], ['~', '~'], ['[', ']']]) {
+  for (const [open, close] of [
+    ['*', '*'],
+    ['_', '_'],
+    ['`', '`'],
+    ['~', '~'],
+    ['[', ']'],
+  ]) {
     const next = applySpec(state, editor.computeDelimiterWrap(state, from, to, open));
     assert.equal(next.doc.toString(), `a ${open}word${close} b`);
     assert.equal(next.doc.sliceString(next.selection.main.from, next.selection.main.to), 'word');
@@ -719,12 +985,23 @@ test('createNotesKeymap binds all 7 Obsidian chords and prevents Hub forwarding 
   const realExt = editor.createNotesKeymap(cm);
   const realState = cm.EditorState.create({
     doc: '- item',
-    extensions: [cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] }), realExt],
+    extensions: [
+      cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] }),
+      realExt,
+    ],
   });
   const keymapLayers = realState.facet(cm.keymap);
   assert.ok(keymapLayers.length >= 1);
   const boundKeys = keymapLayers[0].map((b) => b.key);
-  assert.deepEqual(toPlain(boundKeys), ['Enter', 'Tab', 'Shift-Tab', 'Mod-b', 'Mod-i', 'Mod-`', 'Mod-k']);
+  assert.deepEqual(toPlain(boundKeys), [
+    'Enter',
+    'Tab',
+    'Shift-Tab',
+    'Mod-b',
+    'Mod-i',
+    'Mod-`',
+    'Mod-k',
+  ]);
 
   // 2. Instrumented CM6 wrapper to exercise keymap run() handlers and domEventHandlers keydown guard
   let capturedBindings = null;
@@ -766,7 +1043,10 @@ test('createNotesKeymap binds all 7 Obsidian chords and prevents Hub forwarding 
       state: cm.EditorState.create({
         doc,
         selection: { anchor, head },
-        extensions: [cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] }), ...extraExts],
+        extensions: [
+          cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] }),
+          ...extraExts,
+        ],
       }),
       dispatched: 0,
       dispatch(spec) {
@@ -834,7 +1114,11 @@ test('createNotesKeymap binds all 7 Obsidian chords and prevents Hub forwarding 
   ]) {
     const ev = makeEvent(chord);
     const handled = capturedDomHandlers.keydown(ev, fmtView);
-    assert.equal(ev.defaultPrevented, true, `Expected preventDefault() for ${JSON.stringify(chord)}`);
+    assert.equal(
+      ev.defaultPrevented,
+      true,
+      `Expected preventDefault() for ${JSON.stringify(chord)}`,
+    );
     assert.equal(Boolean(handled), false, 'Expected domEventHandlers to allow keymap execution');
   }
 
@@ -848,7 +1132,11 @@ test('createNotesKeymap binds all 7 Obsidian chords and prevents Hub forwarding 
   ]) {
     const ev = makeEvent(ignored);
     capturedDomHandlers.keydown(ev, fmtView);
-    assert.equal(ev.defaultPrevented, false, `Did not expect preventDefault() for ${JSON.stringify(ignored)}`);
+    assert.equal(
+      ev.defaultPrevented,
+      false,
+      `Did not expect preventDefault() for ${JSON.stringify(ignored)}`,
+    );
   }
 
   // Disabled / read-only views must block both domEventHandlers prevention and keymap mutations
@@ -890,7 +1178,11 @@ function createDomHarness({ withCreateRange = false } = {}) {
       this.set = new Set();
     }
     _sync(value) {
-      this.set = new Set(String(value || '').split(/\s+/).filter(Boolean));
+      this.set = new Set(
+        String(value || '')
+          .split(/\s+/)
+          .filter(Boolean),
+      );
     }
     add(...tokens) {
       for (const t of tokens) if (t) this.set.add(t);
@@ -935,15 +1227,23 @@ function createDomHarness({ withCreateRange = false } = {}) {
       if (!event.target) event.target = this;
       event.currentTarget = this;
       if (typeof event.preventDefault !== 'function') {
-        event.preventDefault = () => { event.defaultPrevented = true; };
+        event.preventDefault = () => {
+          event.defaultPrevented = true;
+        };
       }
       if (typeof event.stopPropagation !== 'function') {
-        event.stopPropagation = () => { event.propagationStopped = true; };
+        event.stopPropagation = () => {
+          event.propagationStopped = true;
+        };
       }
       for (const fn of [...(this._listeners.get(event.type) || [])]) {
         fn.call(this, event);
       }
-      if (!event.propagationStopped && this.parentNode && typeof this.parentNode.dispatchEvent === 'function') {
+      if (
+        !event.propagationStopped &&
+        this.parentNode &&
+        typeof this.parentNode.dispatchEvent === 'function'
+      ) {
         this.parentNode.dispatchEvent(event);
       }
     }
@@ -1015,7 +1315,11 @@ function createDomHarness({ withCreateRange = false } = {}) {
       const attrMatch = selector.match(/^\[([^=\]]+)\]$/);
       let cur = this;
       while (cur) {
-        if (attrMatch && typeof cur.getAttribute === 'function' && cur.getAttribute(attrMatch[1]) !== null) {
+        if (
+          attrMatch &&
+          typeof cur.getAttribute === 'function' &&
+          cur.getAttribute(attrMatch[1]) !== null
+        ) {
           return cur;
         }
         cur = cur.parentNode;
@@ -1170,7 +1474,10 @@ test('buildDecorationSet and buildDecorationsFromSpecs construct valid RangeSetB
   for (const pos of positionsToCheck) {
     const state = createMarkdownState(cm, complexDoc, pos);
     const decoSet = editor.buildDecorationSet(state, cm);
-    assert.ok(decoSet && typeof decoSet.iter === 'function', `Expected DecorationSet at pos ${pos}`);
+    assert.ok(
+      decoSet && typeof decoSet.iter === 'function',
+      `Expected DecorationSet at pos ${pos}`,
+    );
     assert.ok(decoSet.size > 0, `Expected non-empty DecorationSet at pos ${pos}`);
 
     // Verify no replace decoration crosses a newline (ViewPlugin requirement)
@@ -1201,12 +1508,7 @@ test('buildDecorationSet and buildDecorationsFromSpecs construct valid RangeSetB
 test('WidgetType DOM builders use safe DOM APIs only and CheckboxWidget enforces readOnly / editable lock (Review Focus #5)', () => {
   const { cm, editor } = loadEditorWithDomEnv({ withCreateRange: true });
 
-  const sampleDoc = [
-    '- [ ] Open task',
-    '  - Nested bullet',
-    '---',
-    'plain',
-  ].join('\n');
+  const sampleDoc = ['- [ ] Open task', '  - Nested bullet', '---', 'plain'].join('\n');
 
   const state = createMarkdownState(cm, sampleDoc, sampleDoc.length);
   const decoSet = editor.buildDecorationSet(state, cm);
@@ -1272,7 +1574,13 @@ test('WidgetType DOM builders use safe DOM APIs only and CheckboxWidget enforces
   assert.equal(cbEl.checked, false);
   assert.equal(cbEl.disabled, false);
 
-  const mousedownEv = { type: 'mousedown', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  const mousedownEv = {
+    type: 'mousedown',
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
   cbEl.dispatchEvent(mousedownEv);
   assert.equal(mousedownEv.defaultPrevented, true);
 
@@ -1328,39 +1636,96 @@ test('handleLinkClick ignores plain click, opens validated http(s) on Mod+Click,
   const { span: safeSpan, childTextNode } = makeLinkTarget('https://example.com/docs');
 
   // Plain click does NOT open and does NOT preventDefault (allows cursor placement)
-  const plainEv = { target: safeSpan, metaKey: false, ctrlKey: false, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  const plainEv = {
+    target: safeSpan,
+    metaKey: false,
+    ctrlKey: false,
+    button: 0,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
   assert.equal(editor.handleLinkClick(plainEv, { openUrl }), false);
   assert.equal(plainEv.defaultPrevented, false);
   assert.deepEqual(opened, []);
 
   // Right-click with metaKey ignored
-  const rightEv = { target: safeSpan, metaKey: true, ctrlKey: false, button: 2, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  const rightEv = {
+    target: safeSpan,
+    metaKey: true,
+    ctrlKey: false,
+    button: 2,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
   assert.equal(editor.handleLinkClick(rightEv, { openUrl }), false);
   assert.deepEqual(opened, []);
 
   // Cmd+Click on nested text node opens safe URL
-  const cmdEv = { target: childTextNode, metaKey: true, ctrlKey: false, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  const cmdEv = {
+    target: childTextNode,
+    metaKey: true,
+    ctrlKey: false,
+    button: 0,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
   assert.equal(editor.handleLinkClick(cmdEv, { openUrl }), true);
   assert.equal(cmdEv.defaultPrevented, true);
   assert.deepEqual(opened, ['https://example.com/docs']);
 
   // Ctrl+Click opens safe http URL
   const { span: httpSpan } = makeLinkTarget('http://localhost:4815/notes');
-  const ctrlEv = { target: httpSpan, metaKey: false, ctrlKey: true, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  const ctrlEv = {
+    target: httpSpan,
+    metaKey: false,
+    ctrlKey: true,
+    button: 0,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
   assert.equal(editor.handleLinkClick(ctrlEv, { openUrl }), true);
   assert.deepEqual(opened, ['https://example.com/docs', 'http://localhost:4815/notes']);
 
   // Unsafe URLs NEVER open
-  for (const badHref of ['javascript:alert(1)', 'data:text/html,<script>', 'file:///etc/passwd', 'not a url', '']) {
+  for (const badHref of [
+    'javascript:alert(1)',
+    'data:text/html,<script>',
+    'file:///etc/passwd',
+    'not a url',
+    '',
+  ]) {
     const { span: badSpan } = makeLinkTarget(badHref);
-    const badEv = { target: badSpan, metaKey: true, ctrlKey: false, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    const badEv = {
+      target: badSpan,
+      metaKey: true,
+      ctrlKey: false,
+      button: 0,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
     assert.equal(editor.handleLinkClick(badEv, { openUrl }), false);
   }
   assert.equal(opened.length, 2);
 
   // Non-link target does nothing
   const nonLink = new MiniElement('span', doc);
-  assert.equal(editor.handleLinkClick({ target: nonLink, metaKey: true, button: 0, preventDefault() {} }, { openUrl }), false);
+  assert.equal(
+    editor.handleLinkClick(
+      { target: nonLink, metaKey: true, button: 0, preventDefault() {} },
+      { openUrl },
+    ),
+    false,
+  );
 });
 
 test('buildEditorExtensions wires mode/editable compartments, delimiter wrapping, externalSync guard, and history isolation (Review Focus #1 & #5)', () => {
@@ -1560,7 +1925,10 @@ test('createNotesEditor falls back cleanly to textarea adapter when cm is null o
 
 test('createNotesEditor mounts CM6 EditorView in rich DOM, isolates workspace undo history, toggles mode, and cleans up window listeners on destroy', () => {
   const storage = createMemoryStorage();
-  const { cm, editor, doc, win, MiniElement } = loadEditorWithDomEnv({ withCreateRange: true, storage });
+  const { cm, editor, doc, win, MiniElement } = loadEditorWithDomEnv({
+    withCreateRange: true,
+    storage,
+  });
 
   const mountEl = new MiniElement('div', doc);
   mountEl.hidden = true;
@@ -1592,7 +1960,10 @@ test('createNotesEditor mounts CM6 EditorView in rich DOM, isolates workspace un
     }
     dispatch(...specs) {
       const prevState = this.state;
-      let tr = specs.length === 1 && typeof specs[0].state === 'object' ? specs[0] : prevState.update(...specs);
+      let tr =
+        specs.length === 1 && typeof specs[0].state === 'object'
+          ? specs[0]
+          : prevState.update(...specs);
       const nextState = tr.state;
       this.state = nextState;
       const updateObj = {
@@ -1695,7 +2066,11 @@ test('createNotesEditor mounts CM6 EditorView in rich DOM, isolates workspace un
       activeViewInstance.dispatch(spec);
     },
   });
-  assert.equal(revertedWorkspaceA, false, 'Expected Cmd/Ctrl+Z undo NOT to revert into previous workspace notes');
+  assert.equal(
+    revertedWorkspaceA,
+    false,
+    'Expected Cmd/Ctrl+Z undo NOT to revert into previous workspace notes',
+  );
   assert.equal(controller.getValue(), 'Workspace B');
 
   controller.setDisabled(false);
@@ -1761,7 +2136,9 @@ test('buildEditorExtensions domEventHandlers wire Mod+Click link opening and ext
     },
   });
 
-  const viewHandlers = capturedDomHandlers.find((h) => typeof h.mousedown === 'function' && typeof h.blur === 'function');
+  const viewHandlers = capturedDomHandlers.find(
+    (h) => typeof h.mousedown === 'function' && typeof h.blur === 'function',
+  );
   assert.ok(viewHandlers, 'Expected mousedown + blur domEventHandlers');
 
   const viewDom = doc.createElement('div');
@@ -1777,7 +2154,10 @@ test('buildEditorExtensions domEventHandlers wire Mod+Click link opening and ext
 
   const linkSpan = doc.createElement('span');
   linkSpan.setAttribute('data-md-href', 'https://example.com');
-  assert.equal(viewHandlers.mousedown({ target: linkSpan, metaKey: true, button: 0, preventDefault() {} }), true);
+  assert.equal(
+    viewHandlers.mousedown({ target: linkSpan, metaKey: true, button: 0, preventDefault() {} }),
+    true,
+  );
   assert.deepEqual(opened, ['https://example.com']);
 });
 
@@ -1786,13 +2166,20 @@ test('buildModeExtension source HighlightStyle dims list/task markers without di
   const sourceExts = editor.buildModeExtension('source', cm);
   assert.ok(Array.isArray(sourceExts));
 
-  const styleExt = sourceExts.find((entry) => entry?.value && Array.isArray(entry.value.specs) && typeof entry.value.style === 'function');
+  const styleExt = sourceExts.find(
+    (entry) =>
+      entry?.value && Array.isArray(entry.value.specs) && typeof entry.value.style === 'function',
+  );
   assert.ok(styleExt, 'Expected HighlightStyle extension in source mode');
 
   const highlighter = styleExt.value;
   const rulesText = (highlighter.module?.rules || []).join('\n');
 
-  assert.equal(highlighter.style([cm.tags.list]), null, 'List container text must not be styled as faint syntax');
+  assert.equal(
+    highlighter.style([cm.tags.list]),
+    null,
+    'List container text must not be styled as faint syntax',
+  );
   const markerClass = highlighter.style([cm.tags.processingInstruction]);
   const taskBracketClass = highlighter.style([cm.tags.atom]);
   const linkClass = highlighter.style([cm.tags.link]);
@@ -1824,8 +2211,16 @@ test('computeLivePreviewSpecs and buildDecorationSet hide all active-line and ac
   const hrPos = doc.indexOf('---') + 1;
   const checkboxPos = doc.indexOf('[ ]') + 1;
 
-  const focusedHeading = editor.computeLivePreviewSpecs(createMarkdownState(cm, doc, 0, headingLineEnd), cm, { hasFocus: true });
-  assert.ok(focusedHeading.some((s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && sliceSpec(doc, s) === '### '));
+  const focusedHeading = editor.computeLivePreviewSpecs(
+    createMarkdownState(cm, doc, 0, headingLineEnd),
+    cm,
+    { hasFocus: true },
+  );
+  assert.ok(
+    focusedHeading.some(
+      (s) => s.kind === 'mark' && s.className === 'cm-md-syntax' && sliceSpec(doc, s) === '### ',
+    ),
+  );
 
   for (const [anchor, head] of [
     [0, headingLineEnd],
@@ -1840,7 +2235,10 @@ test('computeLivePreviewSpecs and buildDecorationSet hide all active-line and ac
     const blurredSpecs = editor.computeLivePreviewSpecs(state, cm, { hasFocus: false });
 
     assert.equal(
-      blurredSpecs.some((s) => s.kind === 'mark' && (s.className === 'cm-md-syntax' || s.className === 'cm-md-link-url')),
+      blurredSpecs.some(
+        (s) =>
+          s.kind === 'mark' && (s.className === 'cm-md-syntax' || s.className === 'cm-md-link-url'),
+      ),
       false,
       `Expected no revealed syntax marks when unfocused for selection ${anchor}..${head}`,
     );
@@ -1886,7 +2284,11 @@ test('Live Preview ViewPlugin updates decorations on focusChanged and view.hasFo
     viewportChanged: false,
     focusChanged: true,
   });
-  assert.equal(hasSyntaxMark(plugin.decorations), true, 'Focused editor must reveal ### on selected line');
+  assert.equal(
+    hasSyntaxMark(plugin.decorations),
+    true,
+    'Focused editor must reveal ### on selected line',
+  );
 
   // Focus loss (focusChanged) hides ### again even when selection remains on line 1
   plugin.update({
@@ -1898,7 +2300,11 @@ test('Live Preview ViewPlugin updates decorations on focusChanged and view.hasFo
     viewportChanged: false,
     focusChanged: true,
   });
-  assert.equal(hasSyntaxMark(plugin.decorations), false, 'Blurred editor must hide ### on selected line');
+  assert.equal(
+    hasSyntaxMark(plugin.decorations),
+    false,
+    'Blurred editor must hide ### on selected line',
+  );
 });
 
 test('createNotesEditor handles iframe window blur/focus sync, document.hasFocus(), and focus timer cleanup', async () => {
@@ -1960,11 +2366,23 @@ test('createNotesEditor handles iframe window blur/focus sync, document.hasFocus
   // Clicking elsewhere in AGY blurs iframe window: document.hasFocus() -> false while activeElement remains contentDOM
   docFocused = false;
   win.dispatchEvent({ type: 'blur' });
-  assert.equal(controller.isFocused(), false, 'isFocused() must return false when document.hasFocus() is false');
+  assert.equal(
+    controller.isFocused(),
+    false,
+    'isFocused() must return false when document.hasFocus() is false',
+  );
 
   await new Promise((r) => setTimeout(r, 30));
-  assert.equal(updateCalls, 1, 'Expected window blur to trigger view.update([]) for focusChanged decorations');
-  assert.equal(blurCalls, 1, 'Expected window blur while editor held activeElement to flush onBlur once');
+  assert.equal(
+    updateCalls,
+    1,
+    'Expected window blur to trigger view.update([]) for focusChanged decorations',
+  );
+  assert.equal(
+    blurCalls,
+    1,
+    'Expected window blur while editor held activeElement to flush onBlur once',
+  );
 
   // Focusing back into the iframe window triggers view.update([]) to re-reveal active line syntax
   docFocused = true;

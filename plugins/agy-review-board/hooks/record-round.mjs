@@ -141,7 +141,14 @@ async function main() {
     const pluginDir = derivePluginDirName();
     if (!pluginDir) return;
 
-    const openRoundsPath = path.join(appDataDir, 'sidecar_data', pluginDir, 'review', 'data', 'open-rounds.json');
+    const openRoundsPath = path.join(
+      appDataDir,
+      'sidecar_data',
+      pluginDir,
+      'review',
+      'data',
+      'open-rounds.json',
+    );
     if (!fs.existsSync(openRoundsPath)) return;
 
     const openRounds = JSON.parse(fs.readFileSync(openRoundsPath, 'utf8'));
@@ -216,7 +223,11 @@ async function main() {
       if (!SHA_RE.test(rawPreSha)) return;
       preReviewSha = rawPreSha;
       revRange = `${preReviewSha}..HEAD`;
-    } else if (openRound.preReviewSha === null || openRound.preReviewSha === undefined || openRound.preReviewSha === '') {
+    } else if (
+      openRound.preReviewSha === null ||
+      openRound.preReviewSha === undefined ||
+      openRound.preReviewSha === ''
+    ) {
       if (openRound.unbornHead === false) return;
       revRange = 'HEAD';
     } else {

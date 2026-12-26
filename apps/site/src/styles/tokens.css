@@ -41,8 +41,8 @@
   --hero-wash: rgba(13, 122, 114, 0.085);
   --hero-grid: rgba(17, 24, 39, 0.038);
 
-  --font-sans: 'Instrument Sans', ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Instrument Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --text-heading: clamp(1.65rem, 2.8vw, 2.25rem);
   --text-body: 1rem;
@@ -56,7 +56,7 @@
   --gutter: clamp(1.125rem, 3vw, 2rem);
 }
 
-:root[data-theme='dark'] {
+:root[data-theme="dark"] {
   color-scheme: dark;
 
   --bg: #0c1118;

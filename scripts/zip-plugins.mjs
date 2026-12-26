@@ -15,7 +15,8 @@ function discoverPlugins() {
     .readdirSync(pluginsSourceDir, { withFileTypes: true })
     .filter(
       (entry) =>
-        entry.isDirectory() && fs.existsSync(path.join(pluginsSourceDir, entry.name, 'plugin.json')),
+        entry.isDirectory() &&
+        fs.existsSync(path.join(pluginsSourceDir, entry.name, 'plugin.json')),
     )
     .map((entry) => entry.name)
     .sort();
@@ -91,10 +92,6 @@ fs.writeFileSync(
   `${JSON.stringify({ plugins: manifestEntries }, null, 2)}\n`,
   'utf8',
 );
-fs.writeFileSync(
-  path.join(outDir, 'SHA256SUMS.txt'),
-  `${checksumLines.join('\n')}\n`,
-  'utf8',
-);
+fs.writeFileSync(path.join(outDir, 'SHA256SUMS.txt'), `${checksumLines.join('\n')}\n`, 'utf8');
 console.log(`wrote ${path.relative(repoRoot, path.join(outDir, 'manifest.json'))}`);
 console.log(`wrote ${path.relative(repoRoot, path.join(outDir, 'SHA256SUMS.txt'))}`);

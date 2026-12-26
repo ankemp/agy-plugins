@@ -100,6 +100,7 @@ export const TopBar = memo(function TopBar({
       <div className={styles.group}>
         <div className={styles.brand}>
           <span
+            role="img"
             className={liveDotClass}
             title={LIVE_LABELS[liveStatus]}
             aria-label={LIVE_LABELS[liveStatus]}
@@ -178,6 +179,7 @@ export const TopBar = memo(function TopBar({
               ))}
             </select>
             {selectedRound ? (
+              // biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div
               <div className={styles.segmented} role="group" aria-label="Round comparison point">
                 <button
                   type="button"
@@ -206,6 +208,7 @@ export const TopBar = memo(function TopBar({
       </div>
 
       <div className={styles.group}>
+        {/* biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div */}
         <div className={styles.segmented} role="group" aria-label="Diff layout">
           <button
             type="button"
