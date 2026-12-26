@@ -1,14 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import {
   createMockPreloadScript,
   hasSidecarEnv,
   isDirectExecution,
   isTokenValid,
-  readRequestBody as readSharedRequestBody,
+  readRequestBody,
 } from '@agy/sidecar-server';
 
 import { NotFoundError, ValidationError, createStore } from './store.mjs';
@@ -18,20 +17,12 @@ import { openFileInEditor } from './editor.mjs';
 const BIND_HOST = '127.0.0.1';
 const DEFAULT_STANDALONE_PORT = 4810;
 const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
-const PANEL_DIR = dirname(fileURLToPath(import.meta.url));
+const PANEL_DIR = import.meta.dirname;
 const LOCAL_PUBLIC_DIR = join(PANEL_DIR, 'public');
 const BUILT_PUBLIC_DIR = join(PANEL_DIR, '../../../../dist/plugins/agy-todo/sidecars/panel/public');
 const PUBLIC_DIR = existsSync(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'))
   ? LOCAL_PUBLIC_DIR
   : BUILT_PUBLIC_DIR;
-
-class PayloadTooLargeError extends Error {
-  constructor(message = `Request body exceeds ${MAX_REQUEST_BODY_BYTES} byte limit`) {
-    super(message);
-    this.name = 'PayloadTooLargeError';
-    this.status = 413;
-  }
-}
 
 const STATIC_ROUTES = [
   { path: '/', file: 'index.html', contentType: 'text/html; charset=utf-8' },
@@ -303,17 +294,6 @@ async function loadSidecarSdk(explicitSdk) {
   }
 }
 
-async function readRequestBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
-  try {
-    return await readSharedRequestBody(req, { maxBytes });
-  } catch (err) {
-    if (err?.statusCode === 413) {
-      throw new PayloadTooLargeError(err.message);
-    }
-    throw err;
-  }
-}
-
 function isAllowedHostAndOrigin(req, boundPort) {
   const rawHost = req.headers.host;
   if (typeof rawHost !== 'string') {
@@ -358,7 +338,6 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken) {
     includeAuth: false,
     themePresets: STANDALONE_THEME_PRESETS,
   });
-
   const staticHandlers = new Map();
   for (const route of STATIC_ROUTES) {
     staticHandlers.set(route.path, () =>
@@ -442,9 +421,9 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken) {
 
         let rawBody;
         try {
-          rawBody = await readRequestBody(req);
+          rawBody = await readRequestBody(req, { maxBytes: MAX_REQUEST_BODY_BYTES });
         } catch (err) {
-          if (err instanceof PayloadTooLargeError) {
+          if (err?.statusCode === 413) {
             res.writeHead(413, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: err.message }));
             return;

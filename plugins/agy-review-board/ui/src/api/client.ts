@@ -8,8 +8,6 @@ import {
   type FileBlobRequest,
   type FileBlobResult,
   type FileBlobSide,
-  type FileDiffRequest,
-  type FileDiffResponse,
   type FileDiffsBatchRequest,
   type FileDiffsBatchResponse,
   type FileImageDiffState,
@@ -163,7 +161,7 @@ export async function apiPost<TReq, TRes>(
   return parsed as TRes;
 }
 
-export async function apiPostBlob<TReq>(
+async function apiPostBlob<TReq>(
   path: string,
   body: TReq,
   opts?: ApiRequestOptions,
@@ -342,13 +340,6 @@ export function fetchSnapshot(
   opts?: ApiRequestOptions,
 ): Promise<ReviewSnapshotResponse> {
   return apiPost<ReviewSnapshotRequest, ReviewSnapshotResponse>('/api/review/snapshot', req, opts);
-}
-
-export function fetchFileDiff(
-  req: FileDiffRequest,
-  opts?: ApiRequestOptions,
-): Promise<FileDiffResponse> {
-  return apiPost<FileDiffRequest, FileDiffResponse>('/api/review/file-diff', req, opts);
 }
 
 export function fetchFileDiffs(

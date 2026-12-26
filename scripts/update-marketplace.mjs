@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = path.resolve(import.meta.dirname, '..');
 const releasesDir = path.join(repoRoot, 'dist', 'releases');
 const releaseManifestPath = path.join(releasesDir, 'manifest.json');
 const marketplacePath = path.join(repoRoot, 'marketplace.json');

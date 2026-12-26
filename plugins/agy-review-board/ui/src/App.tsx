@@ -28,7 +28,6 @@ import {
   updateReviewRound,
 } from './api/client';
 import {
-  getFilePatchKey,
   getFileSelectionKey,
   type DiffFileSummary,
   type DiffTheme,
@@ -51,6 +50,7 @@ import { MAX_EAGER_FILES, shouldAutoCollapse, shouldUseLazyLoading } from './lib
 import { isPreviewableImagePath, isPreviewableRasterFile } from './lib/imageFiles';
 import { DiffWorkerProvider } from './lib/pierreConfig';
 import { resolveScopedView } from './lib/scope';
+import { usePrioritizedFetchQueue } from './lib/usePrioritizedFetchQueue';
 
 function createLazyPlanDrawer() {
   return lazy(() => import('./components/PlanDrawer').then((m) => ({ default: m.PlanDrawer })));
@@ -106,161 +106,6 @@ const MAX_BATCH_FILES = 10;
 const MAX_PATCH_CACHE_ENTRIES = 50;
 const MAX_IMAGE_CACHE_ENTRIES = 25;
 const MAX_CONCURRENT_IMAGE_LOADS = 4;
-
-function getAllSnapshotFiles(res: ReviewSnapshotDataResponse): DiffFileSummary[] {
-  return [
-    ...res.files,
-    ...res.worktrees.flatMap((wt) =>
-      wt.files.map((f) => ({
-        ...f,
-        worktreePath: f.worktreePath ?? wt.worktreePath,
-      })),
-    ),
-  ];
-}
-
-function getSelectedPatchKey(
-  snapshot: ReviewSnapshotDataResponse | null,
-  selectedFileKey: string | null,
-): string | null {
-  if (!snapshot || !selectedFileKey) return null;
-  for (const file of getAllSnapshotFiles(snapshot)) {
-    if (getFileSelectionKey(file) === selectedFileKey) {
-      return getFilePatchKey(snapshot.baseRefInfo.baseSha, file);
-    }
-  }
-  return null;
-}
-
-function isPatchKeyActiveInSnapshot(
-  snapshot: ReviewSnapshotDataResponse | null,
-  patchKey: string,
-): boolean {
-  if (!snapshot) return false;
-  const currentBaseSha = snapshot.baseRefInfo.baseSha;
-  for (const file of getAllSnapshotFiles(snapshot)) {
-    if (getFilePatchKey(currentBaseSha, file) === patchKey) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function trimCacheLru<T>(
-  entries: Record<string, T | undefined>,
-  maxEntries: number,
-  protectedKeys: ReadonlySet<string>,
-  onEvict?: (value: T | undefined) => void,
-): void {
-  const keys = Object.keys(entries);
-  if (keys.length <= maxEntries) return;
-  let removed = 0;
-  const toRemove = keys.length - maxEntries;
-  for (const key of keys) {
-    if (removed >= toRemove) break;
-    if (protectedKeys.has(key)) continue;
-    onEvict?.(entries[key]);
-    delete entries[key];
-    removed += 1;
-  }
-}
-
-function pruneCacheByKey<T>(
-  prev: Record<string, T | undefined>,
-  res: ReviewSnapshotDataResponse,
-  selectedFileKey: string | null,
-  maxEntries: number,
-  onEvict?: (value: T | undefined) => void,
-): Record<string, T | undefined> {
-  const prevKeys = Object.keys(prev);
-  if (prevKeys.length === 0) return prev;
-
-  const currentBaseSha = res.baseRefInfo.baseSha;
-  const allFiles = getAllSnapshotFiles(res);
-  const activeKeys = new Set<string>();
-  let selectedPatchKey: string | null = null;
-
-  for (const file of allFiles) {
-    const patchKey = getFilePatchKey(currentBaseSha, file);
-    activeKeys.add(patchKey);
-    if (selectedFileKey && getFileSelectionKey(file) === selectedFileKey) {
-      selectedPatchKey = patchKey;
-    }
-  }
-
-  const keptKeys = prevKeys.filter((k) => activeKeys.has(k));
-  const finalKeys =
-    keptKeys.length <= maxEntries
-      ? keptKeys
-      : (() => {
-          const toKeep = new Set<string>();
-          if (selectedPatchKey && keptKeys.includes(selectedPatchKey)) {
-            toKeep.add(selectedPatchKey);
-          }
-          for (let i = keptKeys.length - 1; i >= 0; i -= 1) {
-            if (toKeep.size >= maxEntries) break;
-            toKeep.add(keptKeys[i]);
-          }
-          return keptKeys.filter((k) => toKeep.has(k));
-        })();
-
-  if (finalKeys.length === prevKeys.length) {
-    return prev;
-  }
-
-  const finalSet = new Set(finalKeys);
-  if (onEvict) {
-    for (const key of prevKeys) {
-      if (!finalSet.has(key)) {
-        onEvict(prev[key]);
-      }
-    }
-  }
-
-  const next: Record<string, T | undefined> = {};
-  for (const key of finalKeys) {
-    next[key] = prev[key];
-  }
-  return next;
-}
-
-function prunePatchesByKey(
-  prev: Record<string, FileDiffResponse | undefined>,
-  res: ReviewSnapshotDataResponse,
-  selectedFileKey: string | null,
-): Record<string, FileDiffResponse | undefined> {
-  return pruneCacheByKey(prev, res, selectedFileKey, MAX_PATCH_CACHE_ENTRIES);
-}
-
-function pruneImagesByKey(
-  prev: Record<string, FileImageDiffState | undefined>,
-  res: ReviewSnapshotDataResponse,
-  selectedFileKey: string | null,
-): Record<string, FileImageDiffState | undefined> {
-  return pruneCacheByKey(prev, res, selectedFileKey, MAX_IMAGE_CACHE_ENTRIES, revokeImageDiffUrls);
-}
-
-interface QueuedDiffBatch {
-  id: number;
-  items: Array<{
-    patchKey: string;
-    selectionKey: string;
-    file: DiffFileSummary;
-  }>;
-  repoRoot: string;
-  baseSha: string | null;
-  epoch: number;
-}
-
-interface QueuedImageLoad {
-  id: number;
-  patchKey: string;
-  selectionKey: string;
-  file: DiffFileSummary;
-  repoRoot: string;
-  baseSha: string | null;
-  epoch: number;
-}
 
 function detectInitialTheme(): DiffTheme {
   if (
@@ -353,14 +198,6 @@ export function App() {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const [selectedFileKey, setSelectedFileKey] = useState<string | null>(null);
-  const [patchesByKey, setPatchesByKey] = useState<Record<string, FileDiffResponse | undefined>>(
-    {},
-  );
-  const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set());
-  const [imagesByKey, setImagesByKey] = useState<Record<string, FileImageDiffState | undefined>>(
-    {},
-  );
-  const [imageLoadingKeys, setImageLoadingKeys] = useState<Set<string>>(() => new Set());
 
   const [planOpen, setPlanOpen] = useState(false);
   const [activeArtifact, setActiveArtifact] = useState<PlanArtifactName>('implementation_plan.md');
@@ -389,25 +226,12 @@ export function App() {
 
   const planReqGenRef = useRef<number>(0);
   const planInFlightNameRef = useRef<PlanArtifactName | null>(null);
-  const patchesByKeyRef = useRef<Record<string, FileDiffResponse | undefined>>({});
-  const loadingKeysRef = useRef<Set<string>>(new Set());
-  const imagesByKeyRef = useRef<Record<string, FileImageDiffState | undefined>>({});
-  const imageLoadingKeysRef = useRef<Set<string>>(new Set());
   const snapshotRef = useRef<ReviewSnapshotDataResponse | null>(null);
   const selectedFileKeyRef = useRef<string | null>(null);
   const selectedRepoRootRef = useRef<string | null>(selectedRepoRoot);
   const streamRepoRootRef = useRef<string | null>(streamRepoRoot);
-
-  const diffBatchQueueRef = useRef<QueuedDiffBatch[]>([]);
-  const diffActiveBatchesRef = useRef<number>(0);
-  const diffBatchAbortControllersRef = useRef<Map<number, AbortController>>(new Map());
-  const diffBatchSeqRef = useRef<number>(0);
   const diffEpochRef = useRef<number>(0);
-
-  const imageQueueRef = useRef<QueuedImageLoad[]>([]);
-  const imageActiveCountRef = useRef<number>(0);
-  const imageAbortControllersRef = useRef<Map<number, AbortController>>(new Map());
-  const imageSeqRef = useRef<number>(0);
+  const onUnauthorizedRef = useRef<() => void>(() => {});
 
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -428,32 +252,99 @@ export function App() {
       streamAbortRef.current = null;
       snapshotAbortRef.current?.abort();
       snapshotAbortRef.current = null;
-      for (const controller of diffBatchAbortControllersRef.current.values()) {
-        controller.abort();
-      }
-      diffBatchAbortControllersRef.current.clear();
-      diffBatchQueueRef.current = [];
-      for (const controller of imageAbortControllersRef.current.values()) {
-        controller.abort();
-      }
-      imageAbortControllersRef.current.clear();
-      imageQueueRef.current = [];
-      for (const key of Object.keys(imagesByKeyRef.current)) {
-        revokeImageDiffUrls(imagesByKeyRef.current[key]);
-      }
-      imagesByKeyRef.current = {};
     };
   }, []);
 
-  const commitPatchesByKey = useCallback((next: Record<string, FileDiffResponse | undefined>) => {
-    patchesByKeyRef.current = next;
-    setPatchesByKey(next);
-  }, []);
+  const {
+    cacheByKey: patchesByKey,
+    loadingKeys,
+    request: requestPatches,
+    requestOne: requestPatch,
+    cancel: cancelPatchQueue,
+    prune: prunePatches,
+  } = usePrioritizedFetchQueue<FileDiffResponse>({
+    maxConcurrent: MAX_CONCURRENT_DIFF_BATCHES,
+    maxCacheEntries: MAX_PATCH_CACHE_ENTRIES,
+    batchSize: MAX_BATCH_FILES,
+    initialFastBatch: INITIAL_FAST_BATCH,
+    isEligible: (file) => !file.isBinary && !isPreviewableRasterFile(file),
+    fetchBatch: async ({ items, repoRoot, baseSha: batchBaseSha, signal }) => {
+      const reqFiles: FileDiffBatchItem[] = items.map((item) => ({
+        key: item.patchKey,
+        filePath: item.file.path,
+        oldPath: item.file.status === 'R' ? item.file.oldPath : undefined,
+        status: item.file.status,
+        worktreePath: item.file.worktreePath ?? null,
+        cacheKey: item.patchKey,
+      }));
+      const res = await fetchFileDiffs(
+        {
+          conversationId,
+          repoRoot,
+          baseSha: batchBaseSha,
+          headRef: 'HEAD',
+          includeUncommitted: true,
+          files: reqFiles,
+        },
+        signal ? { signal } : undefined,
+      );
+      return res.diffs ?? {};
+    },
+    formatError: (items, err) => {
+      const label = items.length === 1 ? items[0].file.path : `${items.length} files`;
+      return err instanceof Error
+        ? `Failed to load diff for ${label}: ${err.message}`
+        : `Failed to load diff for ${label}.`;
+    },
+    onError: setActionError,
+    onUnauthorized: () => onUnauthorizedRef.current(),
+    diffEpochRef,
+    mountedRef,
+    snapshotRef,
+    selectedFileKeyRef,
+  });
 
-  const commitImagesByKey = useCallback((next: Record<string, FileImageDiffState | undefined>) => {
-    imagesByKeyRef.current = next;
-    setImagesByKey(next);
-  }, []);
+  const {
+    cacheByKey: imagesByKey,
+    loadingKeys: imageLoadingKeys,
+    request: requestImages,
+    requestOne: requestImage,
+    cancel: cancelImageQueue,
+    prune: pruneImages,
+  } = usePrioritizedFetchQueue<FileImageDiffState>({
+    maxConcurrent: MAX_CONCURRENT_IMAGE_LOADS,
+    maxCacheEntries: MAX_IMAGE_CACHE_ENTRIES,
+    batchSize: 1,
+    isEligible: (file) => isPreviewableImagePath(file.path),
+    fetchBatch: async ({ items, repoRoot, baseSha: batchBaseSha, signal }) => {
+      const item = items[0];
+      const result = await fetchFileImageDiff(
+        {
+          repoRoot,
+          conversationId,
+          baseSha: batchBaseSha,
+          headRef: 'HEAD',
+          includeUncommitted: true,
+          file: item.file,
+        },
+        signal ? { signal } : undefined,
+      );
+      return { [item.patchKey]: result };
+    },
+    onEvict: revokeImageDiffUrls,
+    formatError: (items, err) => {
+      const path = items[0]?.file.path ?? 'image';
+      return err instanceof Error
+        ? `Failed to load image for ${path}: ${err.message}`
+        : `Failed to load image for ${path}.`;
+    },
+    onError: setActionError,
+    onUnauthorized: () => onUnauthorizedRef.current(),
+    diffEpochRef,
+    mountedRef,
+    snapshotRef,
+    selectedFileKeyRef,
+  });
 
   useEffect(() => {
     snapshotRef.current = snapshot;
@@ -481,32 +372,18 @@ export function App() {
   const cancelAllDiffRequests = useCallback(
     (clearCache: boolean) => {
       diffEpochRef.current += 1;
-      diffBatchQueueRef.current = [];
-      for (const controller of diffBatchAbortControllersRef.current.values()) {
-        controller.abort();
-      }
-      diffBatchAbortControllersRef.current.clear();
-      loadingKeysRef.current.clear();
-      setLoadingKeys(new Set());
-
-      imageQueueRef.current = [];
-      for (const controller of imageAbortControllersRef.current.values()) {
-        controller.abort();
-      }
-      imageAbortControllersRef.current.clear();
-      imageLoadingKeysRef.current.clear();
-      setImageLoadingKeys(new Set());
-
-      if (clearCache) {
-        commitPatchesByKey({});
-        for (const key of Object.keys(imagesByKeyRef.current)) {
-          revokeImageDiffUrls(imagesByKeyRef.current[key]);
-        }
-        commitImagesByKey({});
-      }
+      cancelPatchQueue(clearCache, { bumpEpoch: false });
+      cancelImageQueue(clearCache, { bumpEpoch: false });
     },
-    [commitImagesByKey, commitPatchesByKey],
+    [cancelImageQueue, cancelPatchQueue],
   );
+
+  onUnauthorizedRef.current = () => {
+    cancelAllDiffRequests(true);
+    setAuthError(
+      'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
+    );
+  };
 
   const applySnapshot = useCallback(
     (res: ReviewSnapshotDataResponse) => {
@@ -530,18 +407,8 @@ export function App() {
       ) {
         cancelAllDiffRequests(true);
       } else {
-        const pruned = prunePatchesByKey(patchesByKeyRef.current, res, selectedFileKeyRef.current);
-        if (pruned !== patchesByKeyRef.current) {
-          commitPatchesByKey(pruned);
-        }
-        const prunedImages = pruneImagesByKey(
-          imagesByKeyRef.current,
-          res,
-          selectedFileKeyRef.current,
-        );
-        if (prunedImages !== imagesByKeyRef.current) {
-          commitImagesByKey(prunedImages);
-        }
+        prunePatches(res);
+        pruneImages(res);
       }
 
       snapshotRef.current = res;
@@ -553,7 +420,7 @@ export function App() {
         setSelectedRepoRoot(res.activeRepo.repoRoot);
       }
     },
-    [cancelAllDiffRequests, commitImagesByKey, commitPatchesByKey],
+    [cancelAllDiffRequests, pruneImages, prunePatches],
   );
 
   // One-shot refresh used immediately after local mutations (base-ref, rounds).
@@ -794,446 +661,6 @@ export function App() {
   const baseSha = snapshot?.baseRefInfo.baseSha ?? null;
   const activeRepo = snapshot?.activeRepo ?? null;
   const activeRepoRoot = activeRepo?.repoRoot ?? null;
-
-  const drainDiffBatchQueue = useCallback(() => {
-    while (
-      diffActiveBatchesRef.current < MAX_CONCURRENT_DIFF_BATCHES &&
-      diffBatchQueueRef.current.length > 0
-    ) {
-      const activeSelectedKey = selectedFileKeyRef.current;
-      let nextIdx = 0;
-      if (activeSelectedKey) {
-        const prioritized = diffBatchQueueRef.current.findIndex((batch) =>
-          batch.items.some((item) => item.selectionKey === activeSelectedKey),
-        );
-        if (prioritized >= 0) {
-          nextIdx = prioritized;
-        }
-      }
-      const [batch] = diffBatchQueueRef.current.splice(nextIdx, 1);
-      if (!batch || batch.epoch !== diffEpochRef.current) {
-        if (batch) {
-          for (const item of batch.items) {
-            loadingKeysRef.current.delete(item.patchKey);
-          }
-        }
-        continue;
-      }
-
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      if (controller) {
-        diffBatchAbortControllersRef.current.set(batch.id, controller);
-      }
-
-      diffActiveBatchesRef.current += 1;
-
-      const reqFiles: FileDiffBatchItem[] = batch.items.map((item) => ({
-        key: item.patchKey,
-        filePath: item.file.path,
-        oldPath: item.file.status === 'R' ? item.file.oldPath : undefined,
-        status: item.file.status,
-        worktreePath: item.file.worktreePath ?? null,
-        cacheKey: item.patchKey,
-      }));
-
-      fetchFileDiffs(
-        {
-          conversationId,
-          repoRoot: batch.repoRoot,
-          baseSha: batch.baseSha,
-          headRef: 'HEAD',
-          includeUncommitted: true,
-          files: reqFiles,
-        },
-        controller ? { signal: controller.signal } : undefined,
-      )
-        .then((res) => {
-          if (!mountedRef.current || batch.epoch !== diffEpochRef.current) {
-            return;
-          }
-          const diffs = res.diffs ?? {};
-          const activeDiffs: Record<string, FileDiffResponse | undefined> = {};
-          const currentSnap = snapshotRef.current;
-          for (const key of Object.keys(diffs)) {
-            if (isPatchKeyActiveInSnapshot(currentSnap, key)) {
-              activeDiffs[key] = diffs[key];
-            }
-          }
-          const keysReturned = Object.keys(activeDiffs);
-          if (keysReturned.length > 0) {
-            const next: Record<string, FileDiffResponse | undefined> = {
-              ...patchesByKeyRef.current,
-              ...activeDiffs,
-            };
-            const protectedKeys = new Set<string>(keysReturned);
-            const selectedPatchKey = getSelectedPatchKey(currentSnap, selectedFileKeyRef.current);
-            if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
-            trimCacheLru(next, MAX_PATCH_CACHE_ENTRIES, protectedKeys);
-            commitPatchesByKey(next);
-          }
-          for (const item of batch.items) {
-            loadingKeysRef.current.delete(item.patchKey);
-          }
-          setLoadingKeys((prev) => {
-            let changed = false;
-            const next = new Set(prev);
-            for (const item of batch.items) {
-              if (next.delete(item.patchKey)) changed = true;
-            }
-            return changed ? next : prev;
-          });
-        })
-        .catch((err) => {
-          if (isAbortError(err)) return;
-          if (!mountedRef.current || batch.epoch !== diffEpochRef.current) {
-            return;
-          }
-          for (const item of batch.items) {
-            loadingKeysRef.current.delete(item.patchKey);
-          }
-          setLoadingKeys((prev) => {
-            let changed = false;
-            const next = new Set(prev);
-            for (const item of batch.items) {
-              if (next.delete(item.patchKey)) changed = true;
-            }
-            return changed ? next : prev;
-          });
-          if (err instanceof ApiError && err.status === 401) {
-            cancelAllDiffRequests(true);
-            setAuthError(
-              'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
-            );
-            return;
-          }
-          const label =
-            batch.items.length === 1 ? batch.items[0].file.path : `${batch.items.length} files`;
-          setActionError(
-            err instanceof Error
-              ? `Failed to load diff for ${label}: ${err.message}`
-              : `Failed to load diff for ${label}.`,
-          );
-        })
-        .finally(() => {
-          diffActiveBatchesRef.current -= 1;
-          if (controller && diffBatchAbortControllersRef.current.get(batch.id) === controller) {
-            diffBatchAbortControllersRef.current.delete(batch.id);
-          }
-          if (batch.epoch === diffEpochRef.current) {
-            for (const item of batch.items) {
-              loadingKeysRef.current.delete(item.patchKey);
-            }
-          }
-          if (mountedRef.current) {
-            drainDiffBatchQueue();
-          }
-        });
-    }
-  }, [cancelAllDiffRequests, commitPatchesByKey, conversationId]);
-
-  const requestPatches = useCallback(
-    (files: DiffFileSummary[], opts?: { prioritizeSelected?: boolean; twoStage?: boolean }) => {
-      const currentSnapshot = snapshotRef.current;
-      const repo = currentSnapshot?.activeRepo;
-      if (!repo || files.length === 0) return;
-
-      const currentBaseSha = currentSnapshot.baseRefInfo.baseSha;
-      const seen = new Set<string>();
-      const pendingItems: QueuedDiffBatch['items'] = [];
-
-      for (const file of files) {
-        if (file.isBinary || isPreviewableRasterFile(file)) continue;
-        const patchKey = getFilePatchKey(currentBaseSha, file);
-        if (
-          seen.has(patchKey) ||
-          patchesByKeyRef.current[patchKey] ||
-          loadingKeysRef.current.has(patchKey)
-        ) {
-          continue;
-        }
-        seen.add(patchKey);
-        pendingItems.push({
-          patchKey,
-          selectionKey: getFileSelectionKey(file),
-          file,
-        });
-      }
-
-      if (pendingItems.length === 0) return;
-
-      if (opts?.prioritizeSelected && selectedFileKeyRef.current) {
-        const activeKey = selectedFileKeyRef.current;
-        const idx = pendingItems.findIndex((i) => i.selectionKey === activeKey);
-        if (idx > 0) {
-          const [picked] = pendingItems.splice(idx, 1);
-          pendingItems.unshift(picked);
-        }
-      }
-
-      for (const item of pendingItems) {
-        loadingKeysRef.current.add(item.patchKey);
-      }
-      setLoadingKeys((prev) => {
-        const next = new Set(prev);
-        let changed = false;
-        for (const item of pendingItems) {
-          if (!next.has(item.patchKey)) {
-            next.add(item.patchKey);
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-
-      const chunks: QueuedDiffBatch['items'][] = [];
-      if (opts?.twoStage && pendingItems.length > INITIAL_FAST_BATCH) {
-        chunks.push(pendingItems.slice(0, INITIAL_FAST_BATCH));
-        for (let i = INITIAL_FAST_BATCH; i < pendingItems.length; i += MAX_BATCH_FILES) {
-          chunks.push(pendingItems.slice(i, i + MAX_BATCH_FILES));
-        }
-      } else {
-        for (let i = 0; i < pendingItems.length; i += MAX_BATCH_FILES) {
-          chunks.push(pendingItems.slice(i, i + MAX_BATCH_FILES));
-        }
-      }
-
-      const epoch = diffEpochRef.current;
-      for (const items of chunks) {
-        diffBatchSeqRef.current += 1;
-        const batch: QueuedDiffBatch = {
-          id: diffBatchSeqRef.current,
-          items,
-          repoRoot: repo.repoRoot,
-          baseSha: currentBaseSha,
-          epoch,
-        };
-        if (
-          selectedFileKeyRef.current &&
-          items.some((item) => item.selectionKey === selectedFileKeyRef.current)
-        ) {
-          diffBatchQueueRef.current.unshift(batch);
-        } else {
-          diffBatchQueueRef.current.push(batch);
-        }
-      }
-
-      drainDiffBatchQueue();
-    },
-    [drainDiffBatchQueue],
-  );
-
-  const requestPatch = useCallback(
-    (file: DiffFileSummary) => {
-      requestPatches([file], { prioritizeSelected: true });
-    },
-    [requestPatches],
-  );
-
-  const drainImageQueue = useCallback(() => {
-    while (
-      imageActiveCountRef.current < MAX_CONCURRENT_IMAGE_LOADS &&
-      imageQueueRef.current.length > 0
-    ) {
-      const activeSelectedKey = selectedFileKeyRef.current;
-      let nextIdx = 0;
-      if (activeSelectedKey) {
-        const prioritized = imageQueueRef.current.findIndex(
-          (item) => item.selectionKey === activeSelectedKey,
-        );
-        if (prioritized >= 0) {
-          nextIdx = prioritized;
-        }
-      }
-      const [item] = imageQueueRef.current.splice(nextIdx, 1);
-      if (!item || item.epoch !== diffEpochRef.current) {
-        if (item) {
-          imageLoadingKeysRef.current.delete(item.patchKey);
-        }
-        continue;
-      }
-
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      if (controller) {
-        imageAbortControllersRef.current.set(item.id, controller);
-      }
-
-      imageActiveCountRef.current += 1;
-
-      fetchFileImageDiff(
-        {
-          repoRoot: item.repoRoot,
-          conversationId,
-          baseSha: item.baseSha,
-          headRef: 'HEAD',
-          includeUncommitted: true,
-          file: item.file,
-        },
-        controller ? { signal: controller.signal } : undefined,
-      )
-        .then((result) => {
-          if (!mountedRef.current || item.epoch !== diffEpochRef.current) {
-            revokeImageDiffUrls(result);
-            return;
-          }
-
-          const currentSnap = snapshotRef.current;
-          if (!isPatchKeyActiveInSnapshot(currentSnap, item.patchKey)) {
-            revokeImageDiffUrls(result);
-          } else {
-            const next: Record<string, FileImageDiffState | undefined> = {
-              ...imagesByKeyRef.current,
-            };
-            if (next[item.patchKey]) {
-              revokeImageDiffUrls(next[item.patchKey]);
-              delete next[item.patchKey];
-            }
-            next[item.patchKey] = result;
-
-            const protectedKeys = new Set<string>([item.patchKey]);
-            const selectedPatchKey = getSelectedPatchKey(currentSnap, selectedFileKeyRef.current);
-            if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
-            trimCacheLru(next, MAX_IMAGE_CACHE_ENTRIES, protectedKeys, revokeImageDiffUrls);
-            commitImagesByKey(next);
-          }
-
-          imageLoadingKeysRef.current.delete(item.patchKey);
-          setImageLoadingKeys((prev) => {
-            if (!prev.has(item.patchKey)) return prev;
-            const next = new Set(prev);
-            next.delete(item.patchKey);
-            return next;
-          });
-        })
-        .catch((err) => {
-          if (isAbortError(err)) return;
-          if (!mountedRef.current || item.epoch !== diffEpochRef.current) {
-            return;
-          }
-          imageLoadingKeysRef.current.delete(item.patchKey);
-          setImageLoadingKeys((prev) => {
-            if (!prev.has(item.patchKey)) return prev;
-            const next = new Set(prev);
-            next.delete(item.patchKey);
-            return next;
-          });
-          if (err instanceof ApiError && err.status === 401) {
-            cancelAllDiffRequests(true);
-            setAuthError(
-              'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
-            );
-            return;
-          }
-          setActionError(
-            err instanceof Error
-              ? `Failed to load image for ${item.file.path}: ${err.message}`
-              : `Failed to load image for ${item.file.path}.`,
-          );
-        })
-        .finally(() => {
-          imageActiveCountRef.current -= 1;
-          if (controller && imageAbortControllersRef.current.get(item.id) === controller) {
-            imageAbortControllersRef.current.delete(item.id);
-          }
-          if (item.epoch === diffEpochRef.current) {
-            imageLoadingKeysRef.current.delete(item.patchKey);
-          }
-          if (mountedRef.current) {
-            drainImageQueue();
-          }
-        });
-    }
-  }, [cancelAllDiffRequests, commitImagesByKey, conversationId]);
-
-  const requestImages = useCallback(
-    (files: DiffFileSummary[], opts?: { force?: boolean; prioritizeSelected?: boolean }) => {
-      const currentSnapshot = snapshotRef.current;
-      const repo = currentSnapshot?.activeRepo;
-      if (!repo || files.length === 0) return;
-
-      const currentBaseSha = currentSnapshot.baseRefInfo.baseSha;
-      const seen = new Set<string>();
-      const pendingItems: Array<{
-        patchKey: string;
-        selectionKey: string;
-        file: DiffFileSummary;
-      }> = [];
-
-      for (const file of files) {
-        if (!isPreviewableImagePath(file.path)) {
-          continue;
-        }
-        const patchKey = getFilePatchKey(currentBaseSha, file);
-        if (
-          seen.has(patchKey) ||
-          (!opts?.force && imagesByKeyRef.current[patchKey]) ||
-          imageLoadingKeysRef.current.has(patchKey)
-        ) {
-          continue;
-        }
-        seen.add(patchKey);
-        pendingItems.push({
-          patchKey,
-          selectionKey: getFileSelectionKey(file),
-          file,
-        });
-      }
-
-      if (pendingItems.length === 0) return;
-
-      if (opts?.prioritizeSelected && selectedFileKeyRef.current) {
-        const activeKey = selectedFileKeyRef.current;
-        const idx = pendingItems.findIndex((i) => i.selectionKey === activeKey);
-        if (idx > 0) {
-          const [picked] = pendingItems.splice(idx, 1);
-          pendingItems.unshift(picked);
-        }
-      }
-
-      for (const item of pendingItems) {
-        imageLoadingKeysRef.current.add(item.patchKey);
-      }
-      setImageLoadingKeys((prev) => {
-        const next = new Set(prev);
-        let changed = false;
-        for (const item of pendingItems) {
-          if (!next.has(item.patchKey)) {
-            next.add(item.patchKey);
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-
-      const epoch = diffEpochRef.current;
-      for (const item of pendingItems) {
-        imageSeqRef.current += 1;
-        const queued: QueuedImageLoad = {
-          id: imageSeqRef.current,
-          patchKey: item.patchKey,
-          selectionKey: item.selectionKey,
-          file: item.file,
-          repoRoot: repo.repoRoot,
-          baseSha: currentBaseSha,
-          epoch,
-        };
-        if (selectedFileKeyRef.current && item.selectionKey === selectedFileKeyRef.current) {
-          imageQueueRef.current.unshift(queued);
-        } else {
-          imageQueueRef.current.push(queued);
-        }
-      }
-
-      drainImageQueue();
-    },
-    [drainImageQueue],
-  );
-
-  const requestImage = useCallback(
-    (file: DiffFileSummary, opts?: { force?: boolean }) => {
-      requestImages([file], { force: opts?.force, prioritizeSelected: true });
-    },
-    [requestImages],
-  );
 
   // 2-stage batched eager load for visible non-collapsed diffs within MAX_EAGER_FILES.
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-trigger eager patch/image loading when baseSha changes

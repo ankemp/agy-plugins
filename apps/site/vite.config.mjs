@@ -1,10 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 import { loadCatalog, normalizeBase } from './scripts/load-catalog.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = import.meta.dirname;
 const repoRoot = path.resolve(__dirname, '../..');
 
 const VIRTUAL_MODULE_ID = 'virtual:agy-catalog';

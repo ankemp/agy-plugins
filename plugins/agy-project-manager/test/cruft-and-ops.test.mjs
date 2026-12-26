@@ -13,6 +13,7 @@ import {
 } from './helpers.mjs';
 import { pathToFileUri } from '../src/core/paths.mjs';
 import { scanCruft } from '../src/core/cruft-scanner.mjs';
+import { inspectWorktree } from '../src/core/git-worktree.mjs';
 import {
   getFullState,
   deleteEnvironment,
@@ -610,6 +611,208 @@ test('getFullState attaches per-project conversations, timestamps, hasCleanup, a
 
     assert.equal(state.summary.archivedConversationCount, 1);
     assert.equal(state.summary.archivedConversationBytes, withConv.conversations.archivedBytes);
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('forceDeleteBranch rejects unregistered repos, missing projectsDir, and symlink escapes while allowing registered symlink aliases and null defaultBranch', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const regWithDefault = await createGitRepoWithWorktree(sb, 'reg-default', 'wt_reg_def');
+    await execFile('git', ['-C', regWithDefault.repoPath, 'branch', 'develop', 'main']);
+    await execFile('git', ['-C', regWithDefault.repoPath, 'checkout', '-b', 'alias-unmerged']);
+    await fs.writeFile(path.join(regWithDefault.repoPath, 'alias.txt'), 'unmerged\n');
+    await execFile('git', ['-C', regWithDefault.repoPath, 'add', 'alias.txt']);
+    await execFile('git', ['-C', regWithDefault.repoPath, 'commit', '-m', 'unmerged commit']);
+    await execFile('git', ['-C', regWithDefault.repoPath, 'checkout', 'main']);
+
+    const regNoDefault = await createGitRepoWithWorktree(sb, 'reg-null-default', 'wt_reg_null');
+    await execFile('git', ['-C', regNoDefault.repoPath, 'checkout', '-b', 'null-default-feature']);
+    await fs.writeFile(path.join(regNoDefault.repoPath, 'null-def.txt'), 'unmerged\n');
+    await execFile('git', ['-C', regNoDefault.repoPath, 'add', 'null-def.txt']);
+    await execFile('git', ['-C', regNoDefault.repoPath, 'commit', '-m', 'unmerged commit']);
+    await execFile('git', ['-C', regNoDefault.repoPath, 'checkout', 'main']);
+
+    const unregRepo = await createGitRepoWithWorktree(sb, 'unregistered', 'wt_unreg');
+    await execFile('git', ['-C', unregRepo.repoPath, 'checkout', '-b', 'canary-branch']);
+    await fs.writeFile(path.join(unregRepo.repoPath, 'canary.txt'), 'keep me\n');
+    await execFile('git', ['-C', unregRepo.repoPath, 'add', 'canary.txt']);
+    await execFile('git', ['-C', unregRepo.repoPath, 'commit', '-m', 'canary commit']);
+    await execFile('git', ['-C', unregRepo.repoPath, 'checkout', 'main']);
+
+    await writeProjectJson(sb.projectsDir, 'p-reg.json', {
+      id: 'p-reg',
+      name: 'registered-project',
+      projectResources: {
+        resources: [
+          {
+            gitFolder: {
+              folderUri: pathToFileUri(regWithDefault.repoPath),
+              defaultBranch: 'develop',
+            },
+          },
+          { gitFolder: { folderUri: pathToFileUri(regNoDefault.repoPath) } },
+        ],
+      },
+      environments: { environments: [] },
+    });
+
+    const config = { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir };
+
+    // 1. Unregistered repository is rejected and branch remains intact
+    const unregRes = await forceDeleteBranch(config, {
+      repoPath: unregRepo.repoPath,
+      branch: 'canary-branch',
+    });
+    assert.deepEqual(unregRes, {
+      deleted: false,
+      errorCode: 'UNREGISTERED_REPO',
+      message: 'Repository path is not a registered project repository.',
+    });
+    const { stdout: canaryAfterDirect } = await execFile('git', [
+      '-C',
+      unregRepo.repoPath,
+      'branch',
+      '--list',
+      'canary-branch',
+    ]);
+    assert.equal(canaryAfterDirect.trim(), 'canary-branch');
+
+    // 2. Missing projectsDir fails closed even for a repo that exists
+    const noProjectsDirRes = await forceDeleteBranch(
+      {},
+      { repoPath: regWithDefault.repoPath, branch: 'alias-unmerged' },
+    );
+    assert.equal(noProjectsDirRes.deleted, false);
+    assert.equal(noProjectsDirRes.errorCode, 'UNREGISTERED_REPO');
+
+    // 3. Symlink pointing outside registered repositories is rejected
+    const escapeSymlink = path.join(sb.rootDir, 'escape-repo-link');
+    await fs.symlink(unregRepo.repoPath, escapeSymlink);
+    const escapeRes = await forceDeleteBranch(config, {
+      repoPath: escapeSymlink,
+      branch: 'canary-branch',
+    });
+    assert.equal(escapeRes.deleted, false);
+    assert.equal(escapeRes.errorCode, 'UNREGISTERED_REPO');
+    const { stdout: canaryAfterSymlink } = await execFile('git', [
+      '-C',
+      unregRepo.repoPath,
+      'branch',
+      '--list',
+      'canary-branch',
+    ]);
+    assert.equal(canaryAfterSymlink.trim(), 'canary-branch');
+
+    // 4. Symlink alias pointing to a registered repository still enforces defaultBranch and deletes feature branch
+    const regAliasSymlink = path.join(sb.rootDir, 'reg-repo-alias');
+    await fs.symlink(regWithDefault.repoPath, regAliasSymlink);
+    const aliasProtected = await forceDeleteBranch(config, {
+      repoPath: regAliasSymlink,
+      branch: 'develop',
+    });
+    assert.equal(aliasProtected.deleted, false);
+    assert.equal(aliasProtected.errorCode, 'PROTECTED_BRANCH');
+
+    const aliasDeleted = await forceDeleteBranch(config, {
+      repoPath: regAliasSymlink,
+      branch: 'alias-unmerged',
+    });
+    assert.equal(aliasDeleted.deleted, true);
+
+    // 5. Registered repository with omitted/null defaultBranch is allowed while still protecting main
+    const nullDefaultProtected = await forceDeleteBranch(config, {
+      repoPath: regNoDefault.repoPath,
+      branch: 'main',
+    });
+    assert.equal(nullDefaultProtected.deleted, false);
+    assert.equal(nullDefaultProtected.errorCode, 'PROTECTED_BRANCH');
+
+    const nullDefaultDeleted = await forceDeleteBranch(config, {
+      repoPath: regNoDefault.repoPath,
+      branch: 'null-default-feature',
+    });
+    assert.equal(nullDefaultDeleted.deleted, true);
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('scanCruft overlaps worktree inspections up to bounded concurrency cap and matches serial sorted output', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const { repoPath: repoA } = await createGitRepoWithWorktree(sb, 'repo-b', 'wt-01', {
+      withRemote: true,
+    });
+    const { repoPath: repoB } = await createGitRepoWithWorktree(sb, 'repo-a', 'wt-01', {
+      withRemote: true,
+    });
+
+    // Add additional unreferenced worktrees across both repos (8 total)
+    for (let i = 2; i <= 4; i++) {
+      const wtName = `wt-0${i}`;
+      const wtPathA = path.join(sb.worktreesDir, 'repo-b', wtName);
+      await execFile('git', ['-C', repoA, 'worktree', 'add', '-b', wtName, wtPathA, 'main']);
+      const wtPathB = path.join(sb.worktreesDir, 'repo-a', wtName);
+      await execFile('git', ['-C', repoB, 'worktree', 'add', '-b', wtName, wtPathB, 'main']);
+    }
+
+    // Add backup files and empty dirs in non-sorted creation order
+    await fs.writeFile(path.join(sb.projectsDir, 'z.json.bak.2'), '{}');
+    await fs.writeFile(path.join(sb.projectsDir, 'a.json.bak.1'), '{}');
+    await fs.writeFile(path.join(sb.projectsDir, 'm.json.bak.3'), '{}');
+    await fs.mkdir(path.join(sb.worktreesDir, 'empty-z'), { recursive: true });
+    await fs.mkdir(path.join(sb.worktreesDir, 'empty-a'), { recursive: true });
+    await fs.mkdir(path.join(sb.worktreesDir, 'repo-a', 'empty-child'), { recursive: true });
+
+    const projectRepos = [
+      { fsPath: repoA, defaultBranch: 'main' },
+      { fsPath: repoB, defaultBranch: 'main' },
+    ];
+
+    const serialResult = await scanCruft({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      projectRepos,
+      concurrency: 1,
+    });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const cap = 3;
+    const boundedResult = await scanCruft({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      projectRepos,
+      concurrency: cap,
+      inspectWorktreeFn: async (envPath, opts) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        // Deliberately stagger completion times so workers finish out of order
+        const delayMs = envPath.endsWith('wt-01') ? 40 : 15;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        try {
+          return await inspectWorktree(envPath, opts);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    assert.equal(boundedResult.unreferencedWorktrees.length, 8);
+    assert.equal(maxInFlight, cap, `expected maxInFlight === ${cap}, got ${maxInFlight}`);
+    assert.deepEqual(boundedResult, serialResult);
+    assert.equal(JSON.stringify(boundedResult), JSON.stringify(serialResult));
+
+    // Non-positive / invalid concurrency falls back safely to default cap and matches serial output
+    const fallbackResult = await scanCruft({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      projectRepos,
+      concurrency: 0,
+    });
+    assert.equal(JSON.stringify(fallbackResult), JSON.stringify(serialResult));
   } finally {
     await sb.cleanup();
   }

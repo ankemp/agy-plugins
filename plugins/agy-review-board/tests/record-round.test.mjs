@@ -4,9 +4,8 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = import.meta.dirname;
 const HOOK_SCRIPT = path.resolve(__dirname, '..', 'hooks', 'record-round.mjs');
 const PLUGIN_DIR_NAME = path.basename(path.resolve(__dirname, '..'));
 

@@ -1,13 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { computeThemeFromColor } from '@agy/sidecar-ui';
 
 import vm from 'node:vm';
 
-const panelDir = join(dirname(fileURLToPath(import.meta.url)), '..');
+const panelDir = join(import.meta.dirname, '..');
 const publicDir = join(panelDir, 'public');
 const builtSidecarUiPath = join(
   panelDir,
