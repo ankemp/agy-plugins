@@ -27,14 +27,23 @@ async function tryRealpath(targetPath) {
 /**
  * Scan projectsDir for `.json.bak.<timestamp>` backup files.
  * @param {string} projectsDir
- * @returns {Promise<Array<{ name: string, path: string, sizeBytes: number, mtimeMs: number }>>}
+ * @param {{ includeDetails?: boolean }} [options]
+ * @returns {Promise<{
+ *   items: Array<{ name: string, path: string, sizeBytes: number, mtimeMs: number }>,
+ *   count: number,
+ * }>}
  */
-async function scanBackupFiles(projectsDir) {
+async function scanBackupFiles(projectsDir, { includeDetails = true } = {}) {
   const entries = await safeReaddir(projectsDir);
   const backups = [];
+  let count = 0;
 
   for (const entry of entries) {
     if (!entry.isFile() || !BACKUP_FILE_RE.test(entry.name)) {
+      continue;
+    }
+    if (!includeDetails) {
+      count += 1;
       continue;
     }
     const filePath = path.join(projectsDir, entry.name);
@@ -46,29 +55,43 @@ async function scanBackupFiles(projectsDir) {
         sizeBytes: stat.size,
         mtimeMs: stat.mtimeMs,
       });
+      count += 1;
     } catch {
       // Ignore files deleted concurrently during scan.
     }
   }
 
-  backups.sort((a, b) => a.name.localeCompare(b.name));
-  return backups;
+  if (includeDetails) {
+    backups.sort((a, b) => a.name.localeCompare(b.name));
+  }
+  return { items: backups, count };
 }
 
 /**
  * Scan projectsDir and worktreesDir for backup files, empty directories, and unreferenced worktrees.
  * Ignores `.DS_Store` and `.pnpm-store`, and never follows symlinks outside containment.
  *
+ * When `includeDetails` is `false`, classifies and counts items using filesystem entries only
+ * without invoking `inspectWorktree` (avoiding git subprocesses on unreferenced worktrees).
+ *
  * @param {{
  *   projectsDir: string,
  *   worktreesDir: string,
  *   referencedWorktreePaths?: Set<string>,
  *   projectRepos?: Array<{ fsPath: string | null, defaultBranch: string | null }>,
+ *   includeDetails?: boolean,
+ *   inspectWorktreeFn?: typeof inspectWorktree,
  * }} params
  * @returns {Promise<{
  *   unreferencedWorktrees: Array<Record<string, unknown>>,
  *   backupFiles: Array<{ name: string, path: string, sizeBytes: number, mtimeMs: number }>,
  *   emptyDirs: Array<{ name: string, path: string }>,
+ *   counts?: {
+ *     unreferencedWorktrees: number,
+ *     backupFiles: number,
+ *     emptyDirs: number,
+ *     total: number,
+ *   },
  * }>}
  */
 export async function scanCruft({
@@ -76,15 +99,19 @@ export async function scanCruft({
   worktreesDir,
   referencedWorktreePaths = new Set(),
   projectRepos = [],
+  includeDetails = true,
+  inspectWorktreeFn = inspectWorktree,
 }) {
   const referenced = referencedWorktreePaths instanceof Set ? referencedWorktreePaths : new Set();
-  const [backupFiles, topEntries] = await Promise.all([
-    scanBackupFiles(projectsDir),
+  const [backupResult, topEntries] = await Promise.all([
+    scanBackupFiles(projectsDir, { includeDetails }),
     safeReaddir(worktreesDir),
   ]);
 
   const emptyDirs = [];
   const unreferencedWorktrees = [];
+  let emptyDirCount = 0;
+  let unreferencedWorktreeCount = 0;
 
   for (const entry of topEntries) {
     if (!entry.isDirectory() || IGNORED_WORKTREE_ENTRIES.has(entry.name)) {
@@ -96,7 +123,10 @@ export async function scanCruft({
     const nonDsChildren = topChildren.filter((child) => child.name !== '.DS_Store');
 
     if (nonDsChildren.length === 0) {
-      emptyDirs.push({ name: entry.name, path: topPath });
+      emptyDirCount += 1;
+      if (includeDetails) {
+        emptyDirs.push({ name: entry.name, path: topPath });
+      }
       continue;
     }
 
@@ -119,17 +149,37 @@ export async function scanCruft({
       const envNonDs = envChildren.filter((c) => c.name !== '.DS_Store');
 
       if (envNonDs.length === 0) {
-        emptyDirs.push({ name: `${entry.name}/${child.name}`, path: envPath });
+        emptyDirCount += 1;
+        if (includeDetails) {
+          emptyDirs.push({ name: `${entry.name}/${child.name}`, path: envPath });
+        }
         continue;
       }
 
-      const status = await inspectWorktree(envPath, { worktreesDir, projectRepos });
-      unreferencedWorktrees.push({
-        ...status,
-        repoDirName: entry.name,
-        envDirName: child.name,
-      });
+      unreferencedWorktreeCount += 1;
+      if (includeDetails) {
+        const status = await inspectWorktreeFn(envPath, { worktreesDir, projectRepos });
+        unreferencedWorktrees.push({
+          ...status,
+          repoDirName: entry.name,
+          envDirName: child.name,
+        });
+      }
     }
+  }
+
+  if (!includeDetails) {
+    return {
+      unreferencedWorktrees: [],
+      backupFiles: [],
+      emptyDirs: [],
+      counts: {
+        unreferencedWorktrees: unreferencedWorktreeCount,
+        backupFiles: backupResult.count,
+        emptyDirs: emptyDirCount,
+        total: unreferencedWorktreeCount + backupResult.count + emptyDirCount,
+      },
+    };
   }
 
   emptyDirs.sort((a, b) => a.name.localeCompare(b.name));
@@ -141,7 +191,7 @@ export async function scanCruft({
 
   return {
     unreferencedWorktrees,
-    backupFiles,
+    backupFiles: backupResult.items,
     emptyDirs,
   };
 }
