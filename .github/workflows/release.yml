@@ -79,6 +79,7 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # Intentionally omit .nx/cache so release builds always run cleanly for deterministic releases.
       - name: Typecheck, build, test, and validate plugin(s)
         shell: bash
         env:

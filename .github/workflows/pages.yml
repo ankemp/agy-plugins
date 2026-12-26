@@ -49,6 +49,15 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Cache Nx outputs
+        uses: actions/cache@v4
+        with:
+          path: .nx/cache
+          key: nx-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            nx-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            nx-cache-${{ runner.os }}-
+
       - name: Verify and build @agy/site
         run: pnpm nx run-many -p @agy/site -t typecheck,build,test,validate --output-style=stream
 
