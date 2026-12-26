@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -25,7 +24,6 @@ export const OPEN_MANAGER_MAX_PAYLOAD_BYTES = 512 * 1024;
 
 const SERVER_DIR = import.meta.dirname;
 const BUNDLED_APP_HTML_PATH = path.resolve(SERVER_DIR, '../ui/app.html');
-const LEGACY_APP_HTML_PATH = path.resolve(SERVER_DIR, '../../dist/app.html');
 
 const OPEN_MANAGER_META = createEntrypointMeta(APP_RESOURCE_URI, [
   { type: 'aux_pane', title: 'Projects' },
@@ -71,7 +69,7 @@ export function formatSummaryText(summary) {
 function resolveAppHtmlPath(options) {
   if (options?.appHtmlPath) return options.appHtmlPath;
   if (process.env.PROJECT_MANAGER_APP_HTML) return process.env.PROJECT_MANAGER_APP_HTML;
-  return existsSync(BUNDLED_APP_HTML_PATH) ? BUNDLED_APP_HTML_PATH : LEGACY_APP_HTML_PATH;
+  return BUNDLED_APP_HTML_PATH;
 }
 
 async function handleDeleteEnvironmentTool(config, args) {
