@@ -632,6 +632,17 @@ const FileDiffCard = memo(function FileDiffCard({
     [draft, threadGroups],
   );
 
+  const commentHandlersRef = useRef({
+    onAddComment,
+    onUpdateComment,
+    onDeleteComment,
+  });
+  commentHandlersRef.current = {
+    onAddComment,
+    onUpdateComment,
+    onDeleteComment,
+  };
+
   const renderAnnotation = useCallback(
     (annotation: DiffLineAnnotation<MergedAnnotationPayload>) => {
       const { thread, draft: annotationDraft } = annotation.metadata;
@@ -645,7 +656,7 @@ const FileDiffCard = memo(function FileDiffCard({
               thread={thread}
               onReply={async (body) => {
                 if (!anchorComment) return;
-                await onAddComment({
+                await commentHandlersRef.current.onAddComment({
                   filePath: file.path,
                   side: thread.side,
                   lineNumber:
@@ -659,10 +670,12 @@ const FileDiffCard = memo(function FileDiffCard({
                 });
               }}
               onResolveToggle={(id, resolved) =>
-                onUpdateComment(id, { resolved })
+                commentHandlersRef.current.onUpdateComment(id, { resolved })
               }
-              onEdit={(id, body) => onUpdateComment(id, { body })}
-              onDelete={onDeleteComment}
+              onEdit={(id, body) =>
+                commentHandlersRef.current.onUpdateComment(id, { body })
+              }
+              onDelete={(id) => commentHandlersRef.current.onDeleteComment(id)}
             />
           ) : null}
 
@@ -680,7 +693,7 @@ const FileDiffCard = memo(function FileDiffCard({
               submitLabel="Add comment"
               onCancel={() => setDraft(null)}
               onSubmit={async (body) => {
-                await onAddComment({
+                await commentHandlersRef.current.onAddComment({
                   filePath: file.path,
                   side: annotationDraft.side,
                   lineNumber: annotationDraft.startLine,
@@ -699,7 +712,7 @@ const FileDiffCard = memo(function FileDiffCard({
         </div>
       );
     },
-    [file.path, onAddComment, onDeleteComment, onUpdateComment],
+    [file.path],
   );
 
   const unresolvedFileCount = useMemo(
