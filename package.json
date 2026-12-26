@@ -8,6 +8,10 @@
     "node": ">=22.20.0"
   },
   "scripts": {
+    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
+    "lint": "nx run-many -t lint && biome lint scripts",
+    "format": "biome format --write .",
+    "format:check": "nx run-many -t format:check && biome format scripts",
     "build": "nx run-many -t build",
     "test": "nx run-many -t test",
     "typecheck": "nx run-many -t typecheck",
@@ -18,6 +22,7 @@
     "check": "pnpm nx run-many -t typecheck,build,test,validate && agy plugin validate --strict ./marketplace.json"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.12",
     "esbuild": "0.28.2",
     "nx": "^22.0.0",
     "typescript": "7.1.2"

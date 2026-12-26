@@ -54,14 +54,10 @@ function loadSvgDataUri(pluginDir, logoRelPath, pluginName) {
   const logoPath = path.resolve(resolvedPluginDir, logoRelPath);
   const relativeCheck = path.relative(resolvedPluginDir, logoPath);
   if (relativeCheck.startsWith('..') || path.isAbsolute(relativeCheck)) {
-    throw new Error(
-      `Plugin "${pluginName}" logo path escapes plugin directory: ${logoRelPath}`,
-    );
+    throw new Error(`Plugin "${pluginName}" logo path escapes plugin directory: ${logoRelPath}`);
   }
   if (!fs.existsSync(logoPath)) {
-    throw new Error(
-      `Missing logo SVG for plugin "${pluginName}": ${logoRelPath} (${logoPath})`,
-    );
+    throw new Error(`Missing logo SVG for plugin "${pluginName}": ${logoRelPath} (${logoPath})`);
   }
   const rawSvg = fs.readFileSync(logoPath, 'utf8');
   const trimmedSvg = rawSvg.replace(XML_PROLOG_RE, '').trim();
@@ -196,8 +192,7 @@ export function loadCatalog(repoRoot) {
     owner,
     repositoryUrl: 'https://github.com/ankemp/agy-plugins',
     releasesUrl: 'https://github.com/ankemp/agy-plugins/releases',
-    marketplaceRawUrl:
-      'https://raw.githubusercontent.com/ankemp/agy-plugins/main/marketplace.json',
+    marketplaceRawUrl: 'https://raw.githubusercontent.com/ankemp/agy-plugins/main/marketplace.json',
     plugins,
   };
 }

@@ -51,14 +51,17 @@ Run checks through `pnpm nx` so builds and caches stay consistent:
 
 - **Local (with `agy` CLI installed):**
   ```bash
+  pnpm lint && pnpm format:check
   pnpm nx run-many -t typecheck,build,test,validate && agy plugin validate ./marketplace.json
   ```
+  Run `pnpm format` to auto-format files with Biome. Git pre-commit hooks in `.githooks/pre-commit` (installed automatically via `pnpm install` / `pnpm run prepare`) run `biome check --staged` on every local commit.
   Run `agy plugin validate ./marketplace.json` **without `--strict`** (do not use root `pnpm check` or `pnpm validate`, which pass `--strict` and fail on `agy-project-manager`'s pre-existing 33-character MCP tool prefix warning).
 - **Cloud sandbox / CI (no `agy` CLI):**
   ```bash
+  NX_NO_CLOUD=true pnpm nx run-many -t lint,format:check --output-style=stream && pnpm exec biome check scripts
   NX_NO_CLOUD=true AGY_SKIP_CLI_VALIDATE=1 pnpm nx affected -t typecheck,build,test,validate --base=origin/main
   ```
-  Switch `affected` to `run-many` whenever editing root configs (`nx.json`, `tsconfig.base.json`, `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`).
+  Switch `affected` to `run-many` whenever editing root configs (`nx.json`, `biome.json`, `tsconfig.base.json`, `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`).
 
 ---
 

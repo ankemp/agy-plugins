@@ -93,9 +93,7 @@ export function filterFilesByCommits(
   return allFiles.filter((file) => pathSet.has(file.path));
 }
 
-export function buildWaveGroups(
-  snapshot: ReviewSnapshotDataResponse,
-): WaveGroup[] {
+export function buildWaveGroups(snapshot: ReviewSnapshotDataResponse): WaveGroup[] {
   const map = new Map<string, WaveGroup>();
 
   for (const thread of snapshot.swarm?.threads ?? []) {
@@ -164,9 +162,7 @@ export function buildWaveGroups(
   return Array.from(map.values());
 }
 
-export function buildWorkerGroups(
-  snapshot: ReviewSnapshotDataResponse,
-): WorkerGroup[] {
+export function buildWorkerGroups(snapshot: ReviewSnapshotDataResponse): WorkerGroup[] {
   const map = new Map<string, WorkerGroup>();
 
   for (const commit of snapshot.commits) {
@@ -219,18 +215,10 @@ export function buildWorkerGroups(
   return Array.from(map.values());
 }
 
-export function buildProvenanceGroups(
-  snapshot: ReviewSnapshotDataResponse,
-): ProvenanceGroup[] {
-  const planCommits = snapshot.commits.filter(
-    (c) => c.provenance.kind === 'plan',
-  );
-  const followupCommits = snapshot.commits.filter(
-    (c) => c.provenance.kind === 'review-followup',
-  );
-  const oneOffCommits = snapshot.commits.filter(
-    (c) => c.provenance.kind === 'one-off',
-  );
+export function buildProvenanceGroups(snapshot: ReviewSnapshotDataResponse): ProvenanceGroup[] {
+  const planCommits = snapshot.commits.filter((c) => c.provenance.kind === 'plan');
+  const followupCommits = snapshot.commits.filter((c) => c.provenance.kind === 'review-followup');
+  const oneOffCommits = snapshot.commits.filter((c) => c.provenance.kind === 'one-off');
   const uncommittedFiles = snapshot.files.filter((f) => f.hasUncommitted);
 
   return [
@@ -269,15 +257,9 @@ export function isSameScope(a: ScopeSelection, b: ScopeSelection): boolean {
     case 'wave':
       return a.waveId === (b as Extract<ScopeSelection, { kind: 'wave' }>).waveId;
     case 'worker':
-      return (
-        a.workerName ===
-        (b as Extract<ScopeSelection, { kind: 'worker' }>).workerName
-      );
+      return a.workerName === (b as Extract<ScopeSelection, { kind: 'worker' }>).workerName;
     case 'provenance':
-      return (
-        a.bucket ===
-        (b as Extract<ScopeSelection, { kind: 'provenance' }>).bucket
-      );
+      return a.bucket === (b as Extract<ScopeSelection, { kind: 'provenance' }>).bucket;
     case 'round': {
       const other = b as Extract<ScopeSelection, { kind: 'round' }>;
       return a.roundId === other.roundId && a.point === other.point;
@@ -341,9 +323,7 @@ export function resolveScopedView(
     if (selection.kind !== 'wave') {
       return INVALID_SCOPE_RESULT;
     }
-    const group = buildWaveGroups(snapshot).find(
-      (g) => g.id === selection.waveId,
-    );
+    const group = buildWaveGroups(snapshot).find((g) => g.id === selection.waveId);
     if (!group) {
       return INVALID_SCOPE_RESULT;
     }
@@ -359,9 +339,7 @@ export function resolveScopedView(
     if (selection.kind !== 'worker') {
       return INVALID_SCOPE_RESULT;
     }
-    const group = buildWorkerGroups(snapshot).find(
-      (g) => g.rosterName === selection.workerName,
-    );
+    const group = buildWorkerGroups(snapshot).find((g) => g.rosterName === selection.workerName);
     if (!group) {
       return INVALID_SCOPE_RESULT;
     }
@@ -385,9 +363,7 @@ export function resolveScopedView(
   if (selection.kind !== 'provenance') {
     return INVALID_SCOPE_RESULT;
   }
-  const group = buildProvenanceGroups(snapshot).find(
-    (g) => g.id === selection.bucket,
-  );
+  const group = buildProvenanceGroups(snapshot).find((g) => g.id === selection.bucket);
   if (!group) {
     return INVALID_SCOPE_RESULT;
   }

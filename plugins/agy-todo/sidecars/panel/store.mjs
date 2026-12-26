@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  mkdirSync,
-} from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -65,6 +59,7 @@ export function normalizeLinkUrl(rawUrl) {
     throw new ValidationError('Link URL must be a string');
   }
   const trimmed = rawUrl.trim();
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in link URLs
   if (!trimmed || /[\r\n\t\u0000-\u001f\u007f]/.test(trimmed) || trimmed.startsWith('/')) {
     throw new ValidationError('Link URL is invalid or empty');
   }
@@ -80,8 +75,7 @@ export function normalizeLinkUrl(rawUrl) {
       const prefix = colonMatch[1].toLowerCase();
       const rest = colonMatch[2];
       const isHostPort =
-        (prefix === 'localhost' || prefix.includes('.')) &&
-        /^\d{1,5}(?:[/?#]|$)/.test(rest);
+        (prefix === 'localhost' || prefix.includes('.')) && /^\d{1,5}(?:[/?#]|$)/.test(rest);
       if (!isHostPort) {
         throw new ValidationError('Only http and https URLs are allowed');
       }
@@ -150,15 +144,7 @@ export function resolveProject(workspaceInput) {
 }
 
 function defaultDataDir() {
-  return join(
-    homedir(),
-    '.gemini',
-    'antigravity',
-    'sidecar_data',
-    'agy-todo',
-    'panel',
-    'data',
-  );
+  return join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-todo', 'panel', 'data');
 }
 
 function emptyScratchpad(project) {
@@ -226,11 +212,13 @@ export function createStore(options = {}) {
   function enqueueProject(projectKey, task) {
     const prev = projectQueues.get(projectKey) ?? Promise.resolve();
     const next = prev.then(task);
-    const tail = next.catch(() => {}).finally(() => {
-      if (projectQueues.get(projectKey) === tail) {
-        projectQueues.delete(projectKey);
-      }
-    });
+    const tail = next
+      .catch(() => {})
+      .finally(() => {
+        if (projectQueues.get(projectKey) === tail) {
+          projectQueues.delete(projectKey);
+        }
+      });
     projectQueues.set(projectKey, tail);
     return next;
   }
@@ -374,8 +362,7 @@ export function createStore(options = {}) {
     async addLink(workspaceUri, label, url) {
       const normalizedUrl = normalizeLinkUrl(url);
       const hostname = new URL(normalizedUrl).hostname;
-      const cleanLabel =
-        typeof label === 'string' && label.trim() !== '' ? label.trim() : hostname;
+      const cleanLabel = typeof label === 'string' && label.trim() !== '' ? label.trim() : hostname;
 
       return mutateProject(workspaceUri, (pad) => {
         pad.links.push({

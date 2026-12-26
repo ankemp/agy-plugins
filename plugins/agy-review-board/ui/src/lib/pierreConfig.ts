@@ -71,17 +71,11 @@ export const DEFAULT_DIFF_LANGS = [
   'rust',
 ] as const;
 
-export function getAnnotationSlotName(
-  side: CommentSide,
-  lineNumber: number,
-): string {
+export function getAnnotationSlotName(side: CommentSide, lineNumber: number): string {
   return `annotation-${side}-${lineNumber}`;
 }
 
-export function buildBaseDiffOptions<
-  LAnnotation = undefined,
-  Caret = undefined,
->(
+export function buildBaseDiffOptions<LAnnotation = undefined, Caret = undefined>(
   theme: DiffTheme,
   viewStyle: DiffViewStyle,
   overrides?: Partial<FileDiffOptions<LAnnotation, Caret>>,

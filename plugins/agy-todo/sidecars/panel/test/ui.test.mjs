@@ -54,10 +54,7 @@ test('escapeHtml neutralizes HTML tags and attribute quotes', () => {
   assert.equal(escaped.includes('>'), false);
   assert.equal(escaped.includes('"'), false);
   assert.equal(escaped.includes("'"), false);
-  assert.equal(
-    escaped,
-    '&lt;img src=x onerror=&quot;alert(&#39;xss&#39;)&quot;&gt;&amp;'
-  );
+  assert.equal(escaped, '&lt;img src=x onerror=&quot;alert(&#39;xss&#39;)&quot;&gt;&amp;');
   assert.equal(escapeHtml(null), '');
   assert.equal(escapeHtml(undefined), '');
 });
@@ -74,11 +71,11 @@ test('partitionTodos separates open and done todos while preserving relative ord
   const { open, done } = partitionTodos(todos);
   assert.deepEqual(
     open.map((t) => t.id),
-    ['1', '3', '5']
+    ['1', '3', '5'],
   );
   assert.deepEqual(
     done.map((t) => t.id),
-    ['2', '4']
+    ['2', '4'],
   );
 
   assert.deepEqual(partitionTodos([]), { open: [], done: [] });
@@ -116,7 +113,7 @@ test('formatMarkdown formats project heading, links, todos, and notes determinis
       'Check connection pool limits',
       'before deploy.',
       '',
-    ].join('\n')
+    ].join('\n'),
   );
 });
 
@@ -167,7 +164,10 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   assert.match(html, /<script\s+src="\/preload\.js"><\/script>/);
   assert.match(html, /<head>[\s\S]*?<script\s+src="\/preload\.js"><\/script>/);
   const headHtml = html.slice(html.indexOf('<head>'), html.indexOf('</head>'));
-  assert.equal(headHtml.indexOf('<script '), headHtml.indexOf('<script src="/preload.js"></script>'));
+  assert.equal(
+    headHtml.indexOf('<script '),
+    headHtml.indexOf('<script src="/preload.js"></script>'),
+  );
 
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/styles\.css"\s*\/?>/);
   assert.match(html, /<script\s+src="\/vendor\/sidecar-ui\.js"><\/script>/);
@@ -235,10 +235,7 @@ test('extractWorkspaceUrisFromMetadata extracts and deduplicates workspace URIs'
         },
       },
     }),
-    [
-      'file:///Users/akemp/Workspace/agy-todo',
-      'file:///Users/akemp/Workspace/ledger',
-    ]
+    ['file:///Users/akemp/Workspace/agy-todo', 'file:///Users/akemp/Workspace/ledger'],
   );
 
   assert.deepEqual(
@@ -251,7 +248,7 @@ test('extractWorkspaceUrisFromMetadata extracts and deduplicates workspace URIs'
         },
       },
     }),
-    ['file:///tmp/repo']
+    ['file:///tmp/repo'],
   );
 
   assert.deepEqual(extractWorkspaceUrisFromMetadata(null), []);
@@ -289,24 +286,15 @@ test('normalizeNewMarkdownFilename defaults to .md when no extension is given', 
 
 test('arrayBufferToBase64 encodes arbitrary binary bytes and chunked buffers accurately', () => {
   const bytes = new Uint8Array([0x00, 0x01, 0x89, 0x50, 0x4e, 0x47, 0xff]);
-  assert.equal(
-    arrayBufferToBase64(bytes.buffer),
-    Buffer.from(bytes).toString('base64'),
-  );
-  assert.equal(
-    arrayBufferToBase64(bytes),
-    Buffer.from(bytes).toString('base64'),
-  );
+  assert.equal(arrayBufferToBase64(bytes.buffer), Buffer.from(bytes).toString('base64'));
+  assert.equal(arrayBufferToBase64(bytes), Buffer.from(bytes).toString('base64'));
 
   // Verify chunking across > 8192-byte buffers without call stack overflow
   const large = new Uint8Array(25000);
   for (let i = 0; i < large.length; i += 1) {
     large[i] = (i * 31) & 0xff;
   }
-  assert.equal(
-    arrayBufferToBase64(large.buffer),
-    Buffer.from(large).toString('base64'),
-  );
+  assert.equal(arrayBufferToBase64(large.buffer), Buffer.from(large).toString('base64'));
   assert.equal(arrayBufferToBase64(new ArrayBuffer(0)), '');
 });
 
@@ -317,7 +305,10 @@ test('public/index.html includes #files-section above #notes-section with Projec
   const notesIdx = html.indexOf('id="notes-section"');
 
   assert.ok(todosIdx !== -1 && filesIdx !== -1 && notesIdx !== -1);
-  assert.ok(todosIdx < filesIdx && filesIdx < notesIdx, 'Files section must sit between Todos and Notes');
+  assert.ok(
+    todosIdx < filesIdx && filesIdx < notesIdx,
+    'Files section must sit between Todos and Notes',
+  );
 
   assert.match(html, /id="files-tab-project"[^>]*role="tab"[^>]*aria-selected="/);
   assert.match(html, /id="files-tab-global"[^>]*role="tab"[^>]*aria-selected="/);
@@ -344,13 +335,27 @@ test('public/notes-editor.js and public/app.js are valid classic JS, avoid raw H
 
   // Must wire AGYNotesEditor + history reset / focus / export contracts
   assert.ok(appJs.includes('AGYNotesEditor'), 'Expected app.js to wire AGYNotesEditor');
-  assert.ok(appJs.includes('createFallbackNotesAdapter'), 'Expected app.js to define createFallbackNotesAdapter');
+  assert.ok(
+    appJs.includes('createFallbackNotesAdapter'),
+    'Expected app.js to define createFallbackNotesAdapter',
+  );
   assert.ok(appJs.includes('notes-mode-btn'), 'Expected app.js to wire #notes-mode-btn');
   assert.ok(appJs.includes('notes-editor'), 'Expected app.js to wire #notes-editor');
   assert.match(appJs, /resetHistory:\s*true/, 'Expected switchWorkspace to reset notes history');
-  assert.match(appJs, /resetHistory:\s*false/, 'Expected background refresh to preserve notes history');
-  assert.match(appJs, /isFocused:\s*notesEditor\.isFocused\(\)/, 'Expected refresh check to use notesEditor.isFocused()');
-  assert.ok(appJs.includes('notesEditor.getValue()'), 'Expected app.js to read notes via notesEditor.getValue()');
+  assert.match(
+    appJs,
+    /resetHistory:\s*false/,
+    'Expected background refresh to preserve notes history',
+  );
+  assert.match(
+    appJs,
+    /isFocused:\s*notesEditor\.isFocused\(\)/,
+    'Expected refresh check to use notesEditor.isFocused()',
+  );
+  assert.ok(
+    appJs.includes('notesEditor.getValue()'),
+    'Expected app.js to read notes via notesEditor.getValue()',
+  );
 
   // Must integrate all files and settings routes
   for (const route of [
@@ -414,20 +419,11 @@ test('haveFilesListChanged detects additions, deletions, renames, and size or up
   );
 
   // Size change
-  assert.equal(
-    haveFilesListChanged(base, [
-      { ...base[0], size: 125 },
-      base[1],
-    ]),
-    true,
-  );
+  assert.equal(haveFilesListChanged(base, [{ ...base[0], size: 125 }, base[1]]), true);
 
   // updatedAt change
   assert.equal(
-    haveFilesListChanged(base, [
-      base[0],
-      { ...base[1], updatedAt: '2026-01-01T00:05:00.000Z' },
-    ]),
+    haveFilesListChanged(base, [base[0], { ...base[1], updatedAt: '2026-01-01T00:05:00.000Z' }]),
     true,
   );
 });
@@ -436,7 +432,10 @@ test('public/app.js implements refreshActiveWorkspace and wires focus, visibilit
   const appJs = readFileSync(join(publicDir, 'app.js'), 'utf8');
 
   assert.match(appJs, /function\s+refreshActiveWorkspace\s*\(/);
-  assert.ok(appJs.includes('shouldApplyNotesRefresh'), 'Expected app.js to use shouldApplyNotesRefresh');
+  assert.ok(
+    appJs.includes('shouldApplyNotesRefresh'),
+    'Expected app.js to use shouldApplyNotesRefresh',
+  );
   assert.ok(appJs.includes('haveFilesListChanged'), 'Expected app.js to use haveFilesListChanged');
   assert.match(appJs, /window\.addEventListener\(\s*['"]focus['"]/);
   assert.match(appJs, /document\.addEventListener\(\s*['"]visibilitychange['"]/);
@@ -478,10 +477,7 @@ test('scratchpadRenderSignature ignores notes/updatedAt and changes when identit
   assert.ok(baseSig.length > 0);
   assert.equal(baseSig, scratchpadRenderSignature(cloneWithNewNotes));
 
-  assert.notEqual(
-    baseSig,
-    scratchpadRenderSignature({ ...base, displayName: 'other-repo' }),
-  );
+  assert.notEqual(baseSig, scratchpadRenderSignature({ ...base, displayName: 'other-repo' }));
   assert.notEqual(
     baseSig,
     scratchpadRenderSignature({
@@ -526,10 +522,7 @@ test('filePathToUri normalizes POSIX and Windows paths and percent-encodes speci
     filePathToUri('/Users/my user/sprint #1 & 100%?.md'),
     'file:///Users/my%20user/sprint%20%231%20%26%20100%25%3F.md',
   );
-  assert.equal(
-    filePathToUri('C:\\my dir\\plan.md'),
-    'file:///C:/my%20dir/plan.md',
-  );
+  assert.equal(filePathToUri('C:\\my dir\\plan.md'), 'file:///C:/my%20dir/plan.md');
   assert.equal(filePathToUri(''), '');
   assert.equal(filePathToUri('   '), '');
   assert.equal(filePathToUri(null), '');
@@ -548,10 +541,16 @@ test('public/index.html loads Hub fonts, starts on skeleton loader, and includes
   assert.match(html, /<section\b[^>]*id="empty-state"[^>]*\bhidden\b/);
   assert.match(html, /<div\b[^>]*id="app-shell"[^>]*\bhidden\b/);
 
-  assert.match(html, /<span\b[^>]*id="workspace-select-wrap"[^>]*class="select"[^>]*\bhidden\b[^>]*>\s*<select\b[^>]*id="workspace-select"/);
+  assert.match(
+    html,
+    /<span\b[^>]*id="workspace-select-wrap"[^>]*class="select"[^>]*\bhidden\b[^>]*>\s*<select\b[^>]*id="workspace-select"/,
+  );
   assert.match(html, /<span\b[^>]*class="select"[^>]*>\s*<select\b[^>]*id="editor-default-select"/);
 
-  assert.match(html, /<div\b[^>]*id="toast"[^>]*class="toast"[^>]*role="status"[^>]*aria-live="polite"[^>]*\bhidden\b/);
+  assert.match(
+    html,
+    /<div\b[^>]*id="toast"[^>]*class="toast"[^>]*role="status"[^>]*aria-live="polite"[^>]*\bhidden\b/,
+  );
 
   assert.match(html, /id="files-tab-project"[^>]*aria-controls="files-list"[^>]*tabindex="0"/);
   assert.match(html, /id="files-tab-global"[^>]*aria-controls="files-list"[^>]*tabindex="-1"/);
@@ -562,19 +561,39 @@ test('public/app.js wires @agy/sidecar-ui theme sync, diffed polling, native fil
   const helpersJs = readFileSync(join(publicDir, 'helpers.js'), 'utf8');
 
   assert.ok(appJs.includes('AGYSidecarUI'), 'Expected app.js to use bundled AGYSidecarUI');
-  assert.ok(appJs.includes('observeHostTheme'), 'Expected app.js to delegate theme observation to observeHostTheme()');
-  assert.ok(appJs.includes('createSidecarClient'), 'Expected app.js to delegate fetch to createSidecarClient()');
+  assert.ok(
+    appJs.includes('observeHostTheme'),
+    'Expected app.js to delegate theme observation to observeHostTheme()',
+  );
+  assert.ok(
+    appJs.includes('createSidecarClient'),
+    'Expected app.js to delegate fetch to createSidecarClient()',
+  );
   assert.doesNotMatch(appJs, /function\s+syncScheme\b/, 'app.js must not define local syncScheme');
-  assert.doesNotMatch(appJs, /\bMutationObserver\b/, 'app.js must not define local theme MutationObserver');
-  assert.doesNotMatch(helpersJs, /function\s+computeThemeFromColor\b/, 'helpers.js must not duplicate computeThemeFromColor');
-  assert.ok(appJs.includes('scratchpadRenderSignature'), 'Expected app.js to use scratchpadRenderSignature');
+  assert.doesNotMatch(
+    appJs,
+    /\bMutationObserver\b/,
+    'app.js must not define local theme MutationObserver',
+  );
+  assert.doesNotMatch(
+    helpersJs,
+    /function\s+computeThemeFromColor\b/,
+    'helpers.js must not duplicate computeThemeFromColor',
+  );
+  assert.ok(
+    appJs.includes('scratchpadRenderSignature'),
+    'Expected app.js to use scratchpadRenderSignature',
+  );
   assert.ok(appJs.includes('filePathToUri'), 'Expected app.js to use filePathToUri');
   assert.match(appJs, /toggleAuxPane\s*\(\s*\{\s*tabType:\s*['"]fileView['"]\s*,\s*uri\s*\}/);
   assert.match(appJs, /function\s+setViewState\s*\(/);
   assert.match(appJs, /function\s+showToast\s*\(/);
   assert.match(appJs, /function\s+previewFileInAgy\s*\(/);
   assert.match(appJs, /function\s+selectFilesScope\s*\(/);
-  assert.ok(appJs.includes('workspace-select-wrap'), 'Expected app.js to sync workspace-select-wrap');
+  assert.ok(
+    appJs.includes('workspace-select-wrap'),
+    'Expected app.js to sync workspace-select-wrap',
+  );
   assert.ok(appJs.includes('conversationId'), 'Expected app.js to support conversationId fallback');
   assert.doesNotMatch(appJs, /nameSpan\.addEventListener\(\s*['"]dblclick['"]/);
 });
@@ -609,7 +628,11 @@ function createMockDomSandbox({
       this.set = new Set();
     }
     _sync(value) {
-      this.set = new Set(String(value || '').split(/\s+/).filter(Boolean));
+      this.set = new Set(
+        String(value || '')
+          .split(/\s+/)
+          .filter(Boolean),
+      );
     }
     add(...tokens) {
       for (const t of tokens) if (t) this.set.add(t);
@@ -651,16 +674,24 @@ function createMockDomSandbox({
       if (!event.target) event.target = this;
       event.currentTarget = this;
       if (typeof event.preventDefault !== 'function') {
-        event.preventDefault = () => { event.defaultPrevented = true; };
+        event.preventDefault = () => {
+          event.defaultPrevented = true;
+        };
       }
       if (typeof event.stopPropagation !== 'function') {
-        event.stopPropagation = () => { event.propagationStopped = true; };
+        event.stopPropagation = () => {
+          event.propagationStopped = true;
+        };
       }
       const list = this._listeners.get(event.type) || [];
       for (const fn of [...list]) {
         fn.call(this, event);
       }
-      if (!event.propagationStopped && this.parentNode && typeof this.parentNode.dispatchEvent === 'function') {
+      if (
+        !event.propagationStopped &&
+        this.parentNode &&
+        typeof this.parentNode.dispatchEvent === 'function'
+      ) {
         this.parentNode.dispatchEvent(event);
       }
     }
@@ -675,13 +706,20 @@ function createMockDomSandbox({
       this.children = [];
       this.parentNode = null;
       this._attrs = new Map();
-      this.dataset = new Proxy({}, {
-        get: (_, prop) => this._attrs.get(`data-${String(prop).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())}`),
-        set: (_, prop, val) => {
-          this._attrs.set(`data-${String(prop).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())}`, String(val));
-          return true;
+      this.dataset = new Proxy(
+        {},
+        {
+          get: (_, prop) =>
+            this._attrs.get(`data-${String(prop).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())}`),
+          set: (_, prop, val) => {
+            this._attrs.set(
+              `data-${String(prop).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())}`,
+              String(val),
+            );
+            return true;
+          },
         },
-      });
+      );
       this.style = {};
       this.classList = new MockClassList(this);
       this._className = '';
@@ -826,7 +864,12 @@ function createMockDomSandbox({
   const appHeader = register('app-header', 'header', { class: 'app-header' }, appShell);
   register('status-dot', 'span', {}, appHeader);
   register('project-name', 'h1', {}, appHeader);
-  const wsWrap = register('workspace-select-wrap', 'span', { class: 'select', hidden: true }, appHeader);
+  const wsWrap = register(
+    'workspace-select-wrap',
+    'span',
+    { class: 'select', hidden: true },
+    appHeader,
+  );
   register('workspace-select', 'select', { hidden: true }, wsWrap);
   register('save-status', 'span', {}, appHeader);
   register('export-btn', 'button', {}, appHeader);
@@ -846,9 +889,24 @@ function createMockDomSandbox({
   register('todos-list', 'ul', {}, appShell);
 
   const filesSection = register('files-section', 'section', {}, appShell);
-  const tablist = register('files-tablist', 'div', { class: 'segmented scope-tabs', role: 'tablist' }, filesSection);
-  register('files-tab-project', 'button', { class: 'scope-tab is-active', role: 'tab', 'aria-selected': 'true', tabindex: '0' }, tablist);
-  register('files-tab-global', 'button', { class: 'scope-tab', role: 'tab', 'aria-selected': 'false', tabindex: '-1' }, tablist);
+  const tablist = register(
+    'files-tablist',
+    'div',
+    { class: 'segmented scope-tabs', role: 'tablist' },
+    filesSection,
+  );
+  register(
+    'files-tab-project',
+    'button',
+    { class: 'scope-tab is-active', role: 'tab', 'aria-selected': 'true', tabindex: '0' },
+    tablist,
+  );
+  register(
+    'files-tab-global',
+    'button',
+    { class: 'scope-tab', role: 'tab', 'aria-selected': 'false', tabindex: '-1' },
+    tablist,
+  );
   register('file-new-btn', 'button', {}, filesSection);
   register('file-upload-btn', 'button', {}, filesSection);
   register('file-path-btn', 'button', {}, filesSection);
@@ -873,9 +931,23 @@ function createMockDomSandbox({
   register('files-list', 'ul', {}, filesSection);
 
   const notesSection = register('notes-section', 'section', { class: 'notes-section' }, appShell);
-  register('notes-mode-btn', 'button', { class: 'btn btn-ghost btn-xs notes-mode-btn', 'aria-pressed': 'false', title: 'Toggle raw Markdown source' }, notesSection);
+  register(
+    'notes-mode-btn',
+    'button',
+    {
+      class: 'btn btn-ghost btn-xs notes-mode-btn',
+      'aria-pressed': 'false',
+      title: 'Toggle raw Markdown source',
+    },
+    notesSection,
+  );
   register('notes-editor', 'div', { class: 'notes-editor', hidden: true }, notesSection);
-  register('notes-input', 'textarea', { class: 'notes-input', placeholder: 'Jot down project notes…' }, notesSection);
+  register(
+    'notes-input',
+    'textarea',
+    { class: 'notes-input', placeholder: 'Jot down project notes…' },
+    notesSection,
+  );
   register('toast', 'div', { class: 'toast', role: 'status', hidden: true });
 
   let currentBgColor = initialColor;
@@ -983,7 +1055,10 @@ test('app.js runtime handles theme sync, loading->empty/app transitions, diffed 
     let resolveUris;
     const dom = createMockDomSandbox({
       sidecar: {
-        getWorkspaceUris: () => new Promise((r) => { resolveUris = r; }),
+        getWorkspaceUris: () =>
+          new Promise((r) => {
+            resolveUris = r;
+          }),
       },
     });
     t.after(() => dom.cleanup());
@@ -1012,7 +1087,12 @@ test('app.js runtime handles theme sync, loading->empty/app transitions, diffed 
     let currentNotes = 'hello';
     let currentTodos = [{ id: 't1', text: 'First task', done: false }];
     const currentFiles = [
-      { name: 'doc #1?.md', path: '/Users/my user/doc #1?.md', size: 120, updatedAt: '2026-01-01T00:00:00.000Z' },
+      {
+        name: 'doc #1?.md',
+        path: '/Users/my user/doc #1?.md',
+        size: 120,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
     ];
 
     const fakeFetch = async (url) => {
@@ -1020,23 +1100,25 @@ test('app.js runtime handles theme sync, loading->empty/app transitions, diffed 
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({
-            displayName: 'agy-todo',
-            canonicalPath: '/Users/akemp/Workspace/agy-todo',
-            links: [{ id: 'l1', label: 'Repo', url: 'https://example.com' }],
-            todos: currentTodos,
-            notes: currentNotes,
-          }),
+          text: async () =>
+            JSON.stringify({
+              displayName: 'agy-todo',
+              canonicalPath: '/Users/akemp/Workspace/agy-todo',
+              links: [{ id: 'l1', label: 'Repo', url: 'https://example.com' }],
+              todos: currentTodos,
+              notes: currentNotes,
+            }),
         };
       }
       if (url.startsWith('/api/files?')) {
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({
-            files: currentFiles,
-            settings: { defaultEditor: 'system', customEditorCommand: '' },
-          }),
+          text: async () =>
+            JSON.stringify({
+              files: currentFiles,
+              settings: { defaultEditor: 'system', customEditorCommand: '' },
+            }),
         };
       }
       return { ok: true, status: 200, text: async () => '{}' };
@@ -1141,7 +1223,9 @@ test('app.js runtime handles theme sync, loading->empty/app transitions, diffed 
 
     menu.dispatchEvent({ type: 'keydown', key: 'Escape' });
     assert.equal(dom.document.getElementById('files-list').querySelector('.open-with-menu'), null);
-    const restoredToggleBtn = dom.document.getElementById('files-list').querySelector('.open-split-toggle');
+    const restoredToggleBtn = dom.document
+      .getElementById('files-list')
+      .querySelector('.open-split-toggle');
     assert.equal(dom.document.activeElement, restoredToggleBtn);
   }
 });
@@ -1190,7 +1274,10 @@ test('app.js wires AGYNotesEditor for workspace switching, polling refresh guard
         return {
           ...ctrl,
           setValue(nextText, setOpts) {
-            setValueCalls.push({ nextText, resetHistory: Boolean(setOpts && setOpts.resetHistory) });
+            setValueCalls.push({
+              nextText,
+              resetHistory: Boolean(setOpts && setOpts.resetHistory),
+            });
             return origSetValue(nextText, setOpts);
           },
           setDisabled(disabled) {
@@ -1228,7 +1315,11 @@ test('app.js wires AGYNotesEditor for workspace switching, polling refresh guard
           return {
             ok: true,
             status: 200,
-            text: async () => JSON.stringify({ files: [], settings: { defaultEditor: 'system', customEditorCommand: '' } }),
+            text: async () =>
+              JSON.stringify({
+                files: [],
+                settings: { defaultEditor: 'system', customEditorCommand: '' },
+              }),
           };
         }
         return { ok: true, status: 200, text: async () => '{}' };
@@ -1317,9 +1408,17 @@ test('app.js wires AGYNotesEditor for workspace switching, polling refresh guard
       getWorkspaceUris: async () => ['file:///ws-a'],
       fetch: async (url) => {
         if (url.startsWith('/api/scratchpad?')) {
-          return { ok: true, status: 200, text: async () => JSON.stringify(workspaces['file:///ws-a']) };
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify(workspaces['file:///ws-a']),
+          };
         }
-        return { ok: true, status: 200, text: async () => JSON.stringify({ files: [], settings: {} }) };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
       },
     },
   });

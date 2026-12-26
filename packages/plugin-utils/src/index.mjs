@@ -23,10 +23,7 @@ export function sha256Prefix(input, length = 16) {
 export function writeBufferAtomic(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `${path.basename(filePath)}.tmp.${process.pid}.${randomUUID()}`,
-  );
+  const tmpPath = path.join(dir, `${path.basename(filePath)}.tmp.${process.pid}.${randomUUID()}`);
   try {
     fs.writeFileSync(tmpPath, content);
     fs.renameSync(tmpPath, filePath);
@@ -68,11 +65,7 @@ export function writeJsonAtomic(filePath, data, spaces = 2) {
  * @param {{ timeoutMs?: number, staleMs?: number }} [options]
  * @returns {Promise<T>}
  */
-export async function withFileLock(
-  lockPath,
-  fn,
-  { timeoutMs = 5000, staleMs = 15000 } = {},
-) {
+export async function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   let fd = null;
@@ -172,9 +165,7 @@ export function resolveGitRepoRoot(dirPath) {
     const topLevel = path.resolve(dirPath, lines[0]);
     const commonDir = lines[1] ? path.resolve(dirPath, lines[1]) : null;
     const candidate =
-      commonDir && path.basename(commonDir) === '.git'
-        ? path.dirname(commonDir)
-        : topLevel;
+      commonDir && path.basename(commonDir) === '.git' ? path.dirname(commonDir) : topLevel;
     return tryRealpath(candidate, candidate);
   } catch {
     return null;

@@ -129,11 +129,7 @@ describe('api client auth & transport', () => {
   });
 
   it('preserves memoryToken across StrictMode double-invocation when sessionStorage throws', async () => {
-    window.history.replaceState(
-      {},
-      '',
-      '/review/?token=strict-secret&conversationId=conv-s',
-    );
+    window.history.replaceState({}, '', '/review/?token=strict-secret&conversationId=conv-s');
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new DOMException('QuotaExceededError', 'SecurityError');
     });
@@ -185,10 +181,7 @@ describe('api client auth & transport', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    await fetchSnapshot(
-      { conversationId: 'conv-1', etag: 'e1' },
-      { signal: controller.signal },
-    );
+    await fetchSnapshot({ conversationId: 'conv-1', etag: 'e1' }, { signal: controller.signal });
     await fetchFileDiff(
       {
         conversationId: 'conv-1',
@@ -346,9 +339,7 @@ describe('api client auth & transport', () => {
     const encoder = new TextEncoder();
     const errorStream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(
-          encoder.encode('event: error\ndata: {"error":"stream exploded"}\n\n'),
-        );
+        controller.enqueue(encoder.encode('event: error\ndata: {"error":"stream exploded"}\n\n'));
         controller.close();
       },
     });
@@ -362,9 +353,7 @@ describe('api client auth & transport', () => {
       ),
     );
 
-    await expect(
-      openReviewStream({}, { onSnapshot: vi.fn() }),
-    ).rejects.toThrow('stream exploded');
+    await expect(openReviewStream({}, { onSnapshot: vi.fn() })).rejects.toThrow('stream exploded');
 
     vi.stubGlobal(
       'fetch',
@@ -419,16 +408,11 @@ describe('api client auth & transport', () => {
 
     const onKeepalive = vi.fn();
     const onSnapshot = vi.fn();
-    await openReviewStream(
-      {},
-      { onKeepalive, onSnapshot },
-    );
+    await openReviewStream({}, { onKeepalive, onSnapshot });
 
     expect(onKeepalive).toHaveBeenCalledTimes(1);
     expect(onSnapshot).toHaveBeenCalledTimes(1);
-    expect(onSnapshot).toHaveBeenCalledWith(
-      snapPayload as unknown as ReviewSnapshotDataResponse,
-    );
+    expect(onSnapshot).toHaveBeenCalledWith(snapPayload as unknown as ReviewSnapshotDataResponse);
 
     // Reader cancel on handler throw
     const cancelSpy = vi.fn().mockResolvedValue(undefined);
@@ -440,9 +424,7 @@ describe('api client auth & transport', () => {
           readCount += 1;
           return {
             done: false,
-            value: encoder.encode(
-              `event: snapshot\ndata: ${JSON.stringify(snapPayload)}\n\n`,
-            ),
+            value: encoder.encode(`event: snapshot\ndata: ${JSON.stringify(snapPayload)}\n\n`),
           };
         }
         return { done: true, value: undefined };
@@ -595,7 +577,9 @@ describe('file blob & image diff client', () => {
     expect(added.old).toEqual({ status: 'missing' });
     expect(added.new.status).toBe('ok');
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side).toBe('new');
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side,
+    ).toBe('new');
     revokeImageDiffUrls(added);
 
     // Status U -> only new
@@ -608,7 +592,9 @@ describe('file blob & image diff client', () => {
     expect(untracked.old).toEqual({ status: 'missing' });
     expect(untracked.new.status).toBe('ok');
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side).toBe('new');
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side,
+    ).toBe('new');
     revokeImageDiffUrls(untracked);
 
     // Status D -> only old
@@ -621,7 +607,9 @@ describe('file blob & image diff client', () => {
     expect(deleted.old.status).toBe('ok');
     expect(deleted.new).toEqual({ status: 'missing' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side).toBe('old');
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side,
+    ).toBe('old');
     revokeImageDiffUrls(deleted);
 
     // Status R with oldPath and worktreePath -> both sides
@@ -698,7 +686,9 @@ describe('file blob & image diff client', () => {
       expect(diff.old).toEqual({ status: 'missing' });
       expect(diff.new.status).toBe('ok');
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side).toBe('new');
+      expect(
+        JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).side,
+      ).toBe('new');
       revokeImageDiffUrls(diff);
     }
   });
@@ -906,10 +896,7 @@ describe('file blob & image diff client', () => {
     const abortErr = new DOMException('Aborted', 'AbortError');
     vi.stubGlobal(
       'fetch',
-      vi
-        .fn()
-        .mockRejectedValueOnce(abortErr)
-        .mockReturnValueOnce(newAbortPromise),
+      vi.fn().mockRejectedValueOnce(abortErr).mockReturnValueOnce(newAbortPromise),
     );
     await expect(
       fetchFileImageDiff({
