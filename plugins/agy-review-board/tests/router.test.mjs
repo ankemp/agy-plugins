@@ -4017,6 +4017,229 @@ describe('review router and standalone server', () => {
       await new Promise((resolve) => srv2.close(() => resolve()));
     }
   });
+
+  test('29. POST /api/review/file-diffs runs multi-worktree groups concurrently, deduplicates worktree lookups, preserves order, and aborts siblings on failure', {
+    timeout: 10_000,
+  }, async () => {
+    const tmpRepo = makeTempDir('agy-router-conc-repo-');
+    const tmpOut = makeTempDir('agy-router-conc-out-');
+    const tmpData = makeTempDir('agy-router-conc-data-');
+    const tmpAppData = makeTempDir('agy-router-conc-appdata-');
+    tmpRoots.push(tmpRepo, tmpOut, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const realTmpOut = fs.realpathSync(tmpOut);
+    const concConvId = '55555555-aaaa-bbbb-cccc-666666666666';
+
+    runGitSync(realTmpRepo, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(realTmpRepo, 'a.txt'), 'a1\n', 'utf8');
+    fs.writeFileSync(path.join(realTmpRepo, 'b.txt'), 'b1\n', 'utf8');
+    runGitSync(realTmpRepo, ['add', '.']);
+    runGitSync(realTmpRepo, ['commit', '-m', 'init']);
+    const baseSha = runGitSync(realTmpRepo, ['rev-parse', 'HEAD']);
+
+    const wtPaths = [];
+    const members = {};
+    for (let i = 1; i <= 3; i += 1) {
+      const wtDir = path.join(realTmpOut, `wt-share-${i}`);
+      runGitSync(realTmpRepo, ['worktree', 'add', '-b', `wt/share-${i}`, wtDir, 'HEAD']);
+      const realWt = fs.realpathSync(wtDir);
+      wtPaths.push(realWt);
+      members[`worker-${i}`] = {
+        role: 'worker',
+        phase: 'WORKING',
+        workspace_mode: 'share',
+        workspace: realWt,
+      };
+    }
+
+    const swarmDir = path.join(tmpAppData, 'brain', concConvId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'native', swarm_id: 's-conc' }),
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({ title: 'Conc', members }),
+    );
+
+    let mode = 'concurrent';
+    let verifiedCalls = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let barrierResolve = null;
+    const barrierPromise = new Promise((resolve) => {
+      barrierResolve = resolve;
+    });
+
+    let failModeInFlight = 0;
+    let failModeBothStartedResolve = null;
+    const failModeBothStarted = new Promise((resolve) => {
+      failModeBothStartedResolve = resolve;
+    });
+    let siblingSignal = null;
+
+    const mockGit = {
+      ...git,
+      async listVerifiedWorktrees(repoRoot) {
+        verifiedCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return git.listVerifiedWorktrees(repoRoot);
+      },
+      async getFilePatchesBatch(targetRoot, _baseSha, _headRef, items, opts) {
+        if (mode === 'concurrent') {
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          if (inFlight >= 3) {
+            barrierResolve();
+          }
+          await Promise.race([barrierPromise, new Promise((r) => setTimeout(r, 500))]);
+          inFlight -= 1;
+          const out = {};
+          for (const item of items) {
+            out[item.key] = {
+              path: item.filePath,
+              patch: `diff --git a/${item.filePath} b/${item.filePath}\n+${path.basename(targetRoot)}\n`,
+              isBinary: false,
+              truncated: false,
+            };
+          }
+          return out;
+        }
+
+        // mode === 'fail-sibling'
+        failModeInFlight += 1;
+        if (failModeInFlight >= 2) {
+          failModeBothStartedResolve();
+        }
+        if (targetRoot === wtPaths[0]) {
+          siblingSignal = opts?.signal ?? null;
+          return await new Promise((_resolve, reject) => {
+            const onAbort = () => reject(new Error('sibling aborted'));
+            if (opts?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            opts?.signal?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(() => reject(new Error('timed out waiting for sibling abort')), 2000);
+          });
+        }
+        await Promise.race([failModeBothStarted, new Promise((r) => setTimeout(r, 500))]);
+        throw new Error('simulated group failure');
+      },
+    };
+
+    const router = createReviewRouter({
+      env,
+      git: mockGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(
+        srvUrl,
+        '/api/context',
+        { conversationId: concConvId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      const vanishedWt = path.join(os.tmpdir(), 'definitely-vanished-conc-wt-99999');
+      const res = await postJson(
+        srvUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: concConvId,
+          repoRoot: realTmpRepo,
+          baseSha,
+          files: [
+            { key: 'wt1-a', filePath: 'a.txt', worktreePath: wtPaths[0] },
+            { key: 'vanished', filePath: 'gone.txt', worktreePath: vanishedWt },
+            { key: 'wt2-a', filePath: 'a.txt', worktreePath: wtPaths[1] },
+            { key: 'wt1-b', filePath: 'b.txt', worktreePath: wtPaths[0] },
+            { key: 'wt3-a', filePath: 'a.txt', worktreePath: wtPaths[2] },
+            { key: 'wt2-b', filePath: 'b.txt', worktreePath: wtPaths[1] },
+            { key: 'wt3-b', filePath: 'b.txt', worktreePath: wtPaths[2] },
+          ],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(res.status, 200);
+      assert.ok(
+        maxInFlight >= 2,
+        `expected concurrent worktree batch calls (maxInFlight >= 2), got ${maxInFlight}`,
+      );
+      assert.equal(maxInFlight, 3, 'all 3 worktree groups should run concurrently');
+      assert.equal(
+        verifiedCalls,
+        1,
+        'concurrent validation items should share a single listVerifiedWorktrees call',
+      );
+      assert.deepEqual(Object.keys(res.json.diffs), [
+        'vanished',
+        'wt1-a',
+        'wt1-b',
+        'wt2-a',
+        'wt2-b',
+        'wt3-a',
+        'wt3-b',
+      ]);
+      assert.equal(res.json.diffs.vanished.worktreePath, null);
+      assert.equal(res.json.diffs['wt1-a'].worktreePath, wtPaths[0]);
+      assert.equal(res.json.diffs['wt2-b'].worktreePath, wtPaths[1]);
+      assert.equal(res.json.diffs['wt3-b'].worktreePath, wtPaths[2]);
+
+      // Input-order error precedence preserved under parallel validation (item 0 -> 400 beats item 1 -> 403)
+      const orderRes = await postJson(
+        srvUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: concConvId,
+          repoRoot: realTmpRepo,
+          baseSha,
+          files: [null, { key: 'bad', filePath: '../../etc/passwd' }],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(orderRes.status, 400);
+
+      // Group failure aborts sibling in-flight worktree batch signal cleanly
+      mode = 'fail-sibling';
+      const failRes = await postJson(
+        srvUrl,
+        '/api/review/file-diffs',
+        {
+          conversationId: concConvId,
+          repoRoot: realTmpRepo,
+          baseSha,
+          files: [
+            { key: 'wt1-a', filePath: 'a.txt', worktreePath: wtPaths[0] },
+            { key: 'wt2-a', filePath: 'a.txt', worktreePath: wtPaths[1] },
+          ],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(failRes.status, 500);
+      assert.ok(siblingSignal, 'sibling group should receive an AbortSignal');
+      assert.equal(
+        siblingSignal.aborted,
+        true,
+        'sibling group AbortSignal should be aborted when another group fails',
+      );
+    } finally {
+      router.close?.();
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+  });
 });
 
 describe('image blob route, magic-byte sniffing, and LFS detection', () => {
