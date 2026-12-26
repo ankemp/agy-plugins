@@ -322,6 +322,33 @@ function isArtifactAvailable(
   return flags.walkthrough;
 }
 
+function areFileSummariesArrayEqual(
+  prev: DiffFileSummary[],
+  next: DiffFileSummary[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.path !== b.path ||
+      a.oldPath !== b.oldPath ||
+      a.status !== b.status ||
+      a.additions !== b.additions ||
+      a.deletions !== b.deletions ||
+      a.isBinary !== b.isBinary ||
+      a.contentHash !== b.contentHash ||
+      a.hasUncommitted !== b.hasUncommitted ||
+      a.worktreePath !== b.worktreePath ||
+      a.workerName !== b.workerName
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function App() {
   const [initialAuth] = useState(() => initAuthFromUrl());
   const conversationId = initialAuth.conversationId;
@@ -803,6 +830,15 @@ export function App() {
     [pivot, selectedScope, snapshot],
   );
 
+  const stableScopedFilesRef = useRef<DiffFileSummary[]>([]);
+  const stableScopedFiles = useMemo(() => {
+    if (areFileSummariesArrayEqual(stableScopedFilesRef.current, scopedView.files)) {
+      return stableScopedFilesRef.current;
+    }
+    stableScopedFilesRef.current = scopedView.files;
+    return scopedView.files;
+  }, [scopedView.files]);
+
   // Reset scope cleanly if the selected wave/worker/round disappears on a pushed snapshot.
   useEffect(() => {
     if (snapshot && !scopedView.isValid && selectedScope.kind !== 'all') {
@@ -823,6 +859,7 @@ export function App() {
 
   const baseSha = snapshot?.baseRefInfo.baseSha ?? null;
   const activeRepo = snapshot?.activeRepo ?? null;
+  const activeRepoRoot = activeRepo?.repoRoot ?? null;
 
   const drainDiffBatchQueue = useCallback(() => {
     while (
@@ -1297,8 +1334,8 @@ export function App() {
 
   // 2-stage batched eager load for visible non-collapsed diffs within MAX_EAGER_FILES.
   useEffect(() => {
-    if (!snapshot?.activeRepo) return;
-    const files = scopedView.files;
+    if (!activeRepoRoot) return;
+    const files = stableScopedFiles;
     if (files.length === 0) return;
     if (shouldUseLazyLoading(files)) return;
 
@@ -1339,12 +1376,12 @@ export function App() {
     if (patchEligible.length > 0) {
       requestPatches(patchEligible, { prioritizeSelected: true, twoStage: true });
     }
-  }, [baseSha, requestImages, requestPatches, scopedView.files, snapshot?.activeRepo]);
+  }, [activeRepoRoot, baseSha, requestImages, requestPatches, stableScopedFiles]);
 
   // Always ensure the explicitly selected file loads its patch or image.
   useEffect(() => {
-    if (!selectedFileKey || !snapshot?.activeRepo) return;
-    const file = scopedView.files.find(
+    if (!selectedFileKey || !activeRepoRoot) return;
+    const file = stableScopedFiles.find(
       (f) => getFileSelectionKey(f) === selectedFileKey,
     );
     if (!file) return;
@@ -1354,7 +1391,7 @@ export function App() {
     }
     if (file.isBinary) return;
     requestPatch(file);
-  }, [baseSha, requestImage, requestPatch, scopedView.files, selectedFileKey, snapshot?.activeRepo]);
+  }, [activeRepoRoot, baseSha, requestImage, requestPatch, selectedFileKey, stableScopedFiles]);
 
   // Plan artifact lazy loading.
   const loadPlanArtifact = useCallback(
@@ -1523,36 +1560,41 @@ export function App() {
 
   const handleToggleViewed = useCallback(
     async (file: DiffFileSummary, viewed: boolean) => {
-      if (!activeRepo) return;
+      const repo = snapshotRef.current?.activeRepo;
+      if (!repo) return;
       setActionError(null);
       try {
         const res = await setFileViewed({
-          repoRoot: activeRepo.repoRoot,
-          branch: activeRepo.branch,
+          repoRoot: repo.repoRoot,
+          branch: repo.branch,
           filePath: file.path,
           shaOrHash: file.contentHash,
           viewed,
         });
-        setSnapshot((prev) =>
-          prev ? { ...prev, viewed: res.viewed } : prev,
-        );
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, viewed: res.viewed };
+          snapshotRef.current = next;
+          return next;
+        });
       } catch (err) {
         setActionError(
           err instanceof Error ? err.message : 'Failed to update viewed state.',
         );
       }
     },
-    [activeRepo],
+    [],
   );
 
   const handleAddComment = useCallback(
     async (input: AddCommentInput) => {
-      if (!activeRepo) {
+      const repo = snapshotRef.current?.activeRepo;
+      if (!repo) {
         throw new Error('No active repository selected.');
       }
       const res = await addComment({
-        repoRoot: activeRepo.repoRoot,
-        branch: activeRepo.branch,
+        repoRoot: repo.repoRoot,
+        branch: repo.branch,
         filePath: input.filePath,
         side: input.side,
         lineNumber: input.lineNumber,
@@ -1564,53 +1606,61 @@ export function App() {
       setSnapshot((prev) => {
         if (!prev) return prev;
         if (prev.comments.some((c) => c.id === res.comment.id)) return prev;
-        return { ...prev, comments: [...prev.comments, res.comment] };
+        const next = { ...prev, comments: [...prev.comments, res.comment] };
+        snapshotRef.current = next;
+        return next;
       });
     },
-    [activeRepo],
+    [],
   );
 
   const handleUpdateComment = useCallback(
     async (id: string, patch: { body?: string; resolved?: boolean }) => {
-      if (!activeRepo) {
+      const repo = snapshotRef.current?.activeRepo;
+      if (!repo) {
         throw new Error('No active repository selected.');
       }
       const res = await updateComment({
-        repoRoot: activeRepo.repoRoot,
-        branch: activeRepo.branch,
+        repoRoot: repo.repoRoot,
+        branch: repo.branch,
         id,
         ...patch,
       });
       setSnapshot((prev) => {
         if (!prev) return prev;
-        return {
+        const next = {
           ...prev,
           comments: prev.comments.map((c) => (c.id === id ? res.comment : c)),
         };
+        snapshotRef.current = next;
+        return next;
       });
     },
-    [activeRepo],
+    [],
   );
 
   const handleDeleteComment = useCallback(
     async (id: string) => {
-      if (!activeRepo) {
+      const repo = snapshotRef.current?.activeRepo;
+      if (!repo) {
         throw new Error('No active repository selected.');
       }
       await deleteComment({
-        repoRoot: activeRepo.repoRoot,
-        branch: activeRepo.branch,
+        repoRoot: repo.repoRoot,
+        branch: repo.branch,
         id,
       });
       setSnapshot((prev) => {
         if (!prev) return prev;
-        return {
+        const next = {
           ...prev,
           comments: prev.comments.filter((c) => c.id !== id),
         };
+        snapshotRef.current = next;
+        return next;
       });
     },
-    [activeRepo],
+    [],
   );
 
   const handleJumpToPlan = useCallback((rosterName: string) => {
@@ -1942,7 +1992,7 @@ export function App() {
 
             <DiffWorkspace
               baseSha={baseSha}
-              files={scopedView.files}
+              files={stableScopedFiles}
               allBranchFiles={allBranchFiles}
               showMissingFileOrphans={snapshot.baseRefInfo.source !== 'round'}
               patchesByKey={patchesByKey}
