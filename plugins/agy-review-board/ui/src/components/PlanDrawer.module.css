@@ -42,25 +42,6 @@
   color: var(--ui-fg);
 }
 
-.closeBtn {
-  width: 28px;
-  height: 28px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--r-md);
-  background: var(--ui-surface);
-  color: var(--ui-fg-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: var(--text-base);
-  line-height: 1;
-}
-
-.closeBtn:hover {
-  background: var(--ui-hover);
-  color: var(--ui-fg);
-}
-
 .tabs {
   display: flex;
   align-items: center;

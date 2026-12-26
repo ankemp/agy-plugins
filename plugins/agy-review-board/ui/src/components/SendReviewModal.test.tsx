@@ -343,4 +343,72 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
       postReviewSha: completedSha,
     });
   });
+
+  it('dismisses modals on Escape and backdrop click when idle, and blocks dismissal while submitting', async () => {
+    let resolveSubmit!: (value: SendReviewRoundResponse | null) => void;
+    const onSubmitReview = vi.fn(
+      () =>
+        new Promise<SendReviewRoundResponse | null>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={onClose}
+          conversationId="conv-1"
+          comments={[makeComment({ id: 'c-1' })]}
+          openRound={null}
+          onSubmitReview={onSubmitReview}
+        />,
+      );
+    });
+
+    // Escape dismisses when idle.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Backdrop click dismisses when idle, while clicking inside dialog does not.
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    const backdrop = dialog.parentElement!;
+    await act(async () => {
+      dialog.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      backdrop.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    // Start in-flight submission; Escape, backdrop click, and close button are blocked.
+    const sendBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Quick Fix (Send to Agent)',
+    )!;
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    const closeModalBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close modal"]',
+    )!;
+    expect(closeModalBtn.disabled).toBe(true);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      backdrop.click();
+      closeModalBtn.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveSubmit(null);
+    });
+    expect(onClose).toHaveBeenCalledTimes(3);
+  });
 });

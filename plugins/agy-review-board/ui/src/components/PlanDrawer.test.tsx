@@ -347,4 +347,42 @@ describe('PlanDrawer', () => {
     });
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
+
+  it('dismisses on Escape key and backdrop click without dismissing on drawer content clicks', async () => {
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={onClose}
+          artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content="# Plan"
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    const drawer = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    const backdrop = drawer.parentElement!;
+
+    await act(async () => {
+      drawer.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      backdrop.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
 });
