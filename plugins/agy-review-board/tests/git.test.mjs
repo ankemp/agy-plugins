@@ -683,6 +683,169 @@ describe('git.mjs', () => {
       assert.equal(atFeatC1.baseSha, mainC1);
       assert.notEqual(atFeatC1.baseSha, mainC2);
     });
+
+    it('deduplicates repeated intra-branch rebases and preserves first-match reflog order', async () => {
+      const repo = path.join(tmpRoot, 'repeated-rebase-repo');
+      initRepo(repo, 'main');
+      const mainC1 = commitFile(repo, 'base.txt', 'v1\n', 'main: c1', '2026-01-01T00:00:00Z');
+
+      gitSync(repo, ['checkout', '-b', 'feat-parent']);
+      const parentC1 = commitFile(repo, 'p.txt', 'p1\n', 'parent: c1', '2026-01-01T00:01:00Z');
+
+      gitSync(repo, ['checkout', '-b', 'feat-child']);
+      const childC1 = commitFile(repo, 'c1.txt', 'c1\n', 'child: c1', '2026-01-01T00:02:00Z');
+      commitFile(repo, 'c2.txt', 'c2\n', 'child: c2', '2026-01-01T00:03:00Z');
+
+      // Advance parent and rebase child onto updated parentC2
+      gitSync(repo, ['checkout', 'feat-parent']);
+      const parentC2 = commitFile(repo, 'p.txt', 'p2\n', 'parent: c2', '2026-01-01T00:04:00Z');
+      gitSync(repo, ['checkout', 'feat-child']);
+      gitSync(repo, ['rebase', 'feat-parent']);
+      const childC1Rebased = gitSync(repo, ['rev-parse', 'HEAD~1']);
+
+      // Perform multiple repeated intra-branch rebases onto the same onto SHA (distinct committer dates so reflog records each)
+      for (let i = 0; i < 6; i++) {
+        execFileSync(
+          'git',
+          ['rebase', '--force-rebase', '--onto', childC1Rebased, childC1Rebased],
+          {
+            cwd: repo,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              GIT_COMMITTER_DATE: `2026-01-01T00:1${i}:00Z`,
+            },
+          },
+        );
+      }
+
+      const reflog = gitSync(repo, ['reflog', 'show', '--format=%gs', 'refs/heads/feat-child']);
+      const finishLines = reflog.split(/\r?\n/).filter((l) => /rebase.*\(finish\):.*onto/.test(l));
+      assert.ok(
+        finishLines.length >= 7,
+        `expected >= 7 rebase finish entries, got ${finishLines.length}`,
+      );
+
+      const resolved = await resolveBaseRef(repo, {});
+      assert.equal(resolved.source, 'fork-point');
+      assert.equal(resolved.baseRef, 'feat-parent');
+      assert.equal(resolved.baseSha, parentC2);
+      assert.notEqual(resolved.baseSha, mainC1);
+      assert.notEqual(resolved.baseSha, parentC1);
+      assert.notEqual(resolved.baseSha, childC1);
+      assert.notEqual(resolved.baseSha, childC1Rebased);
+    });
+
+    it('resolves stacked branches created from HEAD and updates when default branch merges in', async () => {
+      const repo = path.join(tmpRoot, 'stacked-head-repo');
+      initRepo(repo, 'main');
+      const mainC1 = commitFile(repo, 'base.txt', 'v1\n', 'main: c1');
+
+      gitSync(repo, ['checkout', '-b', 'stack/parent']);
+      const parentC1 = commitFile(repo, 'parent.txt', 'p1\n', 'parent: c1');
+
+      // Created from HEAD (not an explicit branch argument)
+      gitSync(repo, ['checkout', '-b', 'stack/child']);
+      commitFile(repo, 'child.txt', 'c1\n', 'child: c1');
+
+      const stacked = await resolveBaseRef(repo, {});
+      assert.equal(stacked.source, 'fork-point');
+      assert.equal(stacked.baseRef, 'stack/parent');
+      assert.equal(stacked.baseSha, parentC1);
+      assert.notEqual(stacked.baseSha, mainC1);
+
+      // Advance main past parentC1 by merging stack/parent into main, then merge main into stack/child
+      gitSync(repo, ['checkout', 'main']);
+      gitSync(repo, ['merge', '--no-edit', 'stack/parent']);
+      const mainC2 = commitFile(repo, 'main-extra.txt', 'm2\n', 'main: c2');
+      gitSync(repo, ['checkout', 'stack/child']);
+      gitSync(repo, ['merge', '--no-edit', 'main']);
+
+      const afterMerge = await resolveBaseRef(repo, {});
+      assert.equal(afterMerge.source, 'merge-base');
+      assert.equal(afterMerge.baseRef, 'main');
+      assert.equal(afterMerge.baseSha, mainC2);
+    });
+
+    it('resolves non-main remote origin/HEAD default branch via ref snapshot', async () => {
+      const origin = path.join(tmpRoot, 'origin-develop-bare');
+      fs.mkdirSync(origin, { recursive: true });
+      gitSync(origin, ['init', '--bare', '-b', 'develop']);
+
+      const seed = path.join(tmpRoot, 'origin-develop-seed');
+      initRepo(seed, 'develop');
+      const devC1 = commitFile(seed, 'base.txt', 'v1\n', 'develop: c1');
+      gitSync(seed, ['remote', 'add', 'origin', origin]);
+      gitSync(seed, ['push', '-u', 'origin', 'develop']);
+      gitSync(seed, ['checkout', '-b', 'feat/from-dev']);
+      commitFile(seed, 'feat.txt', 'f1\n', 'feat: c1');
+      gitSync(seed, ['push', '-u', 'origin', 'feat/from-dev']);
+
+      const cloneDir = path.join(tmpRoot, 'origin-develop-clone');
+      fs.mkdirSync(cloneDir, { recursive: true });
+      gitSync(cloneDir, ['clone', origin, '.']);
+      gitSync(cloneDir, ['checkout', 'feat/from-dev']);
+
+      const resolved = await resolveBaseRef(cloneDir, {});
+      assert.equal(resolved.source, 'merge-base');
+      assert.equal(resolved.baseRef, 'origin/develop');
+      assert.equal(resolved.baseSha, devC1);
+      assert.equal(resolved.remoteRefs.includes('origin/develop'), true);
+      assert.equal(resolved.remoteRefs.includes('origin/HEAD'), false);
+      assert.equal(resolved.remoteRefs.includes('origin'), false);
+    });
+
+    it('honors includeAvailableRefs: false across override, recorded, fork-point, and merge-base paths', async () => {
+      const byOverride = await resolveBaseRef(mainRepo, {
+        overrideBaseRef: featCommit1,
+        includeAvailableRefs: false,
+      });
+      assert.equal(byOverride.source, 'override');
+      assert.equal(byOverride.baseSha, featCommit1);
+      assert.equal(byOverride.autoBase, undefined);
+      assert.deepEqual(byOverride.availableRefs, []);
+      assert.deepEqual(byOverride.localRefs, []);
+      assert.deepEqual(byOverride.remoteRefs, []);
+
+      const byRecorded = await resolveBaseRef(mainRepo, {
+        recordedBaseSha: featCommit1,
+        includeAvailableRefs: false,
+      });
+      assert.equal(byRecorded.source, 'recorded');
+      assert.equal(byRecorded.baseSha, featCommit1);
+      assert.deepEqual(byRecorded.availableRefs, []);
+      assert.deepEqual(byRecorded.localRefs, []);
+      assert.deepEqual(byRecorded.remoteRefs, []);
+
+      const byForkPoint = await resolveBaseRef(mainRepo, {
+        includeAvailableRefs: false,
+      });
+      assert.equal(byForkPoint.source, 'fork-point');
+      assert.equal(byForkPoint.baseRef, 'main');
+      assert.equal(byForkPoint.baseSha, mainBaseSha);
+      assert.deepEqual(byForkPoint.availableRefs, []);
+      assert.deepEqual(byForkPoint.localRefs, []);
+      assert.deepEqual(byForkPoint.remoteRefs, []);
+
+      const noLogRepo = path.join(tmpRoot, 'include-refs-false-merge-base');
+      initRepo(noLogRepo, 'main');
+      const mainC1 = commitFile(noLogRepo, 'a.txt', '1\n', 'main: c1');
+      gitSync(noLogRepo, ['checkout', '-b', 'feat/no-refs']);
+      commitFile(noLogRepo, 'b.txt', '2\n', 'feat: c1');
+      fs.rmSync(path.join(noLogRepo, '.git', 'logs', 'refs', 'heads', 'feat', 'no-refs'), {
+        force: true,
+      });
+
+      const byMergeBase = await resolveBaseRef(noLogRepo, {
+        includeAvailableRefs: false,
+      });
+      assert.equal(byMergeBase.source, 'merge-base');
+      assert.equal(byMergeBase.baseRef, 'main');
+      assert.equal(byMergeBase.baseSha, mainC1);
+      assert.deepEqual(byMergeBase.availableRefs, []);
+      assert.deepEqual(byMergeBase.localRefs, []);
+      assert.deepEqual(byMergeBase.remoteRefs, []);
+    });
   });
 
   describe('listCommits', () => {

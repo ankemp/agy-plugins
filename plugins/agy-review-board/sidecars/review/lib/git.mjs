@@ -297,6 +297,8 @@ async function getCurrentBranchName(repoRoot, opts = {}) {
   }
 }
 
+const REBASE_PROBE_CONCURRENCY = 4;
+
 async function forEachBranchRef(repoRoot, extraArgs = [], opts = {}) {
   try {
     const { stdout } = await runGit(
@@ -304,19 +306,28 @@ async function forEachBranchRef(repoRoot, extraArgs = [], opts = {}) {
       [
         'for-each-ref',
         ...extraArgs,
-        '--format=%(refname)%09%(refname:short)',
+        '--format=%(refname)%09%(refname:short)%09%(objectname)%09%(symref:short)',
         'refs/heads',
         'refs/remotes',
       ],
       { signal: opts.signal },
     );
     const refs = [];
+    let originHeadTarget = null;
     for (const line of stdout.split(/\r?\n/)) {
       if (!line) continue;
-      const tabIdx = line.indexOf('\t');
-      if (tabIdx === -1) continue;
-      const fullRef = line.slice(0, tabIdx).trim();
-      const shortRef = line.slice(tabIdx + 1).trim();
+      const [rawFullRef = '', rawShortRef = '', rawObjectName = '', rawSymrefShort = ''] =
+        line.split('\t');
+      const fullRef = rawFullRef.trim();
+      const shortRef = rawShortRef.trim();
+      const objectName = rawObjectName.trim();
+      const symrefShort = rawSymrefShort.trim();
+      if (fullRef === 'refs/remotes/origin/HEAD') {
+        if (symrefShort && !symrefShort.startsWith('-')) {
+          originHeadTarget = symrefShort;
+        }
+        continue;
+      }
       if (
         !shortRef ||
         shortRef.startsWith('-') ||
@@ -324,20 +335,32 @@ async function forEachBranchRef(repoRoot, extraArgs = [], opts = {}) {
       ) {
         continue;
       }
-      refs.push({ fullRef, shortRef });
+      refs.push({ fullRef, shortRef, objectName });
     }
-    return refs;
+    return { ok: true, refs, originHeadTarget };
   } catch (err) {
     if (isAbortError(err, opts.signal)) throw err;
-    return [];
+    return { ok: false, refs: [], originHeadTarget: null };
   }
 }
 
-async function listAvailableRefsGrouped(repoRoot, opts = {}) {
-  const refs = await forEachBranchRef(repoRoot, [], opts);
+async function getBranchRefSnapshot(repoRoot, opts = {}) {
+  const { ok, refs, originHeadTarget } = await forEachBranchRef(repoRoot, [], opts);
   const localSet = new Set();
   const remoteSet = new Set();
-  for (const { fullRef, shortRef } of refs) {
+  const byFullRef = new Map();
+  const bySha = new Map();
+  for (const entry of refs) {
+    const { fullRef, shortRef, objectName } = entry;
+    byFullRef.set(fullRef, entry);
+    if (objectName) {
+      let list = bySha.get(objectName);
+      if (!list) {
+        list = [];
+        bySha.set(objectName, list);
+      }
+      list.push(entry);
+    }
     if (fullRef.startsWith('refs/heads/')) {
       localSet.add(shortRef);
     } else if (fullRef.startsWith('refs/remotes/')) {
@@ -347,24 +370,59 @@ async function listAvailableRefsGrouped(repoRoot, opts = {}) {
   const localRefs = [...localSet].sort();
   const remoteRefs = [...remoteSet].sort();
   const availableRefs = [...new Set([...localRefs, ...remoteRefs])].sort();
-  return { availableRefs, localRefs, remoteRefs };
+  return {
+    ok,
+    refs,
+    availableRefs,
+    localRefs,
+    remoteRefs,
+    originHeadTarget,
+    byFullRef,
+    bySha,
+  };
 }
 
-async function resolveDefaultMergeBase(repoRoot, currentBranch, headSha, opts = {}) {
+function resolveBranchRefFromSnapshot(snapshot, ref) {
+  if (!snapshot?.ok || !ref) return null;
+  if (ref.startsWith('refs/')) {
+    return snapshot.byFullRef.get(ref) ?? null;
+  }
+  return (
+    snapshot.byFullRef.get(`refs/heads/${ref}`) ??
+    snapshot.byFullRef.get(`refs/remotes/${ref}`) ??
+    snapshot.byFullRef.get(`refs/${ref}`) ??
+    null
+  );
+}
+
+async function resolveDefaultMergeBase(
+  repoRoot,
+  currentBranch,
+  headSha,
+  getRefSnapshot,
+  opts = {},
+) {
+  const snapshot = getRefSnapshot ? await getRefSnapshot() : null;
   const candidates = [];
-  try {
-    const { stdout } = await runGit(
-      repoRoot,
-      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
-      { signal: opts.signal },
-    );
-    const originTarget = stdout.trim();
-    if (originTarget && !originTarget.startsWith('-')) {
-      candidates.push(originTarget);
+  if (snapshot?.ok) {
+    if (snapshot.originHeadTarget) {
+      candidates.push(snapshot.originHeadTarget);
     }
-  } catch (err) {
-    if (isAbortError(err, opts.signal)) throw err;
-    // No origin/HEAD symbolic ref
+  } else {
+    try {
+      const { stdout } = await runGit(
+        repoRoot,
+        ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+        { signal: opts.signal },
+      );
+      const originTarget = stdout.trim();
+      if (originTarget && !originTarget.startsWith('-')) {
+        candidates.push(originTarget);
+      }
+    } catch (err) {
+      if (isAbortError(err, opts.signal)) throw err;
+      // No origin/HEAD symbolic ref
+    }
   }
 
   if (currentBranch !== 'main') candidates.push('main');
@@ -375,10 +433,19 @@ async function resolveDefaultMergeBase(repoRoot, currentBranch, headSha, opts = 
     if (seenCandidates.has(candidate)) continue;
     seenCandidates.add(candidate);
 
-    const candSha = await resolveCommitOrNull(repoRoot, candidate, opts);
+    const candSha = snapshot?.ok
+      ? (resolveBranchRefFromSnapshot(snapshot, candidate)?.objectName ?? null)
+      : await resolveCommitOrNull(repoRoot, candidate, opts);
     if (!candSha) continue;
+    if (candSha === headSha) {
+      return {
+        baseRef: candidate,
+        baseSha: headSha,
+        source: 'merge-base',
+      };
+    }
     try {
-      const { stdout } = await runGit(repoRoot, ['merge-base', headSha, candidate], {
+      const { stdout } = await runGit(repoRoot, ['merge-base', headSha, candSha], {
         signal: opts.signal,
       });
       const mb = stdout.trim();
@@ -398,8 +465,27 @@ async function resolveDefaultMergeBase(repoRoot, currentBranch, headSha, opts = 
 }
 
 async function isCommitContainedInOtherBranch(repoRoot, sha, currentBranch, opts = {}) {
-  const refs = await forEachBranchRef(repoRoot, ['--contains', sha], opts);
   const currentFull = `refs/heads/${currentBranch}`;
+  const snapshot = opts.snapshot;
+  if (snapshot?.ok) {
+    const tipMatches = snapshot.bySha.get(sha);
+    if (tipMatches) {
+      for (const { fullRef } of tipMatches) {
+        if (fullRef !== currentFull && !isSelfRemoteRef(fullRef, currentBranch)) {
+          return true;
+        }
+      }
+    }
+    let hasOtherBranch = false;
+    for (const { fullRef } of snapshot.refs) {
+      if (fullRef !== currentFull && !isSelfRemoteRef(fullRef, currentBranch)) {
+        hasOtherBranch = true;
+        break;
+      }
+    }
+    if (!hasOtherBranch) return false;
+  }
+  const { refs } = await forEachBranchRef(repoRoot, ['--contains', sha], opts);
   for (const { fullRef } of refs) {
     if (fullRef === currentFull || isSelfRemoteRef(fullRef, currentBranch)) continue;
     return true;
@@ -408,7 +494,10 @@ async function isCommitContainedInOtherBranch(repoRoot, sha, currentBranch, opts
 }
 
 async function findBranchPointingAt(repoRoot, sha, currentBranch, opts = {}) {
-  const refs = await forEachBranchRef(repoRoot, ['--points-at', sha], opts);
+  const snapshot = opts.snapshot;
+  const refs = snapshot?.ok
+    ? (snapshot.bySha.get(sha) ?? [])
+    : (await forEachBranchRef(repoRoot, ['--points-at', sha], opts)).refs;
   const currentFull = `refs/heads/${currentBranch}`;
   const locals = [];
   const remotes = [];
@@ -434,9 +523,13 @@ async function resolveBranchForkPoint(
   currentBranch,
   headSha,
   getDefaultMergeBase,
+  getRefSnapshot,
   opts = {},
 ) {
   if (!headSha || !currentBranch || currentBranch === 'HEAD') return null;
+
+  const snapshotPromise = getRefSnapshot ? getRefSnapshot() : Promise.resolve(null);
+  snapshotPromise.catch(() => {});
 
   let reflogOut = '';
   try {
@@ -481,27 +574,72 @@ async function resolveBranchForkPoint(
   // Ignore self-tracking remote checkouts (e.g. `git checkout feat/x` creating from `origin/feat/x`)
   if (rawSource === currentBranch || rawSource === `refs/heads/${currentBranch}`) return null;
   if (isSelfRemoteRef(rawSource, currentBranch)) return null;
+
+  const snapshot = await snapshotPromise;
+  const snapshotOpts = { ...opts, snapshot };
+
   if (
     !rawSource.startsWith('refs/') &&
     isSelfRemoteRef(`refs/remotes/${rawSource}`, currentBranch)
   ) {
-    const remoteSelf = await resolveCommitOrNull(repoRoot, `refs/remotes/${rawSource}`, opts);
+    const remoteSelf = snapshot?.ok
+      ? (snapshot.byFullRef.get(`refs/remotes/${rawSource}`)?.objectName ?? null)
+      : await resolveCommitOrNull(repoRoot, `refs/remotes/${rawSource}`, opts);
     if (remoteSelf) return null;
   }
 
   // Check if the branch was rebased onto another branch (ignoring intra-branch `rebase -i HEAD~N`)
-  let validRebaseOnto = null;
+  const seenRawOntos = new Set();
+  const rawOntos = [];
   for (let i = 0; i < originIdx; i++) {
     const rebaseMatch = entries[i].message.match(
       /^(?:rebase|pull(?:\s+--rebase)?)\b[^:]*\(finish\): .* onto ([0-9a-f]{7,40})$/i,
     );
     if (!rebaseMatch) continue;
-    const ontoSha = await resolveCommitOrNull(repoRoot, rebaseMatch[1], opts);
-    if (!ontoSha) continue;
-    if (!(await isCommitAncestor(repoRoot, ontoSha, headSha, opts))) continue;
-    if (await isCommitContainedInOtherBranch(repoRoot, ontoSha, currentBranch, opts)) {
-      validRebaseOnto = ontoSha;
-      break;
+    const rawOnto = rebaseMatch[1].toLowerCase();
+    if (seenRawOntos.has(rawOnto)) continue;
+    seenRawOntos.add(rawOnto);
+    rawOntos.push(rawOnto);
+  }
+
+  let validRebaseOnto = null;
+  if (rawOntos.length > 0) {
+    const shortOntos = rawOntos.filter((raw) => !FULL_SHA_RE.test(raw));
+    const shortResolvedMap = new Map();
+    if (shortOntos.length > 0) {
+      const resolvedShorts = await mapWithConcurrency(shortOntos, REBASE_PROBE_CONCURRENCY, (raw) =>
+        resolveCommitOrNull(repoRoot, raw, opts),
+      );
+      for (let i = 0; i < shortOntos.length; i++) {
+        if (resolvedShorts[i]) shortResolvedMap.set(shortOntos[i], resolvedShorts[i]);
+      }
+    }
+
+    const seenResolvedOntos = new Set();
+    const uniqueOntoShas = [];
+    for (const raw of rawOntos) {
+      const sha = FULL_SHA_RE.test(raw) ? raw : shortResolvedMap.get(raw);
+      if (!sha || seenResolvedOntos.has(sha)) continue;
+      seenResolvedOntos.add(sha);
+      uniqueOntoShas.push(sha);
+    }
+
+    for (let start = 0; start < uniqueOntoShas.length; start += REBASE_PROBE_CONCURRENCY) {
+      const batch = uniqueOntoShas.slice(start, start + REBASE_PROBE_CONCURRENCY);
+      const matches = await Promise.all(
+        batch.map(async (ontoSha) => {
+          const [isAnc, isContained] = await Promise.all([
+            isCommitAncestor(repoRoot, ontoSha, headSha, opts),
+            isCommitContainedInOtherBranch(repoRoot, ontoSha, currentBranch, snapshotOpts),
+          ]);
+          return isAnc && isContained ? ontoSha : null;
+        }),
+      );
+      const firstMatch = matches.find(Boolean);
+      if (firstMatch) {
+        validRebaseOnto = firstMatch;
+        break;
+      }
     }
   }
 
@@ -515,27 +653,32 @@ async function resolveBranchForkPoint(
     // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in git refs
     !/[\s\x00-\x1f\x7f]/.test(rawSource)
   ) {
-    try {
-      const { stdout } = await runGit(
-        repoRoot,
-        ['rev-parse', '--verify', '--symbolic-full-name', rawSource],
-        { signal: opts.signal },
-      );
-      const fullRef = stdout.trim();
-      if (fullRef.startsWith('refs/heads/')) {
-        parentRef = fullRef.slice('refs/heads/'.length);
-      } else if (fullRef.startsWith('refs/remotes/')) {
-        parentRef = fullRef.slice('refs/remotes/'.length);
+    let fullRef = '';
+    if (snapshot?.ok) {
+      fullRef = resolveBranchRefFromSnapshot(snapshot, rawSource)?.fullRef ?? '';
+    } else {
+      try {
+        const { stdout } = await runGit(
+          repoRoot,
+          ['rev-parse', '--verify', '--symbolic-full-name', rawSource],
+          { signal: opts.signal },
+        );
+        fullRef = stdout.trim();
+      } catch (err) {
+        if (isAbortError(err, opts.signal)) throw err;
+        fullRef = '';
       }
-      if (
-        parentRef === currentBranch ||
-        (fullRef.startsWith('refs/remotes/') && fullRef.endsWith('/HEAD')) ||
-        isSelfRemoteRef(fullRef, currentBranch)
-      ) {
-        parentRef = null;
-      }
-    } catch (err) {
-      if (isAbortError(err, opts.signal)) throw err;
+    }
+    if (fullRef.startsWith('refs/heads/')) {
+      parentRef = fullRef.slice('refs/heads/'.length);
+    } else if (fullRef.startsWith('refs/remotes/')) {
+      parentRef = fullRef.slice('refs/remotes/'.length);
+    }
+    if (
+      parentRef === currentBranch ||
+      (fullRef.startsWith('refs/remotes/') && fullRef.endsWith('/HEAD')) ||
+      isSelfRemoteRef(fullRef, currentBranch)
+    ) {
       parentRef = null;
     }
   }
@@ -577,7 +720,7 @@ async function resolveBranchForkPoint(
           repoRoot,
           validRebaseOnto,
           currentBranch,
-          opts,
+          snapshotOpts,
         );
         return {
           baseRef: matchedBranch ?? validRebaseOnto,
@@ -595,17 +738,38 @@ async function resolveBranchForkPoint(
 
   // `Created from HEAD`, raw commit SHA, tag, or deleted parent branch
   let candidateSha = validRebaseOnto;
+  let defaultMb = null;
   if (!candidateSha) {
-    const resolvedOrigin = await resolveCommitOrNull(repoRoot, originSha, opts);
-    if (!resolvedOrigin) return null;
-    if (!(await isCommitAncestor(repoRoot, originSha, headSha, opts))) return null;
-    candidateSha = resolvedOrigin;
+    const defaultMbPromise = getDefaultMergeBase();
+    defaultMbPromise.catch(() => {});
+    if (FULL_SHA_RE.test(originSha)) {
+      const [isAnc, resolvedDefaultMb] = await Promise.all([
+        isCommitAncestor(repoRoot, originSha, headSha, opts),
+        defaultMbPromise,
+      ]);
+      if (!isAnc) return null;
+      candidateSha = originSha;
+      defaultMb = resolvedDefaultMb;
+    } else {
+      const [resolvedOrigin, resolvedDefaultMb] = await Promise.all([
+        (async () => {
+          const resolved = await resolveCommitOrNull(repoRoot, originSha, opts);
+          if (!resolved) return null;
+          if (!(await isCommitAncestor(repoRoot, resolved, headSha, opts))) return null;
+          return resolved;
+        })(),
+        defaultMbPromise,
+      ]);
+      if (!resolvedOrigin) return null;
+      candidateSha = resolvedOrigin;
+      defaultMb = resolvedDefaultMb;
+    }
+  } else {
+    defaultMb = await getDefaultMergeBase();
   }
 
-  const defaultMb = await getDefaultMergeBase();
   if (
-    defaultMb &&
-    defaultMb.baseSha &&
+    defaultMb?.baseSha &&
     defaultMb.baseSha !== candidateSha &&
     (await isCommitAncestor(repoRoot, candidateSha, defaultMb.baseSha, opts))
   ) {
@@ -617,7 +781,7 @@ async function resolveBranchForkPoint(
   if (defaultMb && defaultMb.baseSha === candidateSha) {
     baseRefLabel = defaultMb.baseRef;
   } else {
-    baseRefLabel = await findBranchPointingAt(repoRoot, candidateSha, currentBranch, opts);
+    baseRefLabel = await findBranchPointingAt(repoRoot, candidateSha, currentBranch, snapshotOpts);
   }
 
   return {
@@ -627,7 +791,10 @@ async function resolveBranchForkPoint(
   };
 }
 
-async function resolveAutoBase(repoRoot, { recordedBaseSha, headSha, currentBranch, signal }) {
+async function resolveAutoBase(
+  repoRoot,
+  { recordedBaseSha, headSha, currentBranch, getRefSnapshot, signal },
+) {
   // 1. Valid recorded base SHA from Swarm provenance (must be ancestor of HEAD when HEAD exists)
   if (recordedBaseSha) {
     if (recordedBaseSha === EMPTY_TREE_SHA) {
@@ -650,7 +817,9 @@ async function resolveAutoBase(repoRoot, { recordedBaseSha, headSha, currentBran
   let defaultMbPromise = null;
   const getDefaultMergeBase = () => {
     if (!defaultMbPromise) {
-      defaultMbPromise = resolveDefaultMergeBase(repoRoot, currentBranch, headSha, { signal });
+      defaultMbPromise = resolveDefaultMergeBase(repoRoot, currentBranch, headSha, getRefSnapshot, {
+        signal,
+      });
     }
     return defaultMbPromise;
   };
@@ -662,6 +831,7 @@ async function resolveAutoBase(repoRoot, { recordedBaseSha, headSha, currentBran
       currentBranch,
       headSha,
       getDefaultMergeBase,
+      getRefSnapshot,
       { signal },
     );
     if (forkPoint) return forkPoint;
@@ -762,8 +932,23 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
     assertSafeRef(recordedBaseSha, 'recordedBaseSha');
   }
 
+  let refSnapshotPromise = includeAvailableRefs ? getBranchRefSnapshot(repoRoot, { signal }) : null;
+  if (refSnapshotPromise) {
+    refSnapshotPromise.catch(() => {});
+  }
+  const getRefSnapshot = () => {
+    if (!refSnapshotPromise) {
+      refSnapshotPromise = getBranchRefSnapshot(repoRoot, { signal });
+      refSnapshotPromise.catch(() => {});
+    }
+    return refSnapshotPromise;
+  };
   const refsPromise = includeAvailableRefs
-    ? listAvailableRefsGrouped(repoRoot, { signal })
+    ? getRefSnapshot().then(({ availableRefs, localRefs, remoteRefs }) => ({
+        availableRefs,
+        localRefs,
+        remoteRefs,
+      }))
     : Promise.resolve({ availableRefs: [], localRefs: [], remoteRefs: [] });
   refsPromise.catch(() => {});
 
@@ -791,6 +976,7 @@ export async function resolveBaseRef(repoRoot, opts = {}) {
       recordedBaseSha,
       headSha,
       currentBranch,
+      getRefSnapshot,
       signal,
     });
   };
