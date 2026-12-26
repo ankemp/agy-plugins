@@ -8,6 +8,33 @@ export const EXCLUDED_PROJECT_FILES = new Set([
   'outside-of-project.json',
 ]);
 
+const PROJECT_IO_CONCURRENCY = 64;
+
+/**
+ * Run an async worker across items with a bounded worker pool.
+ * @template T
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<void>} fn
+ * @returns {Promise<void>}
+ */
+async function mapPool(items, limit, fn) {
+  if (items.length === 0) {
+    return;
+  }
+  const normalizedLimit = Number.isInteger(limit) && limit > 0 ? limit : 1;
+  const workerCount = Math.min(normalizedLimit, items.length);
+  let nextIdx = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx++;
+        await fn(items[idx], idx);
+      }
+    }),
+  );
+}
+
 /**
  * Read and parse a single project JSON file along with its mtimeMs.
  * @param {string} filePath
@@ -79,35 +106,38 @@ async function readProjectEntries(projectsDir, { excludeInternal = false } = {})
     throw err;
   }
 
-  const results = [];
-  for (const entry of entries) {
+  const candidateEntries = entries.filter((entry) => {
     if (!(entry.isFile() || entry.isSymbolicLink()) || !entry.name.endsWith('.json')) {
-      continue;
+      return false;
     }
     if (excludeInternal && EXCLUDED_PROJECT_FILES.has(entry.name)) {
-      continue;
+      return false;
     }
+    return true;
+  });
 
+  const parsedEntries = new Array(candidateEntries.length);
+  await mapPool(candidateEntries, PROJECT_IO_CONCURRENCY, async (entry, idx) => {
     const filePath = path.join(projectsDir, entry.name);
     let parsed;
     try {
       parsed = await readProjectFile(filePath);
     } catch {
-      continue;
+      return;
     }
 
     const { data, mtimeMs } = parsed;
     if (!data || typeof data !== 'object') {
-      continue;
+      return;
     }
     if (excludeInternal && Boolean(data.sidecar)) {
-      continue;
+      return;
     }
 
-    results.push({ name: entry.name, filePath, data, mtimeMs });
-  }
+    parsedEntries[idx] = { name: entry.name, filePath, data, mtimeMs };
+  });
 
-  return results;
+  return parsedEntries.filter(Boolean);
 }
 
 function buildUserProject({ name: entryName, filePath, data, mtimeMs }, environments) {
@@ -127,6 +157,7 @@ function buildUserProject({ name: entryName, filePath, data, mtimeMs }, environm
 }
 
 async function addEnvironmentReferencedPaths(environments, referenced, seenFsPaths) {
+  const pendingRealpaths = [];
   for (const env of environments) {
     for (const uri of env.folderUris) {
       const fsPath = fileUriToPath(uri);
@@ -135,13 +166,17 @@ async function addEnvironmentReferencedPaths(environments, referenced, seenFsPat
       referenced.add(resolved);
       if (seenFsPaths.has(resolved)) continue;
       seenFsPaths.add(resolved);
-      try {
-        referenced.add(await fs.realpath(fsPath));
-      } catch {
-        // Path may not exist on disk yet/anymore; resolved path is already recorded.
-      }
+      pendingRealpaths.push(fsPath);
     }
   }
+
+  await mapPool(pendingRealpaths, PROJECT_IO_CONCURRENCY, async (fsPath) => {
+    try {
+      referenced.add(await fs.realpath(fsPath));
+    } catch {
+      // Path may not exist on disk yet/anymore; resolved path is already recorded.
+    }
+  });
 }
 
 /**
@@ -160,16 +195,19 @@ export async function loadProjectsAndReferencedPaths(projectsDir) {
   const projects = [];
   const referencedWorktreePaths = new Set();
   const seenFsPaths = new Set();
+  const allEnvironments = [];
 
   for (const entry of entries) {
     const environments = parseEnvironments(entry.data);
-    await addEnvironmentReferencedPaths(environments, referencedWorktreePaths, seenFsPaths);
+    allEnvironments.push(...environments);
 
     const isInternal = EXCLUDED_PROJECT_FILES.has(entry.name) || Boolean(entry.data.sidecar);
     if (!isInternal) {
       projects.push(buildUserProject(entry, environments));
     }
   }
+
+  await addEnvironmentReferencedPaths(allEnvironments, referencedWorktreePaths, seenFsPaths);
 
   projects.sort((a, b) => a.name.localeCompare(b.name));
   return { projects, referencedWorktreePaths };
@@ -199,11 +237,13 @@ export async function listAllReferencedWorktreePaths(projectsDir) {
   const entries = await readProjectEntries(projectsDir, { excludeInternal: false });
   const referenced = new Set();
   const seenFsPaths = new Set();
+  const allEnvironments = [];
 
   for (const { data } of entries) {
-    await addEnvironmentReferencedPaths(parseEnvironments(data), referenced, seenFsPaths);
+    allEnvironments.push(...parseEnvironments(data));
   }
 
+  await addEnvironmentReferencedPaths(allEnvironments, referenced, seenFsPaths);
   return referenced;
 }
 

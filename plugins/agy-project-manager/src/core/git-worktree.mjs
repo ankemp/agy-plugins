@@ -7,7 +7,62 @@ import { isPathContained } from './paths.mjs';
 const execFile = promisify(execFileCb);
 const GIT_MAX_BUFFER = 10 * 1024 * 1024;
 
+export const DEFAULT_GIT_CONCURRENCY = 8;
 export const PROTECTED_BRANCHES = new Set(['main', 'master']);
+
+let maxGitConcurrency = DEFAULT_GIT_CONCURRENCY;
+let activeGitCalls = 0;
+const gitWaitQueue = [];
+
+function normalizeGitConcurrency(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  return DEFAULT_GIT_CONCURRENCY;
+}
+
+function drainGitQueue() {
+  while (activeGitCalls < maxGitConcurrency && gitWaitQueue.length > 0) {
+    activeGitCalls += 1;
+    const next = gitWaitQueue.shift();
+    next();
+  }
+}
+
+function acquireGitSlot() {
+  if (activeGitCalls < maxGitConcurrency) {
+    activeGitCalls += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    gitWaitQueue.push(resolve);
+  });
+}
+
+function releaseGitSlot() {
+  activeGitCalls = Math.max(0, activeGitCalls - 1);
+  drainGitQueue();
+}
+
+/**
+ * Get the current global maximum concurrent git subprocess limit.
+ * @returns {number}
+ */
+export function getGitConcurrency() {
+  return maxGitConcurrency;
+}
+
+/**
+ * Set the global maximum concurrent git subprocess limit.
+ * Invalid values fall back to DEFAULT_GIT_CONCURRENCY.
+ * @param {number} limit
+ * @returns {number}
+ */
+export function setGitConcurrency(limit) {
+  maxGitConcurrency = normalizeGitConcurrency(limit);
+  drainGitQueue();
+  return maxGitConcurrency;
+}
 
 /**
  * Resolve realpath if target exists on disk; otherwise return null.
@@ -31,10 +86,15 @@ async function tryRealpath(targetPath) {
  * @returns {Promise<{ stdout: string, stderr: string }>}
  */
 async function runGit(args) {
-  return execFile('git', args, {
-    encoding: 'utf8',
-    maxBuffer: GIT_MAX_BUFFER,
-  });
+  await acquireGitSlot();
+  try {
+    return await execFile('git', args, {
+      encoding: 'utf8',
+      maxBuffer: GIT_MAX_BUFFER,
+    });
+  } finally {
+    releaseGitSlot();
+  }
 }
 
 const REPO_PATH_INDEX_TAG = Symbol('RepoPathIndex');
@@ -409,25 +469,29 @@ export async function inspectWorktree(worktreePath, options = {}) {
     }
   }
 
-  const { parentRepoPath, defaultBranch } = await resolveParentRepo(resolvedPath, repoLookup);
+  const [parentInfo, statusResult] = await Promise.all([
+    resolveParentRepo(resolvedPath, repoLookup),
+    runGit(['-C', resolvedPath, 'status', '--porcelain=v2', '--branch']).then(
+      ({ stdout }) => ({ ok: true, stdout }),
+      (err) => ({ ok: false, err }),
+    ),
+  ]);
+  const { parentRepoPath, defaultBranch } = parentInfo;
 
-  let statusStdout;
-  try {
-    ({ stdout: statusStdout } = await runGit([
-      '-C',
-      resolvedPath,
-      'status',
-      '--porcelain=v2',
-      '--branch',
-    ]));
-  } catch (err) {
-    const errMsg = (err?.stderr || err?.message || 'git status failed').trim();
+  if (!statusResult.ok) {
+    const errMsg = (
+      statusResult.err?.stderr ||
+      statusResult.err?.message ||
+      'git status failed'
+    ).trim();
     return buildStatus(resolvedPath, inContainment, 'error', {
       parentRepoPath,
       defaultBranch,
       error: errMsg,
     });
   }
+
+  const statusStdout = statusResult.stdout;
 
   const parsed = parseGitStatusPorcelainV2(statusStdout);
   let aheadCount = parsed.aheadCount;
