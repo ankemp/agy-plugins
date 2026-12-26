@@ -129,8 +129,9 @@ export async function startPreview({
 
     const url = `http://${BIND_HOST}:${started.port}`;
     const encodedWorkspace = encodeURIComponent(resolvedWorkspaceDir);
-    const lightUrl = `${url}/?theme=light&workspace=${encodedWorkspace}`;
-    const darkUrl = `${url}/?theme=dark&workspace=${encodedWorkspace}`;
+    const encodedToken = encodeURIComponent(started.uiToken);
+    const lightUrl = `${url}/?theme=light&workspace=${encodedWorkspace}&token=${encodedToken}`;
+    const darkUrl = `${url}/?theme=dark&workspace=${encodedWorkspace}&token=${encodedToken}`;
 
     let closePromise = null;
     const close = () => {
@@ -150,6 +151,7 @@ export async function startPreview({
 
     return {
       port: started.port,
+      uiToken: started.uiToken,
       url,
       lightUrl,
       darkUrl,
