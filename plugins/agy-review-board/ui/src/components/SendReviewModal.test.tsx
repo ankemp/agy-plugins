@@ -199,6 +199,157 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     );
   });
 
+  it('Copy Markdown prunes exported IDs and shows failure toast without calling document.execCommand when clipboard write rejects', async () => {
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const execCommandSpy = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommandSpy,
+    });
+
+    try {
+      clipboardWrite.mockRejectedValueOnce(new Error('Permission denied'));
+      const comments = [
+        makeComment({ id: 'c-1', body: 'Export me' }),
+        makeComment({ id: 'c-2', body: 'Keep me unselected', lineNumber: 25 }),
+      ];
+      const serverMarkdown = '# Review Round round-8\n\n- **Branch:** feat/copy-reject';
+      const response: SendReviewRoundResponse = {
+        round: makeRound({ roundId: 'round-8', index: 8, mode: 'copy', status: 'exported' }),
+        markdown: serverMarkdown,
+        dispatched: false,
+      };
+      const onSubmitReview = vi.fn().mockResolvedValue(response);
+
+      await act(async () => {
+        root.render(
+          <SendReviewModal
+            open
+            onClose={vi.fn()}
+            conversationId="conv-1"
+            comments={comments}
+            openRound={null}
+            onSubmitReview={onSubmitReview}
+          />,
+        );
+      });
+
+      const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+      await act(async () => {
+        checkboxes[1].click();
+      });
+
+      const copyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (btn) => btn.textContent?.trim() === 'Copy Markdown',
+      );
+      expect(copyBtn).toBeDefined();
+
+      await act(async () => {
+        copyBtn?.click();
+      });
+
+      expect(onSubmitReview).toHaveBeenCalledTimes(1);
+      expect(onSubmitReview).toHaveBeenCalledWith({
+        mode: 'copy',
+        commentIds: ['c-1'],
+        generalNote: '',
+      });
+      expect(clipboardWrite).toHaveBeenCalledTimes(1);
+      expect(clipboardWrite).toHaveBeenCalledWith(serverMarkdown);
+      expect(execCommandSpy).not.toHaveBeenCalled();
+
+      expect(container.textContent).toContain('(0 selected)');
+      expect(
+        container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[0].checked,
+      ).toBe(false);
+      expect(container.textContent).toContain(
+        'Exported round (clipboard copy unavailable in this browser context).',
+      );
+    } finally {
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        delete (document as unknown as Record<string, unknown>).execCommand;
+      }
+    }
+  });
+
+  it('Copy Markdown prunes exported IDs and shows failure toast without calling document.execCommand when navigator.clipboard is unavailable', async () => {
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const execCommandSpy = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommandSpy,
+    });
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+
+    try {
+      const comments = [
+        makeComment({ id: 'c-1', body: 'Export me' }),
+        makeComment({ id: 'c-2', body: 'Keep me unselected', lineNumber: 25 }),
+      ];
+      const serverMarkdown = '# Review Round round-9\n\n- **Branch:** feat/no-clipboard';
+      const response: SendReviewRoundResponse = {
+        round: makeRound({ roundId: 'round-9', index: 9, mode: 'copy', status: 'exported' }),
+        markdown: serverMarkdown,
+        dispatched: false,
+      };
+      const onSubmitReview = vi.fn().mockResolvedValue(response);
+
+      await act(async () => {
+        root.render(
+          <SendReviewModal
+            open
+            onClose={vi.fn()}
+            conversationId="conv-1"
+            comments={comments}
+            openRound={null}
+            onSubmitReview={onSubmitReview}
+          />,
+        );
+      });
+
+      const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+      await act(async () => {
+        checkboxes[1].click();
+      });
+
+      const copyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (btn) => btn.textContent?.trim() === 'Copy Markdown',
+      );
+      expect(copyBtn).toBeDefined();
+
+      await act(async () => {
+        copyBtn?.click();
+      });
+
+      expect(onSubmitReview).toHaveBeenCalledTimes(1);
+      expect(onSubmitReview).toHaveBeenCalledWith({
+        mode: 'copy',
+        commentIds: ['c-1'],
+        generalNote: '',
+      });
+      expect(execCommandSpy).not.toHaveBeenCalled();
+
+      expect(container.textContent).toContain('(0 selected)');
+      expect(
+        container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[0].checked,
+      ).toBe(false);
+      expect(container.textContent).toContain(
+        'Exported round (clipboard copy unavailable in this browser context).',
+      );
+    } finally {
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        delete (document as unknown as Record<string, unknown>).execCommand;
+      }
+    }
+  });
+
   it('guards against rapid double-click submissions with submittingRef', async () => {
     let resolveSubmit!: (value: SendReviewRoundResponse | null) => void;
     const onSubmitReview = vi.fn(
