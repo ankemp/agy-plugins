@@ -51,6 +51,30 @@
     return Boolean(el && el.isConnected !== false);
   }
 
+  function isInteractiveTarget(target, boundaryEl) {
+    if (!target) {
+      return false;
+    }
+    if (typeof target.closest === 'function') {
+      return Boolean(target.closest('button, select, input, textarea, a'));
+    }
+    let cur = target;
+    while (cur && cur !== boundaryEl) {
+      const tag = typeof cur.tagName === 'string' ? cur.tagName.toUpperCase() : '';
+      if (
+        tag === 'BUTTON' ||
+        tag === 'SELECT' ||
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'A'
+      ) {
+        return true;
+      }
+      cur = cur.parentNode || cur.parentElement || null;
+    }
+    return false;
+  }
+
   function invokeAction(fn) {
     try {
       return Promise.resolve(fn());
@@ -975,6 +999,16 @@
       footerEl.appendChild(editBtn);
       footerEl.appendChild(deleteBtn);
       cardEl.appendChild(footerEl);
+
+      cardEl.addEventListener('click', (event) => {
+        if (isInteractiveTarget(event?.target, cardEl)) {
+          return;
+        }
+        if (String(win?.getSelection?.()?.toString?.() || '').length > 0) {
+          return;
+        }
+        openCardModal(todo, board, cardEl);
+      });
 
       cardEl.addEventListener('dragstart', (event) => {
         activeDrag = { todoId: todo.id, fromLaneId: lane.id, cardEl };

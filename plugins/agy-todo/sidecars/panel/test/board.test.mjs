@@ -266,6 +266,20 @@ class MockElement extends MockEventTarget {
   querySelector(selector) {
     return this.querySelectorAll(selector)[0] || null;
   }
+  closest(selector) {
+    const parts = String(selector || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let cur = this;
+    while (cur?.tagName) {
+      for (const part of parts) {
+        if (matchesSimple(cur, part)) return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
   querySelectorAll(selector) {
     const out = [];
     const walk = (node) => {
@@ -953,4 +967,78 @@ test('XSS payloads in lane title, card title, and card description render as pla
   assert.equal(h.boardEl.querySelector('.kanban-card-title').textContent, payload);
   assert.equal(h.boardEl.querySelector('.kanban-card-desc').textContent, payload);
   assert.equal(h.boardEl.querySelector('img'), null);
+});
+
+test('clicking a kanban card body or title opens the detail modal while interactive controls and text selections do not', async () => {
+  const h = createMockHarness();
+  h.controller.render(makeScratchpad());
+
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const titleEl = firstCard.querySelector('.kanban-card-title');
+  const descEl = firstCard.querySelector('.kanban-card-desc');
+  const selectEl = firstCard.querySelector('.kanban-card-lane-select');
+  const deleteBtn = firstCard
+    .querySelector('.kanban-card-footer')
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('aria-label') === 'Delete card');
+
+  // Clicking card title opens the modal
+  titleEl.click();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  assert.equal(h.doc.body.querySelector('.kanban-modal-title-input').value, 'First card');
+  assert.equal(h.controller.isInteractionActive(), true);
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(h.doc.activeElement, firstCard);
+
+  // Clicking card description opens the modal
+  descEl.click();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Clicking card container itself opens the modal
+  firstCard.click();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Clicking lane select or its option does NOT open the modal
+  selectEl.click();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  selectEl.children[0].click();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Clicking Delete button deletes card and does NOT open the modal
+  deleteBtn.click();
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.deleteCard, [['t1']]);
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Non-empty text selection prevents card click from opening the modal
+  h.win.getSelection = () => ({ toString: () => 'First' });
+  titleEl.click();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Empty selection allows opening again
+  h.win.getSelection = () => ({ toString: () => '' });
+  titleEl.click();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+
+  // Lightweight mock DOM targets without .closest() still work cleanly
+  const savedClosest = MockElement.prototype.closest;
+  try {
+    MockElement.prototype.closest = undefined;
+    selectEl.click();
+    assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+    deleteBtn.click();
+    await flushMicrotasks();
+    assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+    titleEl.click();
+    assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+    h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  } finally {
+    MockElement.prototype.closest = savedClosest;
+  }
 });
