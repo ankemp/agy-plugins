@@ -1,9 +1,7 @@
 import {
   existsSync,
-  readFileSync,
-  renameSync,
+  promises as fsp,
   statSync,
-  mkdirSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -14,7 +12,7 @@ import {
   tryRealpath,
   withFileLock,
   workspaceUriToPath,
-  writeJsonAtomic,
+  writeJsonAtomicAsync,
 } from '@agy/plugin-utils';
 
 export { withFileLock };
@@ -187,14 +185,17 @@ function normalizeScratchpad(raw, project) {
   };
 }
 
-function quarantineCorruptFile(filePath, baseName) {
+async function quarantineCorruptFileAsync(filePath, baseName) {
   const dir = dirname(filePath);
   const ts = Date.now();
   let target = join(dir, `${baseName}.corrupt.${ts}.json`);
-  if (existsSync(target)) {
+  try {
+    await fsp.access(target);
     target = join(dir, `${baseName}.corrupt.${ts}.${randomUUID().slice(0, 8)}.json`);
+  } catch {
+    // target does not exist
   }
-  renameSync(filePath, target);
+  await fsp.rename(filePath, target);
 }
 
 function requireNonEmptyString(value, fieldName) {
@@ -237,18 +238,26 @@ export function createStore(options = {}) {
 
   function enqueueIndexUpdate(project, updatedAt) {
     const run = indexQueue.then(() =>
-      withFileLock(`${indexFile}.lock`, () => {
+      withFileLock(`${indexFile}.lock`, async () => {
         let indexData = {};
-        if (existsSync(indexFile)) {
+        let rawIndex = null;
+        try {
+          rawIndex = await fsp.readFile(indexFile, 'utf8');
+        } catch (error) {
+          if (!error || error.code !== 'ENOENT') {
+            await quarantineCorruptFileAsync(indexFile, 'index');
+          }
+        }
+        if (rawIndex !== null) {
           try {
-            const parsed = JSON.parse(readFileSync(indexFile, 'utf8'));
+            const parsed = JSON.parse(rawIndex);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
               indexData = parsed;
             } else {
-              quarantineCorruptFile(indexFile, 'index');
+              await quarantineCorruptFileAsync(indexFile, 'index');
             }
           } catch {
-            quarantineCorruptFile(indexFile, 'index');
+            await quarantineCorruptFileAsync(indexFile, 'index');
           }
         }
         indexData[project.projectKey] = {
@@ -256,27 +265,34 @@ export function createStore(options = {}) {
           displayName: project.displayName,
           updatedAt,
         };
-        writeJsonAtomic(indexFile, indexData);
+        await writeJsonAtomicAsync(indexFile, indexData);
       }),
     );
     indexQueue = run.catch(() => {});
     return run;
   }
 
-  function loadProjectScratchpad(project) {
+  async function loadProjectScratchpad(project) {
     const filePath = projectFilePath(project.projectKey);
-    if (!existsSync(filePath)) {
+    let rawText;
+    try {
+      rawText = await fsp.readFile(filePath, 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        return emptyScratchpad(project);
+      }
+      await quarantineCorruptFileAsync(filePath, project.projectKey);
       return emptyScratchpad(project);
     }
 
     try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+      const parsed = JSON.parse(rawText);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new SyntaxError('Scratchpad JSON root must be an object');
       }
       return normalizeScratchpad(parsed, project);
     } catch {
-      quarantineCorruptFile(filePath, project.projectKey);
+      await quarantineCorruptFileAsync(filePath, project.projectKey);
       return emptyScratchpad(project);
     }
   }
@@ -285,10 +301,10 @@ export function createStore(options = {}) {
     const project = resolveProject(workspaceUri);
     return enqueueProject(project.projectKey, () =>
       withFileLock(`${projectFilePath(project.projectKey)}.lock`, async () => {
-        const pad = loadProjectScratchpad(project);
+        const pad = await loadProjectScratchpad(project);
         mutator(pad, project);
         pad.updatedAt = new Date().toISOString();
-        writeJsonAtomic(projectFilePath(project.projectKey), pad);
+        await writeJsonAtomicAsync(projectFilePath(project.projectKey), pad);
         await enqueueIndexUpdate(project, pad.updatedAt);
         return pad;
       }),
