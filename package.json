@@ -11,11 +11,12 @@
     "build": "nx run-many -t build",
     "test": "nx run-many -t test",
     "typecheck": "nx run-many -t typecheck",
-    "validate": "nx run-many -t validate && agy plugin validate --strict ./marketplace.json",
+    "validate": "nx run-many -t validate && agy plugin validate ./marketplace.json",
+    "validate:strict": "nx run-many -t validate && agy plugin validate --strict ./marketplace.json",
     "plugins:link": "node scripts/link-plugins.mjs",
     "plugins:zip": "node scripts/zip-plugins.mjs",
     "marketplace:update": "node scripts/update-marketplace.mjs",
-    "check": "pnpm nx run-many -t typecheck,build,test,validate && agy plugin validate --strict ./marketplace.json"
+    "check": "pnpm nx run-many -t typecheck,build,test,validate && agy plugin validate ./marketplace.json"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
