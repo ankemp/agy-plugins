@@ -208,18 +208,6 @@ export interface ReviewStreamRequest {
   lastEtag?: string;
 }
 
-export interface FileDiffRequest {
-  conversationId?: string | null;
-  repoRoot: string;
-  filePath: string;
-  oldPath?: string;
-  status?: DiffFileSummary['status'];
-  baseSha?: string | null;
-  headRef?: string;
-  includeUncommitted?: boolean;
-  worktreePath?: string | null;
-}
-
 export interface FileDiffBatchItem {
   key: string;
   filePath: string;
