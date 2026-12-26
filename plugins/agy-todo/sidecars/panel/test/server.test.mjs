@@ -1066,6 +1066,28 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     assert.equal(badIndex.status, 400);
     assert.ok(badIndex.data?.error);
 
+    // Explicit null laneId (with or without lane fallback) -> 400 on add, update, move
+    for (const [route, body] of [
+      ['/api/todos/add', { workspaceUri, text: 'Null Lane', laneId: null }],
+      ['/api/todos/add', { workspaceUri, text: 'Null Lane', laneId: null, lane: 'To Do' }],
+      ['/api/todos/update', { workspaceUri, id: idA, text: 'B', laneId: null }],
+      ['/api/todos/update', { workspaceUri, id: idA, laneId: null, lane: 'To Do' }],
+      ['/api/todos/move', { workspaceUri, id: idA, laneId: null }],
+      ['/api/todos/move', { workspaceUri, id: idA, laneId: null, lane: 'To Do' }],
+    ]) {
+      const badNull = await postJson(baseUrl, route, body);
+      assert.equal(badNull.status, 400, `Expected 400 for ${route} ${JSON.stringify(body)}`);
+      assert.ok(badNull.data?.error);
+    }
+
+    // Forbidden lane id '__proto__' -> 400 on board configure
+    const badProto = await postJson(baseUrl, '/api/board/configure', {
+      workspaceUri,
+      lanes: JSON.parse('[{"id":"__proto__","title":"Proto","role":"default"}]'),
+    });
+    assert.equal(badProto.status, 400);
+    assert.ok(badProto.data?.error);
+
     // Configure board: switch to kanban, add, rename, reorder, delete non-empty lane (migratedCount)
     const cfgKanban = await postJson(baseUrl, '/api/board/configure', {
       workspaceUri,
@@ -1107,6 +1129,14 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     });
     assert.equal(failLast.status, 400);
     assert.ok(failLast.data?.error);
+
+    // 1-lane board setDoneLane -> 400
+    const failSoloDone = await postJson(baseUrl, '/api/board/configure', {
+      workspaceUri,
+      setDoneLane: afterLast.data.board.lanes[0].id,
+    });
+    assert.equal(failSoloDone.status, 400);
+    assert.ok(failSoloDone.data?.error);
 
     // Method mismatch (405), malformed JSON (400), non-object JSON (400) in standalone mode
     if (mode === 'standalone') {

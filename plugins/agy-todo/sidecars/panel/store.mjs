@@ -209,6 +209,7 @@ export const DEFAULT_BOARD_LANES = Object.freeze([
 
 const VALID_LANE_ROLES = new Set(['default', 'active', 'done']);
 const VALID_BOARD_MODES = new Set(['list', 'kanban']);
+const FORBIDDEN_LANE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -362,7 +363,7 @@ function sanitizeBoard(rawBoard) {
       }
       const id = typeof entry.id === 'string' ? entry.id.trim() : '';
       const title = typeof entry.title === 'string' ? entry.title.trim() : '';
-      if (!id || !title || seenIds.has(id)) {
+      if (!id || !title || seenIds.has(id) || FORBIDDEN_LANE_IDS.has(id)) {
         continue;
       }
       let role = VALID_LANE_ROLES.has(entry.role) ? entry.role : 'active';
@@ -467,6 +468,9 @@ function validateReplacementLanes(rawLanes) {
       id = requireNonEmptyString(entry.id, 'Lane id');
     } else {
       id = generateLaneId(seenIds);
+    }
+    if (FORBIDDEN_LANE_IDS.has(id)) {
+      throw new ValidationError(`Invalid lane id: ${id}`);
     }
     if (seenIds.has(id)) {
       throw new ValidationError(`Duplicate lane id: ${id}`);
@@ -634,6 +638,9 @@ function applyConfigureBoard(pad, config) {
         doneLane.role = hasDefault ? 'active' : 'default';
       }
     } else {
+      if (pad.board.lanes.length <= 1) {
+        throw new ValidationError('Cannot designate the only remaining lane as Done');
+      }
       const target = resolveLane(pad.board.lanes, setDoneLane);
       const prevDone = findDoneLane(pad.board.lanes);
       if (!prevDone || prevDone.id !== target.id) {
@@ -650,6 +657,10 @@ function applyConfigureBoard(pad, config) {
           nextDefault.role = 'default';
         }
         const now = new Date().toISOString();
+        const affectedLaneIds = new Set([target.id]);
+        if (prevDone) {
+          affectedLaneIds.add(prevDone.id);
+        }
         for (const todo of pad.todos) {
           const laneId = prevLaneIdByTodo.get(todo);
           if (laneId === target.id) {
@@ -658,17 +669,15 @@ function applyConfigureBoard(pad, config) {
               todo.done = true;
               todo.doneAt = now;
             }
-          } else if (prevDone && laneId === prevDone.id) {
-            todo.laneId = prevDone.id;
-            if (todo.done) {
-              todo.done = false;
-              todo.doneAt = null;
-            }
+          } else if (todo.done) {
+            todo.laneId = laneId;
+            todo.done = false;
+            todo.doneAt = null;
+            affectedLaneIds.add(laneId);
           }
         }
-        reindexLane(pad.todos, pad.board.lanes, target.id);
-        if (prevDone) {
-          reindexLane(pad.todos, pad.board.lanes, prevDone.id);
+        for (const laneId of affectedLaneIds) {
+          reindexLane(pad.todos, pad.board.lanes, laneId);
         }
       }
     }
@@ -704,6 +713,12 @@ function applyConfigureBoard(pad, config) {
     const destExisting = getLaneItemsSorted(pad.todos, pad.board.lanes, destination.id);
     const now = new Date().toISOString();
 
+    pad.board.lanes = surviving;
+    if (target.role === 'default') {
+      const nextDefault = surviving.find((lane) => lane.role !== 'done') ?? surviving[0];
+      nextDefault.role = 'default';
+    }
+
     migratedCount = targetItems.length;
     for (const todo of targetItems) {
       todo.laneId = destination.id;
@@ -721,11 +736,6 @@ function applyConfigureBoard(pad, config) {
       if (todo.previousLaneId === target.id) {
         todo.previousLaneId = null;
       }
-    }
-    pad.board.lanes = surviving;
-    if (target.role === 'default') {
-      const nextDefault = surviving.find((lane) => lane.role !== 'done') ?? surviving[0];
-      nextDefault.role = 'default';
     }
   }
 
@@ -896,7 +906,7 @@ export function createStore(options = {}) {
           }
           cleanDescription = opts.description.trim();
         }
-        laneRef = opts.laneId ?? opts.lane;
+        laneRef = opts.laneId !== undefined ? opts.laneId : opts.lane;
         if (laneRef !== undefined) {
           requireNonEmptyString(laneRef, 'Lane reference');
         }
@@ -939,13 +949,13 @@ export function createStore(options = {}) {
         if (!todo) {
           throw new NotFoundError(`Todo not found: ${cleanId}`);
         }
+        const currentLaneId = pad.board ? resolveTodoLaneId(todo, pad.board.lanes) : null;
         const nextDone = typeof done === 'boolean' ? done : !todo.done;
         todo.done = nextDone;
         todo.doneAt = nextDone ? new Date().toISOString() : null;
 
         if (pad.board) {
           const lanes = pad.board.lanes;
-          const currentLaneId = resolveTodoLaneId(todo, lanes);
           const currentLane =
             lanes.find((lane) => lane.id === currentLaneId) ?? findDefaultLane(lanes);
           const doneLane = findDoneLane(lanes);
@@ -994,7 +1004,7 @@ export function createStore(options = {}) {
           hasDescription = true;
           cleanDescription = textOrPatch.description.trim();
         }
-        laneRef = textOrPatch.laneId ?? textOrPatch.lane;
+        laneRef = textOrPatch.laneId !== undefined ? textOrPatch.laneId : textOrPatch.lane;
         if (laneRef !== undefined) {
           requireNonEmptyString(laneRef, 'Lane reference');
           hasLane = true;

@@ -869,7 +869,14 @@ test('16. configureBoard incremental ops, execution order, setDoneLane(null), de
   assert.equal(delRes.scratchpad.todos.find((i) => i.id === tQa.id).done, true);
 
   // Deleting default lane promotes first surviving non-done lane; deleting done lane preserves done flags
-  await store.configureBoard(uri, { setDoneLane: 'Done' });
+  const afterSetDone = await store.configureBoard(uri, { setDoneLane: 'Done' });
+  const syncedQaAfterDone = afterSetDone.scratchpad.todos.find((i) => i.id === tQa.id);
+  const syncedDoneAfterDone = afterSetDone.scratchpad.todos.find((i) => i.id === tDone.id);
+  assert.equal(syncedQaAfterDone.done, false);
+  assert.equal(syncedQaAfterDone.doneAt, null);
+  assert.equal(syncedDoneAfterDone.done, true);
+  assert.ok(syncedDoneAfterDone.doneAt);
+
   await store.configureBoard(uri, { deleteLane: 'lane_todo' });
   const afterDelDefault = await store.getScratchpad(uri);
   assert.equal(afterDelDefault.board.lanes[0].role, 'default');
@@ -880,7 +887,9 @@ test('16. configureBoard incremental ops, execution order, setDoneLane(null), de
     afterDelDone.board.lanes.some((l) => l.role === 'done'),
     false,
   );
-  assert.equal(afterDelDone.todos.find((i) => i.id === tQa.id).done, true);
+  const tDoneAfterDel = afterDelDone.todos.find((i) => i.id === tDone.id);
+  assert.equal(tDoneAfterDel.done, true);
+  assert.ok(tDoneAfterDel.doneAt);
 
   // Single remaining lane cannot be deleted
   const ids = afterDelDone.board.lanes.map((l) => l.id);
@@ -975,4 +984,127 @@ test('17. configureBoard({ lanes }) full replacement validates invariants, gener
   const archivedA = noDoneRes.scratchpad.todos.find((i) => i.id === a.id);
   assert.equal(archivedA.done, true);
   assert.ok(archivedA.doneAt);
+});
+
+test('18. hardened board invariants: 1-lane setDoneLane, 2-lane deleteLane promotion, dangling toggleTodo, null laneId, forbidden lane IDs', async (t) => {
+  const root = makeTempDir('agy-todo-invariants-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const workspaceDir = join(root, 'workspace');
+  const dataDir = join(root, 'data');
+  mkdirSync(workspaceDir, { recursive: true });
+  const uri = pathToFileURL(workspaceDir).href;
+
+  const store = createStore({ dataDir });
+  const { projectKey } = store.resolveProject(uri);
+  const projectFile = join(dataDir, 'projects', `${projectKey}.json`);
+
+  // (1) 1-lane board setDoneLane rejects with ValidationError leaving open todo done === false & lane role === 'default'
+  const added1 = await store.addTodo(uri, 'Solo Open');
+  const soloId = added1.todos[0].id;
+  await store.configureBoard(uri, {
+    lanes: [{ id: 'solo', title: 'Solo', role: 'default' }],
+  });
+  await assert.rejects(
+    () => store.configureBoard(uri, { setDoneLane: 'solo' }),
+    (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+  );
+  const after1 = await store.getScratchpad(uri);
+  assert.equal(after1.board.lanes[0].role, 'default');
+  assert.equal(after1.todos.find((i) => i.id === soloId).done, false);
+
+  // (2) 2-lane [default, done] board deleteLane: 'todo' migrates open todos into surviving lane promoted to role: 'default' with done === false & doneAt === null
+  await store.configureBoard(uri, {
+    lanes: [
+      { id: 'todo', title: 'To Do', role: 'default' },
+      { id: 'done', title: 'Done', role: 'done' },
+    ],
+  });
+  const del2 = await store.configureBoard(uri, { deleteLane: 'todo' });
+  assert.equal(del2.scratchpad.board.lanes.length, 1);
+  assert.equal(del2.scratchpad.board.lanes[0].id, 'done');
+  assert.equal(del2.scratchpad.board.lanes[0].role, 'default');
+  const migratedSolo = del2.scratchpad.todos.find((i) => i.id === soloId);
+  assert.equal(migratedSolo.laneId, 'done');
+  assert.equal(migratedSolo.done, false);
+  assert.equal(migratedSolo.doneAt, null);
+
+  // (3) toggleTodo on externally edited JSON with board present and dangling laneId: 'missing_lane'
+  await store.configureBoard(uri, {
+    lanes: [
+      { id: 'lane_todo', title: 'To Do', role: 'default' },
+      { id: 'lane_progress', title: 'In Progress', role: 'active' },
+      { id: 'lane_done', title: 'Done', role: 'done' },
+    ],
+  });
+  const danglingPad = JSON.parse(readFileSync(projectFile, 'utf8'));
+  const danglingTodo = {
+    id: 'tod_dangling',
+    text: 'Dangling Open',
+    done: false,
+    createdAt: new Date().toISOString(),
+    doneAt: null,
+    laneId: 'missing_lane',
+  };
+  const danglingDoneTodo = {
+    id: 'tod_dangling_done',
+    text: 'Dangling Done',
+    done: true,
+    createdAt: new Date().toISOString(),
+    doneAt: new Date().toISOString(),
+    laneId: 'missing_lane',
+    previousLaneId: 'lane_progress',
+  };
+  danglingPad.todos.push(danglingTodo, danglingDoneTodo);
+  writeFileSync(projectFile, JSON.stringify(danglingPad, null, 2), 'utf8');
+
+  const toggledOn = await store.toggleTodo(uri, 'tod_dangling', true);
+  const tOn = toggledOn.todos.find((i) => i.id === 'tod_dangling');
+  assert.equal(tOn.done, true);
+  assert.equal(tOn.laneId, 'lane_done');
+  assert.equal(tOn.previousLaneId, 'lane_todo');
+
+  const toggledOff = await store.toggleTodo(uri, 'tod_dangling_done', false);
+  const tOff = toggledOff.todos.find((i) => i.id === 'tod_dangling_done');
+  assert.equal(tOff.done, false);
+  assert.equal(tOff.laneId, 'lane_progress');
+  assert.equal(tOff.previousLaneId, null);
+
+  // (4) addTodo & updateTodo reject laneId: null (even when lane is also provided)
+  await assert.rejects(
+    () => store.addTodo(uri, 'A', { laneId: null }),
+    (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+  );
+  await assert.rejects(
+    () => store.addTodo(uri, 'A', { laneId: null, lane: 'To Do' }),
+    (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+  );
+  await assert.rejects(
+    () => store.updateTodo(uri, soloId, { text: 'B', laneId: null }),
+    (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+  );
+  await assert.rejects(
+    () => store.updateTodo(uri, soloId, { laneId: null, lane: 'To Do' }),
+    (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+  );
+
+  // (5) forbidden lane IDs rejected in configureBoard and dropped by sanitizeBoard on disk load
+  for (const forbiddenId of ['__proto__', 'constructor', 'prototype']) {
+    await assert.rejects(
+      () =>
+        store.configureBoard(uri, { lanes: [{ id: forbiddenId, title: 'Bad', role: 'default' }] }),
+      (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+      `Expected ValidationError for forbidden lane id ${forbiddenId}`,
+    );
+  }
+  const diskPad = JSON.parse(readFileSync(projectFile, 'utf8'));
+  const protoLane = JSON.parse('{"id":"__proto__","title":"Proto","role":"active"}');
+  diskPad.board.lanes.push(protoLane);
+  writeFileSync(projectFile, JSON.stringify(diskPad, null, 2), 'utf8');
+  const loaded = await store.getScratchpad(uri);
+  assert.equal(
+    loaded.board.lanes.some((l) => l.id === '__proto__'),
+    false,
+  );
+  assert.equal(loaded.board.lanes.length, 3);
 });

@@ -140,7 +140,8 @@ export function createApiRoutes(
     {
       method: 'POST',
       path: '/api/todos/move',
-      handler: (d) => store.moveTodo(d.workspaceUri, d.id, d.laneId ?? d.lane, d.index),
+      handler: (d) =>
+        store.moveTodo(d.workspaceUri, d.id, d.laneId !== undefined ? d.laneId : d.lane, d.index),
     },
     {
       method: 'POST',
