@@ -2122,7 +2122,7 @@ export function createReviewRouter({
   });
 
   // 12. POST /api/review/rounds/send
-  registerPost('/api/review/rounds/send', async (data, reqCtx) => {
+  registerPost('/api/review/rounds/send', async (data) => {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
     const branch = requireNonEmptyString(data.branch, 'branch');
