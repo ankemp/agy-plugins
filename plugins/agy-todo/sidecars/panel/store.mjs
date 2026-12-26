@@ -148,13 +148,9 @@ export function resolveProject(workspaceInput) {
   return { projectKey, canonicalPath, displayName };
 }
 
-/**
- * Asynchronously resolve a workspace URI or filesystem path to a canonical repository key
- * using non-blocking fs metadata checks and cached async git root resolution.
- */
-export async function resolveProjectAsync(workspaceInput) {
-  const fsPath = parseWorkspaceInput(workspaceInput);
+const pendingProjectResolutions = new Map();
 
+async function resolveProjectByFsPath(fsPath) {
   let dir;
   try {
     dir = await fsp.realpath(fsPath);
@@ -176,6 +172,32 @@ export async function resolveProjectAsync(workspaceInput) {
   const displayName = basename(canonicalPath) || canonicalPath;
 
   return { projectKey, canonicalPath, displayName };
+}
+
+/**
+ * Asynchronously resolve a workspace URI or filesystem path to a canonical repository key
+ * using non-blocking fs metadata checks and cached async git root resolution.
+ */
+export function resolveProjectAsync(workspaceInput) {
+  let fsPath;
+  try {
+    fsPath = parseWorkspaceInput(workspaceInput);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+
+  const existing = pendingProjectResolutions.get(fsPath);
+  if (existing) {
+    return existing;
+  }
+
+  const pending = resolveProjectByFsPath(fsPath).finally(() => {
+    if (pendingProjectResolutions.get(fsPath) === pending) {
+      pendingProjectResolutions.delete(fsPath);
+    }
+  });
+  pendingProjectResolutions.set(fsPath, pending);
+  return pending;
 }
 
 export const DEFAULT_BOARD_LANES = Object.freeze([
