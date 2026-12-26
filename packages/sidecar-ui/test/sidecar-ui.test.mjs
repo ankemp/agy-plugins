@@ -307,6 +307,47 @@ describe('@agy/sidecar-ui createSidecarClient', () => {
       },
     );
   });
+
+  test('openExternal delegates to window.sidecar.ui.openExternal, falls back to window.open, and guards missing window.open', () => {
+    const hostCalls = [];
+    withMockBrowserEnv(
+      {
+        sidecar: {
+          ui: {
+            openExternal: (url) => {
+              hostCalls.push(url);
+              return 'handled-by-host';
+            },
+          },
+        },
+      },
+      ({ window }) => {
+        const openCalls = [];
+        window.open = (...args) => openCalls.push(args);
+        const client = createSidecarClient();
+        const result = client.openExternal('https://example.com/host');
+        assert.equal(result, 'handled-by-host');
+        assert.deepEqual(hostCalls, ['https://example.com/host']);
+        assert.equal(openCalls.length, 0);
+      },
+    );
+
+    withMockBrowserEnv({}, ({ window }) => {
+      const openCalls = [];
+      window.open = (...args) => openCalls.push(args);
+      const client = createSidecarClient();
+      client.openExternal('https://example.com/fallback');
+      assert.deepEqual(openCalls, [
+        ['https://example.com/fallback', '_blank', 'noopener,noreferrer'],
+      ]);
+    });
+
+    withMockBrowserEnv({}, ({ window }) => {
+      window.open = undefined;
+      const client = createSidecarClient();
+      assert.doesNotThrow(() => client.openExternal('https://example.com/no-open'));
+    });
+  });
 });
 
 describe('@agy/sidecar-ui tokens.css & exports', () => {

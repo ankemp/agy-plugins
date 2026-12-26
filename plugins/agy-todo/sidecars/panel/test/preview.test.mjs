@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import { startPreview } from '../../../scripts/preview.mjs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { startPreview, assertBuiltBundle } from '../../../scripts/preview.mjs';
 
 test('startPreview seeds sample data, serves built assets, and cleans up temp dir on close', async () => {
   const preview = await startPreview({ port: 0 });
@@ -50,6 +53,16 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
     assert.equal(cm6Res.status, 200);
     const cm6Js = await cm6Res.text();
     assert.ok(cm6Js.trim().length > 0, 'cm6-bundle.js should be non-empty');
+
+    const sidecarUiRes = await fetch(`${preview.url}/vendor/sidecar-ui.js`);
+    assert.equal(sidecarUiRes.status, 200);
+    assert.match(sidecarUiRes.headers.get('content-type') || '', /javascript/i);
+    assert.ok((await sidecarUiRes.text()).trim().length > 0, 'sidecar-ui.js should be non-empty');
+
+    const boardRes = await fetch(`${preview.url}/board.js`);
+    assert.equal(boardRes.status, 200);
+    assert.match(boardRes.headers.get('content-type') || '', /javascript/i);
+    assert.ok((await boardRes.text()).trim().length > 0, 'board.js should be non-empty');
 
     const scratchpadRes = await fetch(
       `${preview.url}/api/scratchpad?workspaceUri=${encodedWorkspace}`,
@@ -103,4 +116,23 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
   }
 
   assert.equal(fs.existsSync(preview.dataDir), false, 'temp dataDir should be removed on close');
+});
+
+test('assertBuiltBundle requires cm6-bundle.js, sidecar-ui.js, and board.js', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-todo-bundle-check-'));
+  try {
+    const vendorDir = path.join(tmpDir, 'vendor');
+    fs.mkdirSync(vendorDir, { recursive: true });
+    fs.writeFileSync(path.join(vendorDir, 'cm6-bundle.js'), '// cm6');
+
+    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+
+    fs.writeFileSync(path.join(vendorDir, 'sidecar-ui.js'), '// sidecar-ui');
+    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+
+    fs.writeFileSync(path.join(tmpDir, 'board.js'), '// board');
+    assert.doesNotThrow(() => assertBuiltBundle(tmpDir));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -179,10 +179,13 @@ export function createSidecarClient() {
       return undefined;
     },
     openExternal(url) {
-      if (typeof sidecar?.ui?.openExternal === 'function') {
-        return sidecar.ui.openExternal(url);
+      const activeSidecar = (typeof window !== 'undefined' && window.sidecar) || sidecar;
+      if (typeof activeSidecar?.ui?.openExternal === 'function') {
+        return activeSidecar.ui.openExternal(url);
       }
-      window.open(url, '_blank', 'noopener,noreferrer');
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
       return undefined;
     },
   };

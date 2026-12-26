@@ -53,10 +53,16 @@ Sample global-scoped file available across all workspaces.
 - [ ] Check dark/light mode parity after token updates
 `;
 
-function assertBuiltBundle() {
-  const cm6BundlePath = path.join(BUILT_PUBLIC_DIR, 'vendor', 'cm6-bundle.js');
-  if (!fs.existsSync(cm6BundlePath)) {
-    throw new Error('agy-todo is not built. Run "pnpm nx run agy-todo:build" first.');
+export function assertBuiltBundle(publicDir = BUILT_PUBLIC_DIR) {
+  const requiredAssets = [
+    path.join(publicDir, 'vendor', 'cm6-bundle.js'),
+    path.join(publicDir, 'vendor', 'sidecar-ui.js'),
+    path.join(publicDir, 'board.js'),
+  ];
+  for (const assetPath of requiredAssets) {
+    if (!fs.existsSync(assetPath)) {
+      throw new Error('agy-todo is not built. Run "pnpm nx run agy-todo:build" first.');
+    }
   }
 }
 

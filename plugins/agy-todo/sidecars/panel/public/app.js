@@ -129,6 +129,7 @@
   let refreshInFlight = false;
   let lastOkAt = Date.now();
   let pollTimer = null;
+  let deferredFlushTimer = null;
   let resizeRafId = null;
   let resizeFallbackTimer = null;
   let exportModalCleanup = null;
@@ -185,6 +186,9 @@
   }
 
   async function runPollTick() {
+    if (isHidden()) {
+      wasHidden = true;
+    }
     await refreshActiveWorkspace();
     scheduleNextPoll();
   }
@@ -395,6 +399,10 @@
   });
 
   function openExternalUrl(url) {
+    if (typeof sidecarClient?.openExternal === 'function') {
+      sidecarClient.openExternal(url);
+      return;
+    }
     if (typeof window.open === 'function') {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
@@ -542,9 +550,22 @@
           },
           onToast: (msg) => showToast(msg),
           onInteractionChange: (active) => {
-            if (!active) {
-              flushDeferredTodosRender();
+            if (active) {
+              if (deferredFlushTimer !== null) {
+                clearTimeout(deferredFlushTimer);
+                deferredFlushTimer = null;
+              }
+              return;
             }
+            if (deferredFlushTimer !== null) {
+              clearTimeout(deferredFlushTimer);
+            }
+            deferredFlushTimer = setTimeout(() => {
+              deferredFlushTimer = null;
+              if (!kanbanBoard?.isInteractionActive()) {
+                flushDeferredTodosRender();
+              }
+            }, 0);
           },
         })
       : null;
@@ -656,6 +677,9 @@
     }
 
     const ordered = [...open, ...done];
+    if (editingTodoId !== null && !ordered.some((todo) => todo.id === editingTodoId)) {
+      editingTodoId = null;
+    }
     if (ordered.length === 0) {
       const emptyLi = document.createElement('li');
       emptyLi.className = 'todo-empty';
@@ -747,8 +771,21 @@
         inlineTodoEditor = descEditor;
 
         let finished = false;
+        let saving = false;
+        const setInlineBusy = (busy) => {
+          saving = busy;
+          editInput.disabled = busy;
+          modeToggleEl.disabled = busy;
+          cancelBtn.disabled = busy;
+          saveBtn.disabled = busy;
+          if (descEditor && typeof descEditor.setDisabled === 'function') {
+            descEditor.setDisabled(busy);
+          } else {
+            descFallbackEl.disabled = busy;
+          }
+        };
         const cancelEdit = () => {
-          if (finished) return;
+          if (finished || saving) return;
           finished = true;
           editingTodoId = null;
           destroyInlineTodoEditor();
@@ -756,7 +793,7 @@
           renderTodos();
         };
         const commitEdit = async () => {
-          if (finished) return;
+          if (finished || saving) return;
           const nextText = editInput.value.trim();
           if (!nextText) {
             showToast('Todo text cannot be empty');
@@ -769,25 +806,35 @@
               : String(descFallbackEl.value || '');
           const textChanged = nextText !== todo.text;
           const descChanged = nextDesc.trim() !== initialDesc.trim();
-          finished = true;
-          editingTodoId = null;
-          destroyInlineTodoEditor();
           if (!textChanged && !descChanged) {
+            finished = true;
+            editingTodoId = null;
+            destroyInlineTodoEditor();
             todosRenderDeferred = false;
             renderTodos();
             return;
           }
           const patch = { text: nextText, description: nextDesc };
-          await handleUpdateTodo(todo.id, patch);
+          setInlineBusy(true);
+          const ok = await handleUpdateTodo(todo.id, patch);
+          if (ok) {
+            finished = true;
+          } else {
+            setInlineBusy(false);
+          }
         };
 
+        editorWrap.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape') {
+            if (saving) return;
+            event.preventDefault();
+            cancelEdit();
+          }
+        });
         editInput.addEventListener('keydown', (event) => {
           if (event.key === 'Enter') {
             event.preventDefault();
             void commitEdit();
-          } else if (event.key === 'Escape') {
-            event.preventDefault();
-            cancelEdit();
           }
         });
         cancelBtn.addEventListener('click', () => {
@@ -807,9 +854,11 @@
 
         const textSpan = document.createElement('span');
         textSpan.className = 'todo-text';
-        textSpan.title = 'Double-click to edit';
+        textSpan.title = 'Click to edit';
         textSpan.textContent = todo.text;
-        textSpan.addEventListener('dblclick', () => {
+        textSpan.addEventListener('click', () => {
+          const selectedText = window.getSelection?.()?.toString?.().trim();
+          if (selectedText) return;
           editingTodoId = todo.id;
           renderTodos();
         });
@@ -818,10 +867,17 @@
         const previewText =
           typeof stripMarkdownPreview === 'function' ? stripMarkdownPreview(todo.description) : '';
         if (previewText) {
+          const descRow = document.createElement('div');
+          descRow.className = 'todo-desc-row';
+          const indicatorEl = document.createElement('span');
+          indicatorEl.className = 'todo-desc-indicator';
+          indicatorEl.setAttribute('aria-hidden', 'true');
           const previewEl = document.createElement('span');
           previewEl.className = 'todo-desc-preview';
           previewEl.textContent = previewText;
-          mainDiv.appendChild(previewEl);
+          descRow.appendChild(indicatorEl);
+          descRow.appendChild(previewEl);
+          mainDiv.appendChild(descRow);
         }
 
         li.appendChild(mainDiv);
@@ -1062,9 +1118,6 @@
         revoked = true;
         URL.revokeObjectURL(blobUrl);
       };
-      if (typeof popup.addEventListener === 'function') {
-        popup.addEventListener('pagehide', revoke, { once: true });
-      }
       let triggered = false;
       try {
         const popupDoc = popup.document;
@@ -1082,12 +1135,19 @@
       } catch {
         triggered = false;
       }
-      if (!triggered && popup.location) {
-        try {
-          popup.location.href = blobUrl;
-        } catch {
-          // ignore inaccessible popup location
+      if (triggered) {
+        if (typeof popup.addEventListener === 'function') {
+          popup.addEventListener('pagehide', revoke, { once: true });
         }
+      } else {
+        if (popup.location) {
+          try {
+            popup.location.href = blobUrl;
+          } catch {
+            // ignore inaccessible popup location
+          }
+        }
+        setTimeout(revoke, 60_000);
       }
       showToast('Opened download in a new tab');
     });
@@ -1753,18 +1813,30 @@
         ? { id, ...textOrPatch }
         : { id, text: textOrPatch };
     try {
-      await applyMutation((uri) =>
-        postJson('/api/todos/update', { workspaceUri: uri, ...payload }),
-      );
+      await applyMutation(async (uri) => {
+        const updated = await postJson('/api/todos/update', { workspaceUri: uri, ...payload });
+        if (editingTodoId === id) {
+          editingTodoId = null;
+        }
+        return updated;
+      });
+      return true;
     } catch (err) {
       console.error('Failed to update todo:', err);
       showToast(err?.message || 'Failed to update todo');
+      return false;
     }
   }
 
   async function handleDeleteTodo(id) {
     try {
-      await applyMutation((uri) => postJson('/api/todos/delete', { workspaceUri: uri, id }));
+      await applyMutation(async (uri) => {
+        const updated = await postJson('/api/todos/delete', { workspaceUri: uri, id });
+        if (editingTodoId === id) {
+          editingTodoId = null;
+        }
+        return updated;
+      });
     } catch (err) {
       console.error('Failed to delete todo:', err);
       showToast(err?.message || 'Failed to delete todo');
@@ -1782,6 +1854,12 @@
     lastRenderedScratchpadSig = '';
     editingTodoId = null;
     todosRenderDeferred = false;
+    if (deferredFlushTimer !== null) {
+      clearTimeout(deferredFlushTimer);
+      deferredFlushTimer = null;
+    }
+    closeExportModal();
+    closeTodoDetails();
     destroyInlineTodoEditor();
     kanbanBoard?.resetTransientState({ closeDrawer: true });
     if (lanesToggleBtnEl) {
@@ -1830,6 +1908,9 @@
   async function refreshActiveWorkspace() {
     if (refreshInFlight) return;
     if (!activeWorkspaceUri && activeFilesScope === 'project') return;
+    if (isHidden()) {
+      wasHidden = true;
+    }
 
     refreshInFlight = true;
     const targetUri = activeWorkspaceUri;
@@ -1931,6 +2012,12 @@
           lastRenderedScratchpadSig = '';
           editingTodoId = null;
           todosRenderDeferred = false;
+          if (deferredFlushTimer !== null) {
+            clearTimeout(deferredFlushTimer);
+            deferredFlushTimer = null;
+          }
+          closeExportModal();
+          closeTodoDetails();
           destroyInlineTodoEditor();
           kanbanBoard?.resetTransientState({ closeDrawer: true });
           if (lanesToggleBtnEl) {
@@ -2013,6 +2100,10 @@
         targetTab.focus();
       }
     }
+    if (nextMode === currentTodosMode) {
+      syncTodosModeUi(nextMode);
+      return;
+    }
     if (!activeWorkspaceUri) {
       syncTodosModeUi(nextMode);
       return;
@@ -2073,6 +2164,7 @@
       }
       if (nextIndex !== null) {
         event.preventDefault();
+        event.stopPropagation();
         void selectTodosMode(tabs[nextIndex], { moveFocus: true });
       }
     });
@@ -2108,9 +2200,9 @@
     });
   }
 
-  todoAddFormEl.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (!activeWorkspaceUri) return;
+  async function submitTodoAddForm() {
+    const targetUri = activeWorkspaceUri;
+    if (!targetUri) return;
 
     const text = todoInputEl.value.trim();
     if (!text) return;
@@ -2125,18 +2217,44 @@
       await applyMutation((uri) => postJson('/api/todos/add', { workspaceUri: uri, ...payload }));
       closeTodoDetails();
     } catch (err) {
-      todoInputEl.value = text;
-      if (todoDescInputEl) {
-        todoDescInputEl.value = description;
+      if (activeWorkspaceUri === targetUri) {
+        todoInputEl.value = text;
+        if (todoDescInputEl) {
+          todoDescInputEl.value = description;
+        }
       }
       console.error('Failed to add todo:', err);
       showToast(err?.message || 'Failed to add todo');
     }
+  }
+
+  todoAddFormEl.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void submitTodoAddForm();
   });
+
+  if (todoDescInputEl) {
+    todoDescInputEl.addEventListener('keydown', (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        event.preventDefault();
+        void submitTodoAddForm();
+      }
+    });
+  }
 
   clearDoneBtnEl.addEventListener('click', async () => {
     try {
-      await applyMutation((uri) => postJson('/api/todos/clear-done', { workspaceUri: uri }));
+      await applyMutation(async (uri) => {
+        const updated = await postJson('/api/todos/clear-done', { workspaceUri: uri });
+        if (
+          editingTodoId !== null &&
+          Array.isArray(updated?.todos) &&
+          !updated.todos.some((todo) => todo.id === editingTodoId)
+        ) {
+          editingTodoId = null;
+        }
+        return updated;
+      });
     } catch (err) {
       console.error('Failed to clear completed todos:', err);
       showToast(err?.message || 'Failed to clear completed todos');
@@ -2174,6 +2292,7 @@
       }
       if (nextIndex !== null) {
         event.preventDefault();
+        event.stopPropagation();
         selectFilesScope(tabs[nextIndex], { moveFocus: true });
       }
     });
@@ -2342,7 +2461,13 @@
     void saveEditorSettings('custom', cmd);
   });
 
+  function hasFileTransfer(event) {
+    const types = event?.dataTransfer?.types;
+    return Boolean(types && Array.from(types).includes('Files'));
+  }
+
   filesSectionEl.addEventListener('dragenter', (event) => {
+    if (!hasFileTransfer(event)) return;
     event.preventDefault();
     dragDepth += 1;
     filesSectionEl.classList.add('is-drag-over');
@@ -2350,6 +2475,7 @@
   });
 
   filesSectionEl.addEventListener('dragover', (event) => {
+    if (!hasFileTransfer(event)) return;
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'copy';
@@ -2357,6 +2483,7 @@
   });
 
   filesSectionEl.addEventListener('dragleave', (event) => {
+    if (!hasFileTransfer(event)) return;
     event.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) {
@@ -2366,6 +2493,7 @@
   });
 
   filesSectionEl.addEventListener('drop', (event) => {
+    if (!hasFileTransfer(event)) return;
     event.preventDefault();
     dragDepth = 0;
     filesSectionEl.classList.remove('is-drag-over');
@@ -2431,6 +2559,10 @@
   });
 
   window.addEventListener('resize', () => {
+    if (isHidden()) {
+      wasHidden = true;
+      scheduleNextPoll();
+    }
     if (resizeRafId !== null || resizeFallbackTimer !== null) {
       return;
     }
@@ -2453,6 +2585,14 @@
   });
 
   window.addEventListener('focus', () => {
+    if (isHidden()) {
+      wasHidden = true;
+      return;
+    }
+    if (wasHidden) {
+      handleVisibilityWake();
+      return;
+    }
     void refreshActiveWorkspace().finally(() => {
       scheduleNextPoll();
     });
@@ -2464,6 +2604,10 @@
     if (pollTimer !== null) {
       clearTimeout(pollTimer);
       pollTimer = null;
+    }
+    if (deferredFlushTimer !== null) {
+      clearTimeout(deferredFlushTimer);
+      deferredFlushTimer = null;
     }
     if (resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(resizeRafId);
