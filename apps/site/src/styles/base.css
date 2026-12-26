@@ -174,7 +174,7 @@ pre,
   border-color: var(--ink-muted);
 }
 
-.btn-quiet[data-copy-state='copied'] {
+.btn-quiet[data-copy-state="copied"] {
   border-color: var(--accent);
   color: var(--accent);
 }

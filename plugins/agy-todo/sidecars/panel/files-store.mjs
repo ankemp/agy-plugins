@@ -1,9 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import {
-  createReadStream,
-  existsSync,
-  promises as fsp,
-} from 'node:fs';
+import { createReadStream, existsSync, promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,15 +13,7 @@ export const DEFAULT_MAX_READ_BYTES = 46080;
 export const VALID_EDITORS = ['system', 'subl', 'code', 'cursor', 'agy', 'custom'];
 
 function defaultDataDir() {
-  return join(
-    homedir(),
-    '.gemini',
-    'antigravity',
-    'sidecar_data',
-    'agy-todo',
-    'panel',
-    'data',
-  );
+  return join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-todo', 'panel', 'data');
 }
 
 /**
@@ -40,6 +28,7 @@ export function sanitizeFileName(rawName) {
   if (!trimmed || trimmed === '.' || trimmed === '..') {
     throw new ValidationError('Filename is invalid or empty');
   }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in filenames
   if (/[/\\]/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) {
     throw new ValidationError('Filename contains forbidden path separators or control characters');
   }
@@ -112,6 +101,7 @@ function resolveImportSourcePath(sourcePath) {
     throw new ValidationError('Source file path is required');
   }
   const raw = sourcePath.trim();
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in import paths
   if (/[\u0000-\u001f\u007f]/.test(raw)) {
     throw new ValidationError('Source file path contains invalid control characters');
   }
@@ -374,11 +364,13 @@ export function createFileStore(options = {}) {
   function enqueueScope(scopeKey, task) {
     const prev = scopeQueues.get(scopeKey) ?? Promise.resolve();
     const next = prev.then(task);
-    const tail = next.catch(() => {}).finally(() => {
-      if (scopeQueues.get(scopeKey) === tail) {
-        scopeQueues.delete(scopeKey);
-      }
-    });
+    const tail = next
+      .catch(() => {})
+      .finally(() => {
+        if (scopeQueues.get(scopeKey) === tail) {
+          scopeQueues.delete(scopeKey);
+        }
+      });
     scopeQueues.set(scopeKey, tail);
     return next;
   }
@@ -446,11 +438,7 @@ export function createFileStore(options = {}) {
         nextIdx += 1;
         const candidate = join(scopeInfo.directory, entry.name);
         try {
-          const { stat } = await assertContainedPathAsync(
-            scopeInfo.directory,
-            candidate,
-            realDir,
-          );
+          const { stat } = await assertContainedPathAsync(scopeInfo.directory, candidate, realDir);
           files.push(buildFileEntry(entry.name, candidate, stat, scopeInfo.scope));
         } catch {
           // Ignore non-regular or escaped entries when listing.
@@ -827,9 +815,7 @@ export function createFileStore(options = {}) {
 
     async saveSettings({ defaultEditor, customEditorCommand = '' } = {}) {
       if (typeof defaultEditor !== 'string' || !VALID_EDITORS.includes(defaultEditor)) {
-        throw new ValidationError(
-          `defaultEditor must be one of: ${VALID_EDITORS.join(', ')}`,
-        );
+        throw new ValidationError(`defaultEditor must be one of: ${VALID_EDITORS.join(', ')}`);
       }
       if (customEditorCommand !== undefined && typeof customEditorCommand !== 'string') {
         throw new ValidationError('customEditorCommand must be a string');

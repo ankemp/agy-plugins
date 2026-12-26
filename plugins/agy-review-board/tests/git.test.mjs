@@ -440,12 +440,8 @@ describe('git.mjs', () => {
     });
 
     it('rejects refs starting with -', async () => {
-      await assert.rejects(() =>
-        resolveBaseRef(mainRepo, { overrideBaseRef: '--exec=whoami' }),
-      );
-      await assert.rejects(() =>
-        resolveBaseRef(mainRepo, { recordedBaseSha: '-n' }),
-      );
+      await assert.rejects(() => resolveBaseRef(mainRepo, { overrideBaseRef: '--exec=whoami' }));
+      await assert.rejects(() => resolveBaseRef(mainRepo, { recordedBaseSha: '-n' }));
     });
 
     it('resolveCommitOrNull rejects leading ^ refs', async () => {
@@ -960,9 +956,7 @@ describe('git.mjs', () => {
           includeUncommitted: true,
         });
         assert.ok(res.patch.includes('+++ count;'), `expected "+++ count;" in:\n${res.patch}`);
-        const plusHeaderCount = res.patch
-          .split('\n')
-          .filter((l) => l === `+++ b/${rel}`).length;
+        const plusHeaderCount = res.patch.split('\n').filter((l) => l === `+++ b/${rel}`).length;
         assert.equal(plusHeaderCount, 1);
       } finally {
         fs.rmSync(abs, { force: true });
@@ -977,9 +971,7 @@ describe('git.mjs', () => {
       commitFile(specRepo, 'i.tsx', 'export const i = 2;\n', 'add i.tsx');
 
       const idPatch = await getFilePatch(specRepo, base, 'HEAD', '[id].tsx');
-      const diffHeaders = idPatch.patch
-        .split('\n')
-        .filter((l) => l.startsWith('diff --git '));
+      const diffHeaders = idPatch.patch.split('\n').filter((l) => l.startsWith('diff --git '));
       assert.equal(diffHeaders.length, 1);
       assert.ok(diffHeaders[0].includes('[id].tsx'));
 
@@ -1067,7 +1059,10 @@ describe('git.mjs', () => {
           skipContentHash: true,
         });
         const leanByPath2 = new Map(lean2.files.map((f) => [f.path, f]));
-        assert.notEqual(leanByPath1.get('keep.txt').contentHash, leanByPath2.get('keep.txt').contentHash);
+        assert.notEqual(
+          leanByPath1.get('keep.txt').contentHash,
+          leanByPath2.get('keep.txt').contentHash,
+        );
         assert.notEqual(
           leanByPath1.get(untrackedRel).contentHash,
           leanByPath2.get(untrackedRel).contentHash,
@@ -1231,7 +1226,12 @@ describe('git.mjs', () => {
       initRepo(batchRepo, 'main');
       const base = commitFile(batchRepo, 'keep.txt', 'alpha\nbeta\ngamma\n', 'base keep');
       commitFile(batchRepo, 'gone.txt', 'delete me 1\ndelete me 2\n', 'base gone');
-      commitFile(batchRepo, 'old-name.txt', 'rename line 1\nrename line 2\nrename line 3\n', 'base rename');
+      commitFile(
+        batchRepo,
+        'old-name.txt',
+        'rename line 1\nrename line 2\nrename line 3\n',
+        'base rename',
+      );
       const baseSha = gitSync(batchRepo, ['rev-parse', 'HEAD']);
 
       gitSync(batchRepo, ['checkout', '-b', 'feat/batch']);
@@ -1603,7 +1603,9 @@ describe('git.mjs', () => {
   describe('readFileBlob', () => {
     const oldPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0xff, 0xfe, 0x00, 0x10]);
     const newPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0xfd, 0xfc, 0x00, 0x20, 0x30]);
-    const wtPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x03, 0xfb, 0xfa, 0x00, 0x40, 0x50, 0x60]);
+    const wtPng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x00, 0x03, 0xfb, 0xfa, 0x00, 0x40, 0x50, 0x60,
+    ]);
     let blobRepo;
     let blobBase;
     let blobHead;
@@ -1617,7 +1619,15 @@ describe('git.mjs', () => {
       fs.writeFileSync(path.join(blobRepo, 'old-pic.png'), oldPng);
       fs.writeFileSync(path.join(blobRepo, '-icon test.png'), oldPng);
       fs.symlinkSync('pic.png', path.join(blobRepo, 'link.png'));
-      gitSync(blobRepo, ['add', '--', 'pic.png', 'del.png', 'old-pic.png', '-icon test.png', 'link.png']);
+      gitSync(blobRepo, [
+        'add',
+        '--',
+        'pic.png',
+        'del.png',
+        'old-pic.png',
+        '-icon test.png',
+        'link.png',
+      ]);
       execFileSync('git', ['commit', '-m', 'base'], { cwd: blobRepo, encoding: 'utf8' });
       blobBase = gitSync(blobRepo, ['rev-parse', 'HEAD']);
 
@@ -1695,7 +1705,10 @@ describe('git.mjs', () => {
 
       // EMPTY_TREE_SHA or null baseSha -> old missing
       assert.deepEqual(
-        await readFileBlob(blobRepo, EMPTY_TREE_SHA, 'HEAD', 'pic.png', { side: 'old', status: 'M' }),
+        await readFileBlob(blobRepo, EMPTY_TREE_SHA, 'HEAD', 'pic.png', {
+          side: 'old',
+          status: 'M',
+        }),
         { status: 'missing' },
       );
       assert.deepEqual(
@@ -1795,7 +1808,12 @@ describe('git.mjs', () => {
     it('returns non_regular for trailing-slash directory paths instead of reading a child', async () => {
       const dirRepo = path.join(tmpRoot, 'dir-blob-repo');
       initRepo(dirRepo, 'main');
-      const base = commitFile(dirRepo, 'assets/dir.png/child.txt', 'child content\n', 'add dir child');
+      const base = commitFile(
+        dirRepo,
+        'assets/dir.png/child.txt',
+        'child content\n',
+        'add dir child',
+      );
       const res = await readFileBlob(dirRepo, base, 'HEAD', 'assets/dir.png/', {
         side: 'new',
         includeUncommitted: false,

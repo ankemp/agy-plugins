@@ -1,11 +1,7 @@
 import type { CatalogPlugin } from 'virtual:agy-catalog';
 import type { Theme } from './theme';
 
-export const PLUGIN_ORDER = [
-  'agy-review-board',
-  'agy-todo',
-  'agy-project-manager',
-] as const;
+export const PLUGIN_ORDER = ['agy-review-board', 'agy-todo', 'agy-project-manager'] as const;
 
 export const SCREENSHOT_DIMENSIONS: Record<string, { width: number; height: number }> = {
   'agy-review-board': { width: 1280, height: 800 },
@@ -15,9 +11,7 @@ export const SCREENSHOT_DIMENSIONS: Record<string, { width: number; height: numb
 
 export const DEFAULT_SCREENSHOT_DIMENSIONS = { width: 1280, height: 800 } as const;
 
-const ORDER_INDEX = new Map<string, number>(
-  PLUGIN_ORDER.map((name, index) => [name, index]),
-);
+const ORDER_INDEX = new Map<string, number>(PLUGIN_ORDER.map((name, index) => [name, index]));
 
 export function getOrderedPlugins(plugins: readonly CatalogPlugin[]): CatalogPlugin[] {
   return [...plugins].sort((a, b) => {

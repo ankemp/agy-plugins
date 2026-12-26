@@ -58,18 +58,24 @@ describe('shouldAutoCollapse', () => {
   });
 
   it('collapses deleted raster and svg images with reason deleted', () => {
-    expect(shouldAutoCollapse(makeFile({ path: 'assets/old.png', status: 'D', isBinary: true }))).toEqual({
+    expect(
+      shouldAutoCollapse(makeFile({ path: 'assets/old.png', status: 'D', isBinary: true })),
+    ).toEqual({
       collapsed: true,
       reason: 'deleted',
     });
-    expect(shouldAutoCollapse(makeFile({ path: 'assets/old.svg', status: 'D', isBinary: false }))).toEqual({
+    expect(
+      shouldAutoCollapse(makeFile({ path: 'assets/old.svg', status: 'D', isBinary: false })),
+    ).toEqual({
       collapsed: true,
       reason: 'deleted',
     });
   });
 
   it('still collapses generated images under dist/', () => {
-    expect(shouldAutoCollapse(makeFile({ path: 'dist/logo.png', status: 'M', isBinary: true }))).toEqual({
+    expect(
+      shouldAutoCollapse(makeFile({ path: 'dist/logo.png', status: 'M', isBinary: true })),
+    ).toEqual({
       collapsed: true,
       reason: 'generated',
     });
@@ -78,12 +84,24 @@ describe('shouldAutoCollapse', () => {
   it('exempts large non-binary raster images and SVGs from large auto-collapse', () => {
     expect(
       shouldAutoCollapse(
-        makeFile({ path: 'assets/big.png', status: 'M', isBinary: false, additions: 900, deletions: 50 }),
+        makeFile({
+          path: 'assets/big.png',
+          status: 'M',
+          isBinary: false,
+          additions: 900,
+          deletions: 50,
+        }),
       ),
     ).toEqual({ collapsed: false });
     expect(
       shouldAutoCollapse(
-        makeFile({ path: 'assets/diagram.svg', status: 'M', isBinary: false, additions: 1000, deletions: 200 }),
+        makeFile({
+          path: 'assets/diagram.svg',
+          status: 'M',
+          isBinary: false,
+          additions: 1000,
+          deletions: 200,
+        }),
       ),
     ).toEqual({ collapsed: false });
   });
@@ -126,17 +144,13 @@ describe('shouldAutoCollapse', () => {
 
   it('collapses large files strictly above LARGE_FILE_LINE_THRESHOLD (800 vs 801)', () => {
     expect(
-      shouldAutoCollapse(
-        makeFile({ path: 'src/medium.ts', additions: 500, deletions: 300 }),
-      ),
+      shouldAutoCollapse(makeFile({ path: 'src/medium.ts', additions: 500, deletions: 300 })),
     ).toEqual({
       collapsed: false,
     });
 
     expect(
-      shouldAutoCollapse(
-        makeFile({ path: 'src/large.ts', additions: 500, deletions: 301 }),
-      ),
+      shouldAutoCollapse(makeFile({ path: 'src/large.ts', additions: 500, deletions: 301 })),
     ).toEqual({
       collapsed: true,
       reason: 'large',

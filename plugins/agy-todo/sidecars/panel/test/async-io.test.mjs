@@ -267,10 +267,26 @@ test('5. Concurrent mixed async file and scratchpad operations across two store 
   });
 
   await Promise.all([
-    fileStoreA.saveFile({ scope: 'project', workspaceUri: wsUri, filename: 'doc.md', content: 'a1' }),
-    fileStoreB.saveFile({ scope: 'project', workspaceUri: wsUri, filename: 'doc.md', content: 'b1' }),
+    fileStoreA.saveFile({
+      scope: 'project',
+      workspaceUri: wsUri,
+      filename: 'doc.md',
+      content: 'a1',
+    }),
+    fileStoreB.saveFile({
+      scope: 'project',
+      workspaceUri: wsUri,
+      filename: 'doc.md',
+      content: 'b1',
+    }),
     fileStoreA.listFiles('project', wsUri),
-    fileStoreB.readFile({ scope: 'project', workspaceUri: wsUri, filename: 'seed.md', startLine: 1, endLine: 2 }),
+    fileStoreB.readFile({
+      scope: 'project',
+      workspaceUri: wsUri,
+      filename: 'seed.md',
+      startLine: 1,
+      endLine: 2,
+    }),
     padStoreA.addTodo(wsUri, 'todo-a1'),
     padStoreB.addTodo(wsUri, 'todo-b1'),
     padStoreA.getScratchpad(wsUri),
@@ -278,16 +294,10 @@ test('5. Concurrent mixed async file and scratchpad operations across two store 
   ]);
 
   const files = await fileStoreA.listFiles('project', wsUri);
-  assert.deepEqual(
-    files.files.map((f) => f.name).sort(),
-    ['doc-2.md', 'doc.md', 'seed.md'],
-  );
+  assert.deepEqual(files.files.map((f) => f.name).sort(), ['doc-2.md', 'doc.md', 'seed.md']);
 
   const pad = await padStoreA.getScratchpad(wsUri);
-  assert.deepEqual(
-    pad.todos.map((item) => item.text).sort(),
-    ['todo-a1', 'todo-b1'],
-  );
+  assert.deepEqual(pad.todos.map((item) => item.text).sort(), ['todo-a1', 'todo-b1']);
   assert.equal(pad.notes, 'shared notes');
   assert.equal(existsSync(join(dataDir, 'index.json.lock')), false);
 });

@@ -9,11 +9,7 @@ import { buildInstallCommand, loadCatalog, normalizeBase } from './load-catalog.
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-function createFixtureRepo({
-  marketplacePlugins,
-  manifests,
-  logos,
-}) {
+function createFixtureRepo({ marketplacePlugins, manifests, logos }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-site-catalog-'));
   fs.writeFileSync(
     path.join(dir, 'marketplace.json'),
@@ -41,7 +37,8 @@ function createFixtureRepo({
 }
 
 const VALID_SHA = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-const VALID_SVG = '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>';
+const VALID_SVG =
+  '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>';
 
 test('normalizeBase ensures leading and trailing slashes', () => {
   assert.equal(normalizeBase(), '/agy-plugins/');
@@ -105,9 +102,7 @@ test('loadCatalog loads all three real plugins with data URI logos and install c
       plugin.logoDataUri.slice('data:image/svg+xml;charset=utf-8,'.length),
     );
     assert.ok(decodedSvg.startsWith('<svg'), `expected decoded <svg> root for ${plugin.name}`);
-    assert.ok(
-      plugin.installCommand.includes(`unzip -q ${plugin.archiveName} -d ./${plugin.name}`),
-    );
+    assert.ok(plugin.installCommand.includes(`unzip -q ${plugin.archiveName} -d ./${plugin.name}`));
     assert.ok(plugin.installCommand.includes(`agy plugin install ./${plugin.name}`));
   }
 });

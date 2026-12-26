@@ -34,7 +34,9 @@ const existing = fs.existsSync(marketplacePath)
 const releaseManifest = JSON.parse(fs.readFileSync(releaseManifestPath, 'utf8'));
 
 // Merge packaged plugins into existing marketplace.json so single-plugin releases preserve untouched entries.
-const mergedPlugins = Array.isArray(existing.plugins) ? existing.plugins.map((entry) => ({ ...entry })) : [];
+const mergedPlugins = Array.isArray(existing.plugins)
+  ? existing.plugins.map((entry) => ({ ...entry }))
+  : [];
 const indexByName = new Map(mergedPlugins.map((entry, idx) => [entry.name, idx]));
 
 for (const entry of releaseManifest.plugins) {

@@ -44,28 +44,16 @@ import {
   type ScopeSelection,
   type SendReviewRoundResponse,
 } from './api/types';
-import {
-  DiffWorkspace,
-  type AddCommentInput,
-} from './components/DiffWorkspace';
+import { DiffWorkspace, type AddCommentInput } from './components/DiffWorkspace';
 import { ScopeSidebar } from './components/ScopeSidebar';
 import { TopBar } from './components/TopBar';
-import {
-  MAX_EAGER_FILES,
-  shouldAutoCollapse,
-  shouldUseLazyLoading,
-} from './lib/autoCollapse';
-import {
-  isPreviewableImagePath,
-  isPreviewableRasterFile,
-} from './lib/imageFiles';
+import { MAX_EAGER_FILES, shouldAutoCollapse, shouldUseLazyLoading } from './lib/autoCollapse';
+import { isPreviewableImagePath, isPreviewableRasterFile } from './lib/imageFiles';
 import { DiffWorkerProvider } from './lib/pierreConfig';
 import { resolveScopedView } from './lib/scope';
 
 function createLazyPlanDrawer() {
-  return lazy(() =>
-    import('./components/PlanDrawer').then((m) => ({ default: m.PlanDrawer })),
-  );
+  return lazy(() => import('./components/PlanDrawer').then((m) => ({ default: m.PlanDrawer })));
 }
 
 function createLazySendReviewModal() {
@@ -119,9 +107,7 @@ const MAX_PATCH_CACHE_ENTRIES = 50;
 const MAX_IMAGE_CACHE_ENTRIES = 25;
 const MAX_CONCURRENT_IMAGE_LOADS = 4;
 
-function getAllSnapshotFiles(
-  res: ReviewSnapshotDataResponse,
-): DiffFileSummary[] {
+function getAllSnapshotFiles(res: ReviewSnapshotDataResponse): DiffFileSummary[] {
   return [
     ...res.files,
     ...res.worktrees.flatMap((wt) =>
@@ -251,13 +237,7 @@ function pruneImagesByKey(
   res: ReviewSnapshotDataResponse,
   selectedFileKey: string | null,
 ): Record<string, FileImageDiffState | undefined> {
-  return pruneCacheByKey(
-    prev,
-    res,
-    selectedFileKey,
-    MAX_IMAGE_CACHE_ENTRIES,
-    revokeImageDiffUrls,
-  );
+  return pruneCacheByKey(prev, res, selectedFileKey, MAX_IMAGE_CACHE_ENTRIES, revokeImageDiffUrls);
 }
 
 interface QueuedDiffBatch {
@@ -304,9 +284,7 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
-function pickDefaultArtifact(
-  flags: ReviewSnapshotDataResponse['artifacts'],
-): PlanArtifactName {
+function pickDefaultArtifact(flags: ReviewSnapshotDataResponse['artifacts']): PlanArtifactName {
   if (flags.implementationPlan) return 'implementation_plan.md';
   if (flags.designSpec) return 'design_spec.md';
   if (flags.walkthrough) return 'walkthrough.md';
@@ -322,10 +300,7 @@ function isArtifactAvailable(
   return flags.walkthrough;
 }
 
-function areFileSummariesArrayEqual(
-  prev: DiffFileSummary[],
-  next: DiffFileSummary[],
-): boolean {
+function areFileSummariesArrayEqual(prev: DiffFileSummary[], next: DiffFileSummary[]): boolean {
   if (prev === next) return true;
   if (prev.length !== next.length) return false;
   for (let i = 0; i < prev.length; i += 1) {
@@ -353,18 +328,12 @@ export function App() {
   const [initialAuth] = useState(() => initAuthFromUrl());
   const conversationId = initialAuth.conversationId;
 
-  const [selectedRepoRoot, setSelectedRepoRoot] = useState<string | null>(
-    initialAuth.repoRoot,
-  );
+  const [selectedRepoRoot, setSelectedRepoRoot] = useState<string | null>(initialAuth.repoRoot);
   // Only changes on explicit user repo switch so auto-hydrating selectedRepoRoot
   // from the first snapshot does not tear down and reopen the SSE stream.
-  const [streamRepoRoot, setStreamRepoRoot] = useState<string | null>(
-    initialAuth.repoRoot,
-  );
+  const [streamRepoRoot, setStreamRepoRoot] = useState<string | null>(initialAuth.repoRoot);
   const [PlanDrawerComp, setPlanDrawerComp] = useState(createLazyPlanDrawer);
-  const [SendReviewModalComp, setSendReviewModalComp] = useState(
-    createLazySendReviewModal,
-  );
+  const [SendReviewModalComp, setSendReviewModalComp] = useState(createLazySendReviewModal);
   const [ReclassifyRoundModalComp, setReclassifyRoundModalComp] = useState(
     createLazyReclassifyRoundModal,
   );
@@ -379,34 +348,28 @@ export function App() {
 
   const [snapshot, setSnapshot] = useState<ReviewSnapshotDataResponse | null>(null);
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
-  const [liveStatus, setLiveStatus] = useState<
-    'live' | 'syncing' | 'stale' | 'error'
-  >('syncing');
+  const [liveStatus, setLiveStatus] = useState<'live' | 'syncing' | 'stale' | 'error'>('syncing');
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const [selectedFileKey, setSelectedFileKey] = useState<string | null>(null);
-  const [patchesByKey, setPatchesByKey] = useState<
-    Record<string, FileDiffResponse | undefined>
-  >({});
-  const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set());
-  const [imagesByKey, setImagesByKey] = useState<
-    Record<string, FileImageDiffState | undefined>
-  >({});
-  const [imageLoadingKeys, setImageLoadingKeys] = useState<Set<string>>(
-    () => new Set(),
+  const [patchesByKey, setPatchesByKey] = useState<Record<string, FileDiffResponse | undefined>>(
+    {},
   );
+  const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set());
+  const [imagesByKey, setImagesByKey] = useState<Record<string, FileImageDiffState | undefined>>(
+    {},
+  );
+  const [imageLoadingKeys, setImageLoadingKeys] = useState<Set<string>>(() => new Set());
 
   const [planOpen, setPlanOpen] = useState(false);
-  const [activeArtifact, setActiveArtifact] = useState<PlanArtifactName>(
-    'implementation_plan.md',
-  );
+  const [activeArtifact, setActiveArtifact] = useState<PlanArtifactName>('implementation_plan.md');
   const [planContentByName, setPlanContentByName] = useState<
     Partial<Record<PlanArtifactName, { content: string; mtimeMs: number }>>
   >({});
-  const [planErrorByName, setPlanErrorByName] = useState<
-    Partial<Record<PlanArtifactName, string>>
-  >({});
+  const [planErrorByName, setPlanErrorByName] = useState<Partial<Record<PlanArtifactName, string>>>(
+    {},
+  );
   const [planLoading, setPlanLoading] = useState(false);
   const [planTargetAnchor, setPlanTargetAnchor] = useState<string | null>(null);
 
@@ -428,9 +391,7 @@ export function App() {
   const planInFlightNameRef = useRef<PlanArtifactName | null>(null);
   const patchesByKeyRef = useRef<Record<string, FileDiffResponse | undefined>>({});
   const loadingKeysRef = useRef<Set<string>>(new Set());
-  const imagesByKeyRef = useRef<Record<string, FileImageDiffState | undefined>>(
-    {},
-  );
+  const imagesByKeyRef = useRef<Record<string, FileImageDiffState | undefined>>({});
   const imageLoadingKeysRef = useRef<Set<string>>(new Set());
   const snapshotRef = useRef<ReviewSnapshotDataResponse | null>(null);
   const selectedFileKeyRef = useRef<string | null>(null);
@@ -439,17 +400,13 @@ export function App() {
 
   const diffBatchQueueRef = useRef<QueuedDiffBatch[]>([]);
   const diffActiveBatchesRef = useRef<number>(0);
-  const diffBatchAbortControllersRef = useRef<Map<number, AbortController>>(
-    new Map(),
-  );
+  const diffBatchAbortControllersRef = useRef<Map<number, AbortController>>(new Map());
   const diffBatchSeqRef = useRef<number>(0);
   const diffEpochRef = useRef<number>(0);
 
   const imageQueueRef = useRef<QueuedImageLoad[]>([]);
   const imageActiveCountRef = useRef<number>(0);
-  const imageAbortControllersRef = useRef<Map<number, AbortController>>(
-    new Map(),
-  );
+  const imageAbortControllersRef = useRef<Map<number, AbortController>>(new Map());
   const imageSeqRef = useRef<number>(0);
 
   const clearReconnectTimer = useCallback(() => {
@@ -488,21 +445,15 @@ export function App() {
     };
   }, []);
 
-  const commitPatchesByKey = useCallback(
-    (next: Record<string, FileDiffResponse | undefined>) => {
-      patchesByKeyRef.current = next;
-      setPatchesByKey(next);
-    },
-    [],
-  );
+  const commitPatchesByKey = useCallback((next: Record<string, FileDiffResponse | undefined>) => {
+    patchesByKeyRef.current = next;
+    setPatchesByKey(next);
+  }, []);
 
-  const commitImagesByKey = useCallback(
-    (next: Record<string, FileImageDiffState | undefined>) => {
-      imagesByKeyRef.current = next;
-      setImagesByKey(next);
-    },
-    [],
-  );
+  const commitImagesByKey = useCallback((next: Record<string, FileImageDiffState | undefined>) => {
+    imagesByKeyRef.current = next;
+    setImagesByKey(next);
+  }, []);
 
   useEffect(() => {
     snapshotRef.current = snapshot;
@@ -527,32 +478,35 @@ export function App() {
   const streamSignature = `${conversationId ?? ''}|${streamRepoRoot ?? ''}|${compareRoundId ?? ''}|${compareRoundPoint}`;
   const prevStreamSigRef = useRef<string>(streamSignature);
 
-  const cancelAllDiffRequests = useCallback((clearCache: boolean) => {
-    diffEpochRef.current += 1;
-    diffBatchQueueRef.current = [];
-    for (const controller of diffBatchAbortControllersRef.current.values()) {
-      controller.abort();
-    }
-    diffBatchAbortControllersRef.current.clear();
-    loadingKeysRef.current.clear();
-    setLoadingKeys(new Set());
-
-    imageQueueRef.current = [];
-    for (const controller of imageAbortControllersRef.current.values()) {
-      controller.abort();
-    }
-    imageAbortControllersRef.current.clear();
-    imageLoadingKeysRef.current.clear();
-    setImageLoadingKeys(new Set());
-
-    if (clearCache) {
-      commitPatchesByKey({});
-      for (const key of Object.keys(imagesByKeyRef.current)) {
-        revokeImageDiffUrls(imagesByKeyRef.current[key]);
+  const cancelAllDiffRequests = useCallback(
+    (clearCache: boolean) => {
+      diffEpochRef.current += 1;
+      diffBatchQueueRef.current = [];
+      for (const controller of diffBatchAbortControllersRef.current.values()) {
+        controller.abort();
       }
-      commitImagesByKey({});
-    }
-  }, [commitImagesByKey, commitPatchesByKey]);
+      diffBatchAbortControllersRef.current.clear();
+      loadingKeysRef.current.clear();
+      setLoadingKeys(new Set());
+
+      imageQueueRef.current = [];
+      for (const controller of imageAbortControllersRef.current.values()) {
+        controller.abort();
+      }
+      imageAbortControllersRef.current.clear();
+      imageLoadingKeysRef.current.clear();
+      setImageLoadingKeys(new Set());
+
+      if (clearCache) {
+        commitPatchesByKey({});
+        for (const key of Object.keys(imagesByKeyRef.current)) {
+          revokeImageDiffUrls(imagesByKeyRef.current[key]);
+        }
+        commitImagesByKey({});
+      }
+    },
+    [commitImagesByKey, commitPatchesByKey],
+  );
 
   const applySnapshot = useCallback(
     (res: ReviewSnapshotDataResponse) => {
@@ -572,16 +526,11 @@ export function App() {
       const nextRepoRoot = res.activeRepo?.repoRoot ?? null;
       if (
         prevRepoRoot !== null &&
-        (prevRepoRoot !== nextRepoRoot ||
-          prevBaseSha !== res.baseRefInfo.baseSha)
+        (prevRepoRoot !== nextRepoRoot || prevBaseSha !== res.baseRefInfo.baseSha)
       ) {
         cancelAllDiffRequests(true);
       } else {
-        const pruned = prunePatchesByKey(
-          patchesByKeyRef.current,
-          res,
-          selectedFileKeyRef.current,
-        );
+        const pruned = prunePatchesByKey(patchesByKeyRef.current, res, selectedFileKeyRef.current);
         if (pruned !== patchesByKeyRef.current) {
           commitPatchesByKey(pruned);
         }
@@ -599,10 +548,7 @@ export function App() {
       setSnapshot(res);
       setInitialLoading(false);
 
-      if (
-        res.activeRepo &&
-        (streamRepoRootRef.current === null || !selectedRepoRootRef.current)
-      ) {
+      if (res.activeRepo && (streamRepoRootRef.current === null || !selectedRepoRootRef.current)) {
         selectedRepoRootRef.current = res.activeRepo.repoRoot;
         setSelectedRepoRoot(res.activeRepo.repoRoot);
       }
@@ -616,8 +562,7 @@ export function App() {
     const gen = requestGenRef.current + 1;
     requestGenRef.current = gen;
     snapshotAbortRef.current?.abort();
-    const controller =
-      typeof AbortController === 'function' ? new AbortController() : null;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
     snapshotAbortRef.current = controller;
 
     try {
@@ -698,13 +643,8 @@ export function App() {
       clearReconnectTimer();
       const attempt = reconnectAttemptRef.current;
       reconnectAttemptRef.current = attempt + 1;
-      const delay = Math.min(
-        STREAM_RECONNECT_MAX_MS,
-        STREAM_RECONNECT_BASE_MS * 2 ** attempt,
-      );
-      const isStale =
-        lastOkRef.current > 0 &&
-        Date.now() - lastOkRef.current > STALE_THRESHOLD_MS;
+      const delay = Math.min(STREAM_RECONNECT_MAX_MS, STREAM_RECONNECT_BASE_MS * 2 ** attempt);
+      const isStale = lastOkRef.current > 0 && Date.now() - lastOkRef.current > STALE_THRESHOLD_MS;
       setLiveStatus(isStale ? 'stale' : 'syncing');
 
       reconnectTimerRef.current = window.setTimeout(() => {
@@ -721,8 +661,7 @@ export function App() {
       }
       closeStream();
 
-      const controller =
-        typeof AbortController === 'function' ? new AbortController() : null;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
       streamAbortRef.current = controller;
       if (!snapshotRef.current) {
         setLiveStatus('syncing');
@@ -780,9 +719,7 @@ export function App() {
 
         if (!snapshotRef.current) {
           setActionError(
-            err instanceof Error
-              ? err.message
-              : 'Failed to connect to review stream.',
+            err instanceof Error ? err.message : 'Failed to connect to review stream.',
           );
         }
         scheduleReconnect();
@@ -850,10 +787,7 @@ export function App() {
   }, [pivot, scopedView.isValid, selectedScope.kind, snapshot]);
 
   const allBranchFiles = useMemo(
-    () =>
-      snapshot
-        ? [...snapshot.files, ...snapshot.worktrees.flatMap((w) => w.files)]
-        : [],
+    () => (snapshot ? [...snapshot.files, ...snapshot.worktrees.flatMap((w) => w.files)] : []),
     [snapshot],
   );
 
@@ -886,8 +820,7 @@ export function App() {
         continue;
       }
 
-      const controller =
-        typeof AbortController === 'function' ? new AbortController() : null;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
       if (controller) {
         diffBatchAbortControllersRef.current.set(batch.id, controller);
       }
@@ -933,10 +866,7 @@ export function App() {
               ...activeDiffs,
             };
             const protectedKeys = new Set<string>(keysReturned);
-            const selectedPatchKey = getSelectedPatchKey(
-              currentSnap,
-              selectedFileKeyRef.current,
-            );
+            const selectedPatchKey = getSelectedPatchKey(currentSnap, selectedFileKeyRef.current);
             if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
             trimCacheLru(next, MAX_PATCH_CACHE_ENTRIES, protectedKeys);
             commitPatchesByKey(next);
@@ -977,9 +907,7 @@ export function App() {
             return;
           }
           const label =
-            batch.items.length === 1
-              ? batch.items[0].file.path
-              : `${batch.items.length} files`;
+            batch.items.length === 1 ? batch.items[0].file.path : `${batch.items.length} files`;
           setActionError(
             err instanceof Error
               ? `Failed to load diff for ${label}: ${err.message}`
@@ -988,10 +916,7 @@ export function App() {
         })
         .finally(() => {
           diffActiveBatchesRef.current -= 1;
-          if (
-            controller &&
-            diffBatchAbortControllersRef.current.get(batch.id) === controller
-          ) {
+          if (controller && diffBatchAbortControllersRef.current.get(batch.id) === controller) {
             diffBatchAbortControllersRef.current.delete(batch.id);
           }
           if (batch.epoch === diffEpochRef.current) {
@@ -1063,11 +988,7 @@ export function App() {
       const chunks: QueuedDiffBatch['items'][] = [];
       if (opts?.twoStage && pendingItems.length > INITIAL_FAST_BATCH) {
         chunks.push(pendingItems.slice(0, INITIAL_FAST_BATCH));
-        for (
-          let i = INITIAL_FAST_BATCH;
-          i < pendingItems.length;
-          i += MAX_BATCH_FILES
-        ) {
+        for (let i = INITIAL_FAST_BATCH; i < pendingItems.length; i += MAX_BATCH_FILES) {
           chunks.push(pendingItems.slice(i, i + MAX_BATCH_FILES));
         }
       } else {
@@ -1131,8 +1052,7 @@ export function App() {
         continue;
       }
 
-      const controller =
-        typeof AbortController === 'function' ? new AbortController() : null;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
       if (controller) {
         imageAbortControllersRef.current.set(item.id, controller);
       }
@@ -1170,17 +1090,9 @@ export function App() {
             next[item.patchKey] = result;
 
             const protectedKeys = new Set<string>([item.patchKey]);
-            const selectedPatchKey = getSelectedPatchKey(
-              currentSnap,
-              selectedFileKeyRef.current,
-            );
+            const selectedPatchKey = getSelectedPatchKey(currentSnap, selectedFileKeyRef.current);
             if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
-            trimCacheLru(
-              next,
-              MAX_IMAGE_CACHE_ENTRIES,
-              protectedKeys,
-              revokeImageDiffUrls,
-            );
+            trimCacheLru(next, MAX_IMAGE_CACHE_ENTRIES, protectedKeys, revokeImageDiffUrls);
             commitImagesByKey(next);
           }
 
@@ -1219,10 +1131,7 @@ export function App() {
         })
         .finally(() => {
           imageActiveCountRef.current -= 1;
-          if (
-            controller &&
-            imageAbortControllersRef.current.get(item.id) === controller
-          ) {
+          if (controller && imageAbortControllersRef.current.get(item.id) === controller) {
             imageAbortControllersRef.current.delete(item.id);
           }
           if (item.epoch === diffEpochRef.current) {
@@ -1236,10 +1145,7 @@ export function App() {
   }, [cancelAllDiffRequests, commitImagesByKey, conversationId]);
 
   const requestImages = useCallback(
-    (
-      files: DiffFileSummary[],
-      opts?: { force?: boolean; prioritizeSelected?: boolean },
-    ) => {
+    (files: DiffFileSummary[], opts?: { force?: boolean; prioritizeSelected?: boolean }) => {
       const currentSnapshot = snapshotRef.current;
       const repo = currentSnapshot?.activeRepo;
       if (!repo || files.length === 0) return;
@@ -1310,10 +1216,7 @@ export function App() {
           baseSha: currentBaseSha,
           epoch,
         };
-        if (
-          selectedFileKeyRef.current &&
-          item.selectionKey === selectedFileKeyRef.current
-        ) {
+        if (selectedFileKeyRef.current && item.selectionKey === selectedFileKeyRef.current) {
           imageQueueRef.current.unshift(queued);
         } else {
           imageQueueRef.current.push(queued);
@@ -1333,6 +1236,7 @@ export function App() {
   );
 
   // 2-stage batched eager load for visible non-collapsed diffs within MAX_EAGER_FILES.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-trigger eager patch/image loading when baseSha changes
   useEffect(() => {
     if (!activeRepoRoot) return;
     const files = stableScopedFiles;
@@ -1353,9 +1257,7 @@ export function App() {
         eligibleAll.push(file);
       }
     }
-    const ordered = selectedEligible
-      ? [selectedEligible, ...eligibleAll]
-      : eligibleAll;
+    const ordered = selectedEligible ? [selectedEligible, ...eligibleAll] : eligibleAll;
     const eligible = ordered.slice(0, MAX_EAGER_FILES);
 
     if (eligible.length === 0) return;
@@ -1379,11 +1281,10 @@ export function App() {
   }, [activeRepoRoot, baseSha, requestImages, requestPatches, stableScopedFiles]);
 
   // Always ensure the explicitly selected file loads its patch or image.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-trigger selected file loading when baseSha changes
   useEffect(() => {
     if (!selectedFileKey || !activeRepoRoot) return;
-    const file = stableScopedFiles.find(
-      (f) => getFileSelectionKey(f) === selectedFileKey,
-    );
+    const file = stableScopedFiles.find((f) => getFileSelectionKey(f) === selectedFileKey);
     if (!file) return;
     if (isPreviewableImagePath(file.path)) {
       requestImage(file);
@@ -1558,61 +1459,53 @@ export function App() {
     [activeRepo, compareRoundId, pivot, refreshSnapshot],
   );
 
-  const handleToggleViewed = useCallback(
-    async (file: DiffFileSummary, viewed: boolean) => {
-      const repo = snapshotRef.current?.activeRepo;
-      if (!repo) return;
-      setActionError(null);
-      try {
-        const res = await setFileViewed({
-          repoRoot: repo.repoRoot,
-          branch: repo.branch,
-          filePath: file.path,
-          shaOrHash: file.contentHash,
-          viewed,
-        });
-        setSnapshot((prev) => {
-          if (!prev) return prev;
-          const next = { ...prev, viewed: res.viewed };
-          snapshotRef.current = next;
-          return next;
-        });
-      } catch (err) {
-        setActionError(
-          err instanceof Error ? err.message : 'Failed to update viewed state.',
-        );
-      }
-    },
-    [],
-  );
-
-  const handleAddComment = useCallback(
-    async (input: AddCommentInput) => {
-      const repo = snapshotRef.current?.activeRepo;
-      if (!repo) {
-        throw new Error('No active repository selected.');
-      }
-      const res = await addComment({
+  const handleToggleViewed = useCallback(async (file: DiffFileSummary, viewed: boolean) => {
+    const repo = snapshotRef.current?.activeRepo;
+    if (!repo) return;
+    setActionError(null);
+    try {
+      const res = await setFileViewed({
         repoRoot: repo.repoRoot,
         branch: repo.branch,
-        filePath: input.filePath,
-        side: input.side,
-        lineNumber: input.lineNumber,
-        endLineNumber: input.endLineNumber,
-        quote: input.quote,
-        anchor: input.anchor,
-        body: input.body,
+        filePath: file.path,
+        shaOrHash: file.contentHash,
+        viewed,
       });
       setSnapshot((prev) => {
         if (!prev) return prev;
-        if (prev.comments.some((c) => c.id === res.comment.id)) return prev;
-        const next = { ...prev, comments: [...prev.comments, res.comment] };
+        const next = { ...prev, viewed: res.viewed };
         snapshotRef.current = next;
         return next;
       });
-    },
-    [],
-  );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to update viewed state.');
+    }
+  }, []);
+
+  const handleAddComment = useCallback(async (input: AddCommentInput) => {
+    const repo = snapshotRef.current?.activeRepo;
+    if (!repo) {
+      throw new Error('No active repository selected.');
+    }
+    const res = await addComment({
+      repoRoot: repo.repoRoot,
+      branch: repo.branch,
+      filePath: input.filePath,
+      side: input.side,
+      lineNumber: input.lineNumber,
+      endLineNumber: input.endLineNumber,
+      quote: input.quote,
+      anchor: input.anchor,
+      body: input.body,
+    });
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      if (prev.comments.some((c) => c.id === res.comment.id)) return prev;
+      const next = { ...prev, comments: [...prev.comments, res.comment] };
+      snapshotRef.current = next;
+      return next;
+    });
+  }, []);
 
   const handleUpdateComment = useCallback(
     async (id: string, patch: { body?: string; resolved?: boolean }) => {
@@ -1639,29 +1532,26 @@ export function App() {
     [],
   );
 
-  const handleDeleteComment = useCallback(
-    async (id: string) => {
-      const repo = snapshotRef.current?.activeRepo;
-      if (!repo) {
-        throw new Error('No active repository selected.');
-      }
-      await deleteComment({
-        repoRoot: repo.repoRoot,
-        branch: repo.branch,
-        id,
-      });
-      setSnapshot((prev) => {
-        if (!prev) return prev;
-        const next = {
-          ...prev,
-          comments: prev.comments.filter((c) => c.id !== id),
-        };
-        snapshotRef.current = next;
-        return next;
-      });
-    },
-    [],
-  );
+  const handleDeleteComment = useCallback(async (id: string) => {
+    const repo = snapshotRef.current?.activeRepo;
+    if (!repo) {
+      throw new Error('No active repository selected.');
+    }
+    await deleteComment({
+      repoRoot: repo.repoRoot,
+      branch: repo.branch,
+      id,
+    });
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      const next = {
+        ...prev,
+        comments: prev.comments.filter((c) => c.id !== id),
+      };
+      snapshotRef.current = next;
+      return next;
+    });
+  }, []);
 
   const handleJumpToPlan = useCallback((rosterName: string) => {
     setPlanTargetAnchor(rosterName);
@@ -1822,21 +1712,17 @@ export function App() {
         const curIdx = activeKey
           ? files.findIndex((f) => getFileSelectionKey(f) === activeKey)
           : files.length;
-        const prevIdx =
-          curIdx >= files.length ? files.length - 1 : Math.max(curIdx - 1, 0);
+        const prevIdx = curIdx >= files.length ? files.length - 1 : Math.max(curIdx - 1, 0);
         setSelectedFileKey(getFileSelectionKey(files[prevIdx]));
         return;
       }
 
       if (e.key === 'v') {
         if (!activeKey || !snap) return;
-        const target = files.find(
-          (f) => getFileSelectionKey(f) === activeKey,
-        );
+        const target = files.find((f) => getFileSelectionKey(f) === activeKey);
         if (!target) return;
         e.preventDefault();
-        const isCurrentlyViewed =
-          snap.viewed[target.path]?.shaOrHash === target.contentHash;
+        const isCurrentlyViewed = snap.viewed[target.path]?.shaOrHash === target.contentHash;
         void toggleViewed(target, !isCurrentlyViewed);
         return;
       }
@@ -1854,9 +1740,7 @@ export function App() {
 
   const unresolvedCount = useMemo(
     () =>
-      snapshot
-        ? snapshot.comments.filter((c) => !c.resolved && c.roundId === null).length
-        : 0,
+      snapshot ? snapshot.comments.filter((c) => !c.resolved && c.roundId === null).length : 0,
     [snapshot],
   );
 
@@ -1869,10 +1753,8 @@ export function App() {
           <p className="status-text">{authError}</p>
           <p className="status-text">
             Open the plugin side pane via{' '}
-            <code className="status-code">
-              sidecar://agy-review-board/review/
-            </code>{' '}
-            and click <strong>Open Review in Browser</strong>.
+            <code className="status-code">sidecar://agy-review-board/review/</code> and click{' '}
+            <strong>Open Review in Browser</strong>.
           </p>
         </div>
       </div>
@@ -1900,16 +1782,12 @@ export function App() {
         <div className="status-card">
           <h1 className="status-title">No Git Repository Detected</h1>
           <p className="status-text">
-            AGY Review Board could not find a Git repository in the active
-            Antigravity workspace.
+            AGY Review Board could not find a Git repository in the active Antigravity workspace.
           </p>
           <p className="status-text">
-            Open a workspace containing a Git repository, then reopen this view
-            from the{' '}
-            <code className="status-code">
-              sidecar://agy-review-board/review/
-            </code>{' '}
-            launcher in the Antigravity <strong>AUX_PANE</strong>.
+            Open a workspace containing a Git repository, then reopen this view from the{' '}
+            <code className="status-code">sidecar://agy-review-board/review/</code> launcher in the
+            Antigravity <strong>AUX_PANE</strong>.
           </p>
         </div>
       </div>

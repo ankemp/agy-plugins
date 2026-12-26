@@ -142,9 +142,7 @@ function renderPluginSection(
   const isAltSurface = index % 2 === 1;
   const isVisualLeft = copy.visualPosition === 'left';
 
-  const capabilitiesHtml = copy.capabilities
-    .map((item) => `<li>${escapeHtml(item)}</li>`)
-    .join('');
+  const capabilitiesHtml = copy.capabilities.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
 
   return `
     <section

@@ -16,7 +16,13 @@ const sampleProjects = [
     lastPromptedMs: null,
     hasCleanup: false,
     environments: [{ id: 'e1', name: 'main', state: 'clean', worktrees: [] }],
-    conversations: { totalCount: 0, activeCount: 0, archivedCount: 0, archivedBytes: 0, archivedConversations: [] },
+    conversations: {
+      totalCount: 0,
+      activeCount: 0,
+      archivedCount: 0,
+      archivedBytes: 0,
+      archivedConversations: [],
+    },
   },
   {
     id: 'p-dirty',
@@ -24,8 +30,21 @@ const sampleProjects = [
     lastUpdatedMs: 3000,
     lastPromptedMs: 2500,
     hasCleanup: true,
-    environments: [{ id: 'e2', name: 'feat', state: 'dirty', worktrees: [{ branch: 'feat/login', path: '/wt/feat', folderUri: 'file:///wt/feat' }] }],
-    conversations: { totalCount: 2, activeCount: 2, archivedCount: 0, archivedBytes: 0, archivedConversations: [] },
+    environments: [
+      {
+        id: 'e2',
+        name: 'feat',
+        state: 'dirty',
+        worktrees: [{ branch: 'feat/login', path: '/wt/feat', folderUri: 'file:///wt/feat' }],
+      },
+    ],
+    conversations: {
+      totalCount: 2,
+      activeCount: 2,
+      archivedCount: 0,
+      archivedBytes: 0,
+      archivedConversations: [],
+    },
   },
   {
     id: 'p-archived',
@@ -34,7 +53,13 @@ const sampleProjects = [
     lastPromptedMs: 4000,
     hasCleanup: true,
     environments: [],
-    conversations: { totalCount: 5, activeCount: 1, archivedCount: 4, archivedBytes: 4096, archivedConversations: [] },
+    conversations: {
+      totalCount: 5,
+      activeCount: 1,
+      archivedCount: 4,
+      archivedBytes: 4096,
+      archivedConversations: [],
+    },
   },
 ];
 
@@ -45,34 +70,38 @@ test('SORT_MODES exposes expected sort options', () => {
 test('filterAndSortProjects sorts by last-updated (default), last-prompted (nulls last), and name', () => {
   assert.deepEqual(
     filterAndSortProjects(sampleProjects, { sortBy: 'last-updated' }).map((p) => p.id),
-    ['p-dirty', 'p-archived', 'p-clean']
+    ['p-dirty', 'p-archived', 'p-clean'],
   );
   assert.deepEqual(
     filterAndSortProjects(sampleProjects).map((p) => p.id),
-    ['p-dirty', 'p-archived', 'p-clean']
+    ['p-dirty', 'p-archived', 'p-clean'],
   );
   assert.deepEqual(
     filterAndSortProjects(sampleProjects, { sortBy: 'last-prompted' }).map((p) => p.id),
-    ['p-archived', 'p-dirty', 'p-clean']
+    ['p-archived', 'p-dirty', 'p-clean'],
   );
   assert.deepEqual(
     filterAndSortProjects(sampleProjects, { sortBy: 'name' }).map((p) => p.id),
-    ['p-clean', 'p-dirty', 'p-archived']
+    ['p-clean', 'p-dirty', 'p-archived'],
   );
 });
 
 test('filterAndSortProjects applies hideNoCleanup, hideNoConversations, and filterText filters', () => {
   assert.deepEqual(
     filterAndSortProjects(sampleProjects, { hideNoCleanup: true, sortBy: 'name' }).map((p) => p.id),
-    ['p-dirty', 'p-archived']
+    ['p-dirty', 'p-archived'],
   );
   assert.deepEqual(
-    filterAndSortProjects(sampleProjects, { hideNoConversations: true, sortBy: 'name' }).map((p) => p.id),
-    ['p-dirty', 'p-archived']
+    filterAndSortProjects(sampleProjects, { hideNoConversations: true, sortBy: 'name' }).map(
+      (p) => p.id,
+    ),
+    ['p-dirty', 'p-archived'],
   );
   assert.deepEqual(
-    filterAndSortProjects(sampleProjects, { filterText: 'feat/login', sortBy: 'name' }).map((p) => p.id),
-    ['p-dirty']
+    filterAndSortProjects(sampleProjects, { filterText: 'feat/login', sortBy: 'name' }).map(
+      (p) => p.id,
+    ),
+    ['p-dirty'],
   );
 });
 

@@ -137,6 +137,7 @@ export function assertSafeRef(value, label = 'ref') {
     value.startsWith('-') ||
     value.startsWith('^') ||
     value.includes('\0') ||
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in git refs
     /[\s\x01-\x1f\x7f]/.test(value)
   ) {
     throw makeInvalidRefError(label, value);
@@ -320,7 +321,13 @@ async function forEachBranchRef(repoRoot, extraArgs = [], opts = {}) {
   try {
     const { stdout } = await runGit(
       repoRoot,
-      ['for-each-ref', ...extraArgs, '--format=%(refname)%09%(refname:short)', 'refs/heads', 'refs/remotes'],
+      [
+        'for-each-ref',
+        ...extraArgs,
+        '--format=%(refname)%09%(refname:short)',
+        'refs/heads',
+        'refs/remotes',
+      ],
       { signal: opts.signal },
     );
     const refs = [];
@@ -442,7 +449,13 @@ async function findBranchPointingAt(repoRoot, sha, currentBranch, opts = {}) {
   return null;
 }
 
-async function resolveBranchForkPoint(repoRoot, currentBranch, headSha, getDefaultMergeBase, opts = {}) {
+async function resolveBranchForkPoint(
+  repoRoot,
+  currentBranch,
+  headSha,
+  getDefaultMergeBase,
+  opts = {},
+) {
   if (!headSha || !currentBranch || currentBranch === 'HEAD') return null;
 
   let reflogOut = '';
@@ -488,7 +501,10 @@ async function resolveBranchForkPoint(repoRoot, currentBranch, headSha, getDefau
   // Ignore self-tracking remote checkouts (e.g. `git checkout feat/x` creating from `origin/feat/x`)
   if (rawSource === currentBranch || rawSource === `refs/heads/${currentBranch}`) return null;
   if (isSelfRemoteRef(rawSource, currentBranch)) return null;
-  if (!rawSource.startsWith('refs/') && isSelfRemoteRef(`refs/remotes/${rawSource}`, currentBranch)) {
+  if (
+    !rawSource.startsWith('refs/') &&
+    isSelfRemoteRef(`refs/remotes/${rawSource}`, currentBranch)
+  ) {
     const remoteSelf = await resolveCommitOrNull(repoRoot, `refs/remotes/${rawSource}`, opts);
     if (remoteSelf) return null;
   }
@@ -516,6 +532,7 @@ async function resolveBranchForkPoint(repoRoot, currentBranch, headSha, getDefau
     !rawSource.startsWith('-') &&
     !rawSource.startsWith('^') &&
     !rawSource.includes('\0') &&
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in git refs
     !/[\s\x00-\x1f\x7f]/.test(rawSource)
   ) {
     try {
@@ -546,9 +563,13 @@ async function resolveBranchForkPoint(repoRoot, currentBranch, headSha, getDefau
   if (parentRef) {
     let parentForkSha = null;
     try {
-      const { stdout } = await runGit(repoRoot, ['merge-base', '--fork-point', parentRef, headSha], {
-        signal: opts.signal,
-      });
+      const { stdout } = await runGit(
+        repoRoot,
+        ['merge-base', '--fork-point', parentRef, headSha],
+        {
+          signal: opts.signal,
+        },
+      );
       parentForkSha = stdout.trim() || null;
     } catch (err) {
       if (isAbortError(err, opts.signal)) throw err;
@@ -572,7 +593,12 @@ async function resolveBranchForkPoint(repoRoot, currentBranch, headSha, getDefau
         validRebaseOnto !== parentForkSha &&
         (await isCommitAncestor(repoRoot, parentForkSha, validRebaseOnto, opts))
       ) {
-        const matchedBranch = await findBranchPointingAt(repoRoot, validRebaseOnto, currentBranch, opts);
+        const matchedBranch = await findBranchPointingAt(
+          repoRoot,
+          validRebaseOnto,
+          currentBranch,
+          opts,
+        );
         return {
           baseRef: matchedBranch ?? validRebaseOnto,
           baseSha: validRebaseOnto,
@@ -747,12 +773,7 @@ export async function detectGitRoots(workspacePaths, opts = {}) {
  * }>}
  */
 export async function resolveBaseRef(repoRoot, opts = {}) {
-  const {
-    overrideBaseRef,
-    recordedBaseSha,
-    includeAvailableRefs = true,
-    signal,
-  } = opts ?? {};
+  const { overrideBaseRef, recordedBaseSha, includeAvailableRefs = true, signal } = opts ?? {};
 
   if (overrideBaseRef !== undefined && overrideBaseRef !== null && overrideBaseRef !== '') {
     assertSafeRef(overrideBaseRef, 'overrideBaseRef');
@@ -854,10 +875,8 @@ export async function listCommits(repoRoot, baseSha, headRef = 'HEAD', opts = {}
       : await resolveCommitOrNull(repoRoot, headRef, { signal: opts.signal });
   if (!headSha) return [];
 
-  const revRef =
-    typeof headSha === 'string' && FULL_SHA_RE.test(headSha) ? headSha : headRef;
-  const revArgs =
-    !baseSha || baseSha === EMPTY_TREE_SHA ? [revRef] : [`${baseSha}..${revRef}`];
+  const revRef = typeof headSha === 'string' && FULL_SHA_RE.test(headSha) ? headSha : headRef;
+  const revArgs = !baseSha || baseSha === EMPTY_TREE_SHA ? [revRef] : [`${baseSha}..${revRef}`];
   const effectiveMaxCommits =
     typeof opts.maxCommits === 'number' && Number.isFinite(opts.maxCommits) && opts.maxCommits > 0
       ? Math.floor(opts.maxCommits)
@@ -1127,7 +1146,12 @@ function parseStatusPorcelainZ(stdout) {
   return { dirtyPaths, untrackedPaths };
 }
 
-async function hashWorkingTreeFileAsync(absPath, status, fallbackSeed = '', skipContentHash = false) {
+async function hashWorkingTreeFileAsync(
+  absPath,
+  status,
+  fallbackSeed = '',
+  skipContentHash = false,
+) {
   let lstat;
   try {
     lstat = await fs.promises.lstat(absPath, { bigint: true });
@@ -1328,9 +1352,13 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
   const [diffRes, statusRes] = await Promise.all([
     runGit(repoRoot, diffArgs, { signal }),
     includeUncommitted
-      ? runGit(repoRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'], {
-          signal,
-        })
+      ? runGit(
+          repoRoot,
+          ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'],
+          {
+            signal,
+          },
+        )
       : Promise.resolve({ stdout: '' }),
   ]);
 
@@ -1400,10 +1428,8 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
       seenPaths.add(relPath);
       newUntracked.push(relPath);
     }
-    const untrackedFiles = await mapWithConcurrency(
-      newUntracked,
-      MAX_CONCURRENT_GIT,
-      (relPath) => inspectUntrackedFileAsync(repoRoot, relPath, skipContentHash),
+    const untrackedFiles = await mapWithConcurrency(newUntracked, MAX_CONCURRENT_GIT, (relPath) =>
+      inspectUntrackedFileAsync(repoRoot, relPath, skipContentHash),
     );
     for (const untracked of untrackedFiles) {
       totalAdditions += untracked.additions;
@@ -1415,7 +1441,8 @@ export async function getBranchDiffSummary(repoRoot, baseSha, headRef = 'HEAD', 
 }
 
 function detectBinaryPatch(patchText) {
-  const headerSlice = patchText.length > BINARY_PROBE_BYTES ? patchText.slice(0, BINARY_PROBE_BYTES) : patchText;
+  const headerSlice =
+    patchText.length > BINARY_PROBE_BYTES ? patchText.slice(0, BINARY_PROBE_BYTES) : patchText;
   const lines = headerSlice.split(/\r?\n/);
   let inHunk = false;
   for (const line of lines) {
@@ -1455,7 +1482,16 @@ function normalizeNoIndexPatchHeader(patchText, relPath) {
   return `${normalized.join('\n')}${bodyPart}`;
 }
 
-function buildPatchCacheKey(repoRoot, baseSha, effectiveHeadRef, includeUncommitted, filePath, oldPath, maxPatchBytes, cacheKey) {
+function buildPatchCacheKey(
+  repoRoot,
+  baseSha,
+  effectiveHeadRef,
+  includeUncommitted,
+  filePath,
+  oldPath,
+  maxPatchBytes,
+  cacheKey,
+) {
   if (typeof cacheKey !== 'string' || cacheKey.length === 0) return null;
   return `${repoRoot}\0${baseSha ?? ''}\0${includeUncommitted ? 'WT' : effectiveHeadRef}\0${filePath}\0${oldPath}\0${maxPatchBytes}\0${cacheKey}`;
 }
@@ -1582,8 +1618,27 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
   const renameArgs = !oldPath || diffBase === EMPTY_TREE_SHA ? ['--no-renames'] : ['-M', '-l200'];
   const pathspecs = oldPath ? [oldPath, filePath] : [filePath];
   const args = includeUncommitted
-    ? ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', ...renameArgs, diffBase, '--', ...pathspecs]
-    : ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', ...renameArgs, diffBase, effectiveHeadRef, '--', ...pathspecs];
+    ? [
+        '--literal-pathspecs',
+        '-c',
+        'core.quotepath=false',
+        'diff',
+        ...renameArgs,
+        diffBase,
+        '--',
+        ...pathspecs,
+      ]
+    : [
+        '--literal-pathspecs',
+        '-c',
+        'core.quotepath=false',
+        'diff',
+        ...renameArgs,
+        diffBase,
+        effectiveHeadRef,
+        '--',
+        ...pathspecs,
+      ];
 
   try {
     const res = await runGit(repoRoot, args, { maxBuffer, signal });
@@ -1872,7 +1927,12 @@ export async function getFilePatchesBatch(repoRoot, baseSha, headRef, items, opt
   const renameTrackedItems = [];
 
   for (const raw of items) {
-    if (!raw || typeof raw.filePath !== 'string' || raw.filePath.length === 0 || raw.filePath.includes('\0')) {
+    if (
+      !raw ||
+      typeof raw.filePath !== 'string' ||
+      raw.filePath.length === 0 ||
+      raw.filePath.includes('\0')
+    ) {
       throw new Error('Invalid filePath');
     }
     const oldPath =
@@ -2265,7 +2325,9 @@ export async function runGitBuffer(cwd, args, opts = {}) {
         if (code !== 0) {
           const stderrStr = Buffer.concat(stderrChunks).toString('utf8');
           const detail = stderrStr.trim() || 'git command failed';
-          const wrapped = new Error(`git ${args[0] ?? ''} failed (code ${code ?? 'UNKNOWN'}): ${detail}`);
+          const wrapped = new Error(
+            `git ${args[0] ?? ''} failed (code ${code ?? 'UNKNOWN'}): ${detail}`,
+          );
           wrapped.code = code ?? null;
           wrapped.signal = exitSignal ?? null;
           wrapped.stderr = stderrStr;
@@ -2306,7 +2368,10 @@ async function readCommittedBlob(repoRoot, rev, relPath, maxBytes, signal) {
       { signal },
     ));
   } catch (err) {
-    if (err?.code === 128 && /not a valid object name|not a tree object/i.test(err.stderr || err.message)) {
+    if (
+      err?.code === 128 &&
+      /not a valid object name|not a tree object/i.test(err.stderr || err.message)
+    ) {
       return { status: 'missing' };
     }
     throw err;

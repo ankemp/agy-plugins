@@ -41,10 +41,7 @@ vi.mock('@pierre/diffs/react', async (importOriginal) => {
           data-cache-key={props.fileDiff?.cacheKey ?? ''}
         >
           {props.lineAnnotations?.map((ann) => (
-            <div
-              key={`${ann.side}:${ann.lineNumber}`}
-              data-testid="mock-line-annotation"
-            >
+            <div key={`${ann.side}:${ann.lineNumber}`} data-testid="mock-line-annotation">
               {props.renderAnnotation?.(ann)}
             </div>
           ))}
@@ -192,9 +189,7 @@ function createMockSseStream(signal?: AbortSignal | null): MockSseStream {
   return {
     pushEvent(event: string, data: unknown) {
       if (closed) return;
-      controller.enqueue(
-        encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
-      );
+      controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
     },
     close() {
       if (closed) return;
@@ -236,9 +231,7 @@ function makeSimplePatch(filePath: string, oldPath?: string): string {
   ].join('\n');
 }
 
-function makeBatchDiffResponse(
-  files: FileDiffBatchItem[],
-): Response {
+function makeBatchDiffResponse(files: FileDiffBatchItem[]): Response {
   const diffs: Record<string, FileDiffResponse> = {};
   for (const item of files) {
     diffs[item.key] = {
@@ -314,22 +307,20 @@ describe('App integration (SSE & batched diffs)', () => {
 
   it('connects to POST /api/review/stream in tokenless dev mode and shows auth error on 401 without reconnecting', async () => {
     const streams: MockSseStream[] = [];
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const s = createMockSseStream(init?.signal);
-          streams.push(s);
-          s.pushEvent('snapshot', makeSnapshot());
-          return s.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        streams.push(s);
+        s.pushEvent('snapshot', makeSnapshot());
+        return s.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -404,50 +395,46 @@ describe('App integration (SSE & batched diffs)', () => {
       def: ReturnType<typeof deferred<Response>>;
     }> = [];
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const s = createMockSseStream(init?.signal);
-          s.pushEvent(
-            'snapshot',
-            makeSnapshot({
-              files: [renamedFile, copiedFile],
-              worktrees: [
-                {
-                  workerName: 'worker-1',
-                  worktreePath: '/wt/worker-1',
-                  wave: 'wave-1',
-                  headSha: 'ccccccc333333333333333333333333333333333',
-                  commits: [],
-                  files: [wtFile],
-                },
-              ],
-              swarm: {
-                active: true,
-                title: 'Swarm',
-                goal: { title: 'Goal', line: '' },
-                members: {},
-                threads: [
-                  { id: 'wave-1', title: 'Wave 1', goal: '', tasks: [] },
-                ],
-                briefs: {},
-                tasks: {},
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            files: [renamedFile, copiedFile],
+            worktrees: [
+              {
+                workerName: 'worker-1',
+                worktreePath: '/wt/worker-1',
+                wave: 'wave-1',
+                headSha: 'ccccccc333333333333333333333333333333333',
+                commits: [],
+                files: [wtFile],
               },
-            }),
-          );
-          return s.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          diffItems.push(...body.files);
-          const def = deferred<Response>();
-          pendingBatches.push({ files: body.files, def });
-          return def.promise;
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+            ],
+            swarm: {
+              active: true,
+              title: 'Swarm',
+              goal: { title: 'Goal', line: '' },
+              members: {},
+              threads: [{ id: 'wave-1', title: 'Wave 1', goal: '', tasks: [] }],
+              briefs: {},
+              tasks: {},
+            },
+          }),
+        );
+        return s.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        diffItems.push(...body.files);
+        const def = deferred<Response>();
+        pendingBatches.push({ files: body.files, def });
+        return def.promise;
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -475,8 +462,8 @@ describe('App integration (SSE & batched diffs)', () => {
     });
     await flushMicrotasks();
 
-    const waveCardBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.includes('Wave 1'),
+    const waveCardBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Wave 1'),
     );
     expect(waveCardBtn).toBeDefined();
     await act(async () => {
@@ -512,34 +499,32 @@ describe('App integration (SSE & batched diffs)', () => {
     const specDeferred = deferred<Response>();
     let activeStream: MockSseStream | null = null;
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          activeStream = createMockSseStream(init?.signal);
-          activeStream.pushEvent('snapshot', makeSnapshot({ etag: 'etag-1' }));
-          return activeStream.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        if (url === '/api/review/plan-artifact') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { name: string };
-          if (body.name === 'implementation_plan.md') {
-            planCallCount += 1;
-            if (shouldFailPlan) {
-              return jsonResponse({ error: 'Disk read error' }, 500);
-            }
-            return planDeferred.promise;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        activeStream = createMockSseStream(init?.signal);
+        activeStream.pushEvent('snapshot', makeSnapshot({ etag: 'etag-1' }));
+        return activeStream.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      if (url === '/api/review/plan-artifact') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { name: string };
+        if (body.name === 'implementation_plan.md') {
+          planCallCount += 1;
+          if (shouldFailPlan) {
+            return jsonResponse({ error: 'Disk read error' }, 500);
           }
-          if (body.name === 'design_spec.md') {
-            return specDeferred.promise;
-          }
+          return planDeferred.promise;
         }
-        return jsonResponse({}, 404);
-      },
-    );
+        if (body.name === 'design_spec.md') {
+          return specDeferred.promise;
+        }
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -582,9 +567,9 @@ describe('App integration (SSE & batched diffs)', () => {
     expect(container.textContent).toContain('Loading implementation_plan.md');
 
     // Switch quickly to design_spec.md while implementation_plan.md is still in flight
-    const specTab = Array.from(
-      container.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
-    ).find((b) => b.textContent?.trim() === 'design_spec.md');
+    const specTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (b) => b.textContent?.trim() === 'design_spec.md',
+    );
     expect(specTab).toBeDefined();
     await act(async () => {
       specTab!.click();
@@ -628,53 +613,51 @@ describe('App integration (SSE & batched diffs)', () => {
     });
     let activeStream: MockSseStream | null = null;
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          activeStream = createMockSseStream(init?.signal);
-          activeStream.pushEvent(
-            'snapshot',
-            makeSnapshot({
-              etag: 'etag-wave-1',
-              files: [makeFile({ path: 'src/a.ts' })],
-              worktrees: [
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        activeStream = createMockSseStream(init?.signal);
+        activeStream.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            etag: 'etag-wave-1',
+            files: [makeFile({ path: 'src/a.ts' })],
+            worktrees: [
+              {
+                workerName: 'worker-1',
+                worktreePath: '/wt/w1',
+                wave: 'wave-ephemeral',
+                headSha: 'ddddddd444444444444444444444444444444444',
+                commits: [],
+                files: [wtFile],
+              },
+            ],
+            swarm: {
+              active: true,
+              title: 'Swarm',
+              goal: { title: 'Goal', line: '' },
+              members: {},
+              threads: [
                 {
-                  workerName: 'worker-1',
-                  worktreePath: '/wt/w1',
-                  wave: 'wave-ephemeral',
-                  headSha: 'ddddddd444444444444444444444444444444444',
-                  commits: [],
-                  files: [wtFile],
+                  id: 'wave-ephemeral',
+                  title: 'Ephemeral Wave',
+                  goal: '',
+                  tasks: [],
                 },
               ],
-              swarm: {
-                active: true,
-                title: 'Swarm',
-                goal: { title: 'Goal', line: '' },
-                members: {},
-                threads: [
-                  {
-                    id: 'wave-ephemeral',
-                    title: 'Ephemeral Wave',
-                    goal: '',
-                    tasks: [],
-                  },
-                ],
-                briefs: {},
-                tasks: {},
-              },
-            }),
-          );
-          return activeStream.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+              briefs: {},
+              tasks: {},
+            },
+          }),
+        );
+        return activeStream.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -727,40 +710,38 @@ describe('App integration (SSE & batched diffs)', () => {
     const comments = [makeComment({ id: 'c-1', body: 'Export me' })];
     let sendCalled = false;
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const s = createMockSseStream(init?.signal);
-          s.pushEvent('snapshot', makeSnapshot({ comments }));
-          return s.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        if (url === '/api/review/rounds/send') {
-          sendCalled = true;
-          return jsonResponse({
-            round: {
-              roundId: 'round-1',
-              index: 1,
-              createdAt: '2026-12-23T20:00:00Z',
-              mode: 'copy',
-              preReviewSha: 'aaaaaaa111111111111111111111111111111111',
-              postReviewSha: null,
-              reportedShas: [],
-              status: 'exported',
-              exportMdPath: '/tmp/round-1.md',
-              exportJsonPath: '/tmp/round-1.json',
-            },
-            markdown: serverMarkdown,
-            dispatched: false,
-          } satisfies SendReviewRoundResponse);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent('snapshot', makeSnapshot({ comments }));
+        return s.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      if (url === '/api/review/rounds/send') {
+        sendCalled = true;
+        return jsonResponse({
+          round: {
+            roundId: 'round-1',
+            index: 1,
+            createdAt: '2026-12-23T20:00:00Z',
+            mode: 'copy',
+            preReviewSha: 'aaaaaaa111111111111111111111111111111111',
+            postReviewSha: null,
+            reportedShas: [],
+            status: 'exported',
+            exportMdPath: '/tmp/round-1.md',
+            exportJsonPath: '/tmp/round-1.json',
+          },
+          markdown: serverMarkdown,
+          dispatched: false,
+        } satisfies SendReviewRoundResponse);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -798,22 +779,20 @@ describe('App integration (SSE & batched diffs)', () => {
     window.history.replaceState({}, '', '/?conversationId=c1');
     let streamCalls = 0;
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          streamCalls += 1;
-          const s = createMockSseStream(init?.signal);
-          s.pushEvent('snapshot', makeSnapshot());
-          return s.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        streamCalls += 1;
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent('snapshot', makeSnapshot());
+        return s.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -835,22 +814,20 @@ describe('App integration (SSE & batched diffs)', () => {
     const batches: FileDiffBatchItem[][] = [];
     let activeStream: MockSseStream | null = null;
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          activeStream = createMockSseStream(init?.signal);
-          activeStream.pushEvent('snapshot', makeSnapshot({ files, etag: 'etag-1' }));
-          return activeStream.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          batches.push(body.files);
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        activeStream = createMockSseStream(init?.signal);
+        activeStream.pushEvent('snapshot', makeSnapshot({ files, etag: 'etag-1' }));
+        return activeStream.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        batches.push(body.files);
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -880,48 +857,23 @@ describe('App integration (SSE & batched diffs)', () => {
     const diffRequests: Array<{ repoRoot: string; filePath: string }> = [];
     let activeStream: MockSseStream | null = null;
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const req = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
-          const s = createMockSseStream(init?.signal);
-          activeStream = s;
-          if (req.repoRoot === '/repo-b') {
-            s.pushEvent(
-              'snapshot',
-              makeSnapshot({
-                etag: 'etag-b',
-                activeRepo: {
-                  name: 'repo-b',
-                  repoRoot: '/repo-b',
-                  branch: 'main',
-                  headSha: 'ddddddd444444444444444444444444444444444',
-                },
-                repos: [
-                  {
-                    name: 'repo',
-                    repoRoot: '/repo',
-                    branch: 'feat/test',
-                    headSha: 'aaaaaaa111111111111111111111111111111111',
-                  },
-                  {
-                    name: 'repo-b',
-                    repoRoot: '/repo-b',
-                    branch: 'main',
-                    headSha: 'ddddddd444444444444444444444444444444444',
-                  },
-                ],
-                files: [makeFile({ path: 'src/b.ts', contentHash: 'hash-b' })],
-              }),
-            );
-            return s.response;
-          }
-
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const req = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+        const s = createMockSseStream(init?.signal);
+        activeStream = s;
+        if (req.repoRoot === '/repo-b') {
           s.pushEvent(
             'snapshot',
             makeSnapshot({
-              etag: 'etag-1',
+              etag: 'etag-b',
+              activeRepo: {
+                name: 'repo-b',
+                repoRoot: '/repo-b',
+                branch: 'main',
+                headSha: 'ddddddd444444444444444444444444444444444',
+              },
               repos: [
                 {
                   name: 'repo',
@@ -936,21 +888,44 @@ describe('App integration (SSE & batched diffs)', () => {
                   headSha: 'ddddddd444444444444444444444444444444444',
                 },
               ],
-              files: [makeFile({ path: 'src/a.ts', contentHash: 'hash-a-v1' })],
+              files: [makeFile({ path: 'src/b.ts', contentHash: 'hash-b' })],
             }),
           );
           return s.response;
         }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          for (const item of body.files) {
-            diffRequests.push({ repoRoot: body.repoRoot, filePath: item.filePath });
-          }
-          return makeBatchDiffResponse(body.files);
+
+        s.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            etag: 'etag-1',
+            repos: [
+              {
+                name: 'repo',
+                repoRoot: '/repo',
+                branch: 'feat/test',
+                headSha: 'aaaaaaa111111111111111111111111111111111',
+              },
+              {
+                name: 'repo-b',
+                repoRoot: '/repo-b',
+                branch: 'main',
+                headSha: 'ddddddd444444444444444444444444444444444',
+              },
+            ],
+            files: [makeFile({ path: 'src/a.ts', contentHash: 'hash-a-v1' })],
+          }),
+        );
+        return s.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        for (const item of body.files) {
+          diffRequests.push({ repoRoot: body.repoRoot, filePath: item.filePath });
         }
-        return jsonResponse({}, 404);
-      },
-    );
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -1009,27 +984,25 @@ describe('App integration (SSE & batched diffs)', () => {
     const streams: MockSseStream[] = [];
     let shouldFailStream = false;
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const req = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
-          streamRequests.push(req);
-          if (shouldFailStream) {
-            return jsonResponse({ error: 'Temporary failure' }, 500);
-          }
-          const s = createMockSseStream(init?.signal);
-          streams.push(s);
-          s.pushEvent('snapshot', makeSnapshot({ etag: `etag-${streams.length}` }));
-          return s.response;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const req = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+        streamRequests.push(req);
+        if (shouldFailStream) {
+          return jsonResponse({ error: 'Temporary failure' }, 500);
         }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+        const s = createMockSseStream(init?.signal);
+        streams.push(s);
+        s.pushEvent('snapshot', makeSnapshot({ etag: `etag-${streams.length}` }));
+        return s.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -1123,48 +1096,46 @@ describe('App integration (SSE & batched diffs)', () => {
       exportJsonPath: '/tmp/r1.json',
     };
     const snapshotCalls: unknown[] = [];
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
-          const s = createMockSseStream(init?.signal);
-          s.pushEvent(
-            'snapshot',
-            makeSnapshot({
-              etag: body.compareRoundId ? 'etag-round' : 'etag-main',
-              rounds: [round],
-              baseRefInfo: body.compareRoundId
-                ? {
-                    baseRef: 'round-1',
-                    baseSha: round.postReviewSha,
-                    source: 'round',
-                    availableRefs: ['main', 'develop'],
-                  }
-                : {
-                    baseRef: 'main',
-                    baseSha: 'bbbbbbb222222222222222222222222222222222',
-                    source: 'merge-base',
-                    availableRefs: ['main', 'develop'],
-                  },
-            }),
-          );
-          return s.response;
-        }
-        if (url === '/api/review/base-ref') {
-          return jsonResponse({ ok: true });
-        }
-        if (url === '/api/review/snapshot') {
-          snapshotCalls.push(JSON.parse(String(init?.body ?? '{}')));
-          return jsonResponse(makeSnapshot({ etag: 'etag-stale' }));
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as ReviewStreamRequest;
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            etag: body.compareRoundId ? 'etag-round' : 'etag-main',
+            rounds: [round],
+            baseRefInfo: body.compareRoundId
+              ? {
+                  baseRef: 'round-1',
+                  baseSha: round.postReviewSha,
+                  source: 'round',
+                  availableRefs: ['main', 'develop'],
+                }
+              : {
+                  baseRef: 'main',
+                  baseSha: 'bbbbbbb222222222222222222222222222222222',
+                  source: 'merge-base',
+                  availableRefs: ['main', 'develop'],
+                },
+          }),
+        );
+        return s.response;
+      }
+      if (url === '/api/review/base-ref') {
+        return jsonResponse({ ok: true });
+      }
+      if (url === '/api/review/snapshot') {
+        snapshotCalls.push(JSON.parse(String(init?.body ?? '{}')));
+        return jsonResponse(makeSnapshot({ etag: 'etag-stale' }));
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -1213,71 +1184,69 @@ describe('App integration (SSE & batched diffs)', () => {
     const streams: MockSseStream[] = [];
     const snapshotRepos: Array<string | null | undefined> = [];
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const s = createMockSseStream(init?.signal);
-          streams.push(s);
-          s.pushEvent(
-            'snapshot',
-            makeSnapshot({
-              etag: 'etag-repo-a',
-              repos: [
-                {
-                  name: 'repo-a',
-                  repoRoot: '/repo-a',
-                  branch: 'main',
-                  headSha: 'aaaaaaa111111111111111111111111111111111',
-                },
-                {
-                  name: 'repo-b',
-                  repoRoot: '/repo-b',
-                  branch: 'main',
-                  headSha: 'ccccccc333333333333333333333333333333333',
-                },
-              ],
-              activeRepo: {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        streams.push(s);
+        s.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            etag: 'etag-repo-a',
+            repos: [
+              {
                 name: 'repo-a',
                 repoRoot: '/repo-a',
                 branch: 'main',
                 headSha: 'aaaaaaa111111111111111111111111111111111',
               },
-              baseRefInfo: {
-                baseRef: 'main',
-                baseSha: 'bbbbbbb222222222222222222222222222222222',
-                source: 'merge-base',
-                availableRefs: ['main', 'develop'],
-              },
-            }),
-          );
-          return s.response;
-        }
-        if (url === '/api/review/base-ref') {
-          return jsonResponse({ ok: true });
-        }
-        if (url === '/api/review/snapshot') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { repoRoot?: string | null };
-          snapshotRepos.push(body.repoRoot);
-          return jsonResponse(
-            makeSnapshot({
-              etag: 'etag-repo-b-2',
-              activeRepo: {
+              {
                 name: 'repo-b',
                 repoRoot: '/repo-b',
                 branch: 'main',
                 headSha: 'ccccccc333333333333333333333333333333333',
               },
-            }),
-          );
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+            ],
+            activeRepo: {
+              name: 'repo-a',
+              repoRoot: '/repo-a',
+              branch: 'main',
+              headSha: 'aaaaaaa111111111111111111111111111111111',
+            },
+            baseRefInfo: {
+              baseRef: 'main',
+              baseSha: 'bbbbbbb222222222222222222222222222222222',
+              source: 'merge-base',
+              availableRefs: ['main', 'develop'],
+            },
+          }),
+        );
+        return s.response;
+      }
+      if (url === '/api/review/base-ref') {
+        return jsonResponse({ ok: true });
+      }
+      if (url === '/api/review/snapshot') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { repoRoot?: string | null };
+        snapshotRepos.push(body.repoRoot);
+        return jsonResponse(
+          makeSnapshot({
+            etag: 'etag-repo-b-2',
+            activeRepo: {
+              name: 'repo-b',
+              repoRoot: '/repo-b',
+              branch: 'main',
+              headSha: 'ccccccc333333333333333333333333333333333',
+            },
+          }),
+        );
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -1331,34 +1300,32 @@ describe('App integration (SSE & batched diffs)', () => {
   it('shows base-ref failure only in combobox inline alert without duplicate global banner-error', async () => {
     window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const s = createMockSseStream(init?.signal);
-          s.pushEvent(
-            'snapshot',
-            makeSnapshot({
-              baseRefInfo: {
-                baseRef: 'main',
-                baseSha: 'bbbbbbb222222222222222222222222222222222',
-                source: 'merge-base',
-                availableRefs: ['main', 'develop'],
-              },
-            }),
-          );
-          return s.response;
-        }
-        if (url === '/api/review/base-ref') {
-          return jsonResponse({ error: 'Unknown git ref or commit: develop' }, 400);
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            baseRefInfo: {
+              baseRef: 'main',
+              baseSha: 'bbbbbbb222222222222222222222222222222222',
+              source: 'merge-base',
+              availableRefs: ['main', 'develop'],
+            },
+          }),
+        );
+        return s.response;
+      }
+      if (url === '/api/review/base-ref') {
+        return jsonResponse({ error: 'Unknown git ref or commit: develop' }, 400);
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -1384,31 +1351,29 @@ describe('App integration (SSE & batched diffs)', () => {
   it('ignores global shortcut p while focus is on open base-ref combobox trigger or clearBtn', async () => {
     window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const s = createMockSseStream(init?.signal);
-          s.pushEvent(
-            'snapshot',
-            makeSnapshot({
-              baseRefInfo: {
-                baseRef: 'main',
-                baseSha: 'bbbbbbb222222222222222222222222222222222',
-                source: 'merge-base',
-                availableRefs: ['main', 'develop'],
-              },
-            }),
-          );
-          return s.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            baseRefInfo: {
+              baseRef: 'main',
+              baseSha: 'bbbbbbb222222222222222222222222222222222',
+              source: 'merge-base',
+              availableRefs: ['main', 'develop'],
+            },
+          }),
+        );
+        return s.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -1431,15 +1396,14 @@ describe('App integration (SSE & batched diffs)', () => {
 
     // Type query to show clearBtn, focus clearBtn, press p
     const input = container.querySelector('input[role="combobox"]') as HTMLInputElement;
-    const nativeSetter = Object.getOwnPropertyDescriptor(
-      HTMLInputElement.prototype,
-      'value',
-    )?.set;
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
     await act(async () => {
       nativeSetter?.call(input, 'dev');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    const clearBtn = container.querySelector('button[aria-label="Clear search"]') as HTMLButtonElement;
+    const clearBtn = container.querySelector(
+      'button[aria-label="Clear search"]',
+    ) as HTMLButtonElement;
     expect(clearBtn).not.toBeNull();
     clearBtn.focus();
     await act(async () => {
@@ -1457,22 +1421,20 @@ describe('App integration (SSE & batched diffs)', () => {
     });
     const batchCalls: string[][] = [];
 
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const s = createMockSseStream(init?.signal);
-          s.pushEvent('snapshot', makeSnapshot({ files }));
-          return s.response;
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          batchCalls.push(body.files.map((f) => f.filePath));
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      },
-    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent('snapshot', makeSnapshot({ files }));
+        return s.response;
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        batchCalls.push(body.files.map((f) => f.filePath));
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
@@ -1492,6 +1454,7 @@ describe('App integration (SSE & batched diffs)', () => {
     vi.resetModules();
     let shouldFail = true;
     vi.doMock('./components/PlanDrawer', () => ({
+      // biome-ignore lint/correctness/noComponentHookFactories: test mock component capturing per-test shouldFail flag
       PlanDrawer: ({ open }: { open: boolean }) => {
         if (shouldFail) {
           throw new Error('Chunk load failed');
@@ -1685,7 +1648,12 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
     const blobRequests: Array<Record<string, unknown>> = [];
     const diffRequests: FileDiffsBatchRequest[] = [];
 
-    const pngFile = makeFile({ path: 'assets/logo.png', isBinary: true, additions: 0, deletions: 0 });
+    const pngFile = makeFile({
+      path: 'assets/logo.png',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+    });
     const renamedPng = makeFile({
       path: 'assets/new-banner.png',
       oldPath: 'assets/old-banner.png',
@@ -1710,8 +1678,18 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
       worktreePath: '/wt/worker-1',
       workerName: 'worker-1',
     });
-    const svgFile = makeFile({ path: 'assets/icon.svg', isBinary: false, additions: 2, deletions: 1 });
-    const binFile = makeFile({ path: 'assets/data.bin', isBinary: true, additions: 0, deletions: 0 });
+    const svgFile = makeFile({
+      path: 'assets/icon.svg',
+      isBinary: false,
+      additions: 2,
+      deletions: 1,
+    });
+    const binFile = makeFile({
+      path: 'assets/data.bin',
+      isBinary: true,
+      additions: 0,
+      deletions: 0,
+    });
     const tsFile = makeFile({ path: 'src/index.ts', isBinary: false, additions: 4, deletions: 1 });
 
     vi.stubGlobal(
@@ -1753,22 +1731,14 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
     expect(blobRequests.some((r) => r.filePath === 'assets/icon.svg')).toBe(true);
     expect(
       blobRequests.some(
-        (r) =>
-          r.filePath === 'assets/new-banner.png' &&
-          r.oldPath === 'assets/old-banner.png',
+        (r) => r.filePath === 'assets/new-banner.png' && r.oldPath === 'assets/old-banner.png',
       ),
     ).toBe(true);
     expect(
-      blobRequests.some(
-        (r) =>
-          r.filePath === 'assets/copy.png' && r.oldPath === 'assets/orig.png',
-      ),
+      blobRequests.some((r) => r.filePath === 'assets/copy.png' && r.oldPath === 'assets/orig.png'),
     ).toBe(true);
     expect(
-      blobRequests.some(
-        (r) =>
-          r.filePath === 'assets/wt.png' && r.worktreePath === '/wt/worker-1',
-      ),
+      blobRequests.some((r) => r.filePath === 'assets/wt.png' && r.worktreePath === '/wt/worker-1'),
     ).toBe(true);
 
     // /api/review/file-diffs was NEVER called for .png or .svg initially
@@ -2102,9 +2072,7 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
     let should401 = false;
     const blobCalls: string[] = [];
 
-    const filesBatch1 = [
-      makeFile({ path: 'assets/ok.png', isBinary: true, contentHash: 'ok-1' }),
-    ];
+    const filesBatch1 = [makeFile({ path: 'assets/ok.png', isBinary: true, contentHash: 'ok-1' })];
     const filesBatch2 = [
       makeFile({ path: 'assets/ok.png', isBinary: true, contentHash: 'ok-1' }),
       makeFile({ path: 'assets/f1.png', isBinary: true, contentHash: 'h1' }),
@@ -2121,10 +2089,7 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
         const url = String(input);
         if (url === '/api/review/stream') {
           streamRef = createMockSseStream(init?.signal);
-          streamRef.pushEvent(
-            'snapshot',
-            makeSnapshot({ etag: 'etag-1', files: filesBatch1 }),
-          );
+          streamRef.pushEvent('snapshot', makeSnapshot({ etag: 'etag-1', files: filesBatch1 }));
           return streamRef.response;
         }
         if (url === '/api/review/file-blob') {
@@ -2152,10 +2117,7 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
     // Now enqueue 6 more images (exceeding MAX_CONCURRENT_IMAGE_LOADS=4) and return 401
     should401 = true;
     await act(async () => {
-      streamRef.pushEvent(
-        'snapshot',
-        makeSnapshot({ etag: 'etag-2', files: filesBatch2 }),
-      );
+      streamRef.pushEvent('snapshot', makeSnapshot({ etag: 'etag-2', files: filesBatch2 }));
     });
     await flushMicrotasks();
 
@@ -2332,8 +2294,7 @@ describe('App SSE diff memoization & stable callbacks', () => {
     expect(fileDiffCardRenderSpy.mock.calls.length).toBe(1);
     expect(eagerLoadScanSpy.mock.calls.length).toBe(0);
     expect(
-      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff
-        ?.name,
+      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff?.name,
     ).toBe('src/file-3.ts');
 
     // 4. Single-file inline comment edited SSE push -> 1 / 15 <FileDiff> re-render
@@ -2356,8 +2317,7 @@ describe('App SSE diff memoization & stable callbacks', () => {
     expect(fileDiffCardRenderSpy.mock.calls.length).toBe(1);
     expect(eagerLoadScanSpy.mock.calls.length).toBe(0);
     expect(
-      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff
-        ?.name,
+      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff?.name,
     ).toBe('src/file-3.ts');
 
     // 5. Single-file inline comment deleted SSE push -> 1 / 15 <FileDiff> re-render
@@ -2380,8 +2340,7 @@ describe('App SSE diff memoization & stable callbacks', () => {
     expect(fileDiffCardRenderSpy.mock.calls.length).toBe(1);
     expect(eagerLoadScanSpy.mock.calls.length).toBe(0);
     expect(
-      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff
-        ?.name,
+      (fileDiffRenderSpy.mock.calls[0]?.[0] as { fileDiff?: { name?: string } })?.fileDiff?.name,
     ).toBe('src/file-3.ts');
   });
 
@@ -2404,8 +2363,18 @@ describe('App SSE diff memoization & stable callbacks', () => {
     };
 
     const streams: MockSseStream[] = [];
-    const viewedPayloads: Array<{ repoRoot: string; branch: string; filePath: string; viewed: boolean }> = [];
-    const addCommentPayloads: Array<{ repoRoot: string; branch: string; filePath: string; body: string }> = [];
+    const viewedPayloads: Array<{
+      repoRoot: string;
+      branch: string;
+      filePath: string;
+      viewed: boolean;
+    }> = [];
+    const addCommentPayloads: Array<{
+      repoRoot: string;
+      branch: string;
+      filePath: string;
+      body: string;
+    }> = [];
 
     window.history.replaceState({}, '', '/?conversationId=c1&repo=/repo-a');
 
@@ -2778,9 +2747,7 @@ describe('App SSE diff memoization & stable callbacks', () => {
     });
     await flushMicrotasks();
 
-    expect(deleteCalls).toEqual([
-      { repoRoot: '/repo', branch: 'feat/test', id: 'c-life-1' },
-    ]);
+    expect(deleteCalls).toEqual([{ repoRoot: '/repo', branch: 'feat/test', id: 'c-life-1' }]);
     expect(container.textContent).not.toContain('Updated inline note');
   });
 });

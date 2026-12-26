@@ -37,9 +37,7 @@ function makeFile(overrides: Partial<DiffFileSummary> & { path: string }): DiffF
   };
 }
 
-function makeCommit(
-  overrides: Partial<CommitInfo> & { sha: string; files: string[] },
-): CommitInfo {
+function makeCommit(overrides: Partial<CommitInfo> & { sha: string; files: string[] }): CommitInfo {
   return {
     shortSha: overrides.sha.slice(0, 7),
     subject: 'commit',
