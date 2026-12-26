@@ -3630,7 +3630,7 @@ describe('review router and standalone server', () => {
       assert.equal(revInit.event, 'snapshot');
       assert.equal(revInit.data.worktrees.length, 1);
       assert.equal(revInit.data.latestSeq, 1);
-      assert.equal(revInit.data.deltaEntries.length, 1);
+      assert.deepEqual(revInit.data.deltaEntries, []);
 
       const sumCtrl = new AbortController();
       const sumResp = await fetch(`${srvUrl}/api/launcher/stream`, {
@@ -4083,6 +4083,249 @@ describe('review router and standalone server', () => {
     } finally {
       hub2.close();
       await new Promise((resolve) => srv2.close(() => resolve()));
+    }
+  });
+
+  test('29. POST /api/review/snapshot omits deltaEntries while preserving latestSeq and swarm', async () => {
+    const tmpRepo = makeTempDir('agy-router-nodelta-repo-');
+    const tmpAppData = makeTempDir('agy-router-nodelta-appdata-');
+    const tmpData = makeTempDir('agy-router-nodelta-data-');
+    tmpRoots.push(tmpRepo, tmpAppData, tmpData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    const repoShas = initFixtureRepo(realTmpRepo);
+
+    const activeConvId = '88888888-1111-2222-3333-444444444444';
+    const noRepoConvId = '88888888-5555-6666-7777-888888888888';
+
+    for (const cid of [activeConvId, noRepoConvId]) {
+      const swarmDir = path.join(tmpAppData, 'brain', cid, '.system_generated', 'swarm');
+      fs.mkdirSync(swarmDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(swarmDir, 'swarm.json'),
+        JSON.stringify({
+          version: 1,
+          backend: 'native',
+          swarm_id: `swarm-${cid.slice(0, 4)}`,
+          created_at: '2026-01-01T00:00:00Z',
+        }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(swarmDir, 'plan.json'),
+        JSON.stringify({
+          goal: { title: 'No-Delta Plan', line: 'Keep snapshots lean' },
+          tasks: { 'api-worker': 'Implement API' },
+          threads: [{ id: 'wave-1', title: 'Wave 1', goal: 'Build API', tasks: ['api-worker'] }],
+        }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(swarmDir, 'members.json'),
+        JSON.stringify({
+          title: 'No-Delta Swarm',
+          members: {
+            'api-worker': { role: 'worker', phase: 'DONE', workspace_mode: 'inherit' },
+          },
+        }),
+        'utf8',
+      );
+      const entries = [
+        {
+          seq: 1,
+          agent: 'coordinator',
+          time: '2026-01-01T00:00:01Z',
+          kind: 'brief',
+          text: '@api-worker Build the API.',
+        },
+        {
+          seq: 2,
+          agent: 'api-worker',
+          time: '2026-01-01T00:00:02Z',
+          kind: 'status',
+          text: 'Completed implementation.',
+        },
+        {
+          seq: 3,
+          agent: 'coordinator',
+          time: '2026-01-01T00:00:03Z',
+          text: `gate: base=${repoShas.baseSha.slice(0, 7)} wave=wave-1 landed: api-worker=${repoShas.planSha.slice(0, 7)}`,
+        },
+      ];
+      fs.writeFileSync(
+        path.join(swarmDir, 'board.jsonl'),
+        `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+        'utf8',
+      );
+    }
+
+    const router = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+
+    try {
+      const snapHandler = router.postRoutes.get('/api/review/snapshot');
+
+      // No active repo preserves schema with deltaEntries: [] and real latestSeq
+      const resNoRepo = await snapHandler({
+        conversationId: noRepoConvId,
+      });
+      assert.equal(resNoRepo.status, 200);
+      const bodyNoRepo = JSON.parse(resNoRepo.body.toString('utf8'));
+      assert.equal(bodyNoRepo.activeRepo, null);
+      assert.deepEqual(bodyNoRepo.deltaEntries, []);
+      assert.equal(bodyNoRepo.latestSeq, 3);
+      assert.equal(bodyNoRepo.swarm.active, true);
+
+      await router.postRoutes.get('/api/context')({
+        conversationId: activeConvId,
+        workspaceUris: [`file://${realTmpRepo}`],
+      });
+
+      // Active repo without sinceSeq
+      const resNoSince = await snapHandler({
+        conversationId: activeConvId,
+        repoRoot: realTmpRepo,
+      });
+      assert.equal(resNoSince.status, 200);
+      const bodyNoSince = JSON.parse(resNoSince.body.toString('utf8'));
+      assert.deepEqual(bodyNoSince.deltaEntries, []);
+      assert.equal(bodyNoSince.latestSeq, 3);
+      assert.equal(bodyNoSince.swarm.active, true);
+      assert.equal(bodyNoSince.swarm.goal.title, 'No-Delta Plan');
+      assert.equal(bodyNoSince.swarm.members['api-worker']?.phase, 'DONE');
+      assert.equal(bodyNoSince.swarm.briefs['api-worker']?.text, '@api-worker Build the API.');
+
+      // Active repo with optional sinceSeq still accepted
+      const resWithSince = await snapHandler({
+        conversationId: activeConvId,
+        repoRoot: realTmpRepo,
+        sinceSeq: 1,
+      });
+      assert.equal(resWithSince.status, 200);
+      const bodyWithSince = JSON.parse(resWithSince.body.toString('utf8'));
+      assert.deepEqual(bodyWithSince.deltaEntries, []);
+      assert.equal(bodyWithSince.latestSeq, 3);
+    } finally {
+      router.close();
+    }
+  });
+
+  test('30. POST /api/review/stream emits empty deltaEntries on initial and updated SSE snapshot events', {
+    timeout: 15_000,
+  }, async () => {
+    const tmpRepo = makeTempDir('agy-router-nodelta-sse-repo-');
+    const tmpAppData = makeTempDir('agy-router-nodelta-sse-appdata-');
+    const tmpData = makeTempDir('agy-router-nodelta-sse-data-');
+    tmpRoots.push(tmpRepo, tmpAppData, tmpData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+
+    const streamConvId = '99999999-1111-2222-3333-444444444444';
+    const swarmDir = path.join(tmpAppData, 'brain', streamConvId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'swarm.json'),
+      JSON.stringify({
+        version: 1,
+        backend: 'native',
+        swarm_id: 'sse-nodelta-swarm',
+        created_at: '2026-01-01T00:00:00Z',
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'SSE No-Delta Swarm',
+        members: {
+          'worker-1': { role: 'worker', phase: 'WORKING', workspace_mode: 'inherit' },
+        },
+      }),
+      'utf8',
+    );
+    const boardPath = path.join(swarmDir, 'board.jsonl');
+    fs.writeFileSync(
+      boardPath,
+      `${[
+        JSON.stringify({ seq: 1, agent: 'coordinator', text: 'start' }),
+        JSON.stringify({ seq: 2, agent: 'worker-1', text: 'in progress' }),
+      ].join('\n')}\n`,
+      'utf8',
+    );
+
+    const hub = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const router = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        srvUrl,
+        '/api/context',
+        { conversationId: streamConvId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      const ctrl = new AbortController();
+      const resp = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: streamConvId, repoRoot: realTmpRepo }),
+        signal: ctrl.signal,
+      });
+      assert.equal(resp.status, 200);
+      const reader = readSseEvents(resp);
+
+      const initEvt = await reader.next();
+      assert.equal(initEvt.event, 'snapshot');
+      assert.deepEqual(initEvt.data.deltaEntries, []);
+      assert.equal(initEvt.data.latestSeq, 2);
+      assert.equal(initEvt.data.swarm.active, true);
+
+      // Append a new board.jsonl entry and verify the updated SSE snapshot event
+      fs.appendFileSync(
+        boardPath,
+        `${JSON.stringify({ seq: 3, agent: 'worker-1', text: 'done' })}\n`,
+        'utf8',
+      );
+      hub.notifyMutation({ scope: 'swarm', repoRoot: realTmpRepo });
+
+      const nextEvt = await reader.next();
+      assert.equal(nextEvt.event, 'snapshot');
+      assert.deepEqual(nextEvt.data.deltaEntries, []);
+      assert.equal(nextEvt.data.latestSeq, 3);
+      assert.equal(nextEvt.data.swarm.active, true);
+
+      ctrl.abort();
+      await reader.close();
+    } finally {
+      hub.close();
+      await new Promise((resolve) => srv.close(() => resolve()));
     }
   });
 });
