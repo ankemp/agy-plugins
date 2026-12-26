@@ -304,7 +304,6 @@ export function createChangeHub({
     if (!degradedFallbackTimer) {
       degradedFallbackTimer = setInterval(() => {
         if (closed) return;
-        let delivered = false;
         const targets = [];
         for (const sub of subscribers) {
           if (sub.degraded && !sub.unsubscribed) {
@@ -318,16 +317,11 @@ export function createChangeHub({
         }
         rev += 1;
         for (const sub of targets) {
-          delivered = true;
           try {
             sub.onEvent({ rev, scopes: ['git'], degraded: true });
           } catch {
             // ignore
           }
-        }
-        if (!delivered && degradedFallbackTimer) {
-          clearInterval(degradedFallbackTimer);
-          degradedFallbackTimer = null;
         }
       }, degradedFallbackMs);
       degradedFallbackTimer.unref?.();

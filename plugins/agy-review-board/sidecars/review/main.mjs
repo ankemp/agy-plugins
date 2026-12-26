@@ -23,10 +23,6 @@ const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
 const __dirname = import.meta.dirname;
 
-function buildMockPreloadJs(uiToken = '') {
-  return createMockPreloadScript({ token: uiToken, includeUi: true, includeAuth: true });
-}
-
 function sendDescriptor(res, desc, req) {
   sendGzippableResponse(req, res, {
     statusCode: desc.status || 200,
@@ -224,7 +220,11 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
  * @returns {Promise<import('node:http').Server>}
  */
 export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
-  const mockPreloadJs = buildMockPreloadJs(uiToken);
+  const mockPreloadJs = createMockPreloadScript({
+    token: uiToken,
+    includeUi: true,
+    includeAuth: true,
+  });
   const server = createServer();
 
   attachRouterHttpHandler(server, {
