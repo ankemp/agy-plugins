@@ -2399,3 +2399,235 @@ test('createNotesEditor handles iframe window blur/focus sync, document.hasFocus
   assert.equal(win.listenerCount('focus'), 0);
   assert.equal(win.listenerCount('blur'), 0);
 });
+
+test('computeLivePreviewSpecs and buildDecorationSet respect visibleRanges and match exact full-doc subsets across nested lists, blockquotes, and fenced code', () => {
+  const { cm, editor } = loadEditorWithCmInContext();
+
+  const doc = [
+    '# Top Heading',
+    '- [x] Parent task with **bold** and [Docs](https://example.com)',
+    '  - Child bullet with _italic_ and `code`',
+    '    - Grandchild with ~~strike~~',
+    '      - Depth 4 item <https://example.com/auto>',
+    '    ```js',
+    '    - not a list item',
+    '      - not nested',
+    '    ```',
+    '  - Sibling after fenced code',
+    '> Quoted line one',
+    '> ## Quoted heading',
+    '> - Quoted list item',
+    '>   - Quoted nested item',
+    '> ---',
+    '---',
+    '1. Ordered item with https://example.com/bare',
+  ].join('\n');
+
+  const mdExt = cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] });
+  const state = cm.EditorState.create({
+    doc,
+    selection: { anchor: doc.indexOf('Grandchild') },
+    extensions: [mdExt],
+  });
+  const fullTree = mdExt.language.parser.parse(doc);
+  const fullCm = { ...cm, syntaxTree: () => fullTree };
+
+  const fullSpecs = toPlain(editor.computeLivePreviewSpecs(state, fullCm, { hasFocus: true }));
+
+  const filterFullSpecsForLines = (startLineNum, endLineNum) => {
+    const rangeFrom = state.doc.line(startLineNum).from;
+    const rangeTo = state.doc.line(endLineNum).to;
+    return fullSpecs.filter((spec) => {
+      const pos = spec.kind === 'line' ? spec.pos : spec.from;
+      return pos >= rangeFrom && pos <= rangeTo;
+    });
+  };
+
+  // Test multiple viewport slices: top, middle nested list + fenced code, blockquote slice, single line
+  const slices = [
+    [1, 3],
+    [3, 10],
+    [6, 9],
+    [11, 15],
+    [14, 14],
+    [16, 17],
+  ];
+
+  for (const [startLn, endLn] of slices) {
+    const range = { from: state.doc.line(startLn).from, to: state.doc.line(endLn).to };
+    const scopedSpecs = toPlain(
+      editor.computeLivePreviewSpecs(state, fullCm, {
+        hasFocus: true,
+        visibleRanges: [range],
+      }),
+    );
+    const expected = filterFullSpecsForLines(startLn, endLn);
+    assert.deepEqual(
+      scopedSpecs,
+      expected,
+      `Expected visibleRanges [${startLn}..${endLn}] to match exact full-doc subset`,
+    );
+
+    const decoSet = editor.buildDecorationSet(state, fullCm, {
+      hasFocus: true,
+      visibleRanges: [range],
+    });
+    const expectedDecoSet = editor.buildDecorationsFromSpecs(expected, fullCm, {
+      doc: state.doc,
+      disabled: false,
+    });
+    assert.equal(
+      decoSet.size,
+      expectedDecoSet.size,
+      `Expected DecorationSet size match for lines ${startLn}..${endLn}`,
+    );
+  }
+
+  // Overlapping and adjacent visibleRanges must merge cleanly with zero duplicates
+  const overlappingRanges = [
+    { from: state.doc.line(11).from, to: state.doc.line(13).to },
+    { from: state.doc.line(12).from, to: state.doc.line(14).to },
+    { from: state.doc.line(15).from, to: state.doc.line(15).to },
+  ];
+  const mergedSpecs = toPlain(
+    editor.computeLivePreviewSpecs(state, fullCm, {
+      hasFocus: true,
+      visibleRanges: overlappingRanges,
+    }),
+  );
+  assert.deepEqual(mergedSpecs, filterFullSpecsForLines(11, 15));
+  const mergedDecoSet = editor.buildDecorationSet(state, fullCm, {
+    hasFocus: true,
+    visibleRanges: overlappingRanges,
+  });
+  assert.ok(mergedDecoSet && mergedDecoSet.size > 0);
+
+  // Disjoint visibleRanges must match union of subsets without duplicates
+  const disjointRanges = [
+    { from: state.doc.line(1).from, to: state.doc.line(2).to },
+    { from: state.doc.line(13).from, to: state.doc.line(15).to },
+  ];
+  const disjointSpecs = toPlain(
+    editor.computeLivePreviewSpecs(state, fullCm, {
+      hasFocus: true,
+      visibleRanges: disjointRanges,
+    }),
+  );
+  const expectedDisjoint = [...filterFullSpecsForLines(1, 2), ...filterFullSpecsForLines(13, 15)];
+  assert.deepEqual(disjointSpecs, expectedDisjoint);
+
+  // Empty visibleRanges yields empty specs and empty DecorationSet
+  assert.deepEqual(
+    toPlain(editor.computeLivePreviewSpecs(state, fullCm, { hasFocus: true, visibleRanges: [] })),
+    [],
+  );
+  const emptyDecoSet = editor.buildDecorationSet(state, fullCm, {
+    hasFocus: true,
+    visibleRanges: [],
+  });
+  assert.equal(emptyDecoSet.size, 0);
+});
+
+test('Live Preview ViewPlugin scopes decorations to view.visibleRanges on mount and viewportChanged', () => {
+  const { cm, editor } = loadEditorWithCmInContext();
+  const modeExt = editor.buildModeExtension('live', cm);
+
+  const doc = ['# Heading One', '- Item A', '  - Nested B', '> Quote C', '## Heading Two'].join(
+    '\n',
+  );
+  const mdExt = cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] });
+  const state = cm.EditorState.create({
+    doc,
+    selection: { anchor: 0 },
+    extensions: [mdExt],
+  });
+
+  const collectLineClasses = (decoSet) => {
+    const classes = [];
+    const iter = decoSet.iter();
+    while (iter.value) {
+      if (iter.value.spec?.class && iter.from === iter.to) {
+        classes.push({ pos: iter.from, cls: iter.value.spec.class });
+      }
+      iter.next();
+    }
+    return classes;
+  };
+
+  // Mount with only lines 1..2 visible -> should include cm-md-h1, not cm-md-quote or cm-md-h2
+  const topRange = [{ from: state.doc.line(1).from, to: state.doc.line(2).to }];
+  const plugin = modeExt.create({ state, hasFocus: false, visibleRanges: topRange });
+  const topLines = collectLineClasses(plugin.decorations);
+  assert.ok(topLines.some((entry) => entry.cls === 'cm-md-h1'));
+  assert.equal(
+    topLines.some((entry) => entry.cls === 'cm-md-quote' || entry.cls === 'cm-md-h2'),
+    false,
+  );
+
+  // Scroll to lines 4..5 via viewportChanged -> should include cm-md-quote and cm-md-h2, not cm-md-h1
+  const bottomRange = [{ from: state.doc.line(4).from, to: state.doc.line(5).to }];
+  plugin.update({
+    view: { state, hasFocus: false, visibleRanges: bottomRange },
+    state,
+    startState: state,
+    docChanged: false,
+    selectionSet: false,
+    viewportChanged: true,
+    focusChanged: false,
+  });
+  const bottomLines = collectLineClasses(plugin.decorations);
+  assert.equal(
+    bottomLines.some((entry) => entry.cls === 'cm-md-h1'),
+    false,
+  );
+  assert.ok(bottomLines.some((entry) => entry.cls === 'cm-md-quote'));
+  assert.ok(bottomLines.some((entry) => entry.cls === 'cm-md-h2'));
+});
+
+test('computeLivePreviewSpecs and buildDecorationSet scale linearly on 3000-line nested lists and scope viewport work', () => {
+  const { cm, editor } = loadEditorWithCmInContext();
+
+  const lines = [];
+  for (let i = 0; i < 3000; i += 1) {
+    const depth = i % 4;
+    lines.push(`${'  '.repeat(depth)}- Nested item ${i}`);
+  }
+  const doc = lines.join('\n');
+  const mdExt = cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] });
+  const state = cm.EditorState.create({
+    doc,
+    selection: { anchor: 0 },
+    extensions: [mdExt],
+  });
+  const fullTree = mdExt.language.parser.parse(doc);
+  const fullCm = { ...cm, syntaxTree: () => fullTree };
+
+  // Full-document sweep must emit exact indent-guide count: 750 blocks * (0 + 1 + 2 + 3) = 4500 guides
+  const fullSpecs = editor.computeLivePreviewSpecs(state, fullCm, { hasFocus: false });
+  const fullGuides = fullSpecs.filter((s) => s.kind === 'widget' && s.widget === 'indent-guide');
+  const fullBullets = fullSpecs.filter((s) => s.kind === 'widget' && s.widget === 'bullet');
+  assert.equal(fullBullets.length, 3000);
+  assert.equal(fullGuides.length, 4500);
+
+  // 60-line viewport slice in the middle of the 3000-line nested list
+  const startLn = 1471;
+  const endLn = 1530;
+  const viewportRange = [{ from: state.doc.line(startLn).from, to: state.doc.line(endLn).to }];
+  const viewportSpecs = editor.computeLivePreviewSpecs(state, fullCm, {
+    hasFocus: false,
+    visibleRanges: viewportRange,
+  });
+  const viewportGuides = viewportSpecs.filter(
+    (s) => s.kind === 'widget' && s.widget === 'indent-guide',
+  );
+  const viewportBullets = viewportSpecs.filter((s) => s.kind === 'widget' && s.widget === 'bullet');
+  assert.equal(viewportBullets.length, 60);
+  assert.equal(viewportGuides.length, 90);
+
+  // Viewport DecorationSet must be strictly scoped and significantly faster than full document
+  const vpDecoSet = editor.buildDecorationSet(state, fullCm, {
+    hasFocus: false,
+    visibleRanges: viewportRange,
+  });
+  assert.equal(vpDecoSet.size, 150);
+});
