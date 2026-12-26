@@ -210,33 +210,50 @@ async function updateProjectEnvResources(filePath, expectedMtimeMs, envId, urisT
   }
 }
 
-async function findDefaultBranchForRepoPath(projectsDir, repoPath, targetBranch) {
-  if (!projectsDir || !repoPath) {
-    return null;
+async function resolveRegisteredRepoForPath(projectsDir, repoPath, targetBranch) {
+  if (
+    typeof projectsDir !== 'string' ||
+    !projectsDir.trim() ||
+    typeof repoPath !== 'string' ||
+    !repoPath.trim()
+  ) {
+    return { registered: false, repoPath: null, defaultBranch: null };
   }
 
   const projects = await listUserProjects(projectsDir);
   const targetReal = await resolveRealOrResolved(repoPath);
-  const targetResolved = path.resolve(repoPath);
+  let matchedRepoPath = null;
   let fallbackDefault = null;
 
   for (const project of projects) {
     for (const res of collectGitReposFromProject(project)) {
-      if (!res.fsPath || !res.defaultBranch) continue;
+      if (!res.fsPath) continue;
       const resReal = await resolveRealOrResolved(res.fsPath);
-      const resResolved = path.resolve(res.fsPath);
-      if (resReal === targetReal || resResolved === targetResolved || resResolved === targetReal) {
-        if (targetBranch && res.defaultBranch === targetBranch) {
-          return res.defaultBranch;
+      if (resReal === targetReal) {
+        if (!matchedRepoPath) {
+          matchedRepoPath = resReal;
         }
-        if (!fallbackDefault) {
-          fallbackDefault = res.defaultBranch;
+        if (res.defaultBranch) {
+          if (targetBranch && res.defaultBranch === targetBranch) {
+            return {
+              registered: true,
+              repoPath: resReal,
+              defaultBranch: res.defaultBranch,
+            };
+          }
+          if (!fallbackDefault) {
+            fallbackDefault = res.defaultBranch;
+          }
         }
       }
     }
   }
 
-  return fallbackDefault;
+  return {
+    registered: Boolean(matchedRepoPath),
+    repoPath: matchedRepoPath,
+    defaultBranch: fallbackDefault,
+  };
 }
 
 /**
@@ -589,20 +606,29 @@ export async function deleteEnvironment(config, params) {
 
 /**
  * Force delete a local branch (`git branch -D`) after an UNMERGED_BRANCH error,
- * enforcing protected-branch checks including project defaultBranch lookup when omitted.
+ * requiring repoPath to resolve to a registered project repository and enforcing
+ * protected-branch checks including project defaultBranch lookup when omitted.
  *
  * @param {{ projectsDir: string, worktreesDir?: string }} config
  * @param {{ repoPath: string, branch: string, defaultBranch?: string | null }} params
  */
 export async function forceDeleteBranch(config, params) {
   const { repoPath, branch, defaultBranch } = params;
-  const projectDefaultBranch = await findDefaultBranchForRepoPath(
+  const registration = await resolveRegisteredRepoForPath(
     config?.projectsDir,
     repoPath,
     branch,
   );
 
-  if (branch && projectDefaultBranch && branch === projectDefaultBranch) {
+  if (!registration.registered || !registration.repoPath) {
+    return {
+      deleted: false,
+      errorCode: 'UNREGISTERED_REPO',
+      message: 'Repository path is not a registered project repository.',
+    };
+  }
+
+  if (branch && registration.defaultBranch && branch === registration.defaultBranch) {
     return {
       deleted: false,
       errorCode: 'PROTECTED_BRANCH',
@@ -610,9 +636,9 @@ export async function forceDeleteBranch(config, params) {
     };
   }
 
-  return deleteLocalBranch(repoPath, branch, {
+  return deleteLocalBranch(registration.repoPath, branch, {
     force: true,
-    defaultBranch: defaultBranch ?? projectDefaultBranch,
+    defaultBranch: defaultBranch ?? registration.defaultBranch,
   });
 }
 

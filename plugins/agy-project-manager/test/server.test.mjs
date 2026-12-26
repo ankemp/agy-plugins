@@ -644,3 +644,109 @@ test('list_projects parity includes archived cleanup projects, whitespace projec
     await sb.cleanup();
   }
 });
+
+test('app_delete_environment forceBranchOnly rejects unregistered repos and symlink escapes while allowing registered repos with null defaultBranch', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const regNoDefault = await createGitRepoWithWorktree(sb, 'reg-null-srv', 'wt_srv_reg');
+    await execFile('git', ['-C', regNoDefault.repoPath, 'checkout', '-b', 'unmerged-ok']);
+    await fs.writeFile(path.join(regNoDefault.repoPath, 'f.txt'), 'unmerged\n');
+    await execFile('git', ['-C', regNoDefault.repoPath, 'add', 'f.txt']);
+    await execFile('git', ['-C', regNoDefault.repoPath, 'commit', '-m', 'unmerged commit']);
+    await execFile('git', ['-C', regNoDefault.repoPath, 'checkout', 'main']);
+
+    const unregRepo = await createGitRepoWithWorktree(sb, 'unreg-srv', 'wt_srv_unreg');
+    await execFile('git', ['-C', unregRepo.repoPath, 'checkout', '-b', 'canary-branch']);
+    await fs.writeFile(path.join(unregRepo.repoPath, 'c.txt'), 'canary\n');
+    await execFile('git', ['-C', unregRepo.repoPath, 'add', 'c.txt']);
+    await execFile('git', ['-C', unregRepo.repoPath, 'commit', '-m', 'canary commit']);
+    await execFile('git', ['-C', unregRepo.repoPath, 'checkout', 'main']);
+
+    const escapeLink = path.join(sb.rootDir, 'unreg-srv-symlink');
+    await fs.symlink(unregRepo.repoPath, escapeLink);
+
+    await writeProjectJson(sb.projectsDir, 'p-srv-reg.json', {
+      id: 'p-srv-reg',
+      name: 'srv-registered',
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(regNoDefault.repoPath) } }],
+      },
+      environments: { environments: [] },
+    });
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+    });
+
+    try {
+      const unregRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath: unregRepo.repoPath,
+          branch: 'canary-branch',
+        },
+      });
+      assert.equal(unregRes.isError, true);
+      assert.equal(unregRes.structuredContent.ok, false);
+      assert.equal(unregRes.structuredContent.deleted, false);
+      assert.equal(unregRes.structuredContent.errorCode, 'UNREGISTERED_REPO');
+      assert.match(unregRes.content[0].text, /not a registered project repository/i);
+
+      const symlinkRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath: escapeLink,
+          branch: 'canary-branch',
+        },
+      });
+      assert.equal(symlinkRes.isError, true);
+      assert.equal(symlinkRes.structuredContent.deleted, false);
+      assert.equal(symlinkRes.structuredContent.errorCode, 'UNREGISTERED_REPO');
+
+      const { stdout: canaryBranch } = await execFile('git', [
+        '-C',
+        unregRepo.repoPath,
+        'branch',
+        '--list',
+        'canary-branch',
+      ]);
+      assert.equal(canaryBranch.trim(), 'canary-branch');
+
+      const protectedRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath: regNoDefault.repoPath,
+          branch: 'main',
+        },
+      });
+      assert.equal(protectedRes.isError ?? false, false);
+      assert.equal(protectedRes.structuredContent.deleted, false);
+      assert.equal(protectedRes.structuredContent.errorCode, 'PROTECTED_BRANCH');
+
+      const regRes = await conn.client.callTool({
+        name: 'app_delete_environment',
+        arguments: {
+          forceBranchOnly: true,
+          repoPath: regNoDefault.repoPath,
+          branch: 'unmerged-ok',
+        },
+      });
+      assert.equal(regRes.isError ?? false, false);
+      assert.equal(regRes.structuredContent.ok, true);
+      assert.equal(regRes.structuredContent.deleted, true);
+    } finally {
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+

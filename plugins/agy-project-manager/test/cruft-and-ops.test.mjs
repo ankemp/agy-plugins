@@ -614,3 +614,122 @@ test('getFullState attaches per-project conversations, timestamps, hasCleanup, a
     await sb.cleanup();
   }
 });
+
+test('forceDeleteBranch rejects unregistered repos, missing projectsDir, and symlink escapes while allowing registered symlink aliases and null defaultBranch', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const regWithDefault = await createGitRepoWithWorktree(sb, 'reg-default', 'wt_reg_def');
+    await execFile('git', ['-C', regWithDefault.repoPath, 'branch', 'develop', 'main']);
+    await execFile('git', ['-C', regWithDefault.repoPath, 'checkout', '-b', 'alias-unmerged']);
+    await fs.writeFile(path.join(regWithDefault.repoPath, 'alias.txt'), 'unmerged\n');
+    await execFile('git', ['-C', regWithDefault.repoPath, 'add', 'alias.txt']);
+    await execFile('git', ['-C', regWithDefault.repoPath, 'commit', '-m', 'unmerged commit']);
+    await execFile('git', ['-C', regWithDefault.repoPath, 'checkout', 'main']);
+
+    const regNoDefault = await createGitRepoWithWorktree(sb, 'reg-null-default', 'wt_reg_null');
+    await execFile('git', ['-C', regNoDefault.repoPath, 'checkout', '-b', 'null-default-feature']);
+    await fs.writeFile(path.join(regNoDefault.repoPath, 'null-def.txt'), 'unmerged\n');
+    await execFile('git', ['-C', regNoDefault.repoPath, 'add', 'null-def.txt']);
+    await execFile('git', ['-C', regNoDefault.repoPath, 'commit', '-m', 'unmerged commit']);
+    await execFile('git', ['-C', regNoDefault.repoPath, 'checkout', 'main']);
+
+    const unregRepo = await createGitRepoWithWorktree(sb, 'unregistered', 'wt_unreg');
+    await execFile('git', ['-C', unregRepo.repoPath, 'checkout', '-b', 'canary-branch']);
+    await fs.writeFile(path.join(unregRepo.repoPath, 'canary.txt'), 'keep me\n');
+    await execFile('git', ['-C', unregRepo.repoPath, 'add', 'canary.txt']);
+    await execFile('git', ['-C', unregRepo.repoPath, 'commit', '-m', 'canary commit']);
+    await execFile('git', ['-C', unregRepo.repoPath, 'checkout', 'main']);
+
+    await writeProjectJson(sb.projectsDir, 'p-reg.json', {
+      id: 'p-reg',
+      name: 'registered-project',
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(regWithDefault.repoPath), defaultBranch: 'develop' } },
+          { gitFolder: { folderUri: pathToFileUri(regNoDefault.repoPath) } },
+        ],
+      },
+      environments: { environments: [] },
+    });
+
+    const config = { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir };
+
+    // 1. Unregistered repository is rejected and branch remains intact
+    const unregRes = await forceDeleteBranch(config, {
+      repoPath: unregRepo.repoPath,
+      branch: 'canary-branch',
+    });
+    assert.deepEqual(unregRes, {
+      deleted: false,
+      errorCode: 'UNREGISTERED_REPO',
+      message: 'Repository path is not a registered project repository.',
+    });
+    const { stdout: canaryAfterDirect } = await execFile('git', [
+      '-C',
+      unregRepo.repoPath,
+      'branch',
+      '--list',
+      'canary-branch',
+    ]);
+    assert.equal(canaryAfterDirect.trim(), 'canary-branch');
+
+    // 2. Missing projectsDir fails closed even for a repo that exists
+    const noProjectsDirRes = await forceDeleteBranch(
+      {},
+      { repoPath: regWithDefault.repoPath, branch: 'alias-unmerged' },
+    );
+    assert.equal(noProjectsDirRes.deleted, false);
+    assert.equal(noProjectsDirRes.errorCode, 'UNREGISTERED_REPO');
+
+    // 3. Symlink pointing outside registered repositories is rejected
+    const escapeSymlink = path.join(sb.rootDir, 'escape-repo-link');
+    await fs.symlink(unregRepo.repoPath, escapeSymlink);
+    const escapeRes = await forceDeleteBranch(config, {
+      repoPath: escapeSymlink,
+      branch: 'canary-branch',
+    });
+    assert.equal(escapeRes.deleted, false);
+    assert.equal(escapeRes.errorCode, 'UNREGISTERED_REPO');
+    const { stdout: canaryAfterSymlink } = await execFile('git', [
+      '-C',
+      unregRepo.repoPath,
+      'branch',
+      '--list',
+      'canary-branch',
+    ]);
+    assert.equal(canaryAfterSymlink.trim(), 'canary-branch');
+
+    // 4. Symlink alias pointing to a registered repository still enforces defaultBranch and deletes feature branch
+    const regAliasSymlink = path.join(sb.rootDir, 'reg-repo-alias');
+    await fs.symlink(regWithDefault.repoPath, regAliasSymlink);
+    const aliasProtected = await forceDeleteBranch(config, {
+      repoPath: regAliasSymlink,
+      branch: 'develop',
+    });
+    assert.equal(aliasProtected.deleted, false);
+    assert.equal(aliasProtected.errorCode, 'PROTECTED_BRANCH');
+
+    const aliasDeleted = await forceDeleteBranch(config, {
+      repoPath: regAliasSymlink,
+      branch: 'alias-unmerged',
+    });
+    assert.equal(aliasDeleted.deleted, true);
+
+    // 5. Registered repository with omitted/null defaultBranch is allowed while still protecting main
+    const nullDefaultProtected = await forceDeleteBranch(config, {
+      repoPath: regNoDefault.repoPath,
+      branch: 'main',
+    });
+    assert.equal(nullDefaultProtected.deleted, false);
+    assert.equal(nullDefaultProtected.errorCode, 'PROTECTED_BRANCH');
+
+    const nullDefaultDeleted = await forceDeleteBranch(config, {
+      repoPath: regNoDefault.repoPath,
+      branch: 'null-default-feature',
+    });
+    assert.equal(nullDefaultDeleted.deleted, true);
+  } finally {
+    await sb.cleanup();
+  }
+});
+
