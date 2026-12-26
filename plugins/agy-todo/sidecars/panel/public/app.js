@@ -31,6 +31,9 @@
 
   const loadingStateEl = document.getElementById('loading-state');
   const emptyStateEl = document.getElementById('empty-state');
+  const errorStateEl = document.getElementById('error-state');
+  const errorMessageEl = document.getElementById('error-message');
+  const errorRetryBtnEl = document.getElementById('error-retry-btn');
   const appShellEl = document.getElementById('app-shell');
   const appHeaderEl = document.getElementById('app-header');
   const statusDotEl = document.getElementById('status-dot');
@@ -41,6 +44,7 @@
   const exportBtnEl = document.getElementById('export-btn');
   const toastEl = document.getElementById('toast');
 
+  const linksSectionEl = document.getElementById('links-section');
   const linksListEl = document.getElementById('links-list');
   const toggleLinkFormBtnEl = document.getElementById('toggle-link-form-btn');
   const linkFormEl = document.getElementById('link-form');
@@ -49,6 +53,7 @@
   const linkCancelBtnEl = document.getElementById('link-cancel-btn');
   const linkErrorEl = document.getElementById('link-error');
 
+  const todosSectionEl = document.getElementById('todos-section');
   const todosCountsEl = document.getElementById('todos-counts');
   const clearDoneBtnEl = document.getElementById('clear-done-btn');
   const todoAddFormEl = document.getElementById('todo-add-form');
@@ -82,6 +87,7 @@
   const filesDropHintEl = document.getElementById('files-drop-hint');
   const filesListEl = document.getElementById('files-list');
 
+  const notesSectionEl = document.getElementById('notes-section');
   const notesModeBtnEl = document.getElementById('notes-mode-btn');
   const notesEditorEl = document.getElementById('notes-editor');
   const notesInputEl = document.getElementById('notes-input');
@@ -110,7 +116,10 @@
     sidecarUi.observeHostTheme();
   }
 
-  function setViewState(view) {
+  const DEFAULT_ERROR_MESSAGE =
+    'The scratchpad could not be loaded for this workspace. Check the sidecar connection and try again.';
+
+  function setViewState(view, message) {
     if (loadingStateEl) {
       loadingStateEl.hidden = view !== 'loading';
       loadingStateEl.setAttribute('aria-busy', view === 'loading' ? 'true' : 'false');
@@ -118,8 +127,21 @@
     if (emptyStateEl) {
       emptyStateEl.hidden = view !== 'empty';
     }
+    const isError = view === 'error';
+    if (errorStateEl) {
+      errorStateEl.hidden = !isError;
+    }
+    if (isError && errorMessageEl) {
+      errorMessageEl.textContent = message ? String(message) : DEFAULT_ERROR_MESSAGE;
+    }
     if (appShellEl) {
-      appShellEl.hidden = view !== 'app';
+      appShellEl.hidden = view !== 'app' && !isError;
+    }
+    const hideContent = view !== 'app';
+    for (const sectionEl of [linksSectionEl, todosSectionEl, filesSectionEl, notesSectionEl]) {
+      if (sectionEl) {
+        sectionEl.hidden = hideContent;
+      }
     }
   }
 
@@ -204,6 +226,7 @@
   async function postJson(path, payload) {
     return sidecarRequest(path, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   }
@@ -529,6 +552,9 @@
   }
 
   async function copyTextToClipboard(text) {
+    if (typeof sidecarUi?.copyTextSafe === 'function') {
+      return sidecarUi.copyTextSafe(text);
+    }
     if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
       return false;
     }
@@ -1245,6 +1271,7 @@
       if (seq !== loadSeq || nextUri !== activeWorkspaceUri) return;
       console.error('Failed to load scratchpad:', err);
       setStatus('error', 'Load failed');
+      setViewState('error', err?.message || DEFAULT_ERROR_MESSAGE);
     }
 
     await filesPromise;
@@ -1252,6 +1279,7 @@
 
   async function refreshActiveWorkspace() {
     if (refreshInFlight) return;
+    if (errorStateEl && !errorStateEl.hidden) return;
     if (!activeWorkspaceUri && activeFilesScope === 'project') return;
 
     refreshInFlight = true;
@@ -1708,25 +1736,50 @@
     { passive: true },
   );
 
+  if (errorRetryBtnEl) {
+    errorRetryBtnEl.addEventListener('click', () => {
+      if (activeWorkspaceUri) {
+        void switchWorkspace(activeWorkspaceUri);
+      }
+    });
+  }
+
+  const poller =
+    typeof sidecarUi?.createVisibilityPoller === 'function'
+      ? sidecarUi.createVisibilityPoller({
+          intervalMs: 3000,
+          onPoll: () => {
+            void refreshActiveWorkspace();
+          },
+          onWake: () => {
+            void refreshActiveWorkspace();
+          },
+        })
+      : null;
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       void autosaver.flush().catch((err) => {
         console.error('Failed to flush notes on visibilitychange:', err);
       });
-    } else if (document.visibilityState === 'visible') {
+    } else if (!poller && document.visibilityState === 'visible') {
       void refreshActiveWorkspace();
     }
   });
 
   window.addEventListener('focus', () => {
-    void refreshActiveWorkspace();
-  });
-
-  setInterval(() => {
-    if (document.visibilityState === 'visible') {
+    if (!poller || !poller.isHidden()) {
       void refreshActiveWorkspace();
     }
-  }, 3000);
+  });
+
+  if (!poller) {
+    setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshActiveWorkspace();
+      }
+    }, 3000);
+  }
 
   window.addEventListener('beforeunload', () => {
     void autosaver.flush();
@@ -1743,27 +1796,24 @@
       (current.displayName || 'scratchpad')
         .replace(/[^a-zA-Z0-9._-]+/g, '-')
         .replace(/^-+|-+$/g, '') || 'scratchpad';
+    const filename = `${safeBase}-scratchpad.md`;
 
-    let copied = false;
-    if (navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(markdown);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-    }
+    const copied = await copyTextToClipboard(markdown);
 
     if (!copied) {
       const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.download = `${safeBase}-scratchpad.md`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      if (typeof sidecarUi?.downloadBlobSafe === 'function') {
+        sidecarUi.downloadBlobSafe(blob, filename);
+      } else {
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.addEventListener('pagehide', () => URL.revokeObjectURL(blobUrl), { once: true });
+      }
     }
 
     exportBtnEl.textContent = copied ? 'Copied!' : 'Downloaded';

@@ -183,6 +183,43 @@ test('styles.css defines centered 760px column, sticky header, skeleton/empty/to
   assert.match(css, /var\(--ui-ring\)/, 'Expected :focus-visible ring using --ui-ring');
 });
 
+test('styles.css caps narrow-viewport selects at 140px, enforces header min-width: 0, and styles error recovery state', () => {
+  const css = readStyles();
+
+  assert.match(
+    css,
+    /@media\s*\(max-width:\s*420px\)\s*\{[^}]*\.select select,\s*\.workspace-select\s*\{[^}]*max-width:\s*140px;/,
+    'Expected @media (max-width: 420px) select max-width: 140px',
+  );
+  assert.match(
+    css,
+    /\.app-header\s*\{[^}]*min-width:\s*0;/,
+    'Expected min-width: 0 on .app-header',
+  );
+  assert.match(
+    css,
+    /\.project-identity\s*\{[^}]*min-width:\s*0;/,
+    'Expected min-width: 0 on .project-identity',
+  );
+  assert.match(
+    css,
+    /\.select select,\s*\.workspace-select,\s*\.editor-select\s*\{[^}]*min-width:\s*0;/,
+    'Expected min-width: 0 on .workspace-select',
+  );
+  assert.match(css, /\.error-state\s*\{/, 'Expected .error-state rule');
+  assert.match(
+    css,
+    /\.error-card\s*\{[^}]*var\(--ui-card\)/,
+    'Expected .error-card to use --ui-card',
+  );
+  assert.match(
+    css,
+    /\.error-icon-wrap\s*\{[^}]*var\(--ui-error\)/,
+    'Expected .error-icon-wrap to use --ui-error',
+  );
+  assert.match(css, /\.error-retry-btn\s*\{/, 'Expected .error-retry-btn rule');
+});
+
 test('styles.css styles hybrid Markdown notes editor, Live Preview tokens, Source toggle, and 360px narrow wrapping', () => {
   const css = readStyles();
 
