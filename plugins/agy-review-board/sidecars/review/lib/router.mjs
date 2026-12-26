@@ -1181,7 +1181,6 @@ export function createReviewRouter({
     conversationId,
     compareRoundId,
     compareRoundPoint,
-    sinceSeq,
     repos,
     activeRepo,
     baseRefInfo,
@@ -1262,13 +1261,6 @@ export function createReviewRouter({
       };
     });
 
-    const deltaEntries =
-      sinceSeq !== undefined
-        ? swarmState.deltaEntries.filter(
-            (entry) => typeof entry.seq === 'number' && entry.seq > sinceSeq,
-          )
-        : swarmState.deltaEntries;
-
     return {
       activeRepo,
       etag,
@@ -1294,7 +1286,7 @@ export function createReviewRouter({
         viewed: branchState.viewed,
         artifacts,
         latestSeq: swarmState.latestSeq,
-        deltaEntries,
+        deltaEntries: swarmState.deltaEntries,
       },
     };
   }
@@ -1307,10 +1299,6 @@ export function createReviewRouter({
         ? data.compareRoundId.trim()
         : null;
     const compareRoundPoint = normalizeCompareRoundPoint(data.compareRoundPoint);
-    const sinceSeq =
-      typeof data.sinceSeq === 'number' && Number.isFinite(data.sinceSeq)
-        ? data.sinceSeq
-        : undefined;
 
     if (
       compareRoundId !== cached.compareRoundId ||
@@ -1354,7 +1342,6 @@ export function createReviewRouter({
       conversationId,
       compareRoundId,
       compareRoundPoint,
-      sinceSeq,
       repos,
       activeRepo,
       baseRefInfo,
@@ -1376,16 +1363,9 @@ export function createReviewRouter({
         ? data.compareRoundId.trim()
         : null;
     const compareRoundPoint = normalizeCompareRoundPoint(data.compareRoundPoint);
-    const sinceSeq =
-      typeof data.sinceSeq === 'number' && Number.isFinite(data.sinceSeq)
-        ? data.sinceSeq
-        : undefined;
 
     const { repos, activeRepo } = await resolveReposAndActive(conversationId, data.repoRoot);
-    const swarmState = readSwarmSafe(
-      conversationId,
-      sinceSeq !== undefined ? { sinceSeq } : undefined,
-    );
+    const swarmState = readSwarmSafe(conversationId, { includeEntries: false });
     const artifacts = conversationId
       ? swarm.listPlanArtifacts(conversationId)
       : { implementationPlan: false, designSpec: false, walkthrough: false };
@@ -1556,7 +1536,6 @@ export function createReviewRouter({
       conversationId,
       compareRoundId,
       compareRoundPoint,
-      sinceSeq,
       repos,
       activeRepo,
       baseRefInfo,
