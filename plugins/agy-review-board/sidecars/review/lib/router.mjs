@@ -2351,12 +2351,15 @@ export function createReviewRouter({
         };
         delete reqBody.etag;
 
+        let usedStateOnlyFastPath = false;
+
         Promise.resolve()
           .then(() => {
             if (cleanedUp || ctrl.signal.aborted) return null;
             if (canRunStateOnly(runScopes, runDegraded)) {
               const fastResult = rebuildStateOnly(reqBody, cachedStreamData);
               if (fastResult) {
+                usedStateOnlyFastPath = true;
                 return fastResult;
               }
             }
@@ -2365,8 +2368,12 @@ export function createReviewRouter({
           .then((result) => {
             if (!result || cleanedUp || ctrl.signal.aborted) return;
             cachedStreamData = result.streamCache ?? null;
-            const meta = extractMeta(result, conversationId);
-            if (sub) {
+            const skipTargetUpdate =
+              usedStateOnlyFastPath &&
+              typeof sub?.hasPendingPromotion === 'function' &&
+              !sub.hasPendingPromotion();
+            if (sub && !skipTargetUpdate) {
+              const meta = extractMeta(result, conversationId);
               sub.updateTargets({
                 repoRoot: meta.repoRoot,
                 reviewDir: meta.reviewDir,
