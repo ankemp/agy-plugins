@@ -8,6 +8,7 @@ import {
   loadProjectConversations,
   computeConversationDiskBytes,
   isSafeConversationId,
+  mapPool,
 } from './conversations-store.mjs';
 
 const DAY_MS = 86_400_000;
@@ -16,6 +17,15 @@ const UNIT_MS = {
   weeks: 7 * DAY_MS,
   months: 30 * DAY_MS,
 };
+const DEFAULT_PURGE_CONCURRENCY = 8;
+
+function hasUsableServiceCredentials(lsAddress, csrfToken, fetchImpl) {
+  if (!lsAddress || !csrfToken || typeof fetchImpl !== 'function') {
+    return false;
+  }
+  const trimmedAddress = String(lsAddress).trim().replace(/\/+$/, '');
+  return Boolean(trimmedAddress.replace(/^https?:\/\//i, ''));
+}
 
 /**
  * Compute epoch millisecond cutoff for age-based conversation purging.
@@ -41,7 +51,7 @@ export function computeCutoffMs(amount, unit, nowMs = Date.now()) {
  * Attempt to delete a conversation via the running Antigravity Language Server Connect endpoint.
  * @param {string} conversationId
  * @param {{ lsAddress?: string, csrfToken?: string, fetchImpl?: typeof fetch }} [opts]
- * @returns {Promise<{ ok: boolean, fallbackAllowed: boolean, error?: string }>}
+ * @returns {Promise<{ ok: boolean, fallbackAllowed: boolean, transportError?: boolean, error?: string }>}
  */
 export async function deleteConversationViaService(conversationId, opts = {}) {
   if (!isSafeConversationId(conversationId)) {
@@ -92,6 +102,7 @@ export async function deleteConversationViaService(conversationId, opts = {}) {
     return {
       ok: false,
       fallbackAllowed: true,
+      transportError: true,
       error: err?.message || String(err),
     };
   }
@@ -103,22 +114,26 @@ export async function deleteConversationViaService(conversationId, opts = {}) {
  * if any prior artifact deletion for that conversation fails.
  * @param {string} antigravityDir
  * @param {string[]} conversationIds
- * @param {{ rmImpl?: typeof fs.rm }} [opts]
+ * @param {{ rmImpl?: typeof fs.rm, preMeasuredBytes?: number }} [opts]
  * @returns {Promise<{ deletedPaths: string[], freedBytes: number, errors: Array<{ path: string, message: string }> }>}
  */
 export async function deleteConversationFiles(antigravityDir, conversationIds, opts = {}) {
-  const { rmImpl = fs.rm } = opts || {};
+  const { rmImpl = fs.rm, preMeasuredBytes } = opts || {};
+  const hasPreMeasuredBytes =
+    typeof preMeasuredBytes === 'number' && Number.isFinite(preMeasuredBytes);
   const deletedPaths = [];
-  let freedBytes = 0;
+  let deletedMeasuredBytes = 0;
+  let deletedDirCount = 0;
+  const undeletedCandidates = [];
   const errors = [];
 
   if (!Array.isArray(conversationIds) || conversationIds.length === 0) {
-    return { deletedPaths, freedBytes, errors };
+    return { deletedPaths, freedBytes: 0, errors };
   }
   if (typeof antigravityDir !== 'string' || !antigravityDir) {
     return {
       deletedPaths,
-      freedBytes,
+      freedBytes: 0,
       errors: [{ path: String(antigravityDir ?? ''), message: 'antigravityDir is required' }],
     };
   }
@@ -132,37 +147,85 @@ export async function deleteConversationFiles(antigravityDir, conversationIds, o
     }
   }
 
+  const validIds = [];
   for (const id of uniqueIds) {
     if (!isSafeConversationId(id)) {
       errors.push({ path: String(id), message: `Invalid conversation ID: ${String(id)}` });
       continue;
     }
+    validIds.push(id);
+  }
 
+  const deleteSingleArtifact = async (candidate) => {
+    const lexicalStat = await safeLstat(candidate);
+    if (!lexicalStat || lexicalStat.isSymbolicLink()) {
+      return;
+    }
+    const safePath = assertSafeContainedPath(candidate, antigravityDir);
+    const isDir = lexicalStat.isDirectory();
+    let bytes = 0;
+    if (lexicalStat.isFile()) {
+      bytes = lexicalStat.size;
+    } else if (isDir && !hasPreMeasuredBytes) {
+      bytes = await measureArtifactBytes(candidate, antigravityDir);
+    }
+    await rmImpl(safePath, { recursive: true, force: true });
+    deletedPaths.push(safePath);
+    if (isDir) {
+      deletedDirCount += 1;
+    }
+    deletedMeasuredBytes += bytes;
+  };
+
+  await mapPool(validIds, DEFAULT_PURGE_CONCURRENCY, async (id) => {
     const candidates = buildConversationArtifactPaths(antigravityDir, id);
+    const dataCandidates = candidates.slice(0, -1);
+    const annotationCandidate = candidates[candidates.length - 1];
     let hadErrorForId = false;
 
-    for (let i = 0; i < candidates.length; i += 1) {
-      const candidate = candidates[i];
-      const isAnnotation = i === candidates.length - 1;
-      if (isAnnotation && hadErrorForId) {
-        continue;
-      }
-
-      try {
-        const lexicalStat = await safeLstat(candidate);
-        if (!lexicalStat || lexicalStat.isSymbolicLink()) {
-          continue;
+    await Promise.all(
+      dataCandidates.map(async (candidate) => {
+        try {
+          await deleteSingleArtifact(candidate);
+        } catch (err) {
+          hadErrorForId = true;
+          undeletedCandidates.push(candidate);
+          errors.push({ path: candidate, message: err?.message || String(err) });
         }
-        const safePath = assertSafeContainedPath(candidate, antigravityDir);
-        const bytes = await measureArtifactBytes(candidate, antigravityDir);
-        await rmImpl(safePath, { recursive: true, force: true });
-        deletedPaths.push(safePath);
-        freedBytes += bytes;
-      } catch (err) {
-        hadErrorForId = true;
-        errors.push({ path: candidate, message: err?.message || String(err) });
-      }
+      }),
+    );
+
+    if (hadErrorForId) {
+      undeletedCandidates.push(annotationCandidate);
+      return;
     }
+
+    try {
+      await deleteSingleArtifact(annotationCandidate);
+    } catch (err) {
+      undeletedCandidates.push(annotationCandidate);
+      errors.push({ path: annotationCandidate, message: err?.message || String(err) });
+    }
+  });
+
+  let freedBytes;
+  if (hasPreMeasuredBytes) {
+    if (errors.length === 0) {
+      freedBytes = deletedPaths.length > 0 ? preMeasuredBytes : 0;
+    } else if (deletedDirCount === 0) {
+      freedBytes = deletedMeasuredBytes;
+    } else {
+      let remainingBytes = 0;
+      for (const candidate of undeletedCandidates) {
+        remainingBytes += await measureArtifactBytes(candidate, antigravityDir);
+      }
+      freedBytes = Math.max(
+        deletedMeasuredBytes,
+        Math.min(preMeasuredBytes, preMeasuredBytes - remainingBytes),
+      );
+    }
+  } else {
+    freedBytes = deletedMeasuredBytes;
   }
 
   return { deletedPaths, freedBytes, errors };
@@ -187,7 +250,9 @@ function resolvePurgeMethod(serviceCount, diskCount) {
  *   dryRun?: boolean,
  *   nowMs?: number,
  *   env?: Record<string, string | undefined>,
- *   fetchImpl?: typeof fetch
+ *   fetchImpl?: typeof fetch,
+ *   rmImpl?: typeof fs.rm,
+ *   concurrency?: number
  * }} params
  */
 export async function purgeArchivedConversations(config = {}, params = {}) {
@@ -196,6 +261,11 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
   const nowMs = params?.nowMs ?? Date.now();
   const env = params?.env ?? process.env;
   const fetchImpl = params?.fetchImpl ?? fetch;
+  const rmImpl = params?.rmImpl ?? fs.rm;
+  const concurrency =
+    Number.isInteger(params?.concurrency) && params.concurrency > 0
+      ? params.concurrency
+      : DEFAULT_PURGE_CONCURRENCY;
 
   const cutoffMs = computeCutoffMs(params?.amount, params?.unit, nowMs);
   const antigravityDir =
@@ -265,6 +335,8 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
 
   const lsAddress = env?.ANTIGRAVITY_LS_ADDRESS;
   const csrfToken = env?.ANTIGRAVITY_CSRF_TOKEN;
+  const hasServiceCreds = hasUsableServiceCredentials(lsAddress, csrfToken, fetchImpl);
+  let lsCircuitOpen = !hasServiceCreds;
 
   let serviceCount = 0;
   let diskCount = 0;
@@ -272,36 +344,47 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
   let freedBytes = 0;
   const errors = [];
 
-  for (const conv of toPurge) {
+  const purgeSingleConversation = async (conv) => {
     const idsToDelete = [conv.id, ...(Array.isArray(conv.descendantIds) ? conv.descendantIds : [])];
     const safeIds = idsToDelete.filter((id) => isSafeConversationId(id));
-    const preMeasuredBytes =
-      typeof conv.diskBytes === 'number'
+    const hasNumericDiskBytes =
+      typeof conv.diskBytes === 'number' && Number.isFinite(conv.diskBytes);
+
+    if (!lsCircuitOpen) {
+      const preMeasuredBytes = hasNumericDiskBytes
         ? conv.diskBytes
         : await computeConversationDiskBytes(antigravityDir, safeIds);
 
-    const svcRes = await deleteConversationViaService(conv.id, {
-      lsAddress,
-      csrfToken,
-      fetchImpl,
-    });
-
-    if (svcRes.ok) {
-      deletedCount += 1;
-      freedBytes += preMeasuredBytes;
-      serviceCount += 1;
-      continue;
-    }
-
-    if (!svcRes.fallbackAllowed) {
-      errors.push({
-        conversationId: conv.id,
-        message: svcRes.error || 'Service deletion rejected without fallback',
+      const svcRes = await deleteConversationViaService(conv.id, {
+        lsAddress,
+        csrfToken,
+        fetchImpl,
       });
-      continue;
+
+      if (svcRes.ok) {
+        deletedCount += 1;
+        freedBytes += preMeasuredBytes;
+        serviceCount += 1;
+        return;
+      }
+
+      if (svcRes.transportError) {
+        lsCircuitOpen = true;
+      }
+
+      if (!svcRes.fallbackAllowed) {
+        errors.push({
+          conversationId: conv.id,
+          message: svcRes.error || 'Service deletion rejected without fallback',
+        });
+        return;
+      }
     }
 
-    const diskRes = await deleteConversationFiles(antigravityDir, idsToDelete);
+    const diskRes = await deleteConversationFiles(antigravityDir, idsToDelete, {
+      rmImpl,
+      preMeasuredBytes: hasNumericDiskBytes ? conv.diskBytes : undefined,
+    });
     freedBytes += diskRes.freedBytes;
     if (diskRes.errors.length === 0) {
       deletedCount += 1;
@@ -317,6 +400,15 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
         });
       }
     }
+  };
+
+  if (hasServiceCreds) {
+    await purgeSingleConversation(toPurge[0]);
+    if (toPurge.length > 1) {
+      await mapPool(toPurge.slice(1), concurrency, purgeSingleConversation);
+    }
+  } else {
+    await mapPool(toPurge, concurrency, purgeSingleConversation);
   }
 
   return buildPurgeResult({
