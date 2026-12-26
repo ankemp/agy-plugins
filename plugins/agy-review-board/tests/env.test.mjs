@@ -50,17 +50,11 @@ describe('env.mjs', () => {
     fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'nope\n');
 
     // Symlink inside workspace pointing outside
-    fs.symlinkSync(
-      path.join(outsideDir, 'secret.txt'),
-      path.join(workspaceDir, 'escape-link.txt'),
-    );
+    fs.symlinkSync(path.join(outsideDir, 'secret.txt'), path.join(workspaceDir, 'escape-link.txt'));
     // Symlink inside workspace pointing to outside dir (for non-existent child)
     fs.symlinkSync(outsideDir, path.join(workspaceDir, 'escape-dir'));
     // Symlink inside brain dir pointing outside
-    fs.symlinkSync(
-      path.join(outsideDir, 'secret.txt'),
-      path.join(brainConvDir, 'escape-brain.md'),
-    );
+    fs.symlinkSync(path.join(outsideDir, 'secret.txt'), path.join(brainConvDir, 'escape-brain.md'));
     // Broken symlink pointing outside
     fs.symlinkSync(
       path.join(outsideDir, 'does-not-exist.txt'),
@@ -118,7 +112,13 @@ describe('env.mjs', () => {
 
   describe('resolveAppDataDir', () => {
     it('prefers ANTIGRAVITY_SIDECAR_APP_DATA_DIR over ANTIGRAVITY_EXECUTABLE_DATA_DIR', () => {
-      const execDataDir = path.join(appDataDir, 'sidecar_data', 'agy-review-board', 'review', 'data');
+      const execDataDir = path.join(
+        appDataDir,
+        'sidecar_data',
+        'agy-review-board',
+        'review',
+        'data',
+      );
       fs.mkdirSync(execDataDir, { recursive: true });
       const resolved = resolveAppDataDir({
         ANTIGRAVITY_SIDECAR_APP_DATA_DIR: altAppDataDir,
@@ -128,7 +128,13 @@ describe('env.mjs', () => {
     });
 
     it('walks up ANTIGRAVITY_EXECUTABLE_DATA_DIR to find sidecar_data parent with brain/', () => {
-      const execDataDir = path.join(appDataDir, 'sidecar_data', 'agy-review-board', 'review', 'data');
+      const execDataDir = path.join(
+        appDataDir,
+        'sidecar_data',
+        'agy-review-board',
+        'review',
+        'data',
+      );
       fs.mkdirSync(execDataDir, { recursive: true });
       const resolved = resolveAppDataDir({
         ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDataDir,
@@ -138,9 +144,18 @@ describe('env.mjs', () => {
 
     it('rejects relative or malformed paths and missing brain/', () => {
       assert.equal(resolveAppDataDir({ ANTIGRAVITY_SIDECAR_APP_DATA_DIR: 'relative/path' }), null);
-      assert.equal(resolveAppDataDir({ ANTIGRAVITY_SIDECAR_APP_DATA_DIR: `${appDataDir}\0bad` }), null);
-      assert.equal(resolveAppDataDir({ ANTIGRAVITY_SIDECAR_APP_DATA_DIR: `${appDataDir},${altAppDataDir}` }), null);
-      assert.equal(resolveAppDataDir({ ANTIGRAVITY_SIDECAR_APP_DATA_DIR: `${appDataDir};${altAppDataDir}` }), null);
+      assert.equal(
+        resolveAppDataDir({ ANTIGRAVITY_SIDECAR_APP_DATA_DIR: `${appDataDir}\0bad` }),
+        null,
+      );
+      assert.equal(
+        resolveAppDataDir({ ANTIGRAVITY_SIDECAR_APP_DATA_DIR: `${appDataDir},${altAppDataDir}` }),
+        null,
+      );
+      assert.equal(
+        resolveAppDataDir({ ANTIGRAVITY_SIDECAR_APP_DATA_DIR: `${appDataDir};${altAppDataDir}` }),
+        null,
+      );
       assert.equal(resolveAppDataDir({ ANTIGRAVITY_SIDECAR_APP_DATA_DIR: outsideDir }), null);
       assert.equal(resolveAppDataDir({}), null);
     });
@@ -149,7 +164,10 @@ describe('env.mjs', () => {
   describe('resolveDataDir', () => {
     it('returns ANTIGRAVITY_EXECUTABLE_DATA_DIR when set, or falls back to a temp dir', () => {
       const custom = path.join(tmpRoot, 'exec-data');
-      assert.equal(resolveDataDir({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: custom }), path.resolve(custom));
+      assert.equal(
+        resolveDataDir({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: custom }),
+        path.resolve(custom),
+      );
       const fallback = resolveDataDir({});
       assert.equal(typeof fallback, 'string');
       assert.equal(path.isAbsolute(fallback), true);
@@ -228,15 +246,27 @@ describe('env.mjs', () => {
       });
 
       const realWsFile = fs.realpathSync(path.join(workspaceDir, 'src', 'index.js'));
-      assert.equal(guard.assertAllowedPath(path.join(workspaceDir, 'src', 'index.js'), 'workspace'), realWsFile);
-      assert.equal(guard.assertAllowedPath(path.join(workspaceDir, 'src', 'new-file.js'), 'workspace'), path.join(fs.realpathSync(workspaceDir), 'src', 'new-file.js'));
+      assert.equal(
+        guard.assertAllowedPath(path.join(workspaceDir, 'src', 'index.js'), 'workspace'),
+        realWsFile,
+      );
+      assert.equal(
+        guard.assertAllowedPath(path.join(workspaceDir, 'src', 'new-file.js'), 'workspace'),
+        path.join(fs.realpathSync(workspaceDir), 'src', 'new-file.js'),
+      );
 
       const realBrainFile = fs.realpathSync(path.join(brainConvDir, 'implementation_plan.md'));
-      assert.equal(guard.assertAllowedPath(path.join(brainConvDir, 'implementation_plan.md'), 'brain'), realBrainFile);
+      assert.equal(
+        guard.assertAllowedPath(path.join(brainConvDir, 'implementation_plan.md'), 'brain'),
+        realBrainFile,
+      );
       assert.equal(guard.resolveBrainFile('implementation_plan.md'), realBrainFile);
 
       const realWtFile = fs.realpathSync(path.join(worktreeDir, 'wt.txt'));
-      assert.equal(guard.assertAllowedPath(path.join(worktreeDir, 'wt.txt'), 'worktree'), realWtFile);
+      assert.equal(
+        guard.assertAllowedPath(path.join(worktreeDir, 'wt.txt'), 'worktree'),
+        realWtFile,
+      );
       assert.equal(guard.assertAllowedPath(path.join(worktreeDir, 'wt.txt'), 'any'), realWtFile);
 
       // Cross-scope rejection
@@ -245,7 +275,8 @@ describe('env.mjs', () => {
         (err) => err && err.code === 'EACCES_PATH',
       );
       assert.throws(
-        () => guard.assertAllowedPath(path.join(brainConvDir, 'implementation_plan.md'), 'workspace'),
+        () =>
+          guard.assertAllowedPath(path.join(brainConvDir, 'implementation_plan.md'), 'workspace'),
         (err) => err && err.code === 'EACCES_PATH',
       );
     });
@@ -286,11 +317,15 @@ describe('env.mjs', () => {
       try {
         const expected = path.join(fs.realpathSync(workspaceDir), 'regular-not-dir', 'img.png');
         assert.equal(
-          guard.assertAllowedPath(path.join(workspaceDir, 'regular-not-dir', 'img.png'), 'workspace'),
+          guard.assertAllowedPath(
+            path.join(workspaceDir, 'regular-not-dir', 'img.png'),
+            'workspace',
+          ),
           expected,
         );
         assert.throws(
-          () => guard.assertAllowedPath(path.join(workspaceDir, 'escape-dir', 'img.png'), 'workspace'),
+          () =>
+            guard.assertAllowedPath(path.join(workspaceDir, 'escape-dir', 'img.png'), 'workspace'),
           (err) => err && err.code === 'EACCES_PATH',
         );
       } finally {

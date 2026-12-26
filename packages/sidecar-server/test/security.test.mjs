@@ -74,10 +74,16 @@ describe('sidecar-server security helpers', () => {
     });
 
     await windowObj.sidecar.fetch('/api/context', { method: 'POST', body: '{}' });
-    await windowObj.sidecar.fetch('http://127.0.0.1:4173/api/context', { method: 'POST', body: '{}' });
+    await windowObj.sidecar.fetch('http://127.0.0.1:4173/api/context', {
+      method: 'POST',
+      body: '{}',
+    });
     await windowObj.sidecar.fetch(new URL('http://127.0.0.1:4173/api/other'), { method: 'POST' });
     await windowObj.sidecar.fetch('https://attacker.invalid/steal', { method: 'POST', body: '{}' });
-    await windowObj.sidecar.fetch('http://127.0.0.1:9999/other-port', { method: 'POST', body: '{}' });
+    await windowObj.sidecar.fetch('http://127.0.0.1:9999/other-port', {
+      method: 'POST',
+      body: '{}',
+    });
     await windowObj.sidecar.fetch(new Request('https://attacker.invalid/req'), { method: 'POST' });
 
     assert.equal(fetchCalls[0].headers.get('X-Sidecar-Token'), token);

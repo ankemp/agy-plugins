@@ -2,10 +2,7 @@ export type PivotMode = 'all' | 'wave' | 'worker' | 'provenance' | 'round';
 export type DiffViewStyle = 'split' | 'unified';
 export type DiffTheme = 'light' | 'dark';
 export type CommentSide = 'additions' | 'deletions';
-export type PlanArtifactName =
-  | 'implementation_plan.md'
-  | 'design_spec.md'
-  | 'walkthrough.md';
+export type PlanArtifactName = 'implementation_plan.md' | 'design_spec.md' | 'walkthrough.md';
 export type RoundMode = 'quick-fix' | 'plan' | 'copy';
 export type RoundPoint = 'post' | 'pre';
 
@@ -17,12 +14,7 @@ export interface RepoInfo {
 }
 
 export type BaseRefSource =
-  | 'override'
-  | 'recorded'
-  | 'fork-point'
-  | 'merge-base'
-  | 'empty-tree'
-  | 'round';
+  'override' | 'recorded' | 'fork-point' | 'merge-base' | 'empty-tree' | 'round';
 
 export interface AutoBaseInfo {
   baseRef: string;
@@ -196,9 +188,7 @@ export interface ReviewSnapshotDataResponse {
   deltaEntries: BoardEntry[];
 }
 
-export type ReviewSnapshotResponse =
-  | ReviewSnapshotUnchangedResponse
-  | ReviewSnapshotDataResponse;
+export type ReviewSnapshotResponse = ReviewSnapshotUnchangedResponse | ReviewSnapshotDataResponse;
 
 export interface ReviewSnapshotRequest {
   conversationId?: string | null;
@@ -409,10 +399,7 @@ export type ScopeSelection =
     }
   | { kind: 'round'; roundId: string; point: RoundPoint };
 
-export function getFileSelectionKey(file: {
-  worktreePath?: string;
-  path: string;
-}): string {
+export function getFileSelectionKey(file: { worktreePath?: string; path: string }): string {
   return `${file.worktreePath ?? 'repo'}:${file.path}`;
 }
 

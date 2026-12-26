@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   NX_NO_CLOUD: 'true'
   AGY_SKIP_CLI_VALIDATE: '1'
@@ -12,14 +19,15 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -31,6 +39,12 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Lint and format check
+        shell: bash
+        run: |
+          pnpm nx run-many -t lint,format:check --output-style=stream
+          pnpm exec biome check scripts
+
       - name: Typecheck, build, test, and validate
         shell: bash
         run: |
@@ -40,4 +54,35 @@ jobs:
             pnpm nx affected -t typecheck,build,test,validate --output-style=stream --base="${{ github.event.before }}"
           else
             pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
+          fi
+
+      - name: Verify @agy/site on external catalog or logo changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              BASE="$PR_BASE_SHA"
+            fi
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            BASE="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE="HEAD~1"
+          fi
+
+          if [ -z "$BASE" ]; then
+            echo "No diff base available (initial push); verifying @agy/site"
+            pnpm nx run-many -p @agy/site -t typecheck,build,test,validate --output-style=stream
+          else
+            CHANGED="$(git diff --name-only "$BASE" HEAD)"
+            if printf '%s\n' "$CHANGED" | grep -Eq '^marketplace\.json$|^plugins/[^/]+/plugin\.json$|^plugins/[^/]+/assets/logo\.svg$'; then
+              echo "Catalog or logo change detected against $BASE; verifying @agy/site"
+              pnpm nx run-many -p @agy/site -t typecheck,build,test,validate --output-style=stream
+            else
+              echo "No external catalog or logo changes detected against $BASE"
+            fi
           fi

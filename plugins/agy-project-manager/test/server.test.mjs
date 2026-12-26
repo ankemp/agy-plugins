@@ -43,12 +43,24 @@ test('MCP server enforces app-only visibility on destructive tools, registers en
   try {
     const htmlPath = path.join(sb.rootDir, 'app.html');
     await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
-    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'env1', { withRemote: true });
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'pulse', 'env1', {
+      withRemote: true,
+    });
     await writeProjectJson(sb.projectsDir, 'p1.json', {
       id: 'p1',
       name: 'pulse',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
-      environments: { environments: [{ id: 'e1', name: 'env1', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e1',
+            name: 'env1',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+        ],
+      },
     });
 
     const conn = await connectTestPair({
@@ -63,10 +75,13 @@ test('MCP server enforces app-only visibility on destructive tools, registers en
 
       // Entrypoints on open_project_manager
       assert.equal(byName.open_project_manager._meta?.ui?.resourceUri, APP_RESOURCE_URI);
-      assert.deepEqual(byName.open_project_manager._meta?.['com.google.antigravity/ui']?.entrypoints, [
-        { type: 'aux_pane', title: 'Projects' },
-        { type: 'global', title: 'Projects' },
-      ]);
+      assert.deepEqual(
+        byName.open_project_manager._meta?.['com.google.antigravity/ui']?.entrypoints,
+        [
+          { type: 'aux_pane', title: 'Projects' },
+          { type: 'global', title: 'Projects' },
+        ],
+      );
       assert.equal(byName.list_projects._meta?.ui?.visibility, undefined);
 
       // All destructive/state tools strictly app-only
@@ -132,27 +147,64 @@ test('list_projects defaults to includeClean=true and filters clean environments
     const htmlPath = path.join(sb.rootDir, 'app.html');
     await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
 
-    const cleanOnly = await createGitRepoWithWorktree(sb, 'alpha', 'env_clean', { withRemote: true });
-    const mixedClean = await createGitRepoWithWorktree(sb, 'beta', 'beta_clean', { withRemote: true });
+    const cleanOnly = await createGitRepoWithWorktree(sb, 'alpha', 'env_clean', {
+      withRemote: true,
+    });
+    const mixedClean = await createGitRepoWithWorktree(sb, 'beta', 'beta_clean', {
+      withRemote: true,
+    });
     const mixedDirtyWt = path.join(sb.worktreesDir, 'beta', 'beta_dirty');
-    await execFile('git', ['-C', mixedClean.repoPath, 'worktree', 'add', '-b', 'beta_dirty', mixedDirtyWt, 'main']);
+    await execFile('git', [
+      '-C',
+      mixedClean.repoPath,
+      'worktree',
+      'add',
+      '-b',
+      'beta_dirty',
+      mixedDirtyWt,
+      'main',
+    ]);
     await fs.writeFile(path.join(mixedDirtyWt, 'untracked.txt'), 'dirty');
 
     await writeProjectJson(sb.projectsDir, 'p-alpha.json', {
       id: 'p-alpha',
       name: 'alpha',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(cleanOnly.repoPath), defaultBranch: 'main' } }] },
-      environments: { environments: [{ id: 'e-clean', name: 'env_clean', resources: { resources: [{ folderUri: pathToFileUri(cleanOnly.worktreePath) }] } }] },
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(cleanOnly.repoPath), defaultBranch: 'main' } },
+        ],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e-clean',
+            name: 'env_clean',
+            resources: { resources: [{ folderUri: pathToFileUri(cleanOnly.worktreePath) }] },
+          },
+        ],
+      },
     });
 
     await writeProjectJson(sb.projectsDir, 'p-beta.json', {
       id: 'p-beta',
       name: 'beta',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(mixedClean.repoPath), defaultBranch: 'main' } }] },
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(mixedClean.repoPath), defaultBranch: 'main' } },
+        ],
+      },
       environments: {
         environments: [
-          { id: 'e-b1', name: 'beta_clean', resources: { resources: [{ folderUri: pathToFileUri(mixedClean.worktreePath) }] } },
-          { id: 'e-b2', name: 'beta_dirty', resources: { resources: [{ folderUri: pathToFileUri(mixedDirtyWt) }] } },
+          {
+            id: 'e-b1',
+            name: 'beta_clean',
+            resources: { resources: [{ folderUri: pathToFileUri(mixedClean.worktreePath) }] },
+          },
+          {
+            id: 'e-b2',
+            name: 'beta_dirty',
+            resources: { resources: [{ folderUri: pathToFileUri(mixedDirtyWt) }] },
+          },
         ],
       },
     });
@@ -210,7 +262,12 @@ test('app mutation tools validate mode-specific required fields and execute safe
     const htmlPath = path.join(sb.rootDir, 'app.html');
     await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
 
-    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(sb, 'gamma', 'feat_one', { withRemote: true });
+    const { repoPath, worktreePath, branch } = await createGitRepoWithWorktree(
+      sb,
+      'gamma',
+      'feat_one',
+      { withRemote: true },
+    );
     // Create an unmerged commit on feat_one so branch -d fails with UNMERGED_BRANCH
     await fs.writeFile(path.join(worktreePath, 'feat.txt'), 'unmerged commit\n');
     await execFile('git', ['-C', worktreePath, 'add', 'feat.txt']);
@@ -219,7 +276,9 @@ test('app mutation tools validate mode-specific required fields and execute safe
     await execFile('git', ['-C', worktreePath, 'branch', '--unset-upstream']);
 
     const missingPath = path.join(sb.worktreesDir, 'gamma', 'ghost_wt');
-    const orphanWt = await createGitRepoWithWorktree(sb, 'delta', 'orphan_wt', { withRemote: true });
+    const orphanWt = await createGitRepoWithWorktree(sb, 'delta', 'orphan_wt', {
+      withRemote: true,
+    });
     const backupFile = path.join(sb.projectsDir, 'p1.json.bak.99999');
     const emptyDir = path.join(sb.worktreesDir, 'empty-uuid');
     await fs.writeFile(backupFile, '{}');
@@ -228,11 +287,21 @@ test('app mutation tools validate mode-specific required fields and execute safe
     const { mtimeMs } = await writeProjectJson(sb.projectsDir, 'p1.json', {
       id: 'p1',
       name: 'gamma',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
       environments: {
         environments: [
-          { id: 'e-feat', name: 'feat_one', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } },
-          { id: 'e-miss', name: 'ghost_wt', resources: { resources: [{ folderUri: pathToFileUri(missingPath) }] } },
+          {
+            id: 'e-feat',
+            name: 'feat_one',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+          {
+            id: 'e-miss',
+            name: 'ghost_wt',
+            resources: { resources: [{ folderUri: pathToFileUri(missingPath) }] },
+          },
         ],
       },
     });
@@ -376,8 +445,18 @@ test('app_purge_archived_chats supports dryRun preview and contained disk purge'
     await writeProjectJson(sb.projectsDir, 'p-eps.json', {
       id: 'p-eps',
       name: 'epsilon',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
-      environments: { environments: [{ id: 'e1', name: 'env1', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e1',
+            name: 'env1',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+        ],
+      },
     });
 
     const oldSec = Math.floor((Date.now() - 45 * 86_400_000) / 1000);
@@ -458,12 +537,24 @@ test('list_projects parity includes archived cleanup projects, whitespace projec
     const htmlPath = path.join(sb.rootDir, 'app.html');
     await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
 
-    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'zeta', 'env_clean', { withRemote: true });
+    const { repoPath, worktreePath } = await createGitRepoWithWorktree(sb, 'zeta', 'env_clean', {
+      withRemote: true,
+    });
     await writeProjectJson(sb.projectsDir, 'p-zeta.json', {
       id: 'p-zeta',
       name: 'zeta',
-      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }] },
-      environments: { environments: [{ id: 'e-z1', name: 'env_clean', resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] } }] },
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: pathToFileUri(repoPath), defaultBranch: 'main' } }],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e-z1',
+            name: 'env_clean',
+            resources: { resources: [{ folderUri: pathToFileUri(worktreePath) }] },
+          },
+        ],
+      },
     });
 
     const oldSec = Math.floor((Date.now() - 45 * 86_400_000) / 1000);
@@ -527,7 +618,12 @@ test('list_projects parity includes archived cleanup projects, whitespace projec
       assert.equal(whitespaceRes.isError, true);
 
       const partialErrRes = await handlePurgeArchivedConversationsTool(
-        { projectsDir: sb.projectsDir, worktreesDir: sb.worktreesDir, antigravityDir: sb.rootDir, env: {} },
+        {
+          projectsDir: sb.projectsDir,
+          worktreesDir: sb.worktreesDir,
+          antigravityDir: sb.rootDir,
+          env: {},
+        },
         { projectId: 'p-zeta', amount: 30, unit: 'days', dryRun: false },
         async () => ({
           ok: false,

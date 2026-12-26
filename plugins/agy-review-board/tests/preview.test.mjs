@@ -10,8 +10,14 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
   const preview = await startPreview({ port: 0 });
   try {
     assert.ok(preview.port > 0, 'expected ephemeral port > 0');
-    assert.ok(preview.launcherLightUrl.includes('theme=light'), 'launcherLightUrl should include theme=light');
-    assert.ok(preview.launcherDarkUrl.includes('theme=dark'), 'launcherDarkUrl should include theme=dark');
+    assert.ok(
+      preview.launcherLightUrl.includes('theme=light'),
+      'launcherLightUrl should include theme=light',
+    );
+    assert.ok(
+      preview.launcherDarkUrl.includes('theme=dark'),
+      'launcherDarkUrl should include theme=dark',
+    );
     assert.ok(preview.reviewUrl.includes('/review?'), 'reviewUrl should include /review?');
     assert.equal(
       new URL(preview.launcherLightUrl).searchParams.get('workspace'),
@@ -42,7 +48,10 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
     assert.equal(reviewRes.status, 200);
     assert.match(reviewRes.headers.get('content-type') || '', /text\/html/i);
     const reviewHtml = await reviewRes.text();
-    assert.ok(reviewHtml.includes('<div id="root">'), 'review SPA HTML should include <div id="root">');
+    assert.ok(
+      reviewHtml.includes('<div id="root">'),
+      'review SPA HTML should include <div id="root">',
+    );
 
     const authHeaders = {
       'Content-Type': 'application/json',
@@ -59,7 +68,10 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
     });
     assert.equal(contextRes.status, 200);
     const context = await contextRes.json();
-    assert.ok(Array.isArray(context.repos) && context.repos.length >= 1, 'expected at least 1 repo from /api/context');
+    assert.ok(
+      Array.isArray(context.repos) && context.repos.length >= 1,
+      'expected at least 1 repo from /api/context',
+    );
 
     const summaryRes = await fetch(`${baseUrl}/api/launcher/summary`, {
       method: 'POST',
@@ -68,7 +80,10 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
     });
     assert.equal(summaryRes.status, 200);
     const summary = await summaryRes.json();
-    assert.ok(Array.isArray(summary.repos) && summary.repos.length >= 1, 'expected at least 1 repo');
+    assert.ok(
+      Array.isArray(summary.repos) && summary.repos.length >= 1,
+      'expected at least 1 repo',
+    );
     assert.ok(summary.activeRepo, 'expected activeRepo to be truthy');
 
     const snapshotRes = await fetch(`${baseUrl}/api/review/snapshot`, {
@@ -78,9 +93,18 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
     });
     assert.equal(snapshotRes.status, 200);
     const snapshot = await snapshotRes.json();
-    assert.ok(Array.isArray(snapshot.files) && snapshot.files.length >= 3, 'expected at least 3 changed files');
-    assert.ok(Array.isArray(snapshot.comments) && snapshot.comments.length >= 3, 'expected at least 3 comments');
-    assert.ok(Array.isArray(snapshot.rounds) && snapshot.rounds.length >= 1, 'expected at least 1 review round');
+    assert.ok(
+      Array.isArray(snapshot.files) && snapshot.files.length >= 3,
+      'expected at least 3 changed files',
+    );
+    assert.ok(
+      Array.isArray(snapshot.comments) && snapshot.comments.length >= 3,
+      'expected at least 3 comments',
+    );
+    assert.ok(
+      Array.isArray(snapshot.rounds) && snapshot.rounds.length >= 1,
+      'expected at least 1 review round',
+    );
   } finally {
     await preview.close();
   }
@@ -94,7 +118,11 @@ test('startPreview preserves caller-supplied tempRoot on close', async () => {
   try {
     const preview = await startPreview({ port: 0, tempRoot: callerRoot });
     await preview.close();
-    assert.equal(fs.existsSync(callerRoot), true, 'caller-supplied tempRoot should be preserved on close');
+    assert.equal(
+      fs.existsSync(callerRoot),
+      true,
+      'caller-supplied tempRoot should be preserved on close',
+    );
   } finally {
     fs.rmSync(callerRoot, { recursive: true, force: true });
   }

@@ -71,9 +71,7 @@ export const DEFAULT_THEME_PRESETS = {
  */
 export function hasSidecarEnv(env = process.env) {
   return Boolean(
-    env.ANTIGRAVITY_LS_ADDRESS &&
-      env.ANTIGRAVITY_CSRF_TOKEN &&
-      env.ANTIGRAVITY_SIDECAR_WEB_PORT,
+    env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN && env.ANTIGRAVITY_SIDECAR_WEB_PORT,
   );
 }
 

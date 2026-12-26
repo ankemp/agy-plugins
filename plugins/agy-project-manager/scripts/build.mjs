@@ -1,11 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  buildInlineHtml,
-  bundleNodeEntry,
-  cleanDir,
-  copyFiltered,
-} from '@agy/plugin-build';
+import { buildInlineHtml, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(pluginRoot, '../..');
@@ -31,7 +26,9 @@ export async function build() {
   copyFiltered(path.join(pluginRoot, 'mcp_config.json'), path.join(outDir, 'mcp_config.json'));
   copyFiltered(path.join(pluginRoot, 'assets'), path.join(outDir, 'assets'));
 
-  console.log(`Built agy-project-manager -> ${path.relative(repoRoot, outDir)} (ui/app.html: ${(byteSize / 1024).toFixed(1)} KiB)`);
+  console.log(
+    `Built agy-project-manager -> ${path.relative(repoRoot, outDir)} (ui/app.html: ${(byteSize / 1024).toFixed(1)} KiB)`,
+  );
 }
 
 if (process.argv.includes('--watch')) {

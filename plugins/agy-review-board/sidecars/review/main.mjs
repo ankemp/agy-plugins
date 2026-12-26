@@ -36,7 +36,11 @@ function isAllowedLoopbackOrigin(origin, port) {
     if (parsed.protocol !== 'http:') return false;
     const effectivePort = parsed.port || '80';
     if (effectivePort !== String(port)) return false;
-    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]';
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '[::1]'
+    );
   } catch {
     return false;
   }
@@ -140,142 +144,147 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
     fallbackHandler,
     onClose: () => router.close?.(),
     handler: (req, res, resolvedFallback) => {
-    const hostPort = server.address?.()?.port ?? 0;
-    const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
-    const pathname = url.pathname;
-    const method = (req.method || 'GET').toUpperCase();
+      const hostPort = server.address?.()?.port ?? 0;
+      const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
+      const pathname = url.pathname;
+      const method = (req.method || 'GET').toUpperCase();
 
-    const isStreamRoute = Boolean(router.streamRoutes?.has(pathname));
-    const isPostRoute = router.postRoutes.has(pathname);
+      const isStreamRoute = Boolean(router.streamRoutes?.has(pathname));
+      const isPostRoute = router.postRoutes.has(pathname);
 
-    // 1. GET on POST-only or SSE stream routes returns 405 without leaking data.
-    if ((isStreamRoute || isPostRoute) && method === 'GET') {
-      res.writeHead(405, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
-      return;
-    }
-
-    // 2. Global non-GET CSRF (Origin / Sec-Fetch-Site) and header-only auth guard.
-    if (method !== 'GET') {
-      const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
-      const origin = getSingleHeader(req, 'origin');
-      if (secFetchSite === 'cross-site' || (origin && !isAllowedLoopbackOrigin(origin, hostPort))) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Forbidden' }));
+      // 1. GET on POST-only or SSE stream routes returns 405 without leaking data.
+      if ((isStreamRoute || isPostRoute) && method === 'GET') {
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
         return;
       }
-      if (!isTokenValid(req, url, uiToken, { allowQuery: false })) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unauthorized' }));
+
+      // 2. Global non-GET CSRF (Origin / Sec-Fetch-Site) and header-only auth guard.
+      if (method !== 'GET') {
+        const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
+        const origin = getSingleHeader(req, 'origin');
+        if (
+          secFetchSite === 'cross-site' ||
+          (origin && !isAllowedLoopbackOrigin(origin, hostPort))
+        ) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden' }));
+          return;
+        }
+        if (!isTokenValid(req, url, uiToken, { allowQuery: false })) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+      }
+
+      // 3. Authorized non-POST on POST/stream routes returns 405.
+      if ((isStreamRoute || isPostRoute) && method !== 'POST') {
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
         return;
       }
-    }
 
-    // 3. Authorized non-POST on POST/stream routes returns 405.
-    if ((isStreamRoute || isPostRoute) && method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
-      return;
-    }
+      // 4. POST stream or JSON API routes.
+      if (isStreamRoute || isPostRoute) {
+        const controller = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            controller.abort();
+          }
+        });
 
-    // 4. POST stream or JSON API routes.
-    if (isStreamRoute || isPostRoute) {
-      const controller = new AbortController();
-      res.on('close', () => {
-        if (!res.writableEnded) {
-          controller.abort();
-        }
-      });
+        readJsonRequestBody(req, res, url, async (data) => {
+          if (res.destroyed || res.closed) {
+            controller.abort();
+          }
 
-      readJsonRequestBody(req, res, url, async (data) => {
-        if (res.destroyed || res.closed) {
-          controller.abort();
-        }
+          if (isStreamRoute) {
+            let streamStarted = false;
+            const startStream = () => {
+              if (streamStarted || res.headersSent) return;
+              streamStarted = true;
+              res.writeHead(200, {
+                'Content-Type': 'text/event-stream; charset=utf-8',
+                'Cache-Control': 'no-cache, no-transform',
+                Connection: 'keep-alive',
+                'X-Accel-Buffering': 'no',
+              });
+              res.flushHeaders();
+            };
+            try {
+              await router.streamRoutes.get(pathname)(data, {
+                req,
+                res,
+                signal: controller.signal,
+                startStream,
+              });
+            } catch (err) {
+              if (!res.headersSent) {
+                const status =
+                  typeof err?.status === 'number'
+                    ? err.status
+                    : err?.code === 'INVALID_REF' || err?.code === 'EINVAL'
+                      ? 400
+                      : err?.code === 'EACCES_PATH'
+                        ? 403
+                        : err?.code === 'ENOENT'
+                          ? 404
+                          : 500;
+                res.writeHead(status, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
+              } else if (!res.writableEnded) {
+                res.end();
+              }
+            }
+            return;
+          }
 
-        if (isStreamRoute) {
-          let streamStarted = false;
-          const startStream = () => {
-            if (streamStarted || res.headersSent) return;
-            streamStarted = true;
-            res.writeHead(200, {
-              'Content-Type': 'text/event-stream; charset=utf-8',
-              'Cache-Control': 'no-cache, no-transform',
-              Connection: 'keep-alive',
-              'X-Accel-Buffering': 'no',
-            });
-            res.flushHeaders();
-          };
           try {
-            await router.streamRoutes.get(pathname)(data, {
-              req,
-              res,
+            const result = await router.postRoutes.get(pathname)(data, {
               signal: controller.signal,
-              startStream,
             });
+            if (!res.writableEnded) {
+              sendDescriptor(res, result, req);
+            }
           } catch (err) {
             if (!res.headersSent) {
-              const status =
-                typeof err?.status === 'number'
-                  ? err.status
-                  : err?.code === 'INVALID_REF' || err?.code === 'EINVAL'
-                    ? 400
-                    : err?.code === 'EACCES_PATH'
-                      ? 403
-                      : err?.code === 'ENOENT'
-                        ? 404
-                        : 500;
-              res.writeHead(status, { 'Content-Type': 'application/json' });
+              res.writeHead(500, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
             } else if (!res.writableEnded) {
               res.end();
             }
           }
-          return;
-        }
-
-        try {
-          const result = await router.postRoutes.get(pathname)(data, { signal: controller.signal });
-          if (!res.writableEnded) {
-            sendDescriptor(res, result, req);
-          }
-        } catch (err) {
-          if (!res.headersSent) {
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
-          } else if (!res.writableEnded) {
-            res.end();
-          }
-        }
-      });
-      return;
-    }
-
-    // 5. Static routes (GET only; authorized non-GET returns 405).
-    if (router.staticRoutes.has(pathname)) {
-      if (method !== 'GET') {
-        res.writeHead(405, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        });
         return;
       }
-      try {
-        const desc = router.staticRoutes.get(pathname)();
-        sendDescriptor(res, desc, req);
-      } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end(err?.message || 'Internal server error');
+
+      // 5. Static routes (GET only; authorized non-GET returns 405).
+      if (router.staticRoutes.has(pathname)) {
+        if (method !== 'GET') {
+          res.writeHead(405, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+          return;
+        }
+        try {
+          const desc = router.staticRoutes.get(pathname)();
+          sendDescriptor(res, desc, req);
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(err?.message || 'Internal server error');
+        }
+        return;
       }
-      return;
-    }
 
-    // 6. Delegate everything else (e.g. /preload.js, /_sidecar/*) to fallback.
-    if (typeof resolvedFallback === 'function') {
-      resolvedFallback(req, res);
-      return;
-    }
+      // 6. Delegate everything else (e.g. /preload.js, /_sidecar/*) to fallback.
+      if (typeof resolvedFallback === 'function') {
+        resolvedFallback(req, res);
+        return;
+      }
 
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not found');
-  },
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+    },
   });
 }
 
@@ -412,7 +421,8 @@ async function startMain() {
   }
 
   const port = Number.parseInt(process.env.PORT || '4173', 10);
-  const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || crypto.randomBytes(16).toString('hex');
+  const uiToken =
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || crypto.randomBytes(16).toString('hex');
   const agent = createAgentClient({ fallbackProjectId: process.env.ANTIGRAVITY_PROJECT_ID || '' });
   let boundPort = port;
 
