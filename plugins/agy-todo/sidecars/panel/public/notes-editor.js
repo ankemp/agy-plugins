@@ -268,9 +268,15 @@
     }
   }
 
-  function addBlockquoteSpecs(state, node, addLineSpec) {
+  function addBlockquoteSpecs(state, node, addLineSpec, minLineNum, maxLineNum) {
     var startNum = state.doc.lineAt(node.from).number;
     var endNum = state.doc.lineAt(node.to).number;
+    if (typeof minLineNum === 'number' && startNum < minLineNum) {
+      startNum = minLineNum;
+    }
+    if (typeof maxLineNum === 'number' && endNum > maxLineNum) {
+      endNum = maxLineNum;
+    }
     for (var ln = startNum; ln <= endNum; ln += 1) {
       addLineSpec(state.doc.line(ln).from, 'cm-md-quote');
     }
@@ -556,84 +562,176 @@
     }
   }
 
-  function isOffsetInRanges(offset, ranges) {
-    for (var i = 0; i < ranges.length; i += 1) {
-      if (offset >= ranges[i].from && offset <= ranges[i].to) {
-        return true;
+  function normalizeVisibleRanges(visibleRanges, doc) {
+    if (!doc || doc.length === 0) {
+      return [];
+    }
+    if (!Array.isArray(visibleRanges)) {
+      return [{ from: 0, to: doc.length, minLineNum: 1, maxLineNum: doc.lines }];
+    }
+    if (visibleRanges.length === 0) {
+      return [];
+    }
+    var raw = [];
+    for (var i = 0; i < visibleRanges.length; i += 1) {
+      var r = visibleRanges[i];
+      if (!r || typeof r.from !== 'number' || typeof r.to !== 'number') {
+        continue;
+      }
+      var from = Math.max(0, Math.min(r.from, doc.length));
+      var to = Math.max(0, Math.min(r.to, doc.length));
+      if (from > to) {
+        continue;
+      }
+      var startLine = doc.lineAt(from);
+      var endLine = doc.lineAt(to);
+      raw.push({
+        from: startLine.from,
+        to: endLine.to,
+        minLineNum: startLine.number,
+        maxLineNum: endLine.number,
+      });
+    }
+    if (raw.length === 0) {
+      return [];
+    }
+    if (raw.length > 1) {
+      raw.sort(function (a, b) {
+        return a.from - b.from || a.to - b.to;
+      });
+    }
+    var merged = [raw[0]];
+    for (var j = 1; j < raw.length; j += 1) {
+      var prev = merged[merged.length - 1];
+      var curr = raw[j];
+      if (curr.minLineNum <= prev.maxLineNum + 1) {
+        if (curr.to > prev.to) {
+          prev.to = curr.to;
+          prev.maxLineNum = curr.maxLineNum;
+        }
+      } else {
+        merged.push(curr);
       }
     }
-    return false;
+    return merged;
   }
 
-  function addIndentGuideSpecs(state, listItems, quoteLinePrefixEnd, fencedRanges, specs) {
-    var seenLines = new Set();
+  function addIndentGuideSpecs(
+    state,
+    listItems,
+    quoteLinePrefixEnd,
+    fencedRanges,
+    specs,
+    minLineNum,
+    maxLineNum,
+  ) {
+    if (listItems.length === 0) {
+      return;
+    }
+
+    var lineIntervals = [];
     for (var i = 0; i < listItems.length; i += 1) {
       var item = listItems[i];
       if (item.depth < 2) {
         continue;
       }
-      var startLineNum = state.doc.lineAt(item.from).number;
-      var endLineNum = state.doc.lineAt(item.to).number;
-      for (var ln = startLineNum; ln <= endLineNum; ln += 1) {
-        if (seenLines.has(ln)) {
-          continue;
+      var startLn = state.doc.lineAt(item.from).number;
+      if (startLn < minLineNum) {
+        startLn = minLineNum;
+      }
+      var endLn = state.doc.lineAt(item.to).number;
+      if (endLn > maxLineNum) {
+        endLn = maxLineNum;
+      }
+      if (startLn > endLn) {
+        continue;
+      }
+      var prevInterval = lineIntervals.length > 0 ? lineIntervals[lineIntervals.length - 1] : null;
+      if (prevInterval && startLn <= prevInterval.end + 1) {
+        if (endLn > prevInterval.end) {
+          prevInterval.end = endLn;
         }
-        seenLines.add(ln);
+      } else {
+        lineIntervals.push({ start: startLn, end: endLn });
+      }
+    }
 
+    if (lineIntervals.length === 0) {
+      return;
+    }
+
+    var activeStack = [];
+    var itemIdx = 0;
+    var fencedIdx = 0;
+
+    for (var iv = 0; iv < lineIntervals.length; iv += 1) {
+      var interval = lineIntervals[iv];
+      for (var ln = interval.start; ln <= interval.end; ln += 1) {
         var line = state.doc.line(ln);
         var scanStart = quoteLinePrefixEnd.get(line.from) || line.from;
-        var firstNonWs = scanStart;
-        while (
-          firstNonWs < line.to &&
-          isHorizontalWhitespace(state.sliceDoc(firstNonWs, firstNonWs + 1))
-        ) {
-          firstNonWs += 1;
+        var lineText = line.text;
+        var relStart = scanStart - line.from;
+        var relPos = relStart;
+        while (relPos < lineText.length && isHorizontalWhitespace(lineText.charAt(relPos))) {
+          relPos += 1;
         }
-        if (firstNonWs >= line.to || isOffsetInRanges(firstNonWs, fencedRanges)) {
+        var firstNonWs = line.from + relPos;
+        if (firstNonWs >= line.to) {
           continue;
         }
 
-        var depthAtContent = 0;
-        for (var j = 0; j < listItems.length; j += 1) {
-          var candidate = listItems[j];
-          if (
-            candidate.from <= firstNonWs &&
-            firstNonWs <= candidate.to &&
-            candidate.depth > depthAtContent
-          ) {
-            depthAtContent = candidate.depth;
+        while (fencedIdx < fencedRanges.length && fencedRanges[fencedIdx].to < firstNonWs) {
+          fencedIdx += 1;
+        }
+        if (fencedIdx < fencedRanges.length && fencedRanges[fencedIdx].from <= firstNonWs) {
+          continue;
+        }
+
+        while (activeStack.length > 0 && activeStack[activeStack.length - 1].to < firstNonWs) {
+          activeStack.pop();
+        }
+        while (itemIdx < listItems.length && listItems[itemIdx].from <= firstNonWs) {
+          var candidate = listItems[itemIdx];
+          itemIdx += 1;
+          if (candidate.to >= firstNonWs) {
+            activeStack.push(candidate);
           }
         }
 
+        var depthAtContent = activeStack.length > 0 ? activeStack[activeStack.length - 1].depth : 0;
         var nestingDepth = depthAtContent - 1;
         if (nestingDepth <= 0) {
           continue;
         }
 
         var guidesEmitted = 0;
-        var pos = scanStart;
-        while (pos < firstNonWs && guidesEmitted < nestingDepth) {
-          var ch = state.sliceDoc(pos, pos + 1);
+        var relGuidePos = relStart;
+        while (relGuidePos < relPos && guidesEmitted < nestingDepth) {
+          var ch = lineText.charAt(relGuidePos);
           if (ch === '\t') {
             guidesEmitted += 1;
             specs.push({
               kind: 'widget',
-              from: pos,
-              to: pos,
+              from: line.from + relGuidePos,
+              to: line.from + relGuidePos,
               widget: 'indent-guide',
               depth: guidesEmitted,
             });
-            pos += 1;
-          } else if (pos + 1 < firstNonWs && state.sliceDoc(pos, pos + 2) === '  ') {
+            relGuidePos += 1;
+          } else if (
+            relGuidePos + 1 < relPos &&
+            ch === ' ' &&
+            lineText.charAt(relGuidePos + 1) === ' '
+          ) {
             guidesEmitted += 1;
             specs.push({
               kind: 'widget',
-              from: pos,
-              to: pos,
+              from: line.from + relGuidePos,
+              to: line.from + relGuidePos,
               widget: 'indent-guide',
               depth: guidesEmitted,
             });
-            pos += 2;
+            relGuidePos += 2;
           } else {
             break;
           }
@@ -686,19 +784,10 @@
     return 0;
   }
 
-  /**
-   * Computes sorted, deterministic Live Preview decoration specs for a CodeMirror Markdown state.
-   * When `options.hasFocus === false`, active-line and active-span syntax markers remain hidden.
-   * @param {object} state
-   * @param {object} [cm]
-   * @param {{ hasFocus?: boolean }} [options]
-   * @returns {Array<object>}
-   */
-  function computeLivePreviewSpecs(state, cm, options) {
+  function computeLivePreviewSpecsRaw(state, resolvedCm, options) {
     if (!state || !state.doc || state.doc.length === 0) {
       return [];
     }
-    var resolvedCm = resolveCodeMirror(cm);
     if (!resolvedCm || typeof resolvedCm.syntaxTree !== 'function') {
       return [];
     }
@@ -708,14 +797,15 @@
       return [];
     }
 
+    var ranges = normalizeVisibleRanges(options && options.visibleRanges, state.doc);
+    if (ranges.length === 0) {
+      return [];
+    }
+
     var hasFocus = !options || options.hasFocus !== false;
     var specs = [];
-    var inlineRevealStack = [];
-    var listItemDepth = 0;
-    var listItems = [];
-    var fencedRanges = [];
     var seenLineClasses = new Set();
-    var quoteLinePrefixEnd = new Map();
+    var seenNodes = ranges.length > 1 ? new Set() : null;
 
     function addLineSpec(pos, className) {
       var key = pos + ':' + className;
@@ -726,89 +816,138 @@
       specs.push({ kind: 'line', pos: pos, className: className });
     }
 
-    tree.iterate({
-      enter: function (nodeRef) {
-        var name = nodeRef.name;
+    for (var rIdx = 0; rIdx < ranges.length; rIdx += 1) {
+      var range = ranges[rIdx];
+      var rangeFrom = range.from;
+      var rangeTo = range.to;
+      var minLineNum = range.minLineNum;
+      var maxLineNum = range.maxLineNum;
+      var inlineRevealStack = [];
+      var listItemDepth = 0;
+      var listItems = [];
+      var fencedRanges = [];
+      var quoteLinePrefixEnd = new Map();
 
-        if (name === 'FencedCode') {
-          fencedRanges.push({ from: nodeRef.from, to: nodeRef.to });
-          return false;
-        }
+      tree.iterate({
+        from: rangeFrom,
+        to: rangeTo,
+        enter: function (nodeRef) {
+          var name = nodeRef.name;
 
-        if (INLINE_CONTAINER_TYPES[name]) {
-          var parentRevealed =
-            inlineRevealStack.length > 0 && inlineRevealStack[inlineRevealStack.length - 1];
-          var revealed =
-            hasFocus &&
-            (parentRevealed || isSelectionInRange(state.selection, nodeRef.from, nodeRef.to));
-          inlineRevealStack.push(revealed);
-
-          if (INLINE_SPAN_CONFIG[name]) {
-            addInlineSpanSpecs(nodeRef.node, INLINE_SPAN_CONFIG[name], revealed, specs);
-          } else if (name === 'Link') {
-            addLinkSpecs(state, nodeRef.node, revealed, specs);
-          } else if (name === 'Autolink') {
-            addAutolinkSpecs(state, nodeRef.node, revealed, specs);
+          if (name === 'FencedCode') {
+            fencedRanges.push({ from: nodeRef.from, to: nodeRef.to });
+            return false;
           }
-          return;
-        }
 
-        if (name === 'ListItem') {
-          listItemDepth += 1;
-          listItems.push({ from: nodeRef.from, to: nodeRef.to, depth: listItemDepth });
-          addListItemSpecs(state, nodeRef.node, hasFocus, specs);
-          return;
-        }
+          if (INLINE_CONTAINER_TYPES[name]) {
+            var parentRevealed =
+              inlineRevealStack.length > 0 && inlineRevealStack[inlineRevealStack.length - 1];
+            var revealed =
+              hasFocus &&
+              (parentRevealed || isSelectionInRange(state.selection, nodeRef.from, nodeRef.to));
+            inlineRevealStack.push(revealed);
 
-        if (name.indexOf('ATXHeading') === 0 && name.length === 11) {
-          var level = name.charAt(10);
-          if (level >= '1' && level <= '6') {
-            addHeadingSpecs(state, nodeRef.node, level, hasFocus, specs, addLineSpec);
+            if (seenNodes) {
+              var inlineKey = name + ':' + nodeRef.from + ':' + nodeRef.to;
+              if (seenNodes.has(inlineKey)) {
+                return;
+              }
+              seenNodes.add(inlineKey);
+            }
+
+            if (INLINE_SPAN_CONFIG[name]) {
+              addInlineSpanSpecs(nodeRef.node, INLINE_SPAN_CONFIG[name], revealed, specs);
+            } else if (name === 'Link') {
+              addLinkSpecs(state, nodeRef.node, revealed, specs);
+            } else if (name === 'Autolink') {
+              addAutolinkSpecs(state, nodeRef.node, revealed, specs);
+            }
+            return;
           }
-          return;
-        }
 
-        if (name === 'Blockquote') {
-          addBlockquoteSpecs(state, nodeRef.node, addLineSpec);
-          return;
-        }
+          if (name === 'ListItem') {
+            listItemDepth += 1;
+            listItems.push({ from: nodeRef.from, to: nodeRef.to, depth: listItemDepth });
+            if (nodeRef.from >= rangeFrom && nodeRef.from <= rangeTo) {
+              addListItemSpecs(state, nodeRef.node, hasFocus, specs);
+            }
+            return;
+          }
 
-        if (name === 'QuoteMark') {
-          addQuoteMarkSpecs(state, nodeRef.node, hasFocus, specs, quoteLinePrefixEnd);
-          return;
-        }
+          if (name.indexOf('ATXHeading') === 0 && name.length === 11) {
+            var level = name.charAt(10);
+            if (level >= '1' && level <= '6') {
+              addHeadingSpecs(state, nodeRef.node, level, hasFocus, specs, addLineSpec);
+            }
+            return;
+          }
 
-        if (name === 'HorizontalRule') {
-          addHorizontalRuleSpecs(state, nodeRef.node, hasFocus, specs, quoteLinePrefixEnd);
-          return;
-        }
+          if (name === 'Blockquote') {
+            addBlockquoteSpecs(state, nodeRef.node, addLineSpec, minLineNum, maxLineNum);
+            return;
+          }
 
-        if (name === 'URL') {
-          var parent = nodeRef.node.parent;
-          if (!parent || (parent.name !== 'Link' && parent.name !== 'Autolink')) {
-            var rawUrl = state.sliceDoc(nodeRef.from, nodeRef.to);
-            if (isSafeHttpUrl(rawUrl)) {
-              specs.push({
-                kind: 'mark',
-                from: nodeRef.from,
-                to: nodeRef.to,
-                className: 'cm-md-link',
-                attrs: buildSafeLinkAttrs(rawUrl),
-              });
+          if (name === 'QuoteMark') {
+            addQuoteMarkSpecs(state, nodeRef.node, hasFocus, specs, quoteLinePrefixEnd);
+            return;
+          }
+
+          if (name === 'HorizontalRule') {
+            addHorizontalRuleSpecs(state, nodeRef.node, hasFocus, specs, quoteLinePrefixEnd);
+            return;
+          }
+
+          if (name === 'URL') {
+            var parent = nodeRef.node.parent;
+            if (!parent || (parent.name !== 'Link' && parent.name !== 'Autolink')) {
+              var rawUrl = state.sliceDoc(nodeRef.from, nodeRef.to);
+              if (isSafeHttpUrl(rawUrl)) {
+                specs.push({
+                  kind: 'mark',
+                  from: nodeRef.from,
+                  to: nodeRef.to,
+                  className: 'cm-md-link',
+                  attrs: buildSafeLinkAttrs(rawUrl),
+                });
+              }
             }
           }
-        }
-      },
-      leave: function (nodeRef) {
-        if (INLINE_CONTAINER_TYPES[nodeRef.name]) {
-          inlineRevealStack.pop();
-        } else if (nodeRef.name === 'ListItem') {
-          listItemDepth -= 1;
-        }
-      },
-    });
+        },
+        leave: function (nodeRef) {
+          if (INLINE_CONTAINER_TYPES[nodeRef.name]) {
+            inlineRevealStack.pop();
+          } else if (nodeRef.name === 'ListItem') {
+            listItemDepth -= 1;
+          }
+        },
+      });
 
-    addIndentGuideSpecs(state, listItems, quoteLinePrefixEnd, fencedRanges, specs);
+      addIndentGuideSpecs(
+        state,
+        listItems,
+        quoteLinePrefixEnd,
+        fencedRanges,
+        specs,
+        minLineNum,
+        maxLineNum,
+      );
+    }
+
+    return specs;
+  }
+
+  /**
+   * Computes sorted, deterministic Live Preview decoration specs for a CodeMirror Markdown state.
+   * When `options.hasFocus === false`, active-line and active-span syntax markers remain hidden.
+   * When `options.visibleRanges` is provided, traversal and specs are scoped to those ranges.
+   * @param {object} state
+   * @param {object} [cm]
+   * @param {{ hasFocus?: boolean, visibleRanges?: Array<{ from: number, to: number }> }} [options]
+   * @returns {Array<object>}
+   */
+  function computeLivePreviewSpecs(state, cm, options) {
+    var resolvedCm = resolveCodeMirror(cm);
+    var specs = computeLivePreviewSpecsRaw(state, resolvedCm, options);
     specs.sort(compareSpecs);
     return specs;
   }
@@ -1779,7 +1918,7 @@
    * Computes Live Preview specs for a CodeMirror state and builds a DecorationSet.
    * @param {object} state
    * @param {object} [cm]
-   * @param {{ hasFocus?: boolean }} [options]
+   * @param {{ hasFocus?: boolean, visibleRanges?: Array<{ from: number, to: number }> }} [options]
    * @returns {object | null}
    */
   function buildDecorationSet(state, cm, options) {
@@ -1788,8 +1927,9 @@
       return null;
     }
     var opts = options || {};
-    var specs = computeLivePreviewSpecs(state, resolvedCm, {
+    var specs = computeLivePreviewSpecsRaw(state, resolvedCm, {
       hasFocus: opts.hasFocus !== false,
+      visibleRanges: opts.visibleRanges,
     });
     return buildDecorationsFromSpecs(specs, resolvedCm, {
       doc: state.doc,
@@ -1806,8 +1946,10 @@
         constructor(view) {
           this.hasFocus = Boolean(view && view.hasFocus);
           this.decorations =
-            buildDecorationSet(view.state, resolvedCm, { hasFocus: this.hasFocus }) ||
-            resolvedCm.Decoration.none;
+            buildDecorationSet(view.state, resolvedCm, {
+              hasFocus: this.hasFocus,
+              visibleRanges: view && view.visibleRanges,
+            }) || resolvedCm.Decoration.none;
         }
 
         update(update) {
@@ -1826,8 +1968,10 @@
           ) {
             this.hasFocus = nextFocus;
             this.decorations =
-              buildDecorationSet(update.state, resolvedCm, { hasFocus: nextFocus }) ||
-              resolvedCm.Decoration.none;
+              buildDecorationSet(update.state, resolvedCm, {
+                hasFocus: nextFocus,
+                visibleRanges: update.view && update.view.visibleRanges,
+              }) || resolvedCm.Decoration.none;
           }
         }
       },
