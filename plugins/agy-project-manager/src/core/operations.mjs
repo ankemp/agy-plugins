@@ -214,6 +214,52 @@ async function updateProjectEnvResources(filePath, expectedMtimeMs, envId, urisT
   }
 }
 
+async function resolveProjectEnvironment(projectsDir, projectId, envId, expectedMtimeMs) {
+  const projects = await listUserProjects(projectsDir);
+  const project = projects.find((p) => p.id === projectId);
+  if (!project) {
+    return { ok: false, error: `Project not found: ${projectId}` };
+  }
+
+  let currentFile;
+  try {
+    currentFile = await readProjectFile(project.filePath);
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Failed to read project file' };
+  }
+
+  if (!Number.isFinite(expectedMtimeMs) || Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
+    return { ok: false, error: 'MTIME_CONFLICT' };
+  }
+
+  const env = project.environments.find((e) => e.id === envId);
+  if (!env) {
+    return { ok: false, error: `Environment not found: ${envId}` };
+  }
+
+  return { ok: true, project, env };
+}
+
+async function deleteBranchForWorktree(wt, { force }) {
+  if (!wt.branch || wt.isDetached || !wt.parentRepoPath) {
+    return null;
+  }
+  const bRes = await deleteLocalBranch(wt.parentRepoPath, wt.branch, {
+    force: Boolean(force),
+    defaultBranch: wt.defaultBranch ?? null,
+  });
+  if (bRes.deleted) {
+    return null;
+  }
+  return {
+    code: bRes.errorCode || 'GIT_ERROR',
+    branch: wt.branch,
+    repoPath: wt.parentRepoPath,
+    defaultBranch: wt.defaultBranch ?? null,
+    message: bRes.message || 'Failed to delete local branch',
+  };
+}
+
 async function resolveRegisteredRepoForPath(projectsDir, repoPath, targetBranch) {
   if (
     typeof projectsDir !== 'string' ||
@@ -391,9 +437,8 @@ export async function deleteEnvironment(config, params) {
   const { projectsDir, worktreesDir } = config;
   const { projectId, envId, expectedMtimeMs, force = false, deleteBranch = false } = params;
 
-  const projects = await listUserProjects(projectsDir);
-  const project = projects.find((p) => p.id === projectId);
-  if (!project) {
+  const resolved = await resolveProjectEnvironment(projectsDir, projectId, envId, expectedMtimeMs);
+  if (!resolved.ok) {
     return {
       ok: false,
       envRemoved: false,
@@ -401,49 +446,10 @@ export async function deleteEnvironment(config, params) {
       jsonUpdated: false,
       results: [],
       branchDeleteErrors: [],
-      error: `Project not found: ${projectId}`,
+      error: resolved.error,
     };
   }
-
-  let currentFile;
-  try {
-    currentFile = await readProjectFile(project.filePath);
-  } catch (err) {
-    return {
-      ok: false,
-      envRemoved: false,
-      worktreeRemoved: false,
-      jsonUpdated: false,
-      results: [],
-      branchDeleteErrors: [],
-      error: err?.message || 'Failed to read project file',
-    };
-  }
-
-  if (!Number.isFinite(expectedMtimeMs) || Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
-    return {
-      ok: false,
-      envRemoved: false,
-      worktreeRemoved: false,
-      jsonUpdated: false,
-      results: [],
-      branchDeleteErrors: [],
-      error: 'MTIME_CONFLICT',
-    };
-  }
-
-  const env = project.environments.find((e) => e.id === envId);
-  if (!env) {
-    return {
-      ok: false,
-      envRemoved: false,
-      worktreeRemoved: false,
-      jsonUpdated: false,
-      results: [],
-      branchDeleteErrors: [],
-      error: `Environment not found: ${envId}`,
-    };
-  }
+  const { project, env } = resolved;
 
   const projectRepos = collectGitReposFromProject(project);
   const worktrees = await inspectEnvironmentMembers(env.folderUris, worktreesDir, projectRepos);
@@ -583,21 +589,9 @@ export async function deleteEnvironment(config, params) {
   const branchDeleteErrors = [];
   if (deleteBranch) {
     for (const wt of removedGitMembers) {
-      if (!wt.branch || wt.isDetached || !wt.parentRepoPath) {
-        continue;
-      }
-      const bRes = await deleteLocalBranch(wt.parentRepoPath, wt.branch, {
-        force: Boolean(force),
-        defaultBranch: wt.defaultBranch ?? null,
-      });
-      if (!bRes.deleted) {
-        branchDeleteErrors.push({
-          code: bRes.errorCode || 'GIT_ERROR',
-          branch: wt.branch,
-          repoPath: wt.parentRepoPath,
-          defaultBranch: wt.defaultBranch ?? null,
-          message: bRes.message || 'Failed to delete local branch',
-        });
+      const err = await deleteBranchForWorktree(wt, { force });
+      if (err) {
+        branchDeleteErrors.push(err);
       }
     }
   }
@@ -655,51 +649,17 @@ async function pruneMissingEnv(config, params) {
   const { projectsDir, worktreesDir } = config;
   const { projectId, envId, expectedMtimeMs } = params;
 
-  const projects = await listUserProjects(projectsDir);
-  const project = projects.find((p) => p.id === projectId);
-  if (!project) {
+  const resolved = await resolveProjectEnvironment(projectsDir, projectId, envId, expectedMtimeMs);
+  if (!resolved.ok) {
     return {
       ok: false,
       removed: false,
       jsonUpdated: false,
       branchDeleteErrors: [],
-      error: `Project not found: ${projectId}`,
+      error: resolved.error,
     };
   }
-
-  let currentFile;
-  try {
-    currentFile = await readProjectFile(project.filePath);
-  } catch (err) {
-    return {
-      ok: false,
-      removed: false,
-      jsonUpdated: false,
-      branchDeleteErrors: [],
-      error: err?.message || 'Failed to read project file',
-    };
-  }
-
-  if (!Number.isFinite(expectedMtimeMs) || Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
-    return {
-      ok: false,
-      removed: false,
-      jsonUpdated: false,
-      branchDeleteErrors: [],
-      error: 'MTIME_CONFLICT',
-    };
-  }
-
-  const env = project.environments.find((e) => e.id === envId);
-  if (!env) {
-    return {
-      ok: false,
-      removed: false,
-      jsonUpdated: false,
-      branchDeleteErrors: [],
-      error: `Environment not found: ${envId}`,
-    };
-  }
+  const { project, env } = resolved;
 
   const projectRepos = collectGitReposFromProject(project);
   const worktrees = await inspectEnvironmentMembers(env.folderUris, worktreesDir, projectRepos);
@@ -790,14 +750,7 @@ async function pruneUnreferencedWorktree(config, params) {
     };
   }
 
-  const needsForce =
-    !status.parentRepoPath ||
-    status.state === 'dirty' ||
-    status.state === 'unpushed' ||
-    status.state === 'non-git' ||
-    status.state === 'error';
-
-  if (needsForce && !force) {
+  if (memberRequiresForce(status) && !force) {
     return {
       ok: false,
       requiresForce: true,
@@ -824,19 +777,10 @@ async function pruneUnreferencedWorktree(config, params) {
     }
 
     const branchDeleteErrors = [];
-    if (deleteBranch && status.branch && !status.isDetached) {
-      const bRes = await deleteLocalBranch(status.parentRepoPath, status.branch, {
-        force: Boolean(force),
-        defaultBranch: status.defaultBranch ?? null,
-      });
-      if (!bRes.deleted) {
-        branchDeleteErrors.push({
-          code: bRes.errorCode || 'GIT_ERROR',
-          branch: status.branch,
-          repoPath: status.parentRepoPath,
-          defaultBranch: status.defaultBranch ?? null,
-          message: bRes.message || 'Failed to delete local branch',
-        });
+    if (deleteBranch) {
+      const err = await deleteBranchForWorktree(status, { force });
+      if (err) {
+        branchDeleteErrors.push(err);
       }
     }
 
