@@ -13,6 +13,7 @@ import {
 } from './helpers.mjs';
 import { pathToFileUri } from '../src/core/paths.mjs';
 import { scanCruft } from '../src/core/cruft-scanner.mjs';
+import { inspectWorktree } from '../src/core/git-worktree.mjs';
 import {
   getFullState,
   deleteEnvironment,
@@ -733,6 +734,85 @@ test('forceDeleteBranch rejects unregistered repos, missing projectsDir, and sym
       branch: 'null-default-feature',
     });
     assert.equal(nullDefaultDeleted.deleted, true);
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('scanCruft overlaps worktree inspections up to bounded concurrency cap and matches serial sorted output', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const { repoPath: repoA } = await createGitRepoWithWorktree(sb, 'repo-b', 'wt-01', {
+      withRemote: true,
+    });
+    const { repoPath: repoB } = await createGitRepoWithWorktree(sb, 'repo-a', 'wt-01', {
+      withRemote: true,
+    });
+
+    // Add additional unreferenced worktrees across both repos (8 total)
+    for (let i = 2; i <= 4; i++) {
+      const wtName = `wt-0${i}`;
+      const wtPathA = path.join(sb.worktreesDir, 'repo-b', wtName);
+      await execFile('git', ['-C', repoA, 'worktree', 'add', '-b', wtName, wtPathA, 'main']);
+      const wtPathB = path.join(sb.worktreesDir, 'repo-a', wtName);
+      await execFile('git', ['-C', repoB, 'worktree', 'add', '-b', wtName, wtPathB, 'main']);
+    }
+
+    // Add backup files and empty dirs in non-sorted creation order
+    await fs.writeFile(path.join(sb.projectsDir, 'z.json.bak.2'), '{}');
+    await fs.writeFile(path.join(sb.projectsDir, 'a.json.bak.1'), '{}');
+    await fs.writeFile(path.join(sb.projectsDir, 'm.json.bak.3'), '{}');
+    await fs.mkdir(path.join(sb.worktreesDir, 'empty-z'), { recursive: true });
+    await fs.mkdir(path.join(sb.worktreesDir, 'empty-a'), { recursive: true });
+    await fs.mkdir(path.join(sb.worktreesDir, 'repo-a', 'empty-child'), { recursive: true });
+
+    const projectRepos = [
+      { fsPath: repoA, defaultBranch: 'main' },
+      { fsPath: repoB, defaultBranch: 'main' },
+    ];
+
+    const serialResult = await scanCruft({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      projectRepos,
+      concurrency: 1,
+    });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const cap = 3;
+    const boundedResult = await scanCruft({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      projectRepos,
+      concurrency: cap,
+      inspectWorktreeFn: async (envPath, opts) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        // Deliberately stagger completion times so workers finish out of order
+        const delayMs = envPath.endsWith('wt-01') ? 40 : 15;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        try {
+          return await inspectWorktree(envPath, opts);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    assert.equal(boundedResult.unreferencedWorktrees.length, 8);
+    assert.equal(maxInFlight, cap, `expected maxInFlight === ${cap}, got ${maxInFlight}`);
+    assert.deepEqual(boundedResult, serialResult);
+    assert.equal(JSON.stringify(boundedResult), JSON.stringify(serialResult));
+
+    // Non-positive / invalid concurrency falls back safely to default cap and matches serial output
+    const fallbackResult = await scanCruft({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      projectRepos,
+      concurrency: 0,
+    });
+    assert.equal(JSON.stringify(fallbackResult), JSON.stringify(serialResult));
   } finally {
     await sb.cleanup();
   }
