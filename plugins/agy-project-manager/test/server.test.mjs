@@ -749,3 +749,71 @@ test('app_delete_environment forceBranchOnly rejects unregistered repos and syml
     await sb.cleanup();
   }
 });
+
+test('UI resource resolves options.appHtmlPath, PROJECT_MANAGER_APP_HTML override, and bundled ui/app.html default', async () => {
+  const sb = await createTestSandbox();
+  const prevAppHtml = process.env.PROJECT_MANAGER_APP_HTML;
+  try {
+    const envHtmlPath = path.join(sb.rootDir, 'env-app.html');
+    const optHtmlPath = path.join(sb.rootDir, 'opt-app.html');
+    await fs.writeFile(envHtmlPath, '<!doctype html><html><body>FROM_ENV</body></html>');
+    await fs.writeFile(optHtmlPath, '<!doctype html><html><body>FROM_OPTION</body></html>');
+
+    process.env.PROJECT_MANAGER_APP_HTML = envHtmlPath;
+
+    // 1. PROJECT_MANAGER_APP_HTML is used when options.appHtmlPath is unset
+    const envConn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
+    try {
+      const res = await envConn.client.readResource({ uri: APP_RESOURCE_URI });
+      assert.equal(res.contents[0].mimeType, APP_MIME_TYPE);
+      assert.match(res.contents[0].text, /FROM_ENV/);
+    } finally {
+      await envConn.close();
+    }
+
+    // 2. options.appHtmlPath takes precedence over PROJECT_MANAGER_APP_HTML
+    const optConn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: optHtmlPath,
+    });
+    try {
+      const res = await optConn.client.readResource({ uri: APP_RESOURCE_URI });
+      assert.equal(res.contents[0].mimeType, APP_MIME_TYPE);
+      assert.match(res.contents[0].text, /FROM_OPTION/);
+    } finally {
+      await optConn.close();
+    }
+
+    // 3. When both overrides are unset, resolves bundled ../ui/app.html directly (no legacy dist/app.html fallback)
+    delete process.env.PROJECT_MANAGER_APP_HTML;
+    const defaultConn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
+    try {
+      await assert.rejects(
+        () => defaultConn.client.readResource({ uri: APP_RESOURCE_URI }),
+        (err) => {
+          const msg = String(err?.message ?? err);
+          assert.match(msg, /ENOENT/);
+          assert.match(msg, /src[\\/]ui[\\/]app\.html/);
+          assert.doesNotMatch(msg, /dist[\\/]app\.html/);
+          return true;
+        },
+      );
+    } finally {
+      await defaultConn.close();
+    }
+  } finally {
+    if (prevAppHtml === undefined) {
+      delete process.env.PROJECT_MANAGER_APP_HTML;
+    } else {
+      process.env.PROJECT_MANAGER_APP_HTML = prevAppHtml;
+    }
+    await sb.cleanup();
+  }
+});
