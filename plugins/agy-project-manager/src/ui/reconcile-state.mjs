@@ -269,9 +269,10 @@ export function reconcilePurgeArchived(data, { projectId, cutoffMs, deletedCount
  *   syncCruftSelections: (cruft: object | undefined) => void,
  *   addBranchErrors: (errors: unknown) => void,
  *   showToast: (text: string, tone?: string) => void,
- *   openModal: (modalData: object) => void,
+ *   openModal: (modalData: object, triggerEl?: HTMLElement | null) => void,
+ *   closeModal?: (opts?: { restoreFocus?: boolean }) => void,
  *   render: () => void,
- *   renderModal: () => void,
+ *   renderModal?: () => void,
  *   focusModalCancel?: () => void,
  *   formatBytes: (bytes: number) => string,
  *   parsePurgeAmount: (rawValue: unknown) => number | null,
@@ -285,6 +286,11 @@ export function createMutationHandlers({
   addBranchErrors,
   showToast,
   openModal,
+  closeModal = () => {
+    state.modal = null;
+    state.lastFocusEl = null;
+    renderModal?.();
+  },
   render,
   renderModal,
   focusModalCancel = () => {},
@@ -340,8 +346,11 @@ export function createMutationHandlers({
     expectedMtimeMs,
     force,
     deleteBranch,
+    triggerEl = null,
   }) {
     const key = `del-env:${projectId}:${envId}`;
+    const hadModal = Boolean(state.modal);
+    let shouldCloseModal = false;
     state.busyKey = key;
     state.error = null;
     render();
@@ -360,7 +369,7 @@ export function createMutationHandlers({
       const sc = res?.structuredContent || {};
 
       if (sc.error === 'MTIME_CONFLICT') {
-        state.modal = null;
+        shouldCloseModal = hadModal;
         state.inlineConfirm = null;
         state.error =
           'Project JSON was modified externally. Refreshed latest state — please retry.';
@@ -372,29 +381,32 @@ export function createMutationHandlers({
         const project = state.data?.projects?.find((p) => p.id === projectId);
         const env = project?.environments?.find((e) => e.id === envId);
         state.busyKey = null;
-        openModal({
-          kind: 'env',
-          projectId,
-          envId,
-          projectName: project?.name || '',
-          envName: envName || env?.name || envId,
-          expectedMtimeMs,
-          worktrees: sc.worktrees || env?.worktrees || [],
-          deleteBranch: Boolean(deleteBranch),
-        });
+        openModal(
+          {
+            kind: 'env',
+            projectId,
+            envId,
+            projectName: project?.name || '',
+            envName: envName || env?.name || envId,
+            expectedMtimeMs,
+            worktrees: sc.worktrees || env?.worktrees || [],
+            deleteBranch: Boolean(deleteBranch),
+          },
+          triggerEl,
+        );
         return;
       }
 
       addBranchErrors(sc.branchDeleteErrors);
 
       if (res?.isError || (!sc.ok && !sc.jsonUpdated)) {
-        state.modal = null;
+        shouldCloseModal = hadModal;
         state.error =
           sc.error || res?.content?.[0]?.text || `Failed to delete environment '${envName}'.`;
         return;
       }
 
-      state.modal = null;
+      shouldCloseModal = hadModal;
       state.inlineConfirm = null;
 
       if (sc.ok && sc.envRemoved) {
@@ -425,19 +437,28 @@ export function createMutationHandlers({
       }
       await fetchState({ silent: true, preserveError: true });
     } catch (err) {
-      state.modal = null;
+      shouldCloseModal = hadModal;
       state.error = err?.message || `Failed to delete environment '${envName}'.`;
     } finally {
       state.busyKey = null;
       render();
-      if (state.modal) {
+      if (shouldCloseModal) {
+        closeModal();
+      } else if (state.modal) {
         focusModalCancel();
       }
     }
   }
 
-  async function submitDeleteUnreferencedWorktree({ worktree, force, deleteBranch }) {
+  async function submitDeleteUnreferencedWorktree({
+    worktree,
+    force,
+    deleteBranch,
+    triggerEl = null,
+  }) {
     const key = `del-orphan:${worktree.path}`;
+    const hadModal = Boolean(state.modal);
+    let shouldCloseModal = false;
     state.busyKey = key;
     state.error = null;
     render();
@@ -456,24 +477,27 @@ export function createMutationHandlers({
 
       if (sc.requiresForce) {
         state.busyKey = null;
-        openModal({
-          kind: 'unreferenced',
-          worktree: { ...worktree, ...(sc.status || {}) },
-          deleteBranch: Boolean(deleteBranch),
-        });
+        openModal(
+          {
+            kind: 'unreferenced',
+            worktree: { ...worktree, ...(sc.status || {}) },
+            deleteBranch: Boolean(deleteBranch),
+          },
+          triggerEl,
+        );
         return;
       }
 
       addBranchErrors(sc.branchDeleteErrors);
 
       if (res?.isError || !sc.ok) {
-        state.modal = null;
+        shouldCloseModal = hadModal;
         state.error =
           sc.error || res?.content?.[0]?.text || 'Failed to remove unreferenced worktree';
         return;
       }
 
-      state.modal = null;
+      shouldCloseModal = hadModal;
       state.inlineConfirm = null;
       state.data = reconcileDeleteUnreferencedWorktree(state.data, {
         worktreePath: worktree.path,
@@ -485,12 +509,14 @@ export function createMutationHandlers({
         showToast(`Removed unreferenced worktree '${label}'.`);
       }
     } catch (err) {
-      state.modal = null;
+      shouldCloseModal = hadModal;
       state.error = err?.message || 'Failed to remove unreferenced worktree';
     } finally {
       state.busyKey = null;
       render();
-      if (state.modal) {
+      if (shouldCloseModal) {
+        closeModal();
+      } else if (state.modal) {
         focusModalCancel();
       }
     }
@@ -546,6 +572,8 @@ export function createMutationHandlers({
     }
 
     const key = `purge:${project.id}`;
+    const hadModal = Boolean(state.modal);
+    let shouldCloseModal = false;
     state.busyKey = key;
     state.error = null;
     render();
@@ -565,9 +593,7 @@ export function createMutationHandlers({
         ? sc.errors.map((e) => e?.message).filter(Boolean)
         : [];
 
-      state.modal = null;
-      state.lastFocusEl = null;
-      renderModal();
+      shouldCloseModal = hadModal;
 
       if (res?.isError || !sc.ok || errorMsgs.length > 0) {
         const deletedCount = sc.deletedCount ?? 0;
@@ -595,14 +621,15 @@ export function createMutationHandlers({
         'success',
       );
     } catch (err) {
-      state.modal = null;
-      state.lastFocusEl = null;
-      renderModal();
+      shouldCloseModal = hadModal;
       state.error = err?.message || 'Failed to purge archived conversations';
       await fetchState({ silent: true, preserveError: true });
     } finally {
       state.busyKey = null;
       render();
+      if (shouldCloseModal) {
+        closeModal();
+      }
     }
   }
 
