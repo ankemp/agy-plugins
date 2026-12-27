@@ -928,13 +928,23 @@ function createMockDomSandbox({
   register('save-status', 'span', {}, appHeader);
   register('export-btn', 'button', {}, appHeader);
 
-  register('links-list', 'div', {}, appShell);
-  register('toggle-link-form-btn', 'button', {}, appShell);
-  register('link-form', 'form', { hidden: true }, appShell);
-  register('link-label-input', 'input', {}, appShell);
-  register('link-url-input', 'input', {}, appShell);
-  register('link-cancel-btn', 'button', {}, appShell);
-  register('link-error', 'span', { hidden: true }, appShell);
+  const errorState = register(
+    'error-state',
+    'section',
+    { class: 'error-state', role: 'alert', hidden: true },
+    appShell,
+  );
+  register('error-message', 'p', { class: 'error-description' }, errorState);
+  register('error-retry-btn', 'button', { class: 'btn btn-primary error-retry-btn' }, errorState);
+
+  const linksSection = register('links-section', 'section', { class: 'links-section' }, appShell);
+  register('links-list', 'div', {}, linksSection);
+  register('toggle-link-form-btn', 'button', {}, linksSection);
+  register('link-form', 'form', { hidden: true }, linksSection);
+  register('link-label-input', 'input', {}, linksSection);
+  register('link-url-input', 'input', {}, linksSection);
+  register('link-cancel-btn', 'button', {}, linksSection);
+  register('link-error', 'span', { hidden: true }, linksSection);
 
   const todosSection = register('todos-section', 'section', { class: 'todos-section' }, appShell);
   register('todos-counts', 'span', {}, todosSection);
@@ -2843,4 +2853,160 @@ test('app.js Nearby Bug #2: defers flushDeferredTodosRender to next macrotask on
     renderCount >= rendersBeforePoll,
     'deferred flush macrotask completes without throwing',
   );
+});
+
+test('app.js switches to #error-state on workspace load failure and recovers on Retry click', async (t) => {
+  const flushMicrotasks = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let shouldFail = true;
+  let scratchpadRequests = 0;
+
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-fail'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          scratchpadRequests += 1;
+          if (shouldFail) {
+            return {
+              ok: false,
+              status: 500,
+              text: async () => JSON.stringify({ error: 'Database unavailable' }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'ws-fail',
+                canonicalPath: '/ws-fail',
+                links: [],
+                todos: [{ id: 't1', text: 'Recovered task', done: false }],
+                notes: 'Back online',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flushMicrotasks();
+
+  assert.equal(scratchpadRequests, 1);
+  assert.equal(dom.document.getElementById('error-state').hidden, false);
+  assert.equal(dom.document.getElementById('error-message').textContent, 'Database unavailable');
+  assert.equal(dom.document.getElementById('links-section').hidden, true);
+  assert.equal(dom.document.getElementById('todos-section').hidden, true);
+  assert.equal(dom.document.getElementById('save-status').textContent, 'Load failed');
+
+  shouldFail = false;
+  dom.document.getElementById('error-retry-btn').click();
+  await flushMicrotasks();
+
+  assert.equal(scratchpadRequests, 2);
+  assert.equal(dom.document.getElementById('error-state').hidden, true);
+  assert.equal(dom.document.getElementById('links-section').hidden, false);
+  assert.equal(dom.document.getElementById('todos-section').hidden, false);
+  assert.equal(dom.document.getElementById('save-status').textContent, 'Saved');
+  assert.equal(dom.document.getElementById('notes-input').value, 'Back online');
+});
+
+test('app.js sends Content-Type: application/json in standalone postJson, uses textarea copy fallback, and opens export modal on copy failure', async (t) => {
+  const flushMicrotasks = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  const fetchCalls = [];
+  let execCopyResult = true;
+  let execCopyCalls = 0;
+
+  const dom = createMockDomSandbox({
+    search: '?workspace=file%3A%2F%2F%2Fws-standalone&token=tok-123',
+    clipboard: {
+      writeText: async () => {
+        throw new Error('Clipboard blocked in sandbox');
+      },
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-standalone'],
+      // No sidecar.fetch -> standalone mode
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  dom.document.execCommand = (cmd) => {
+    if (cmd === 'copy') {
+      execCopyCalls += 1;
+      return execCopyResult;
+    }
+    return false;
+  };
+  dom.window.fetch = async (url, opts = {}) => {
+    fetchCalls.push({ url, method: opts.method || 'GET', headers: opts.headers });
+    if (url.startsWith('/api/scratchpad?')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            displayName: 'ws-standalone',
+            canonicalPath: '/ws-standalone',
+            links: [],
+            todos: [],
+            notes: 'Hello standalone',
+          }),
+      };
+    }
+    if (url === '/api/todos/add') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            displayName: 'ws-standalone',
+            canonicalPath: '/ws-standalone',
+            links: [],
+            todos: [{ id: 't1', text: 'Ship it', done: false }],
+            notes: 'Hello standalone',
+          }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ files: [], settings: {} }),
+    };
+  };
+
+  // Trigger initial load via retry after installing window.fetch
+  await flushMicrotasks();
+  dom.document.getElementById('error-retry-btn').click();
+  await flushMicrotasks();
+
+  // Standalone postJson sends Content-Type: application/json
+  const todoInput = dom.document.getElementById('todo-input');
+  todoInput.value = 'Ship it';
+  dom.document.getElementById('todo-add-form').dispatchEvent({ type: 'submit' });
+  await flushMicrotasks();
+
+  const postCall = fetchCalls.find((c) => c.url === '/api/todos/add');
+  assert.ok(postCall, 'Expected POST /api/todos/add');
+  assert.equal(postCall.headers.get('Content-Type'), 'application/json');
+  assert.equal(postCall.headers.get('X-Sidecar-Token'), 'tok-123');
+
+  // Export uses textarea execCommand fallback when clipboard.writeText rejects
+  dom.document.getElementById('export-btn').click();
+  await flushMicrotasks();
+  assert.equal(execCopyCalls, 1);
+  assert.equal(dom.document.getElementById('export-btn').textContent, 'Copied!');
+
+  // When both clipboard and execCommand fail, export opens the fallback export modal
+  execCopyResult = false;
+  dom.document.getElementById('export-btn').click();
+  await flushMicrotasks();
+  const modal = dom.document.body.querySelector('.export-modal');
+  assert.ok(modal, 'Expected fallback export modal to open when copy fails');
 });
