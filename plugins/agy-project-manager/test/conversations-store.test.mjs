@@ -316,3 +316,208 @@ test('computeConversationDiskBytes works when antigravityDir itself is a symlink
     await sandbox.cleanup();
   }
 });
+
+test('loadProjectConversations returns empty Map without opening SQLite or indexing disk when projectIds is empty', async (t) => {
+  const sandbox = await createTestSandbox();
+  try {
+    // Write a corrupt DB file that would fail if opened, plus a valid directory structure
+    await fs.writeFile(path.join(sandbox.rootDir, 'conversation_summaries.db'), 'not-a-sqlite-db');
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+
+    let readdirCalls = 0;
+    const origReaddir = fs.readdir.bind(fs);
+    t.mock.method(fs, 'readdir', async (targetPath, options) => {
+      readdirCalls += 1;
+      return origReaddir(targetPath, options);
+    });
+
+    const map = await loadProjectConversations(sandbox.rootDir, { projectIds: new Set() });
+    assert.equal(map.size, 0);
+    assert.equal(readdirCalls, 0);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('loadProjectConversations filters by projectId/projectIds while resolving descendants with empty or differing project_id', async () => {
+  const sandbox = await createTestSandbox();
+  try {
+    createConversationDb(
+      sandbox.rootDir,
+      [
+        {
+          conversation_id: 'c-p1-root',
+          project_id: 'proj-1',
+          parent_conversation_id: '',
+          title: 'Proj 1 Root',
+          last_modified_time: '2026-11-01 10:00:00+00:00',
+          last_user_input_time: '2026-11-01 09:00:00+00:00',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          not_fully_idle: 0,
+        },
+        {
+          conversation_id: 'c-p1-child-empty-proj',
+          project_id: '',
+          parent_conversation_id: 'c-p1-root',
+          title: 'Child with empty project_id',
+          last_modified_time: '2026-11-01 10:01:00+00:00',
+          last_user_input_time: '',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          not_fully_idle: 0,
+        },
+        {
+          conversation_id: 'c-p1-grandchild-edge',
+          project_id: 'proj-other',
+          parent_conversation_id: '',
+          title: 'Grandchild linked via conversation_parents',
+          last_modified_time: '2026-11-01 10:02:00+00:00',
+          last_user_input_time: '',
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          not_fully_idle: 1,
+        },
+        {
+          conversation_id: 'c-p2-root',
+          project_id: 'proj-2',
+          parent_conversation_id: '',
+          title: 'Proj 2 Root',
+          last_modified_time: '2026-12-01 10:00:00+00:00',
+          last_user_input_time: '',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          not_fully_idle: 0,
+        },
+      ],
+      [{ conversation_id: 'c-p1-grandchild-edge', parent_id: 'c-p1-child-empty-proj' }],
+    );
+
+    await writeAnnotationPbtxt(sandbox.rootDir, 'c-p1-root', 'archived:true');
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    await fs.writeFile(
+      path.join(sandbox.rootDir, 'conversations', 'c-p1-root.db'),
+      Buffer.alloc(300),
+    );
+    await fs.writeFile(
+      path.join(sandbox.rootDir, 'conversations', 'c-p1-child-empty-proj.db'),
+      Buffer.alloc(200),
+    );
+    await fs.writeFile(
+      path.join(sandbox.rootDir, 'conversations', 'c-p1-grandchild-edge.db'),
+      Buffer.alloc(100),
+    );
+    await fs.writeFile(
+      path.join(sandbox.rootDir, 'conversations', 'c-p2-root.db'),
+      Buffer.alloc(900),
+    );
+
+    const singleMap = await loadProjectConversations(sandbox.rootDir, { projectId: 'proj-1' });
+    assert.deepEqual([...singleMap.keys()], ['proj-1']);
+    const p1 = singleMap.get('proj-1');
+    assert.ok(p1);
+    assert.equal(p1.archivedConversations.length, 1);
+    const archived = p1.archivedConversations[0];
+    assert.deepEqual(archived.descendantIds.sort(), [
+      'c-p1-child-empty-proj',
+      'c-p1-grandchild-edge',
+    ]);
+    assert.equal(archived.subagentCount, 2);
+    assert.equal(archived.isRunning, true);
+    assert.ok(archived.diskBytes >= 600);
+
+    const multiMap = await loadProjectConversations(sandbox.rootDir, {
+      projectIds: new Set(['proj-1', 'proj-2']),
+    });
+    assert.deepEqual([...multiMap.keys()].sort(), ['proj-1', 'proj-2']);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('loadProjectConversations handles missing conversation_parents table gracefully when filtered', async () => {
+  const sandbox = await createTestSandbox();
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(sandbox.rootDir, 'conversation_summaries.db'));
+    try {
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          project_id TEXT,
+          parent_conversation_id TEXT,
+          title TEXT,
+          last_modified_time TEXT,
+          last_user_input_time TEXT,
+          status TEXT,
+          not_fully_idle INTEGER
+        );
+      `);
+      db.prepare(
+        `INSERT INTO conversation_summaries VALUES ('c-root', 'proj-no-parents', '', 'Root', '2026-11-01 00:00:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', 0)`,
+      ).run();
+      db.prepare(
+        `INSERT INTO conversation_summaries VALUES ('c-child', '', 'c-root', 'Child', '2026-11-01 00:01:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', 0)`,
+      ).run();
+    } finally {
+      db.close();
+    }
+
+    await writeAnnotationPbtxt(sandbox.rootDir, 'c-root', 'archived:true');
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    await fs.writeFile(path.join(sandbox.rootDir, 'conversations', 'c-root.db'), Buffer.alloc(128));
+
+    const map = await loadProjectConversations(sandbox.rootDir, { projectId: 'proj-no-parents' });
+    const proj = map.get('proj-no-parents');
+    assert.ok(proj);
+    assert.equal(proj.archivedCount, 1);
+    assert.deepEqual(proj.archivedConversations[0].descendantIds, ['c-child']);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('loadProjectConversations skips disk and brain traversal when measureDiskBytes is false', async (t) => {
+  const sandbox = await createTestSandbox();
+  try {
+    createConversationDb(sandbox.rootDir, [
+      {
+        conversation_id: 'c-no-measure',
+        project_id: 'proj-nm',
+        parent_conversation_id: '',
+        title: 'No Measure',
+        last_modified_time: '2026-11-01 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+    ]);
+    await writeAnnotationPbtxt(sandbox.rootDir, 'c-no-measure', 'archived:true');
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    await fs.writeFile(
+      path.join(sandbox.rootDir, 'conversations', 'c-no-measure.db'),
+      Buffer.alloc(2048),
+    );
+    const brainDir = path.join(sandbox.rootDir, 'brain', 'c-no-measure');
+    await fs.mkdir(brainDir, { recursive: true });
+    await fs.writeFile(path.join(brainDir, 'plan.md'), Buffer.alloc(1024));
+
+    let brainReaddirCalls = 0;
+    const origReaddir = fs.readdir.bind(fs);
+    t.mock.method(fs, 'readdir', async (targetPath, options) => {
+      if (String(targetPath).startsWith(brainDir)) {
+        brainReaddirCalls += 1;
+      }
+      return origReaddir(targetPath, options);
+    });
+
+    const map = await loadProjectConversations(sandbox.rootDir, {
+      projectId: 'proj-nm',
+      measureDiskBytes: false,
+    });
+    const proj = map.get('proj-nm');
+    assert.ok(proj);
+    assert.equal(proj.archivedCount, 1);
+    assert.equal(proj.archivedBytes, 0);
+    assert.equal(proj.archivedConversations[0].diskBytes, 0);
+    assert.equal(brainReaddirCalls, 0);
+  } finally {
+    await sandbox.cleanup();
+  }
+});

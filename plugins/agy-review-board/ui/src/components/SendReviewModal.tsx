@@ -139,6 +139,25 @@ export function SendReviewModal({
       }
     });
 
+  const renderCommentRow = (comment: ReviewComment) => (
+    <label key={comment.id} className={modalStyles.commentItem}>
+      <input
+        type="checkbox"
+        className={modalStyles.checkbox}
+        checked={selectedCommentIds.has(comment.id)}
+        onChange={() => toggleComment(comment.id)}
+      />
+      <div className={modalStyles.itemContent}>
+        <div className={modalStyles.itemMeta}>
+          <span>{formatCommentLocation(comment)}</span>
+          {comment.resolved ? <span>[resolved]</span> : null}
+          {comment.roundId ? <span>[{comment.roundId}]</span> : null}
+        </div>
+        <div className={modalStyles.itemBody}>{comment.body}</div>
+      </div>
+    </label>
+  );
+
   return (
     <ModalDialog
       open={open}
@@ -220,42 +239,8 @@ export function SendReviewModal({
           </div>
         ) : (
           <div className={modalStyles.commentList}>
-            {unsentUnresolved.map((comment) => (
-              <label key={comment.id} className={modalStyles.commentItem}>
-                <input
-                  type="checkbox"
-                  className={modalStyles.checkbox}
-                  checked={selectedCommentIds.has(comment.id)}
-                  onChange={() => toggleComment(comment.id)}
-                />
-                <div className={modalStyles.itemContent}>
-                  <div className={modalStyles.itemMeta}>
-                    <span>{formatCommentLocation(comment)}</span>
-                  </div>
-                  <div className={modalStyles.itemBody}>{comment.body}</div>
-                </div>
-              </label>
-            ))}
-            {showOtherComments
-              ? otherComments.map((comment) => (
-                  <label key={comment.id} className={modalStyles.commentItem}>
-                    <input
-                      type="checkbox"
-                      className={modalStyles.checkbox}
-                      checked={selectedCommentIds.has(comment.id)}
-                      onChange={() => toggleComment(comment.id)}
-                    />
-                    <div className={modalStyles.itemContent}>
-                      <div className={modalStyles.itemMeta}>
-                        <span>{formatCommentLocation(comment)}</span>
-                        {comment.resolved ? <span>[resolved]</span> : null}
-                        {comment.roundId ? <span>[{comment.roundId}]</span> : null}
-                      </div>
-                      <div className={modalStyles.itemBody}>{comment.body}</div>
-                    </div>
-                  </label>
-                ))
-              : null}
+            {unsentUnresolved.map(renderCommentRow)}
+            {showOtherComments ? otherComments.map(renderCommentRow) : null}
           </div>
         )}
       </div>

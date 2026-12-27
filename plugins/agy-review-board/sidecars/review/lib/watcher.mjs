@@ -510,38 +510,8 @@ export function createChangeHub({
     }
   }
 
-  function attachNonRecursiveFallback(entry) {
-    if (entry.watcher || !entry.recursive) return;
-    if (collectGitDirRepoKeys(entry).size === 0 && collectWorktreeGitDirTargets(entry).size === 0) {
-      return;
-    }
+  function mountFsWatcher(entry, options) {
     try {
-      const w = fs.watch(entry.dirPath, undefined, (_eventType, filename) => {
-        handleWatchEvent(entry, filename);
-      });
-      w.on('error', () => {
-        if (closed) return;
-        try {
-          w.close();
-        } catch {
-          // ignore
-        }
-        if (entry.watcher === w) {
-          entry.watcher = null;
-        }
-        degradeEntryAndNotify(entry);
-        syncDegradedTimer();
-      });
-      entry.watcher = w;
-    } catch {
-      entry.watcher = null;
-    }
-  }
-
-  function attachOsWatcher(entry) {
-    if (entry.watcher || entry.degraded) return;
-    try {
-      const options = entry.recursive ? { recursive: true } : undefined;
       const w = fs.watch(entry.dirPath, options, (_eventType, filename) => {
         handleWatchEvent(entry, filename);
       });
@@ -559,8 +529,25 @@ export function createChangeHub({
         syncDegradedTimer();
       });
       entry.watcher = w;
+      return true;
     } catch {
       entry.watcher = null;
+      return false;
+    }
+  }
+
+  function attachNonRecursiveFallback(entry) {
+    if (entry.watcher || !entry.recursive) return;
+    if (collectGitDirRepoKeys(entry).size === 0 && collectWorktreeGitDirTargets(entry).size === 0) {
+      return;
+    }
+    mountFsWatcher(entry, undefined);
+  }
+
+  function attachOsWatcher(entry) {
+    if (entry.watcher || entry.degraded) return;
+    const options = entry.recursive ? { recursive: true } : undefined;
+    if (!mountFsWatcher(entry, options)) {
       degradeEntryAndNotify(entry);
       if (entry.recursive && entry.degraded) {
         attachNonRecursiveFallback(entry);
@@ -672,7 +659,15 @@ export function createChangeHub({
         spec = { dirPath, recursive, bindings: [] };
         map.set(key, spec);
       }
-      spec.bindings.push(binding);
+      spec.bindings.push({
+        repoKey: null,
+        repoRoot: null,
+        isRepoRoot: false,
+        isGitDir: false,
+        isRefsDir: false,
+        isWorktree: false,
+        ...binding,
+      });
     };
 
     const { repoRoot, dataDir, reviewDir, brainDir, worktreePaths } = targets;
@@ -688,9 +683,6 @@ export function createChangeHub({
           repoKey,
           repoRoot: repoKey,
           isRepoRoot: true,
-          isGitDir: false,
-          isRefsDir: false,
-          isWorktree: false,
         });
       } else {
         hasPendingPromotion = true;
@@ -703,10 +695,7 @@ export function createChangeHub({
           scope: 'git',
           repoKey,
           repoRoot: repoKey,
-          isRepoRoot: false,
           isGitDir: true,
-          isRefsDir: false,
-          isWorktree: false,
         });
 
         const commonDir = resolveGitCommonDir(gitDir);
@@ -715,10 +704,7 @@ export function createChangeHub({
             scope: 'git',
             repoKey,
             repoRoot: repoKey,
-            isRepoRoot: false,
             isGitDir: true,
-            isRefsDir: false,
-            isWorktree: false,
           });
         }
 
@@ -730,10 +716,8 @@ export function createChangeHub({
             scope: 'git',
             repoKey,
             repoRoot: repoKey,
-            isRepoRoot: false,
             isGitDir: true,
             isRefsDir: true,
-            isWorktree: false,
           });
         } else {
           hasPendingPromotion = true;
@@ -764,9 +748,6 @@ export function createChangeHub({
           repoRoot: wtRepoRoot,
           worktreePath: realWt,
           wtGitDirKey: distinctWtGitDir ? `N:${distinctWtGitDir}` : null,
-          isRepoRoot: false,
-          isGitDir: false,
-          isRefsDir: false,
           isWorktree: true,
         });
         if (distinctWtGitDir) {
@@ -775,9 +756,7 @@ export function createChangeHub({
             repoKey,
             repoRoot: wtRepoRoot,
             worktreePath: realWt,
-            isRepoRoot: false,
             isGitDir: true,
-            isRefsDir: false,
             isWorktree: true,
           });
         }
@@ -787,15 +766,7 @@ export function createChangeHub({
     if (dataDir) {
       const realData = tryRealpath(dataDir);
       if (realData && isDirectory(realData)) {
-        addBinding(realData, false, {
-          scope: 'state',
-          repoKey: null,
-          repoRoot: null,
-          isRepoRoot: false,
-          isGitDir: false,
-          isRefsDir: false,
-          isWorktree: false,
-        });
+        addBinding(realData, false, { scope: 'state' });
       } else {
         hasPendingPromotion = true;
       }
@@ -807,30 +778,14 @@ export function createChangeHub({
         hasPendingPromotion = true;
       }
       if (targetReview) {
-        addBinding(targetReview, false, {
-          scope: 'state',
-          repoKey: null,
-          repoRoot: null,
-          isRepoRoot: false,
-          isGitDir: false,
-          isRefsDir: false,
-          isWorktree: false,
-        });
+        addBinding(targetReview, false, { scope: 'state' });
       }
     }
 
     if (brainDir) {
       const realBrain = tryRealpath(brainDir);
       if (realBrain && isDirectory(realBrain)) {
-        addBinding(realBrain, false, {
-          scope: 'swarm',
-          repoKey: null,
-          repoRoot: null,
-          isRepoRoot: false,
-          isGitDir: false,
-          isRefsDir: false,
-          isWorktree: false,
-        });
+        addBinding(realBrain, false, { scope: 'swarm' });
 
         const swarmDir = path.join(realBrain, '.system_generated', 'swarm');
         const { dir: targetSwarm, exact } = resolveNearestExistingDir(swarmDir, realBrain);
@@ -838,15 +793,7 @@ export function createChangeHub({
           hasPendingPromotion = true;
         }
         if (targetSwarm) {
-          addBinding(targetSwarm, false, {
-            scope: 'swarm',
-            repoKey: null,
-            repoRoot: null,
-            isRepoRoot: false,
-            isGitDir: false,
-            isRefsDir: false,
-            isWorktree: false,
-          });
+          addBinding(targetSwarm, false, { scope: 'swarm' });
         }
       } else {
         hasPendingPromotion = true;

@@ -736,4 +736,95 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
   });
+
+  it('renders resolved and round badges only for otherComments when revealed', async () => {
+    const comments = [
+      makeComment({ id: 'c-unsent', body: 'Unsent unresolved comment' }),
+      makeComment({
+        id: 'c-resolved',
+        body: 'Resolved comment',
+        resolved: true,
+        lineNumber: 20,
+      }),
+      makeComment({
+        id: 'c-sent',
+        body: 'Previously sent comment',
+        roundId: 'round-1',
+        lineNumber: 30,
+      }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={comments}
+          openRound={null}
+          onSubmitReview={vi.fn()}
+        />,
+      );
+    });
+
+    const initialLabels = Array.from(container.querySelectorAll<HTMLLabelElement>('label')).filter(
+      (label) => label.querySelector('input[type="checkbox"]') !== null,
+    );
+    expect(initialLabels).toHaveLength(1);
+    expect(initialLabels[0].textContent).toContain('Unsent unresolved comment');
+    expect(initialLabels[0].textContent).not.toContain('[resolved]');
+    expect(initialLabels[0].textContent).not.toContain('[round-1]');
+
+    const toggleOtherBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Show 2 resolved / sent',
+    );
+    expect(toggleOtherBtn).toBeDefined();
+
+    await act(async () => {
+      toggleOtherBtn?.click();
+    });
+
+    const allLabels = Array.from(container.querySelectorAll<HTMLLabelElement>('label')).filter(
+      (label) => label.querySelector('input[type="checkbox"]') !== null,
+    );
+    expect(allLabels).toHaveLength(3);
+    expect(allLabels[0].textContent).not.toContain('[resolved]');
+    expect(allLabels[0].textContent).not.toContain('[round-1]');
+    expect(allLabels[1].textContent).toContain('[resolved]');
+    expect(allLabels[1].textContent).not.toContain('[round-1]');
+    expect(allLabels[2].textContent).not.toContain('[resolved]');
+    expect(allLabels[2].textContent).toContain('[round-1]');
+  });
+
+  it('omits empty author span for synthetic commits outside the base range in ReclassifyRoundModal', async () => {
+    const missingSha = '9999999999999999999999999999999999999999';
+    const completedRound = makeRound({
+      roundId: 'round-1',
+      index: 1,
+      status: 'completed',
+      postReviewSha: missingSha,
+      reportedShas: [missingSha],
+    });
+
+    await act(async () => {
+      root.render(
+        <ReclassifyRoundModal
+          open
+          onClose={vi.fn()}
+          openRound={null}
+          rounds={[completedRound]}
+          commits={[]}
+          onCloseOrReclassify={vi.fn()}
+        />,
+      );
+    });
+
+    const commitLabels = Array.from(container.querySelectorAll<HTMLLabelElement>('label')).filter(
+      (label) => label.querySelector('input[type="checkbox"]') !== null,
+    );
+    expect(commitLabels).toHaveLength(1);
+    expect(commitLabels[0].textContent).toContain('9999999');
+    expect(commitLabels[0].textContent).toContain('(commit outside current base range)');
+    expect(commitLabels[0].querySelectorAll('span')).toHaveLength(0);
+  });
 });
