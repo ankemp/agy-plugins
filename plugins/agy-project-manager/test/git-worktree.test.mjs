@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { createTestSandbox, createGitRepoWithWorktree } from './helpers.mjs';
 import {
   PROTECTED_BRANCHES,
+  buildStatus,
   createRepoPathIndex,
   isRepoPathIndex,
   resolveParentRepo,
@@ -338,4 +339,49 @@ test('createRepoPathIndex preserves exact parity with raw projectRepos across sy
   } finally {
     await sb.cleanup();
   }
+});
+
+test('buildStatus constructs default WorktreeStatus shape and applies overrides', () => {
+  assert.deepEqual(buildStatus('/tmp/wt', true, 'clean'), {
+    path: '/tmp/wt',
+    exists: true,
+    inContainment: true,
+    state: 'clean',
+    branch: null,
+    isDetached: false,
+    isProtectedBranch: false,
+    modifiedCount: 0,
+    untrackedCount: 0,
+    aheadCount: 0,
+    behindCount: 0,
+    hasUpstream: false,
+    parentRepoPath: null,
+    defaultBranch: null,
+  });
+
+  assert.deepEqual(
+    buildStatus('https://example.invalid/repo', false, 'error', {
+      exists: false,
+      error: 'Invalid or non-file folderUri: https://example.invalid/repo',
+      folderUri: 'https://example.invalid/repo',
+    }),
+    {
+      path: 'https://example.invalid/repo',
+      exists: false,
+      inContainment: false,
+      state: 'error',
+      branch: null,
+      isDetached: false,
+      isProtectedBranch: false,
+      modifiedCount: 0,
+      untrackedCount: 0,
+      aheadCount: 0,
+      behindCount: 0,
+      hasUpstream: false,
+      parentRepoPath: null,
+      defaultBranch: null,
+      error: 'Invalid or non-file folderUri: https://example.invalid/repo',
+      folderUri: 'https://example.invalid/repo',
+    },
+  );
 });

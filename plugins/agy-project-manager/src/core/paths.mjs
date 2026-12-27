@@ -47,6 +47,31 @@ export function pathToFileUri(fsPath) {
 }
 
 /**
+ * Resolve realpath if target exists on disk; return null on non-string, empty, or error.
+ * @param {string | null | undefined} targetPath
+ * @returns {Promise<string | null>}
+ */
+export async function tryRealpath(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') {
+    return null;
+  }
+  try {
+    return await fs.promises.realpath(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve realpath if target exists on disk; otherwise fall back to path.resolve(targetPath).
+ * @param {string} targetPath
+ * @returns {Promise<string>}
+ */
+export async function resolveRealOrResolved(targetPath) {
+  return (await tryRealpath(targetPath)) ?? path.resolve(targetPath);
+}
+
+/**
  * Resolve the realpath of targetPath or its deepest existing ancestor.
  * Fails closed (returns null) on dangling symlinks or unresolvable ancestors.
  * @param {string} targetPath

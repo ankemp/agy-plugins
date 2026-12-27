@@ -810,3 +810,100 @@ test('local reconciliation matches getFullState output after each real backend m
     await sb.cleanup();
   }
 });
+
+test('reconciliation preserves count-only cruft.counts and updates counts in lockstep on cruft mutations', () => {
+  const countOnlyState = {
+    projects: [
+      {
+        id: 'p1',
+        name: 'Alpha',
+        mtimeMs: 1000,
+        lastUpdatedMs: 1000,
+        hasCleanup: true,
+        environments: [{ id: 'e-missing', name: 'stale', state: 'missing' }],
+        conversations: {
+          totalCount: 0,
+          activeCount: 0,
+          archivedCount: 0,
+          archivedBytes: 0,
+          lastUpdatedMs: null,
+          lastPromptedMs: null,
+          archivedConversations: [],
+        },
+      },
+    ],
+    cruft: {
+      unreferencedWorktrees: [],
+      backupFiles: [],
+      emptyDirs: [],
+      counts: {
+        unreferencedWorktrees: 2,
+        backupFiles: 1,
+        emptyDirs: 1,
+        total: 4,
+      },
+      detailsLoaded: false,
+    },
+    summary: {
+      projectCount: 1,
+      environmentCount: 1,
+      dirtyCount: 0,
+      unpushedCount: 0,
+      missingCount: 1,
+      cruftCount: 4,
+      archivedConversationCount: 0,
+      archivedConversationBytes: 0,
+    },
+  };
+
+  // Pruning a missing env before cruft details are loaded must preserve summary.cruftCount
+  const afterPrune = reconcilePruneMissingEnv(countOnlyState, {
+    projectId: 'p1',
+    envId: 'e-missing',
+    newMtimeMs: 2000,
+  });
+  assert.equal(afterPrune.summary.cruftCount, 4);
+  assert.equal(afterPrune.cruft.detailsLoaded, false);
+
+  // Once cruft details are loaded, cruft mutations must decrement cruft.counts alongside arrays
+  const detailedState = {
+    ...afterPrune,
+    cruft: {
+      unreferencedWorktrees: [
+        { path: '/wt/a', repoDirName: 'repo', envDirName: 'a' },
+        { path: '/wt/b', repoDirName: 'repo', envDirName: 'b' },
+      ],
+      backupFiles: [{ path: '/p/a.bak', name: 'a.bak', sizeBytes: 10 }],
+      emptyDirs: [{ path: '/wt/empty', name: 'empty' }],
+      counts: {
+        unreferencedWorktrees: 2,
+        backupFiles: 1,
+        emptyDirs: 1,
+        total: 4,
+      },
+      detailsLoaded: true,
+    },
+  };
+
+  const afterOrphan = reconcileDeleteUnreferencedWorktree(detailedState, {
+    worktreePath: '/wt/a',
+  });
+  assert.deepEqual(afterOrphan.cruft.counts, {
+    unreferencedWorktrees: 1,
+    backupFiles: 1,
+    emptyDirs: 1,
+    total: 3,
+  });
+  assert.equal(afterOrphan.summary.cruftCount, 3);
+
+  const afterCruft = reconcileCleanupCruft(afterOrphan, {
+    deleted: ['/p/a.bak', '/wt/empty'],
+  });
+  assert.deepEqual(afterCruft.cruft.counts, {
+    unreferencedWorktrees: 1,
+    backupFiles: 0,
+    emptyDirs: 0,
+    total: 1,
+  });
+  assert.equal(afterCruft.summary.cruftCount, 1);
+});

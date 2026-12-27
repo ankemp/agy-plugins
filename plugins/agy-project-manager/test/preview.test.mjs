@@ -212,6 +212,30 @@ describe('agy-project-manager preview RPC handler', () => {
     assert.equal(getState.result.isError, false);
     assert.ok(getState.result.structuredContent.projects.length >= 3);
     assert.ok(Array.isArray(getState.result.content));
+    assert.equal(getState.result.structuredContent.cruft.detailsLoaded, false);
+    assert.deepEqual(getState.result.structuredContent.cruft.unreferencedWorktrees, []);
+    assert.deepEqual(getState.result.structuredContent.cruft.backupFiles, []);
+    assert.deepEqual(getState.result.structuredContent.cruft.emptyDirs, []);
+    assert.equal(
+      getState.result.structuredContent.cruft.counts.total,
+      getState.result.structuredContent.summary.cruftCount,
+    );
+
+    const getCruft = rpc({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'app_get_cruft_details', arguments: {} },
+    });
+    assert.equal(getCruft.result.isError, false);
+    assert.equal(getCruft.result.structuredContent.detailsLoaded, true);
+    assert.deepEqual(
+      getCruft.result.structuredContent.counts,
+      getState.result.structuredContent.cruft.counts,
+    );
+    assert.ok(getCruft.result.structuredContent.unreferencedWorktrees.length >= 1);
+    assert.ok(getCruft.result.structuredContent.backupFiles.length >= 1);
+    assert.ok(getCruft.result.structuredContent.emptyDirs.length >= 1);
   });
 
   it('handles app_delete_environment force guard, forced deletion, and forceBranchOnly', () => {
@@ -341,7 +365,14 @@ describe('agy-project-manager preview RPC handler', () => {
     assert.equal(afterMissing.summary.missingCount, initial.summary.missingCount - 1);
     assert.equal(afterMissing.summary.environmentCount, initial.summary.environmentCount - 1);
 
-    const unref = initial.cruft.unreferencedWorktrees[0];
+    const initialCruft = rpc({
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'tools/call',
+      params: { name: 'app_get_cruft_details', arguments: {} },
+    }).result.structuredContent;
+
+    const unref = initialCruft.unreferencedWorktrees[0];
     const prunedUnref = rpc({
       jsonrpc: '2.0',
       id: 4,
@@ -357,8 +388,8 @@ describe('agy-project-manager preview RPC handler', () => {
     });
     assert.equal(prunedUnref.result.structuredContent.ok, true);
 
-    const backupPath = initial.cruft.backupFiles[0].path;
-    const emptyDirPath = initial.cruft.emptyDirs[0].path;
+    const backupPath = initialCruft.backupFiles[0].path;
+    const emptyDirPath = initialCruft.emptyDirs[0].path;
     const cleaned = rpc({
       jsonrpc: '2.0',
       id: 5,

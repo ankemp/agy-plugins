@@ -6,6 +6,8 @@
  * `src/core/operations.mjs:L393-L455` and `src/core/conversations-purge.mjs:L314-L323`.
  */
 
+import { getCruftCounts } from './cruft-loader.mjs';
+
 function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
@@ -63,10 +65,7 @@ export function recomputeStateSummary(projects, cruft) {
     archivedConversationBytes += project?.conversations?.archivedBytes ?? 0;
   }
 
-  const cruftCount =
-    (Array.isArray(cruft?.unreferencedWorktrees) ? cruft.unreferencedWorktrees.length : 0) +
-    (Array.isArray(cruft?.backupFiles) ? cruft.backupFiles.length : 0) +
-    (Array.isArray(cruft?.emptyDirs) ? cruft.emptyDirs.length : 0);
+  const cruftCount = getCruftCounts(cruft).total;
 
   return {
     projectCount: projectList.length,
@@ -149,10 +148,22 @@ export function reconcileDeleteUnreferencedWorktree(data, { worktreePath }) {
   const prevUnreferenced = Array.isArray(data.cruft.unreferencedWorktrees)
     ? data.cruft.unreferencedWorktrees
     : [];
+  const nextUnreferenced = prevUnreferenced.filter((wt) => wt?.path !== worktreePath);
+  const removedCount = prevUnreferenced.length - nextUnreferenced.length;
   const nextCruft = {
     ...data.cruft,
-    unreferencedWorktrees: prevUnreferenced.filter((wt) => wt?.path !== worktreePath),
+    unreferencedWorktrees: nextUnreferenced,
   };
+  if (data.cruft.counts && typeof data.cruft.counts === 'object') {
+    const prevCounts = getCruftCounts(data.cruft);
+    const nextUnreferencedCount = Math.max(0, prevCounts.unreferencedWorktrees - removedCount);
+    nextCruft.counts = {
+      unreferencedWorktrees: nextUnreferencedCount,
+      backupFiles: prevCounts.backupFiles,
+      emptyDirs: prevCounts.emptyDirs,
+      total: nextUnreferencedCount + prevCounts.backupFiles + prevCounts.emptyDirs,
+    };
+  }
 
   return {
     ...data,
@@ -175,12 +186,27 @@ export function reconcileCleanupCruft(data, { deleted }) {
   const deletedSet = new Set(Array.isArray(deleted) ? deleted : []);
   const prevBackups = Array.isArray(data.cruft.backupFiles) ? data.cruft.backupFiles : [];
   const prevEmptyDirs = Array.isArray(data.cruft.emptyDirs) ? data.cruft.emptyDirs : [];
+  const nextBackups = prevBackups.filter((item) => !deletedSet.has(item?.path));
+  const nextEmptyDirs = prevEmptyDirs.filter((item) => !deletedSet.has(item?.path));
+  const removedBackups = prevBackups.length - nextBackups.length;
+  const removedEmptyDirs = prevEmptyDirs.length - nextEmptyDirs.length;
 
   const nextCruft = {
     ...data.cruft,
-    backupFiles: prevBackups.filter((item) => !deletedSet.has(item?.path)),
-    emptyDirs: prevEmptyDirs.filter((item) => !deletedSet.has(item?.path)),
+    backupFiles: nextBackups,
+    emptyDirs: nextEmptyDirs,
   };
+  if (data.cruft.counts && typeof data.cruft.counts === 'object') {
+    const prevCounts = getCruftCounts(data.cruft);
+    const nextBackupCount = Math.max(0, prevCounts.backupFiles - removedBackups);
+    const nextEmptyDirCount = Math.max(0, prevCounts.emptyDirs - removedEmptyDirs);
+    nextCruft.counts = {
+      unreferencedWorktrees: prevCounts.unreferencedWorktrees,
+      backupFiles: nextBackupCount,
+      emptyDirs: nextEmptyDirCount,
+      total: prevCounts.unreferencedWorktrees + nextBackupCount + nextEmptyDirCount,
+    };
+  }
 
   return {
     ...data,

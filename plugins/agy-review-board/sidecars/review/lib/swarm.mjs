@@ -63,8 +63,6 @@ function makeInactiveState() {
     snapshot: null,
     summary: null,
     provenance: { baseSha: null, landed: [] },
-    deltaEntries: [],
-    latestSeq: 0,
   };
 }
 
@@ -349,13 +347,6 @@ function normalizeSwarmDerived(planJson, membersJson, entries) {
   const briefs = extractWorkerBriefs(entries);
   const provenance = parseBoardLandedLines(entries, planJson);
 
-  let latestSeq = 0;
-  for (const entry of entries) {
-    if (typeof entry.seq === 'number' && entry.seq > latestSeq) {
-      latestSeq = entry.seq;
-    }
-  }
-
   const snapshot = {
     active: true,
     title,
@@ -374,7 +365,7 @@ function normalizeSwarmDerived(planJson, membersJson, entries) {
     totalWorkerCount,
   };
 
-  return { snapshot, summary, provenance, latestSeq };
+  return { snapshot, summary, provenance };
 }
 
 /**
@@ -430,7 +421,7 @@ export function createSwarmWatcher({ appDataDir }) {
 
     if (!stat) {
       fileCache.delete(key);
-      return { exists: false, statKey: 'missing', data: [], latestSeq: 0 };
+      return { exists: false, statKey: 'missing', data: [] };
     }
 
     const currentStatKey = statKeyOf(stat);
@@ -442,7 +433,6 @@ export function createSwarmWatcher({ appDataDir }) {
         exists: true,
         statKey: currentStatKey,
         data: cached.data,
-        latestSeq: cached.latestSeq,
       };
     }
 
@@ -457,18 +447,11 @@ export function createSwarmWatcher({ appDataDir }) {
           exists: true,
           statKey: cached.statKey,
           data: cached.data,
-          latestSeq: cached.latestSeq,
         };
       }
 
       const { entries: newEntries, bytesConsumed } = parseBoardBuffer(buf);
       const nextEntries = newEntries.length > 0 ? [...cached.data, ...newEntries] : cached.data;
-      let latestSeq = cached.latestSeq;
-      for (const entry of newEntries) {
-        if (typeof entry.seq === 'number' && entry.seq > latestSeq) {
-          latestSeq = entry.seq;
-        }
-      }
 
       const nextCached = {
         statKey: currentStatKey,
@@ -476,10 +459,9 @@ export function createSwarmWatcher({ appDataDir }) {
         size: currentSize,
         offset: cached.offset + bytesConsumed,
         data: nextEntries,
-        latestSeq,
       };
       lruSet(fileCache, key, nextCached, MAX_FILE_CACHE);
-      return { exists: true, statKey: currentStatKey, data: nextEntries, latestSeq };
+      return { exists: true, statKey: currentStatKey, data: nextEntries };
     }
 
     // Full re-read branch: cold miss, inode replacement, truncation, or same-size rewrite.
@@ -492,10 +474,9 @@ export function createSwarmWatcher({ appDataDir }) {
           exists: true,
           statKey: cached.statKey,
           data: cached.data,
-          latestSeq: cached.latestSeq,
         };
       }
-      return { exists: true, statKey: 'unparsed', data: [], latestSeq: 0 };
+      return { exists: true, statKey: 'unparsed', data: [] };
     }
 
     const { entries, nonEmptyLines, bytesConsumed } = parseBoardBuffer(buf);
@@ -505,15 +486,7 @@ export function createSwarmWatcher({ appDataDir }) {
         exists: true,
         statKey: cached.statKey,
         data: cached.data,
-        latestSeq: cached.latestSeq,
       };
-    }
-
-    let latestSeq = 0;
-    for (const entry of entries) {
-      if (typeof entry.seq === 'number' && entry.seq > latestSeq) {
-        latestSeq = entry.seq;
-      }
     }
 
     const nextCached = {
@@ -522,13 +495,12 @@ export function createSwarmWatcher({ appDataDir }) {
       size: currentSize,
       offset: bytesConsumed,
       data: entries,
-      latestSeq,
     };
     lruSet(fileCache, key, nextCached, MAX_FILE_CACHE);
-    return { exists: true, statKey: currentStatKey, data: entries, latestSeq };
+    return { exists: true, statKey: currentStatKey, data: entries };
   }
 
-  function readSwarmState(conversationId, opts = {}) {
+  function readSwarmState(conversationId) {
     if (!appDataDir || !isValidConversationId(conversationId)) {
       return makeInactiveState();
     }
@@ -559,15 +531,7 @@ export function createSwarmWatcher({ appDataDir }) {
     }
     lruSet(derivedCache, conversationId, derivedEntry, MAX_DERIVED_CACHE);
 
-    const { snapshot, summary, provenance, latestSeq } = derivedEntry.value;
-    const includeEntries = opts?.includeEntries !== false;
-    const sinceSeq = opts?.sinceSeq;
-    const hasSinceSeq = typeof sinceSeq === 'number' && Number.isFinite(sinceSeq);
-    const deltaEntries = !includeEntries
-      ? []
-      : hasSinceSeq
-        ? boardFile.data.filter((entry) => typeof entry.seq === 'number' && entry.seq > sinceSeq)
-        : boardFile.data.slice();
+    const { snapshot, summary, provenance } = derivedEntry.value;
 
     return {
       active: true,
@@ -575,8 +539,6 @@ export function createSwarmWatcher({ appDataDir }) {
       snapshot,
       summary,
       provenance,
-      deltaEntries,
-      latestSeq,
     };
   }
 
