@@ -28,7 +28,7 @@ const PIVOT_VIEWS: Record<ReviewPivot, PivotView> = {
   },
   wave: {
     label: 'Wave',
-    summary: 'Wave 2: 3 files isolated from scaffold commits (+50 / -10)',
+    summary: 'Wave 2: 3 files isolated from scaffold commits (+64 / -13)',
     files: [
       { path: 'src/lib/theme.ts', delta: '+28 / -4', note: 'Theme sync updates' },
       { path: 'src/lib/catalog.ts', delta: '+22 / -3', note: 'Catalog sorting helpers' },
@@ -73,11 +73,11 @@ const PIVOT_VIEWS: Record<ReviewPivot, PivotView> = {
 
 const HANDOFF_PREVIEWS: Record<HandoffMode, { label: string; text: string }> = {
   'quick-fix': {
-    label: 'Quick Fix',
+    label: 'Quick fix',
     text: 'Sample comment at src/styles/tokens.css:14. Runs one Stop hook review round to tighten muted text contrast in dark mode without changing the plan.',
   },
   'plan-followup': {
-    label: 'Plan Follow-up',
+    label: 'Plan follow-up',
     text: 'Adds this sample comment to the next plan task: verify screenshot dimensions and mobile header wrapping in Task 6 QA.',
   },
 };
@@ -131,7 +131,6 @@ function renderRevealComparisonSvg(variant: 'before' | 'after'): string {
       <rect x="${54 + cardShift}" y="114" width="196" height="6" rx="3" fill="#64748b" />
       <rect x="${342 - cardShift}" y="100" width="128" height="8" rx="3" fill="#334155" />
       <rect x="${342 - cardShift}" y="114" width="176" height="6" rx="3" fill="#64748b" />
-      <text x="38" y="143" font-family="JetBrains Mono, monospace" font-size="13" fill="${isAfter ? '#0f766e' : '#9a3412'}">${labelText}</text>
     </svg>
   `;
 }
@@ -175,7 +174,7 @@ export function renderReviewBoardMarkup(): string {
               <span class="rb-diff-path">src/lib/theme.ts</span>
               <span class="wb-num rb-diff-meta" data-rb-layout-label>Split diff</span>
             </div>
-            <div class="rb-diff-body" aria-label="Sample code diff">
+            <div class="rb-diff-body" tabindex="0" aria-label="Sample code diff">
               <div class="rb-diff-col rb-diff-before">
                 <div class="rb-code-line rb-line-del"><span class="rb-ln">18</span><code>const next = saved || 'system';</code></div>
                 <div class="rb-code-line rb-line-ctx"><span class="rb-ln">19</span><code>root.dataset.theme = next;</code></div>
@@ -215,14 +214,18 @@ export function renderReviewBoardMarkup(): string {
                 aria-valuenow="${INITIAL_REVEAL}"
               />
             </div>
+            <div class="rb-reveal-caption">
+              <span class="rb-reveal-before-label">Before: misaligned header row</span>
+              <span class="rb-reveal-after-label">After: aligned header baseline</span>
+            </div>
           </div>
 
           <div class="rb-comment">
             <div class="rb-comment-head">
               <span class="rb-comment-title">Review comment handoff</span>
               <div class="wb-segmented" role="group" aria-label="Handoff mode">
-                <button type="button" class="wb-seg-btn" data-rb-handoff="quick-fix" aria-pressed="true">Quick Fix</button>
-                <button type="button" class="wb-seg-btn" data-rb-handoff="plan-followup" aria-pressed="false">Plan Follow-up</button>
+                <button type="button" class="wb-seg-btn" data-rb-handoff="quick-fix" aria-pressed="true">Quick fix</button>
+                <button type="button" class="wb-seg-btn" data-rb-handoff="plan-followup" aria-pressed="false">Plan follow-up</button>
               </div>
             </div>
             <p class="rb-comment-preview" data-rb-handoff-preview>${HANDOFF_PREVIEWS['quick-fix'].text}</p>

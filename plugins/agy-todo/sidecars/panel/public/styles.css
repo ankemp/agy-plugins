@@ -42,7 +42,8 @@ h1,
 h2,
 h3,
 .section-title,
-.empty-title {
+.empty-title,
+.error-title {
   font-variation-settings:
     "ROND" 20,
     "slnt" 0,
@@ -224,6 +225,68 @@ button {
   line-height: 1.45;
 }
 
+/* Error State */
+.error-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px var(--inline);
+}
+
+.error-card {
+  width: 100%;
+  max-width: 300px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px 20px;
+  background: var(--ui-card);
+  color: var(--ui-card-fg);
+  border: 1px solid var(--ui-card-border);
+  border-radius: var(--r-xl);
+  animation: rise 0.3s ease-out;
+}
+
+.error-icon-wrap {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--ui-error) 12%, transparent);
+  color: var(--ui-error);
+  margin-bottom: 4px;
+}
+
+.error-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.error-title {
+  margin: 0;
+  font-weight: 600;
+  font-size: var(--text-base);
+  line-height: 20px;
+  color: var(--ui-fg);
+}
+
+.error-description {
+  margin: 0 0 8px;
+  color: var(--ui-fg-muted);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.error-retry-btn {
+  width: 100%;
+  height: 32px;
+}
+
 /* App Shell */
 .app-shell {
   display: flex;
@@ -240,6 +303,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
   padding: 12px var(--inline);
   border-bottom: 1px solid var(--ui-line);
   background: var(--ui-bg);
@@ -336,6 +400,7 @@ button {
 
 .project-name {
   margin: 0;
+  min-width: 0;
   font-size: var(--text-base);
   font-weight: 600;
   line-height: 20px;
@@ -349,7 +414,9 @@ button {
   position: relative;
   display: inline-flex;
   align-items: center;
+  flex: 0 1 auto;
   min-width: 0;
+  max-width: 100%;
 }
 
 .select select,
@@ -358,6 +425,7 @@ button {
   appearance: none;
   -webkit-appearance: none;
   height: 28px;
+  min-width: 0;
   max-width: 180px;
   padding: 0 22px 0 8px;
   border: 0;
@@ -372,6 +440,13 @@ button {
   transition:
     background-color 0.12s ease,
     color 0.12s ease;
+}
+
+@media (max-width: 420px) {
+  .select select,
+  .workspace-select {
+    max-width: 140px;
+  }
 }
 
 .select select:hover,

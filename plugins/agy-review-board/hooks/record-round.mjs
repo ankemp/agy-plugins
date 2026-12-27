@@ -149,7 +149,7 @@ async function main() {
 
     const openRounds = JSON.parse(fs.readFileSync(openRoundsPath, 'utf8'));
     if (!openRounds || typeof openRounds !== 'object' || Array.isArray(openRounds)) return;
-    if (!Object.prototype.hasOwnProperty.call(openRounds, input.conversationId)) return;
+    if (!Object.hasOwn(openRounds, input.conversationId)) return;
 
     const openRound = openRounds[input.conversationId];
     if (
