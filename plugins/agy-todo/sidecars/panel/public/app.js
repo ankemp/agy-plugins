@@ -310,6 +310,7 @@
   async function postJson(path, payload) {
     return sidecarRequest(path, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   }

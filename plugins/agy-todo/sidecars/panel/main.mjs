@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import {
   attachHttpRouter,
   createMockPreloadScript,
+  hasJsonContentType,
   hasSidecarEnv,
+  isAllowedHostAndOrigin,
   isDirectExecution,
   isTokenValid,
   readRequestBody,
@@ -299,41 +301,6 @@ async function loadSidecarSdk(explicitSdk) {
   }
 }
 
-function isAllowedHostAndOrigin(req, boundPort) {
-  const rawHost = req.headers.host;
-  if (typeof rawHost !== 'string') {
-    return false;
-  }
-  const host = rawHost.trim().toLowerCase();
-  const allowedHosts = new Set([`${BIND_HOST}:${boundPort}`, `localhost:${boundPort}`]);
-  if (!allowedHosts.has(host)) {
-    return false;
-  }
-
-  const rawOrigin = req.headers.origin;
-  if (rawOrigin !== undefined) {
-    if (typeof rawOrigin !== 'string') {
-      return false;
-    }
-    const origin = rawOrigin.trim().toLowerCase();
-    if (origin !== `http://${host}`) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-function hasJsonContentType(req) {
-  const raw = req.headers['content-type'];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof value !== 'string') {
-    return false;
-  }
-  const mediaType = value.split(';', 1)[0].trim().toLowerCase();
-  return mediaType === 'application/json';
-}
-
 function sendJson(req, res, statusCode, payload) {
   sendGzippableResponse(req, res, {
     statusCode,
@@ -395,7 +362,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
         const method = (req.method || 'GET').toUpperCase();
 
         if (url.pathname.startsWith('/api/')) {
-          if (!isAllowedHostAndOrigin(req, boundPort)) {
+          if (!isAllowedHostAndOrigin(req, boundPort, { bindHost: BIND_HOST })) {
             sendJson(req, res, 403, { error: 'Forbidden' });
             return;
           }
@@ -431,9 +398,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
           }
 
           const contentLength = Number(req.headers['content-length']);
-          const hasDeclaredBody =
-            (Number.isFinite(contentLength) && contentLength > 0) ||
-            Boolean(req.headers['transfer-encoding']);
+          const hasDeclaredBody = Number.isFinite(contentLength) && contentLength > 0;
           if (method === 'POST' && hasDeclaredBody && !hasJsonContentType(req)) {
             sendJson(req, res, 415, { error: 'Unsupported Media Type' });
             return;

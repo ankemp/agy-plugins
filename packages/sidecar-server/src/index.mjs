@@ -129,6 +129,56 @@ export function isTokenValid(req, url, expectedToken) {
 }
 
 /**
+ * Validate `Host` (loopback `bindHost:<port>` or `localhost:<port>`) and optional `Origin`
+ * (`http://<host>`) headers to block cross-origin CSRF and DNS rebinding on standalone servers.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number | string} boundPort
+ * @param {{ bindHost?: string }} [options]
+ * @returns {boolean}
+ */
+export function isAllowedHostAndOrigin(req, boundPort, { bindHost = '127.0.0.1' } = {}) {
+  const rawHost = req.headers.host;
+  if (typeof rawHost !== 'string') {
+    return false;
+  }
+  const host = rawHost.trim().toLowerCase();
+  const normalizedBindHost = String(bindHost).trim().toLowerCase();
+  const allowedHosts = new Set([`${normalizedBindHost}:${boundPort}`, `localhost:${boundPort}`]);
+  if (!allowedHosts.has(host)) {
+    return false;
+  }
+
+  const rawOrigin = req.headers.origin;
+  if (rawOrigin !== undefined) {
+    if (typeof rawOrigin !== 'string') {
+      return false;
+    }
+    const origin = rawOrigin.trim().toLowerCase();
+    if (origin !== `http://${host}`) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Return true when the request's `Content-Type` media type is `application/json`
+ * (case-insensitive, allowing parameters such as `; charset=utf-8`).
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {boolean}
+ */
+export function hasJsonContentType(req) {
+  const raw = req.headers['content-type'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const mediaType = value.split(';', 1)[0].trim().toLowerCase();
+  return mediaType === 'application/json';
+}
+
+/**
  * Read an HTTP request body up to `maxBytes` bytes.
  * @param {import('node:http').IncomingMessage} req
  * @param {{ maxBytes?: number }} [options]

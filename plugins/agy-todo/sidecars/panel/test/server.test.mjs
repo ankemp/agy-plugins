@@ -1165,6 +1165,35 @@ test('standalone server enforces token auth (401), Host/Origin checks (403), and
   });
   assert.equal(missingContentTypePost.status, 415);
 
+  // Empty chunked POST without Content-Type does not return 415 (reaches route validation -> 400)
+  const emptyChunkedPost = await rawHttpRequest({
+    port: handle.port,
+    method: 'POST',
+    path: '/api/todos/clear-done',
+    headers: {
+      Host: `127.0.0.1:${handle.port}`,
+      'X-Sidecar-Token': token,
+      'Transfer-Encoding': 'chunked',
+    },
+    body: '',
+  });
+  assert.equal(emptyChunkedPost.status, 400);
+
+  // Non-empty chunked POST without Content-Type: application/json still returns 415
+  const nonEmptyChunkedPost = await rawHttpRequest({
+    port: handle.port,
+    method: 'POST',
+    path: '/api/files/save',
+    headers: {
+      Host: `127.0.0.1:${handle.port}`,
+      'X-Sidecar-Token': token,
+      'Transfer-Encoding': 'chunked',
+      'Content-Type': 'text/plain',
+    },
+    body: JSON.stringify({ scope: 'global', filename: 'chunked.txt', content: 'nope' }),
+  });
+  assert.equal(nonEmptyChunkedPost.status, 415);
+
   // 5. Cross-origin text/plain POST to /api/files/open -> rejected before handler
   const crossOriginOpen = await fetchJson(baseUrl, '/api/files/open', {
     method: 'POST',

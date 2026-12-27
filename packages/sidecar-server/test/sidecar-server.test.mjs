@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { MIME_TYPES, getMimeType, initSseStream } from '../src/index.mjs';
+import {
+  MIME_TYPES,
+  getMimeType,
+  hasJsonContentType,
+  initSseStream,
+  isAllowedHostAndOrigin,
+} from '../src/index.mjs';
 
 function createFakeSseResponse({ throwOnWriteCall = null } = {}) {
   const writes = [];
@@ -132,5 +138,62 @@ describe('initSseStream', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(res.writableEnded, true);
     assert.equal(sse.send('after', {}), false);
+  });
+});
+
+describe('isAllowedHostAndOrigin', () => {
+  it('allows matching loopback Host with no Origin or matching Origin', () => {
+    assert.equal(isAllowedHostAndOrigin({ headers: { host: '127.0.0.1:4810' } }, 4810), true);
+    assert.equal(
+      isAllowedHostAndOrigin(
+        { headers: { host: 'LOCALHOST:4810', origin: 'HTTP://localhost:4810' } },
+        4810,
+      ),
+      true,
+    );
+    assert.equal(
+      isAllowedHostAndOrigin(
+        { headers: { host: '127.0.0.1:4810', origin: 'http://127.0.0.1:4810' } },
+        4810,
+      ),
+      true,
+    );
+  });
+
+  it('rejects missing/mismatched Host or cross-origin/wrong-scheme Origin', () => {
+    assert.equal(isAllowedHostAndOrigin({ headers: {} }, 4810), false);
+    assert.equal(isAllowedHostAndOrigin({ headers: { host: 'evil.example:4810' } }, 4810), false);
+    assert.equal(isAllowedHostAndOrigin({ headers: { host: '127.0.0.1:9999' } }, 4810), false);
+    assert.equal(
+      isAllowedHostAndOrigin(
+        { headers: { host: '127.0.0.1:4810', origin: 'https://example.invalid' } },
+        4810,
+      ),
+      false,
+    );
+    assert.equal(
+      isAllowedHostAndOrigin({ headers: { host: '127.0.0.1:4810', origin: 'null' } }, 4810),
+      false,
+    );
+    assert.equal(
+      isAllowedHostAndOrigin(
+        { headers: { host: '127.0.0.1:4810', origin: 'https://127.0.0.1:4810' } },
+        4810,
+      ),
+      false,
+    );
+  });
+});
+
+describe('hasJsonContentType', () => {
+  it('accepts application/json with optional parameters and rejects other types', () => {
+    assert.equal(hasJsonContentType({ headers: { 'content-type': 'application/json' } }), true);
+    assert.equal(
+      hasJsonContentType({ headers: { 'content-type': 'Application/JSON; charset=utf-8' } }),
+      true,
+    );
+    assert.equal(hasJsonContentType({ headers: { 'content-type': ['application/json'] } }), true);
+    assert.equal(hasJsonContentType({ headers: { 'content-type': 'text/plain' } }), false);
+    assert.equal(hasJsonContentType({ headers: {} }), false);
   });
 });
