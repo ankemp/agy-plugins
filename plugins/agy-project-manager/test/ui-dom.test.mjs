@@ -256,17 +256,48 @@ class FakeElement extends FakeNode {
   _matchesSimple(selector) {
     if (selector.startsWith('#')) return this.id === selector.slice(1);
     if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
+    if (selector.startsWith('[') && selector.endsWith(']')) {
+      const inner = selector.slice(1, -1);
+      const eqIdx = inner.indexOf('=');
+      if (eqIdx === -1) return this.attributes.has(inner);
+      const name = inner.slice(0, eqIdx).trim();
+      const rawVal = inner.slice(eqIdx + 1).trim();
+      const val =
+        (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+        (rawVal.startsWith("'") && rawVal.endsWith("'"))
+          ? rawVal.slice(1, -1)
+          : rawVal;
+      return this.getAttribute(name) === val;
+    }
     return this.tagName === selector.toUpperCase();
   }
 
+  matches(selector) {
+    return String(selector)
+      .split(',')
+      .some((part) => this._matchesSimple(part.trim()));
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
   querySelectorAll(selector) {
-    const parts = selector.trim().split(/\s+/);
+    const groups = String(selector)
+      .split(',')
+      .map((g) => g.trim().split(/\s+/).filter(Boolean))
+      .filter((parts) => parts.length > 0);
     const results = [];
     const walk = (node, ancestors) => {
       for (const child of node.childNodes) {
         if (child.nodeType !== 1) continue;
         const chain = [...ancestors, child];
-        if (matchesChain(chain, parts)) {
+        if (groups.some((parts) => matchesChain(chain, parts))) {
           results.push(child);
         }
         walk(child, chain);
