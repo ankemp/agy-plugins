@@ -12,6 +12,7 @@ import {
   countArchivedOlderThan,
 } from './project-view-utils.mjs';
 import { createInitialHydrationController } from './hydration.mjs';
+import { getCruftCounts, createCruftLoaderController } from './cruft-loader.mjs';
 
 const app = new App({ name: 'AGY Project Manager', version: manifest.version }, {});
 
@@ -102,14 +103,41 @@ function openInlineConfirm(confirmState, rowEl, triggerEl, buildConfirmEl) {
   activeInlineConfirmEl = panelEl;
 }
 
+const cruftLoader = createCruftLoaderController({
+  callTool: (req) => app.callServerTool(req),
+  getData: () => state.data,
+  onCruftLoaded(nextCruft) {
+    if (!state.data) return;
+    state.data.cruft = nextCruft;
+    if (state.data.summary) {
+      state.data.summary.cruftCount = nextCruft.counts.total;
+    }
+    syncCruftSelections(nextCruft);
+  },
+  onStateChange() {
+    renderHeaderControls();
+    renderContent();
+  },
+});
+
 const initialHydration = createInitialHydrationController({
   onHydrate(initialState) {
+    cruftLoader.invalidate();
     state.data = initialState;
     state.error = null;
     state.loading = false;
     state.refreshing = false;
-    syncCruftSelections(state.data?.cruft);
+    if (state.data?.cruft?.detailsLoaded || getCruftCounts(state.data?.cruft).total === 0) {
+      syncCruftSelections(state.data?.cruft);
+    }
     render();
+    if (
+      state.cruftOpen &&
+      !state.data?.cruft?.detailsLoaded &&
+      getCruftCounts(state.data?.cruft).total > 0
+    ) {
+      cruftLoader.load({ force: true });
+    }
   },
   onFallbackFetch() {
     fetchState();
@@ -426,8 +454,15 @@ async function fetchState({ silent = false, preserveError = false } = {}) {
     if (!res?.structuredContent || typeof res.structuredContent !== 'object') {
       throw new Error('Invalid empty state response from server');
     }
+    cruftLoader.invalidate();
     state.data = res.structuredContent;
-    syncCruftSelections(state.data?.cruft);
+    const cruftCounts = getCruftCounts(state.data?.cruft);
+    if (state.data?.cruft?.detailsLoaded || cruftCounts.total === 0) {
+      syncCruftSelections(state.data?.cruft);
+    }
+    if (state.cruftOpen && !state.data?.cruft?.detailsLoaded && cruftCounts.total > 0) {
+      await cruftLoader.load({ force: true });
+    }
   } catch (err) {
     if (!preserveError || !state.error) {
       state.error = err?.message || 'Failed to fetch AGY project state';
@@ -1342,27 +1377,57 @@ function syncCruftSelectionToolbar() {
 }
 
 function renderCruftBody(cruft, needle) {
-  const unref = (cruft?.unreferencedWorktrees || []).filter((w) =>
-    matchesQuery(needle, w.repoDirName, w.envDirName, w.branch, w.path),
-  );
-  const backups = (cruft?.backupFiles || []).filter((b) => matchesQuery(needle, b.name, b.path));
-  const emptyDirs = (cruft?.emptyDirs || []).filter((d) => matchesQuery(needle, d.name, d.path));
-
-  const totalCount =
-    (cruft?.unreferencedWorktrees?.length || 0) +
-    (cruft?.backupFiles?.length || 0) +
-    (cruft?.emptyDirs?.length || 0);
-
-  const selectedCount = state.selectedBackups.size + state.selectedEmptyDirs.size;
-  const selectableCount = (cruft?.backupFiles?.length || 0) + (cruft?.emptyDirs?.length || 0);
+  const counts = getCruftCounts(cruft);
+  const totalCount = counts.total;
   const busy = state.busyKey === 'cleanup-cruft';
   const anyBusy = Boolean(state.busyKey);
+  const cruftLoading = cruftLoader.isLoading();
+  const cruftError = cruftLoader.getError();
 
   cruftDom.selectAllBtn = null;
   cruftDom.clearSelectionBtn = null;
   cruftDom.cleanSelectedBtn = null;
   cruftDom.backupCheckboxes = [];
   cruftDom.emptyDirCheckboxes = [];
+
+  if (cruftLoading) {
+    return el('div', { id: 'cruft-panel', className: 'cruft-body' }, [
+      el('div', { className: 'hint-text', role: 'status', 'aria-live': 'polite' }, [
+        'Loading cruft details...',
+      ]),
+    ]);
+  }
+
+  if (cruftError) {
+    return el('div', { id: 'cruft-panel', className: 'cruft-body' }, [
+      el('div', { className: 'banner banner-danger', role: 'alert' }, [
+        el('div', { className: 'banner-head' }, [
+          el('span', {
+            className: 'banner-title',
+            textContent: 'Failed to load cruft details',
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs',
+            disabled: cruftLoading || anyBusy,
+            'data-focus-key': 'cruft:retry',
+            textContent: 'Retry',
+            onClick: () => cruftLoader.load({ force: true }),
+          }),
+        ]),
+        el('div', { className: 'banner-body', textContent: cruftError }),
+      ]),
+    ]);
+  }
+
+  const unref = (cruft?.unreferencedWorktrees || []).filter((w) =>
+    matchesQuery(needle, w.repoDirName, w.envDirName, w.branch, w.path),
+  );
+  const backups = (cruft?.backupFiles || []).filter((b) => matchesQuery(needle, b.name, b.path));
+  const emptyDirs = (cruft?.emptyDirs || []).filter((d) => matchesQuery(needle, d.name, d.path));
+
+  const selectedCount = state.selectedBackups.size + state.selectedEmptyDirs.size;
+  const selectableCount = (cruft?.backupFiles?.length || 0) + (cruft?.emptyDirs?.length || 0);
 
   let toolbarEl = null;
   if (selectableCount > 0) {
@@ -1557,11 +1622,21 @@ function setCruftOpen(nextOpen) {
   }
 }
 
+function openCruftDrawer() {
+  const counts = getCruftCounts(state.data?.cruft);
+  const needsLoad =
+    !state.data?.cruft?.detailsLoaded && counts.total > 0 && !cruftLoader.isLoading();
+  if (needsLoad) {
+    state.cruftOpen = true;
+    cruftLoader.load();
+    return;
+  }
+  setCruftOpen(true);
+}
+
 function renderCruftSection(cruft, needle) {
-  const totalCount =
-    (cruft?.unreferencedWorktrees?.length || 0) +
-    (cruft?.backupFiles?.length || 0) +
-    (cruft?.emptyDirs?.length || 0);
+  const counts = getCruftCounts(cruft);
+  const totalCount = counts.total;
 
   cruftDom = createEmptyCruftDom();
   cruftDom.chevronEl = el('span', {
@@ -1578,7 +1653,11 @@ function renderCruftSection(cruft, needle) {
       'aria-expanded': String(state.cruftOpen),
       'aria-controls': 'cruft-panel',
       onClick: () => {
-        setCruftOpen(!state.cruftOpen);
+        if (state.cruftOpen) {
+          setCruftOpen(false);
+        } else {
+          openCruftDrawer();
+        }
       },
     },
     [
@@ -1588,22 +1667,22 @@ function renderCruftSection(cruft, needle) {
         el('span', { className: 'count-pill', textContent: String(totalCount) }),
       ]),
       el('div', { className: 'project-badges' }, [
-        cruft?.unreferencedWorktrees?.length
+        counts.unreferencedWorktrees > 0
           ? el('span', {
               className: 'badge badge-info',
-              textContent: `${cruft.unreferencedWorktrees.length} unreferenced`,
+              textContent: `${counts.unreferencedWorktrees} unreferenced`,
             })
           : null,
-        cruft?.backupFiles?.length
+        counts.backupFiles > 0
           ? el('span', {
               className: 'badge badge-info',
-              textContent: `${cruft.backupFiles.length} backups`,
+              textContent: `${counts.backupFiles} backups`,
             })
           : null,
-        cruft?.emptyDirs?.length
+        counts.emptyDirs > 0
           ? el('span', {
               className: 'badge badge-info',
-              textContent: `${cruft.emptyDirs.length} empty dirs`,
+              textContent: `${counts.emptyDirs} empty dirs`,
             })
           : null,
       ]),
@@ -2245,7 +2324,7 @@ function wireEvents() {
   });
 
   dom.cruftJumpBtn.addEventListener('click', () => {
-    setCruftOpen(true);
+    openCruftDrawer();
     const target = cruftDom.sectionEl || document.getElementById('cruft-section');
     if (target) {
       const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;

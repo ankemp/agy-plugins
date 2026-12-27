@@ -182,7 +182,14 @@ export function PlanDrawer({
 
     matched.setAttribute('data-anchor-match', 'true');
     if (typeof matched.scrollIntoView === 'function') {
-      matched.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      matched.scrollIntoView({
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        block: 'start',
+      });
     }
   }, [loading, open, sanitizedHtml, swarm, targetAnchor]);
 
@@ -234,7 +241,7 @@ export function PlanDrawer({
             <div className={styles.errorBox} role="alert">
               <div className={styles.errorText}>{error}</div>
               {onRetry ? (
-                <button type="button" className={styles.retryBtn} onClick={onRetry}>
+                <button type="button" className={controls.btn} onClick={onRetry}>
                   Retry
                 </button>
               ) : null}

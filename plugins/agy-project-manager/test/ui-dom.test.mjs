@@ -626,6 +626,13 @@ function makeFixtureState() {
         { name: 'p2.json.bak.2', path: '/tmp/bak/p2.json.bak.2', sizeBytes: 1024 },
       ],
       emptyDirs: [{ name: 'empty-dir-1', path: '/tmp/wt/empty-dir-1' }],
+      counts: {
+        unreferencedWorktrees: 1,
+        backupFiles: 2,
+        emptyDirs: 1,
+        total: 4,
+      },
+      detailsLoaded: true,
     },
     summary: {
       projectCount: 2,

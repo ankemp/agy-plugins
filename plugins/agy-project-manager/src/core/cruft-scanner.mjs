@@ -1,41 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { normalizeConcurrency, mapWithConcurrency } from './async-utils.mjs';
+import { resolveRealOrResolved } from './paths.mjs';
 import { inspectWorktree, createRepoPathIndex, isRepoPathIndex } from './git-worktree.mjs';
 
 export const IGNORED_WORKTREE_ENTRIES = new Set(['.DS_Store', '.pnpm-store']);
 export const BACKUP_FILE_RE = /\.json\.bak\.[^/\\]+$/;
 export const DEFAULT_SCAN_CONCURRENCY = 8;
-
-function normalizeConcurrency(value) {
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
-    return Math.floor(value);
-  }
-  return DEFAULT_SCAN_CONCURRENCY;
-}
-
-async function mapWithConcurrency(items, concurrency, worker) {
-  if (items.length === 0) {
-    return [];
-  }
-
-  const limit = Math.min(normalizeConcurrency(concurrency), items.length);
-  const results = new Array(items.length);
-  let nextIndex = 0;
-
-  async function runWorker() {
-    while (true) {
-      const currentIndex = nextIndex;
-      nextIndex += 1;
-      if (currentIndex >= items.length) {
-        return;
-      }
-      results[currentIndex] = await worker(items[currentIndex], currentIndex);
-    }
-  }
-
-  await Promise.all(Array.from({ length: limit }, () => runWorker()));
-  return results;
-}
 
 async function safeReaddir(dirPath) {
   try {
@@ -45,14 +16,6 @@ async function safeReaddir(dirPath) {
       return [];
     }
     throw err;
-  }
-}
-
-async function tryRealpath(targetPath) {
-  try {
-    return await fs.realpath(targetPath);
-  } catch {
-    return path.resolve(targetPath);
   }
 }
 
@@ -78,21 +41,26 @@ async function scanBackupFiles(
     return { items: [], count: matchingEntries.length };
   }
 
-  const stats = await mapWithConcurrency(matchingEntries, concurrency, async (entry) => {
-    const filePath = path.join(projectsDir, entry.name);
-    try {
-      const stat = await fs.stat(filePath);
-      return {
-        name: entry.name,
-        path: filePath,
-        sizeBytes: stat.size,
-        mtimeMs: stat.mtimeMs,
-      };
-    } catch {
-      // Ignore files deleted concurrently during scan.
-      return null;
-    }
-  });
+  const stats = await mapWithConcurrency(
+    matchingEntries,
+    concurrency,
+    async (entry) => {
+      const filePath = path.join(projectsDir, entry.name);
+      try {
+        const stat = await fs.stat(filePath);
+        return {
+          name: entry.name,
+          path: filePath,
+          sizeBytes: stat.size,
+          mtimeMs: stat.mtimeMs,
+        };
+      } catch {
+        // Ignore files deleted concurrently during scan.
+        return null;
+      }
+    },
+    DEFAULT_SCAN_CONCURRENCY,
+  );
 
   const backups = stats.filter(Boolean);
   backups.sort((a, b) => a.name.localeCompare(b.name));
@@ -138,7 +106,7 @@ export async function scanCruft({
   includeDetails = true,
   inspectWorktreeFn = inspectWorktree,
 }) {
-  const limit = normalizeConcurrency(concurrency);
+  const limit = normalizeConcurrency(concurrency, DEFAULT_SCAN_CONCURRENCY);
   const referenced = referencedWorktreePaths instanceof Set ? referencedWorktreePaths : new Set();
   const [backupResult, topEntries] = await Promise.all([
     scanBackupFiles(projectsDir, { includeDetails, concurrency: limit }),
@@ -150,28 +118,33 @@ export async function scanCruft({
     (entry) => entry.isDirectory() && !IGNORED_WORKTREE_ENTRIES.has(entry.name),
   );
 
-  const topResults = await mapWithConcurrency(repoDirs, limit, async (entry) => {
-    const topPath = path.join(worktreesDir, entry.name);
-    const topChildren = await safeReaddir(topPath);
-    const nonDsChildren = topChildren.filter((child) => child.name !== '.DS_Store');
+  const topResults = await mapWithConcurrency(
+    repoDirs,
+    limit,
+    async (entry) => {
+      const topPath = path.join(worktreesDir, entry.name);
+      const topChildren = await safeReaddir(topPath);
+      const nonDsChildren = topChildren.filter((child) => child.name !== '.DS_Store');
 
-    if (nonDsChildren.length === 0) {
-      return {
-        emptyDir: { name: entry.name, path: topPath },
-        childDirs: [],
-      };
-    }
+      if (nonDsChildren.length === 0) {
+        return {
+          emptyDir: { name: entry.name, path: topPath },
+          childDirs: [],
+        };
+      }
 
-    const childDirs = nonDsChildren
-      .filter((child) => child.isDirectory())
-      .map((child) => ({
-        repoDirName: entry.name,
-        envDirName: child.name,
-        envPath: path.join(topPath, child.name),
-      }));
+      const childDirs = nonDsChildren
+        .filter((child) => child.isDirectory())
+        .map((child) => ({
+          repoDirName: entry.name,
+          envDirName: child.name,
+          envPath: path.join(topPath, child.name),
+        }));
 
-    return { emptyDir: null, childDirs };
-  });
+      return { emptyDir: null, childDirs };
+    },
+    DEFAULT_SCAN_CONCURRENCY,
+  );
 
   const candidateChildren = [];
   for (const result of topResults) {
@@ -188,7 +161,7 @@ export async function scanCruft({
     limit,
     async ({ repoDirName, envDirName, envPath }) => {
       const [envRealPath, envResolvedPath] = await Promise.all([
-        tryRealpath(envPath),
+        resolveRealOrResolved(envPath),
         Promise.resolve(path.resolve(envPath)),
       ]);
 
@@ -213,6 +186,7 @@ export async function scanCruft({
         envPath,
       };
     },
+    DEFAULT_SCAN_CONCURRENCY,
   );
 
   const worktreeCandidates = [];
@@ -263,6 +237,7 @@ export async function scanCruft({
         envDirName,
       };
     },
+    DEFAULT_SCAN_CONCURRENCY,
   );
 
   emptyDirs.sort((a, b) => a.name.localeCompare(b.name));
