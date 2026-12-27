@@ -1,6 +1,5 @@
-import { realpathSync } from 'node:fs';
 import { extname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isDirectExecution } from '@agy/sidecar-server';
 
 import manifest from '../plugin.json' with { type: 'json' };
 import {
@@ -184,7 +183,8 @@ const TOOLS = [
   },
   {
     name: 'add_todo',
-    description: 'Add a todo item to the AGY Todo scratchpad for a project workspace.',
+    description:
+      'Add a todo item (or Kanban card) to the AGY Todo scratchpad for a project workspace.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -194,7 +194,16 @@ const TOOLS = [
         },
         text: {
           type: 'string',
-          description: 'Todo item text.',
+          description: 'Todo item or card title text.',
+        },
+        description: {
+          type: 'string',
+          description: 'Optional Markdown description for the todo item or card.',
+        },
+        lane: {
+          type: 'string',
+          description:
+            'Optional lane ID or case-insensitive title (materializes default lanes in list mode if no board exists yet).',
         },
       },
       required: ['workspaceUri', 'text'],
@@ -220,6 +229,162 @@ const TOOLS = [
         },
       },
       required: ['workspaceUri', 'id'],
+    },
+  },
+  {
+    name: 'update_todo',
+    description:
+      'Update a todo item or Kanban card (title, Markdown description, and/or lane) in AGY Todo. Omitted fields are preserved; an empty description clears it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceUri: {
+          type: 'string',
+          description: 'Workspace filesystem path or file:// URI.',
+        },
+        id: {
+          type: 'string',
+          description: 'Todo item ID (e.g., tod_...).',
+        },
+        text: {
+          type: 'string',
+          description: 'Optional replacement title text (must be non-empty when provided).',
+        },
+        description: {
+          type: 'string',
+          description:
+            'Optional replacement Markdown description (empty or whitespace-only string removes it).',
+        },
+        lane: {
+          type: 'string',
+          description: 'Optional target lane ID or case-insensitive title.',
+        },
+      },
+      required: ['workspaceUri', 'id'],
+    },
+  },
+  {
+    name: 'move_todo',
+    description:
+      'Move a todo item or Kanban card to a target lane and optional zero-based post-removal index in AGY Todo.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceUri: {
+          type: 'string',
+          description: 'Workspace filesystem path or file:// URI.',
+        },
+        id: {
+          type: 'string',
+          description: 'Todo item ID (e.g., tod_...).',
+        },
+        lane: {
+          type: 'string',
+          description: 'Target lane ID or case-insensitive title.',
+        },
+        index: {
+          type: 'integer',
+          description:
+            'Optional zero-based post-removal target index in the destination lane (clamped to bounds; appends when omitted).',
+        },
+      },
+      required: ['workspaceUri', 'id', 'lane'],
+    },
+  },
+  {
+    name: 'delete_todo',
+    description: 'Delete a todo item or Kanban card from AGY Todo.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceUri: {
+          type: 'string',
+          description: 'Workspace filesystem path or file:// URI.',
+        },
+        id: {
+          type: 'string',
+          description: 'Todo item ID (e.g., tod_...).',
+        },
+      },
+      required: ['workspaceUri', 'id'],
+    },
+  },
+  {
+    name: 'configure_board',
+    description:
+      'Configure the per-project AGY Todo board view mode (list/kanban) and lanes. Only invoke when the user explicitly asks to switch view mode or customize lanes. Incremental operations execute atomically in order: addLane -> renameLane -> setDoneLane -> reorderLanes -> deleteLane. Cannot combine lanes with incremental operations.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceUri: {
+          type: 'string',
+          description: 'Workspace filesystem path or file:// URI.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['list', 'kanban'],
+          description: 'Optional board view mode.',
+        },
+        addLane: {
+          type: 'string',
+          description: 'Title for a new lane (inserted before the Done lane when present).',
+        },
+        renameLane: {
+          type: 'object',
+          properties: {
+            lane: {
+              type: 'string',
+              description: 'Existing lane ID or case-insensitive title.',
+            },
+            title: {
+              type: 'string',
+              description: 'New lane title.',
+            },
+          },
+          required: ['lane', 'title'],
+          description: 'Rename an existing lane.',
+        },
+        reorderLanes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Complete permutation of all existing lane IDs or titles.',
+        },
+        deleteLane: {
+          type: 'string',
+          description:
+            'Lane ID or case-insensitive title to delete (migrates cards to the first surviving lane; cannot delete the final lane).',
+        },
+        setDoneLane: {
+          type: ['string', 'null'],
+          description:
+            'Lane ID or case-insensitive title to designate as the Done lane, or null to clear the Done lane designation.',
+        },
+        lanes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                description: 'Optional lane ID (auto-generated when omitted).',
+              },
+              title: {
+                type: 'string',
+                description: 'Lane title.',
+              },
+              role: {
+                type: 'string',
+                enum: ['default', 'active', 'done'],
+                description: 'Optional lane role (at most one "default" and one "done").',
+              },
+            },
+            required: ['title'],
+          },
+          description:
+            'Full replacement lane list. Cannot be combined with addLane, renameLane, reorderLanes, deleteLane, or setDoneLane.',
+        },
+      },
+      required: ['workspaceUri'],
     },
   },
   {
@@ -389,11 +554,64 @@ export function createMcpServer({ dataDir, store, fileStore } = {}) {
     },
 
     async add_todo(args) {
-      return resolvedStore.addTodo(args.workspaceUri, args.text);
+      const opts = {};
+      if (args.description !== undefined) {
+        opts.description = args.description;
+      }
+      if (args.lane !== undefined) {
+        opts.lane = args.lane;
+      }
+      return Object.keys(opts).length > 0
+        ? resolvedStore.addTodo(args.workspaceUri, args.text, opts)
+        : resolvedStore.addTodo(args.workspaceUri, args.text);
     },
 
     async toggle_todo(args) {
       return resolvedStore.toggleTodo(args.workspaceUri, args.id, args.done);
+    },
+
+    async update_todo(args) {
+      const patch = {};
+      if (args.text !== undefined) {
+        patch.text = args.text;
+      }
+      if (args.description !== undefined) {
+        patch.description = args.description;
+      }
+      if (args.lane !== undefined) {
+        patch.lane = args.lane;
+      }
+      return resolvedStore.updateTodo(args.workspaceUri, args.id, patch);
+    },
+
+    async move_todo(args) {
+      return resolvedStore.moveTodo(args.workspaceUri, args.id, args.lane, args.index);
+    },
+
+    async delete_todo(args) {
+      return resolvedStore.deleteTodo(args.workspaceUri, args.id);
+    },
+
+    async configure_board(args) {
+      const config = {};
+      for (const key of [
+        'mode',
+        'addLane',
+        'renameLane',
+        'reorderLanes',
+        'deleteLane',
+        'setDoneLane',
+        'lanes',
+      ]) {
+        if (args[key] !== undefined) {
+          config[key] = args[key];
+        }
+      }
+      const { scratchpad, migratedCount } = await resolvedStore.configureBoard(
+        args.workspaceUri,
+        config,
+      );
+      return migratedCount > 0 ? { ...scratchpad, migratedCount } : scratchpad;
     },
 
     async append_notes(args) {
@@ -610,10 +828,6 @@ function runStdioServer() {
   });
 }
 
-const isDirectExecution =
-  Boolean(process.argv[1]) &&
-  realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
-
-if (isDirectExecution) {
+if (isDirectExecution(import.meta.url)) {
   runStdioServer();
 }

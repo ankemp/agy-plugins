@@ -470,12 +470,21 @@ input {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 8px 12px;
   border-radius: 8px;
   font-size: 12px;
   border: 1px solid var(--color-border-primary, var(--pm-border-primary));
   background: var(--color-background-success, var(--pm-bg-success));
   color: var(--color-text-success, var(--pm-text-success));
+}
+
+.toast > span {
+  min-width: 0;
+  flex: 1 1 180px;
+  overflow-wrap: anywhere;
 }
 
 .content-region {
@@ -521,13 +530,20 @@ input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
+  flex-wrap: wrap;
   padding: 9px 12px;
   border: 0;
   background: var(--color-background-secondary, var(--pm-bg-secondary));
   text-align: left;
   cursor: pointer;
   min-width: 0;
+}
+
+.project-header:focus-visible,
+.cruft-header:focus-visible {
+  outline: 2px solid var(--color-ring-primary, var(--pm-ring-primary));
+  outline-offset: -2px;
 }
 
 .project-header:hover,
@@ -541,7 +557,7 @@ input {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 160px;
 }
 
 .chevron {
@@ -571,7 +587,13 @@ input {
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.project-badges:empty {
+  display: none;
 }
 
 .project-meta-bar {
@@ -818,7 +840,18 @@ input {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   min-width: 0;
+}
+
+.cruft-check-row .checkbox-label {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.cruft-check-row .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .cruft-toolbar {

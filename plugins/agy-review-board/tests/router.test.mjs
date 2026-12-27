@@ -3629,8 +3629,6 @@ describe('review router and standalone server', () => {
       const revInit = await revReader.next();
       assert.equal(revInit.event, 'snapshot');
       assert.equal(revInit.data.worktrees.length, 1);
-      assert.equal(revInit.data.latestSeq, 1);
-      assert.deepEqual(revInit.data.deltaEntries, []);
 
       const sumCtrl = new AbortController();
       const sumResp = await fetch(`${srvUrl}/api/launcher/stream`, {
@@ -3664,8 +3662,6 @@ describe('review router and standalone server', () => {
       const revViewed = await revReader.next();
       assert.equal(revViewed.event, 'snapshot');
       assert.ok(revViewed.data.viewed['plan-file.txt']);
-      assert.deepEqual(revViewed.data.deltaEntries, []);
-      assert.equal(revViewed.data.latestSeq, 1);
       const sumViewed = await sumReader.next();
       assert.equal(sumViewed.event, 'summary');
       assert.equal(
@@ -4309,7 +4305,7 @@ describe('review router and standalone server', () => {
     }
   });
 
-  test('30. POST /api/review/snapshot omits deltaEntries while preserving latestSeq and swarm', async () => {
+  test('30. POST /api/review/snapshot returns swarm state and ignores unknown request properties', async () => {
     const tmpRepo = makeTempDir('agy-router-nodelta-repo-');
     const tmpAppData = makeTempDir('agy-router-nodelta-appdata-');
     const tmpData = makeTempDir('agy-router-nodelta-data-');
@@ -4399,15 +4395,13 @@ describe('review router and standalone server', () => {
     try {
       const snapHandler = router.postRoutes.get('/api/review/snapshot');
 
-      // No active repo preserves schema with deltaEntries: [] and real latestSeq
+      // No active repo preserves schema and swarm snapshot
       const resNoRepo = await snapHandler({
         conversationId: noRepoConvId,
       });
       assert.equal(resNoRepo.status, 200);
       const bodyNoRepo = JSON.parse(resNoRepo.body.toString('utf8'));
       assert.equal(bodyNoRepo.activeRepo, null);
-      assert.deepEqual(bodyNoRepo.deltaEntries, []);
-      assert.equal(bodyNoRepo.latestSeq, 3);
       assert.equal(bodyNoRepo.swarm.active, true);
 
       await router.postRoutes.get('/api/context')({
@@ -4415,36 +4409,34 @@ describe('review router and standalone server', () => {
         workspaceUris: [`file://${realTmpRepo}`],
       });
 
-      // Active repo without sinceSeq
-      const resNoSince = await snapHandler({
+      // Active repo returns normalized swarm state
+      const resActive = await snapHandler({
         conversationId: activeConvId,
         repoRoot: realTmpRepo,
       });
-      assert.equal(resNoSince.status, 200);
-      const bodyNoSince = JSON.parse(resNoSince.body.toString('utf8'));
-      assert.deepEqual(bodyNoSince.deltaEntries, []);
-      assert.equal(bodyNoSince.latestSeq, 3);
-      assert.equal(bodyNoSince.swarm.active, true);
-      assert.equal(bodyNoSince.swarm.goal.title, 'No-Delta Plan');
-      assert.equal(bodyNoSince.swarm.members['api-worker']?.phase, 'DONE');
-      assert.equal(bodyNoSince.swarm.briefs['api-worker']?.text, '@api-worker Build the API.');
+      assert.equal(resActive.status, 200);
+      const bodyActive = JSON.parse(resActive.body.toString('utf8'));
+      assert.equal(bodyActive.swarm.active, true);
+      assert.equal(bodyActive.swarm.goal.title, 'No-Delta Plan');
+      assert.equal(bodyActive.swarm.members['api-worker']?.phase, 'DONE');
+      assert.equal(bodyActive.swarm.briefs['api-worker']?.text, '@api-worker Build the API.');
 
-      // Active repo with optional sinceSeq still accepted
-      const resWithSince = await snapHandler({
+      // Active repo with unknown extra JSON properties is accepted with identical ETag
+      const resWithExtra = await snapHandler({
         conversationId: activeConvId,
         repoRoot: realTmpRepo,
-        sinceSeq: 1,
+        unknownExtraField: 1,
       });
-      assert.equal(resWithSince.status, 200);
-      const bodyWithSince = JSON.parse(resWithSince.body.toString('utf8'));
-      assert.deepEqual(bodyWithSince.deltaEntries, []);
-      assert.equal(bodyWithSince.latestSeq, 3);
+      assert.equal(resWithExtra.status, 200);
+      const bodyWithExtra = JSON.parse(resWithExtra.body.toString('utf8'));
+      assert.equal(bodyWithExtra.etag, bodyActive.etag);
+      assert.equal(bodyWithExtra.swarm.active, true);
     } finally {
       router.close();
     }
   });
 
-  test('31. POST /api/review/stream emits empty deltaEntries on initial and updated SSE snapshot events', {
+  test('31. POST /api/review/stream emits initial and updated SSE snapshot events on swarm updates', {
     timeout: 15_000,
   }, async () => {
     const tmpRepo = makeTempDir('agy-router-nodelta-sse-repo-');
@@ -4526,8 +4518,6 @@ describe('review router and standalone server', () => {
 
       const initEvt = await reader.next();
       assert.equal(initEvt.event, 'snapshot');
-      assert.deepEqual(initEvt.data.deltaEntries, []);
-      assert.equal(initEvt.data.latestSeq, 2);
       assert.equal(initEvt.data.swarm.active, true);
 
       // Append a new board.jsonl entry and verify the updated SSE snapshot event
@@ -4540,14 +4530,578 @@ describe('review router and standalone server', () => {
 
       const nextEvt = await reader.next();
       assert.equal(nextEvt.event, 'snapshot');
-      assert.deepEqual(nextEvt.data.deltaEntries, []);
-      assert.equal(nextEvt.data.latestSeq, 3);
+      assert.notEqual(nextEvt.data.etag, initEvt.data.etag);
       assert.equal(nextEvt.data.swarm.active, true);
 
       ctrl.abort();
       await reader.close();
     } finally {
       hub.close();
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  test('32. worktree-only SSE refresh recomputes only dirty worktrees with 0 main-repo git calls and exact ETag parity', {
+    timeout: 15_000,
+  }, async () => {
+    const tmpRepo = makeTempDir('agy-router-wt-sse-repo-');
+    const tmpWts = makeTempDir('agy-router-wt-sse-wts-');
+    const tmpData = makeTempDir('agy-router-wt-sse-data-');
+    const tmpAppData = makeTempDir('agy-router-wt-sse-appdata-');
+    tmpRoots.push(tmpRepo, tmpWts, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+
+    const wtPaths = [];
+    const members = {};
+    for (let i = 1; i <= 3; i++) {
+      const wtDir = path.join(tmpWts, `worker-${i}`);
+      runGitSync(realTmpRepo, ['worktree', 'add', '-b', `wt/fast-${i}`, wtDir, 'HEAD']);
+      const realWt = fs.realpathSync(wtDir);
+      fs.writeFileSync(path.join(realWt, `w${i}.txt`), `initial ${i}\n`, 'utf8');
+      wtPaths.push(realWt);
+      members[`worker-${i}`] = {
+        role: 'worker',
+        phase: 'WORKING',
+        workspace_mode: 'share',
+        workspace: realWt,
+      };
+    }
+
+    const wtConvId = '99999999-aaaa-bbbb-cccc-111111111111';
+    const swarmDir = path.join(tmpAppData, 'brain', wtConvId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'swarm.json'),
+      JSON.stringify({
+        version: 1,
+        backend: 'native',
+        swarm_id: 'wt-fast-swarm',
+        created_at: '2026-01-01T00:00:00Z',
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Worktree Fast SSE Swarm',
+        members,
+        threads: [{ id: 'wave-1', tasks: ['worker-1', 'worker-2', 'worker-3'] }],
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'board.jsonl'),
+      `${JSON.stringify({ seq: 1, type: 'status', worker: 'worker-1', text: 'working' })}\n`,
+      'utf8',
+    );
+
+    const gitCounts = {
+      detectGitRoots: 0,
+      resolveBaseRef: 0,
+      listCommits: 0,
+      getBranchDiffSummary: 0,
+      worktreeCalls: [],
+    };
+    const countedGit = {
+      ...git,
+      async detectGitRoots(...args) {
+        gitCounts.detectGitRoots += 1;
+        return git.detectGitRoots(...args);
+      },
+      async resolveBaseRef(...args) {
+        gitCounts.resolveBaseRef += 1;
+        return git.resolveBaseRef(...args);
+      },
+      async listCommits(...args) {
+        gitCounts.listCommits += 1;
+        return git.listCommits(...args);
+      },
+      async getBranchDiffSummary(...args) {
+        gitCounts.getBranchDiffSummary += 1;
+        return git.getBranchDiffSummary(...args);
+      },
+      async getWorktreeChanges(worktreePath, ...rest) {
+        gitCounts.worktreeCalls.push(worktreePath);
+        return git.getWorktreeChanges(worktreePath, ...rest);
+      },
+    };
+
+    const hub = createChangeHub({ debounceMs: 40, mutationDebounceMs: 10, idleGraceMs: 50 });
+    const router = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git: countedGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: hub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        srvUrl,
+        '/api/context',
+        { conversationId: wtConvId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      const ctrl = new AbortController();
+      const resp = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: wtConvId, repoRoot: realTmpRepo }),
+        signal: ctrl.signal,
+      });
+      assert.equal(resp.status, 200);
+      const reader = readSseEvents(resp);
+      const initEvt = await reader.next();
+      assert.equal(initEvt.event, 'snapshot');
+      assert.equal(initEvt.data.worktrees.length, 3);
+      for (const wt of wtPaths) {
+        assert.equal(hub.hasActiveWorktreeWatch(wt), true);
+      }
+
+      // Let initial watcher registration events settle
+      await new Promise((r) => setTimeout(r, 150));
+
+      gitCounts.detectGitRoots = 0;
+      gitCounts.resolveBaseRef = 0;
+      gitCounts.listCommits = 0;
+      gitCounts.getBranchDiffSummary = 0;
+      gitCounts.worktreeCalls.length = 0;
+
+      // Edit only worker-1's worktree
+      fs.writeFileSync(path.join(wtPaths[0], 'w1.txt'), 'updated by worker 1\n', 'utf8');
+      const nextEvt = await reader.next();
+      assert.equal(nextEvt.event, 'snapshot');
+      assert.notEqual(nextEvt.data.etag, initEvt.data.etag);
+      assert.equal(nextEvt.data.worktrees.length, 3);
+
+      // Must reuse main-repo state (0 main-repo git calls) and refresh only worker-1
+      assert.equal(gitCounts.detectGitRoots, 0, 'worktree edit must not call detectGitRoots');
+      assert.equal(gitCounts.resolveBaseRef, 0, 'worktree edit must not call resolveBaseRef');
+      assert.equal(gitCounts.listCommits, 0, 'worktree edit must not call listCommits');
+      assert.equal(
+        gitCounts.getBranchDiffSummary,
+        0,
+        'worktree edit must not call getBranchDiffSummary',
+      );
+      assert.deepEqual(
+        gitCounts.worktreeCalls,
+        [wtPaths[0]],
+        'only dirty worktree must be recomputed',
+      );
+
+      // Verify exact ETag parity with a fresh full snapshot
+      const directSnap = await postJson(
+        srvUrl,
+        '/api/review/snapshot',
+        { conversationId: wtConvId, repoRoot: realTmpRepo },
+        UI_TOKEN,
+      );
+      assert.equal(directSnap.status, 200);
+      assert.equal(
+        nextEvt.data.etag,
+        directSnap.json.etag,
+        'worktree-only SSE ETag must match direct full snapshot ETag',
+      );
+
+      // Main-repo git invalidation must evict worktree caches and trigger full recompute
+      gitCounts.detectGitRoots = 0;
+      gitCounts.worktreeCalls.length = 0;
+      fs.writeFileSync(path.join(realTmpRepo, 'main-change.txt'), 'main edit\n', 'utf8');
+      const mainEvt = await reader.next();
+      assert.equal(mainEvt.event, 'snapshot');
+      assert.ok(gitCounts.detectGitRoots >= 1, 'main-repo git edit must run full recompute');
+      assert.equal(
+        gitCounts.worktreeCalls.length,
+        3,
+        'main-repo git invalidation must evict worktreeChangesCache for all repo worktrees',
+      );
+
+      ctrl.abort();
+      await reader.close();
+    } finally {
+      await new Promise((resolve) => srv.close(() => resolve()));
+      router.close();
+    }
+  });
+
+  test('33. worktree-only SSE fast path falls back on degraded, unwatched worktree, repoEpoch change, and mixed git/swarm scopes', {
+    timeout: 15_000,
+  }, async () => {
+    const tmpRepo = makeTempDir('agy-router-wt-fb-repo-');
+    const tmpWts = makeTempDir('agy-router-wt-fb-wts-');
+    const tmpData = makeTempDir('agy-router-wt-fb-data-');
+    const tmpAppData = makeTempDir('agy-router-wt-fb-appdata-');
+    tmpRoots.push(tmpRepo, tmpWts, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+
+    const wtDir = path.join(tmpWts, 'worker-1');
+    runGitSync(realTmpRepo, ['worktree', 'add', '-b', 'wt/fb-worker', wtDir, 'HEAD']);
+    const realWt = fs.realpathSync(wtDir);
+    fs.writeFileSync(path.join(realWt, 'w1.txt'), 'v0\n', 'utf8');
+
+    const fbConvId = '99999999-aaaa-bbbb-cccc-222222222222';
+    const swarmDir = path.join(tmpAppData, 'brain', fbConvId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'swarm.json'),
+      JSON.stringify({
+        version: 1,
+        backend: 'native',
+        swarm_id: 'wt-fb-swarm',
+        created_at: '2026-01-01T00:00:00Z',
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Worktree Fallback Swarm',
+        members: {
+          'worker-1': {
+            role: 'worker',
+            phase: 'WORKING',
+            workspace_mode: 'share',
+            workspace: realWt,
+          },
+        },
+        threads: [{ id: 'wave-1', tasks: ['worker-1'] }],
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'board.jsonl'),
+      `${JSON.stringify({ seq: 1, type: 'status', worker: 'worker-1', text: 'working' })}\n`,
+      'utf8',
+    );
+
+    let activeWatch = true;
+    let activeWtWatch = true;
+    let subscriberCallback = null;
+    let repoInvalidationCb = null;
+    let wtInvalidationCb = null;
+    let fakeRev = 1;
+    const fakeHub = {
+      subscribe(_targets, onEvent) {
+        subscriberCallback = onEvent;
+        return {
+          updateTargets() {},
+          unsubscribe() {
+            subscriberCallback = null;
+          },
+        };
+      },
+      onRepoInvalidated(cb) {
+        repoInvalidationCb = cb;
+        return () => {
+          repoInvalidationCb = null;
+        };
+      },
+      onWorktreeInvalidated(cb) {
+        wtInvalidationCb = cb;
+        return () => {
+          wtInvalidationCb = null;
+        };
+      },
+      hasActiveWatch() {
+        return activeWatch;
+      },
+      hasActiveWorktreeWatch() {
+        return activeWtWatch;
+      },
+      notifyMutation() {},
+      getRevision() {
+        return fakeRev;
+      },
+      close() {},
+    };
+
+    let detectCalls = 0;
+    const controlledGit = {
+      ...git,
+      async detectGitRoots(...args) {
+        detectCalls += 1;
+        return git.detectGitRoots(...args);
+      },
+    };
+
+    const router = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git: controlledGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: fakeHub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        srvUrl,
+        '/api/context',
+        { conversationId: fbConvId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      const ctrl = new AbortController();
+      const resp = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: fbConvId, repoRoot: realTmpRepo }),
+        signal: ctrl.signal,
+      });
+      const reader = readSseEvents(resp);
+      await reader.next();
+      assert.ok(subscriberCallback && wtInvalidationCb && repoInvalidationCb);
+
+      let editSeq = 1;
+      const triggerWorktreeEdit = (eventOpts) => {
+        fs.writeFileSync(path.join(realWt, 'w1.txt'), `v${editSeq++}\n`, 'utf8');
+        wtInvalidationCb(realTmpRepo, realWt, 'change');
+        fakeRev += 1;
+        subscriberCallback({ rev: fakeRev, ...eventOpts });
+      };
+
+      // 1) degraded: true must bypass worktree fast path
+      detectCalls = 0;
+      triggerWorktreeEdit({ scopes: ['worktree'], degraded: true });
+      await reader.next();
+      assert.equal(detectCalls, 1, 'degraded: true must bypass worktree fast path');
+
+      // 2) hasActiveWorktreeWatch: false must bypass worktree fast path
+      detectCalls = 0;
+      activeWtWatch = false;
+      triggerWorktreeEdit({ scopes: ['worktree'], degraded: false });
+      await reader.next();
+      assert.equal(detectCalls, 1, 'hasActiveWorktreeWatch: false must bypass worktree fast path');
+      activeWtWatch = true;
+
+      // 3) hasActiveWatch: false must bypass worktree fast path
+      detectCalls = 0;
+      activeWatch = false;
+      triggerWorktreeEdit({ scopes: ['worktree'], degraded: false });
+      await reader.next();
+      assert.equal(detectCalls, 1, 'hasActiveWatch: false must bypass worktree fast path');
+      activeWatch = true;
+
+      // 4) Mixed ['worktree', 'git'] and ['worktree', 'swarm'] scopes must fall back
+      detectCalls = 0;
+      triggerWorktreeEdit({ scopes: ['worktree', 'git'], degraded: false });
+      await reader.next();
+      assert.equal(detectCalls, 1, 'mixed worktree+git scopes must fall back to full rebuild');
+
+      detectCalls = 0;
+      triggerWorktreeEdit({ scopes: ['worktree', 'swarm'], degraded: false });
+      await reader.next();
+      assert.equal(detectCalls, 1, 'mixed worktree+swarm scopes must fall back to full rebuild');
+
+      // 5) repoEpoch change must fall back even on ['worktree'] scope
+      detectCalls = 0;
+      repoInvalidationCb(realTmpRepo, 'change');
+      triggerWorktreeEdit({ scopes: ['worktree'], degraded: false });
+      await reader.next();
+      assert.equal(detectCalls, 1, 'repoEpoch drift must fall back to full rebuild');
+
+      ctrl.abort();
+      await reader.close();
+    } finally {
+      await new Promise((resolve) => srv.close(() => resolve()));
+      router.close();
+    }
+  });
+
+  test('34. SSE state-only recompute skips sub.updateTargets when no promotion is pending and calls it when awaiting promotion', {
+    timeout: 15_000,
+  }, async () => {
+    const tmpRepo = makeTempDir('agy-router-skip-target-repo-');
+    const tmpData = makeTempDir('agy-router-skip-target-data-');
+    const tmpAppData = makeTempDir('agy-router-skip-target-appdata-');
+    tmpRoots.push(tmpRepo, tmpData, tmpAppData);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+    const convId = '77777777-aaaa-bbbb-cccc-888888888888';
+
+    let subscriberCallback = null;
+    let fakeRev = 1;
+    let updateTargetsCalls = 0;
+    let pendingPromotion = false;
+    let exposeHasPendingPromotion = true;
+
+    const fakeHub = {
+      subscribe(_targets, onEvent) {
+        subscriberCallback = onEvent;
+        const handle = {
+          updateTargets() {
+            updateTargetsCalls += 1;
+          },
+          unsubscribe() {
+            if (subscriberCallback === onEvent) {
+              subscriberCallback = null;
+            }
+          },
+        };
+        if (exposeHasPendingPromotion) {
+          handle.hasPendingPromotion = () => pendingPromotion;
+        }
+        return handle;
+      },
+      onRepoInvalidated() {
+        return () => {};
+      },
+      hasActiveWatch() {
+        return true;
+      },
+      notifyMutation() {},
+      getRevision() {
+        return fakeRev;
+      },
+      close() {},
+    };
+
+    let detectCalls = 0;
+    const controlledGit = {
+      ...git,
+      async detectGitRoots(...args) {
+        detectCalls += 1;
+        return git.detectGitRoots(...args);
+      },
+    };
+
+    const stateStore = createStateStore(tmpData);
+    const router = createReviewRouter({
+      env: { ...env, resolveAppDataDir: () => tmpAppData },
+      git: controlledGit,
+      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
+      state: stateStore,
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 4173,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: fakeHub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        srvUrl,
+        '/api/context',
+        { conversationId: convId, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      const ctrl = new AbortController();
+      const resp = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: convId, repoRoot: realTmpRepo }),
+        signal: ctrl.signal,
+      });
+      const reader = readSseEvents(resp);
+      await reader.next();
+      assert.ok(subscriberCallback, 'expected subscriber callback');
+      assert.equal(updateTargetsCalls, 1, 'initial hydration must call updateTargets once');
+
+      // 1) State-only fast path with hasPendingPromotion() === false skips updateTargets
+      detectCalls = 0;
+      updateTargetsCalls = 0;
+      pendingPromotion = false;
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+        shaOrHash: 'h1',
+        viewed: true,
+      });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: false });
+      const evtSkipped = await reader.next();
+      assert.equal(evtSkipped.event, 'snapshot');
+      assert.equal(detectCalls, 0, 'state-only recompute must stay on fast path');
+      assert.equal(
+        updateTargetsCalls,
+        0,
+        'state-only recompute must skip sub.updateTargets when no promotion is pending',
+      );
+
+      // 2) State-only fast path with hasPendingPromotion() === true still calls updateTargets
+      detectCalls = 0;
+      updateTargetsCalls = 0;
+      pendingPromotion = true;
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+        shaOrHash: 'h1',
+        viewed: false,
+      });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: false });
+      const evtPromote = await reader.next();
+      assert.equal(evtPromote.event, 'snapshot');
+      assert.equal(detectCalls, 0, 'state-only recompute must stay on fast path');
+      assert.equal(
+        updateTargetsCalls,
+        1,
+        'state-only recompute must still call sub.updateTargets when promotion is pending',
+      );
+
+      ctrl.abort();
+      await reader.close();
+
+      // 3) Test doubles omitting hasPendingPromotion() fall through to sub.updateTargets unchanged
+      exposeHasPendingPromotion = false;
+      updateTargetsCalls = 0;
+      const ctrl2 = new AbortController();
+      const resp2 = await fetch(`${srvUrl}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: convId, repoRoot: realTmpRepo }),
+        signal: ctrl2.signal,
+      });
+      const reader2 = readSseEvents(resp2);
+      await reader2.next();
+      assert.equal(updateTargetsCalls, 1);
+
+      detectCalls = 0;
+      updateTargetsCalls = 0;
+      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+        shaOrHash: 'h1',
+        viewed: true,
+      });
+      fakeRev += 1;
+      subscriberCallback({ rev: fakeRev, scopes: ['state'], degraded: false });
+      const evtCompat = await reader2.next();
+      assert.equal(evtCompat.event, 'snapshot');
+      assert.equal(detectCalls, 0);
+      assert.equal(
+        updateTargetsCalls,
+        1,
+        'subscribers omitting hasPendingPromotion() must fall through to sub.updateTargets',
+      );
+
+      ctrl2.abort();
+      await reader2.close();
+    } finally {
+      router.close();
       await new Promise((resolve) => srv.close(() => resolve()));
     }
   });

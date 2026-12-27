@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeBufferAtomicAsync, writeJsonAtomicAsync } from '@agy/plugin-utils';
 
+import { createKeyedQueue, quarantineCorruptFile, resolveDataDir } from './store-utils.mjs';
 import { NotFoundError, ValidationError, resolveProjectAsync, withFileLock } from './store.mjs';
 
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -12,13 +12,13 @@ export const DEFAULT_MAX_READ_LINES = 800;
 export const DEFAULT_MAX_READ_BYTES = 46080;
 export const VALID_EDITORS = ['system', 'subl', 'code', 'cursor', 'agy', 'custom'];
 
-function defaultDataDir() {
-  return join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-todo', 'panel', 'data');
-}
+const WINDOWS_UNSAFE_FILENAME_RE = /[&|^%!<>:"?*]/;
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*\.|$)/i;
 
 /**
  * Validate and normalize a single-segment managed filename.
- * Rejects empty names, dot segments, path separators, and control characters.
+ * Rejects empty names, dot segments, path separators, control characters,
+ * Windows-unsafe filesystem/shell characters, and Windows reserved device names.
  */
 export function sanitizeFileName(rawName) {
   if (typeof rawName !== 'string') {
@@ -31,6 +31,12 @@ export function sanitizeFileName(rawName) {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in filenames
   if (/[/\\]/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) {
     throw new ValidationError('Filename contains forbidden path separators or control characters');
+  }
+  if (WINDOWS_UNSAFE_FILENAME_RE.test(trimmed)) {
+    throw new ValidationError('Filename contains forbidden characters');
+  }
+  if (WINDOWS_RESERVED_NAME_RE.test(trimmed)) {
+    throw new ValidationError('Filename uses a reserved Windows device name');
   }
   if (basename(trimmed) !== trimmed) {
     throw new ValidationError('Filename must be a single path segment');
@@ -84,16 +90,6 @@ async function resolveUniqueFileNameAsync(dirPath, desiredName) {
     }
     counter += 1;
   }
-}
-
-async function quarantineCorruptFileAsync(filePath, baseName) {
-  const dir = dirname(filePath);
-  const ts = Date.now();
-  let target = join(dir, `${baseName}.corrupt.${ts}.json`);
-  if (await pathExistsAsync(target)) {
-    target = join(dir, `${baseName}.corrupt.${ts}.${randomUUID().slice(0, 8)}.json`);
-  }
-  await fsp.rename(filePath, target);
 }
 
 function resolveImportSourcePath(sourcePath) {
@@ -334,11 +330,7 @@ function normalizeSettings(raw) {
  * Create a serialized per-project and global file store with editor settings persistence.
  */
 export function createFileStore(options = {}) {
-  const dataDir =
-    options.dataDir ||
-    process.env.AGY_TODO_DATA_DIR ||
-    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
-    defaultDataDir();
+  const dataDir = resolveDataDir(options);
 
   const maxFileBytes =
     typeof options.maxFileBytes === 'number' && options.maxFileBytes > 0
@@ -358,22 +350,8 @@ export function createFileStore(options = {}) {
   const filesRoot = join(dataDir, 'files');
   const locksRoot = join(dataDir, 'locks', 'files');
   const settingsFile = join(dataDir, 'settings.json');
-  const scopeQueues = new Map();
+  const enqueueScope = createKeyedQueue();
   let settingsQueue = Promise.resolve();
-
-  function enqueueScope(scopeKey, task) {
-    const prev = scopeQueues.get(scopeKey) ?? Promise.resolve();
-    const next = prev.then(task);
-    const tail = next
-      .catch(() => {})
-      .finally(() => {
-        if (scopeQueues.get(scopeKey) === tail) {
-          scopeQueues.delete(scopeKey);
-        }
-      });
-    scopeQueues.set(scopeKey, tail);
-    return next;
-  }
 
   function scopeLockPath(scopeInfo) {
     return join(
@@ -463,7 +441,7 @@ export function createFileStore(options = {}) {
       if (error && error.code === 'ENOENT') {
         return { defaultEditor: 'system', customEditorCommand: '' };
       }
-      await quarantineCorruptFileAsync(settingsFile, 'settings');
+      await quarantineCorruptFile(settingsFile, 'settings');
       return { defaultEditor: 'system', customEditorCommand: '' };
     }
 
@@ -474,7 +452,7 @@ export function createFileStore(options = {}) {
       }
       return normalizeSettings(parsed);
     } catch {
-      await quarantineCorruptFileAsync(settingsFile, 'settings');
+      await quarantineCorruptFile(settingsFile, 'settings');
       return { defaultEditor: 'system', customEditorCommand: '' };
     }
   }

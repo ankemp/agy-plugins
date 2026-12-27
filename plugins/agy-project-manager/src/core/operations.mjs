@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileUriToPath, assertSafeContainedPath } from './paths.mjs';
+import { fileUriToPath, assertSafeContainedPath, resolveRealOrResolved } from './paths.mjs';
+import { mapPool } from './async-utils.mjs';
 import {
   loadProjectsAndReferencedPaths,
   listUserProjects,
@@ -9,13 +10,20 @@ import {
   atomicUpdateProjectEnvironments,
 } from './projects-store.mjs';
 import {
+  DEFAULT_GIT_CONCURRENCY,
+  buildStatus,
+  createRepoPathIndex,
+  isRepoPathIndex,
   inspectWorktree,
   removeWorktree,
   pruneRepoWorktrees,
   deleteLocalBranch,
 } from './git-worktree.mjs';
 import { scanCruft, IGNORED_WORKTREE_ENTRIES, BACKUP_FILE_RE } from './cruft-scanner.mjs';
-import { loadProjectConversations } from './conversations-store.mjs';
+import {
+  createEmptyProjectConversationSummary,
+  loadProjectConversations,
+} from './conversations-store.mjs';
 import { purgeArchivedConversations } from './conversations-purge.mjs';
 
 export { purgeArchivedConversations };
@@ -30,15 +38,7 @@ function parseIsoMs(value) {
 
 function buildProjectConversationPayload(rawConv) {
   if (!rawConv) {
-    return {
-      totalCount: 0,
-      activeCount: 0,
-      archivedCount: 0,
-      archivedBytes: 0,
-      lastUpdatedMs: null,
-      lastPromptedMs: null,
-      archivedConversations: [],
-    };
+    return createEmptyProjectConversationSummary();
   }
   return {
     totalCount: rawConv.totalCount,
@@ -53,14 +53,6 @@ function buildProjectConversationPayload(rawConv) {
   };
 }
 
-async function resolveRealOrResolved(targetPath) {
-  try {
-    return await fs.realpath(targetPath);
-  } catch {
-    return path.resolve(targetPath);
-  }
-}
-
 function collectGitReposFromProject(project) {
   return (project.projectResources || []).filter((r) => r.type === 'git');
 }
@@ -70,24 +62,11 @@ function collectAllGitRepos(projects) {
 }
 
 function buildInvalidUriStatus(folderUri) {
-  return {
-    path: folderUri,
+  return buildStatus(folderUri, false, 'error', {
     exists: false,
-    inContainment: false,
-    state: 'error',
-    branch: null,
-    isDetached: false,
-    isProtectedBranch: false,
-    modifiedCount: 0,
-    untrackedCount: 0,
-    aheadCount: 0,
-    behindCount: 0,
-    hasUpstream: false,
-    parentRepoPath: null,
-    defaultBranch: null,
     error: `Invalid or non-file folderUri: ${folderUri}`,
     folderUri,
-  };
+  });
 }
 
 function memberRequiresForce(wt) {
@@ -138,13 +117,15 @@ async function inspectEnvironmentMembers(
   projectRepos,
   referencedSet = null,
 ) {
-  const worktrees = [];
+  const repoPathIndex = isRepoPathIndex(projectRepos) ? projectRepos : null;
+  const rawProjectRepos = repoPathIndex ? [] : projectRepos;
+  const worktrees = new Array(folderUris.length);
 
-  for (const folderUri of folderUris) {
+  await mapPool(folderUris, DEFAULT_GIT_CONCURRENCY, async (folderUri, idx) => {
     const fsPath = fileUriToPath(folderUri);
     if (!fsPath) {
-      worktrees.push(buildInvalidUriStatus(folderUri));
-      continue;
+      worktrees[idx] = buildInvalidUriStatus(folderUri);
+      return;
     }
 
     if (referencedSet) {
@@ -156,12 +137,16 @@ async function inspectEnvironmentMembers(
       }
     }
 
-    const status = await inspectWorktree(fsPath, { worktreesDir, projectRepos });
-    worktrees.push({
+    const status = await inspectWorktree(fsPath, {
+      worktreesDir,
+      projectRepos: rawProjectRepos,
+      repoPathIndex,
+    });
+    worktrees[idx] = {
       ...status,
       folderUri,
-    });
-  }
+    };
+  });
 
   return worktrees;
 }
@@ -212,6 +197,52 @@ async function updateProjectEnvResources(filePath, expectedMtimeMs, envId, urisT
     }
     throw err;
   }
+}
+
+async function resolveProjectEnvironment(projectsDir, projectId, envId, expectedMtimeMs) {
+  const projects = await listUserProjects(projectsDir);
+  const project = projects.find((p) => p.id === projectId);
+  if (!project) {
+    return { ok: false, error: `Project not found: ${projectId}` };
+  }
+
+  let currentFile;
+  try {
+    currentFile = await readProjectFile(project.filePath);
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Failed to read project file' };
+  }
+
+  if (!Number.isFinite(expectedMtimeMs) || Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
+    return { ok: false, error: 'MTIME_CONFLICT' };
+  }
+
+  const env = project.environments.find((e) => e.id === envId);
+  if (!env) {
+    return { ok: false, error: `Environment not found: ${envId}` };
+  }
+
+  return { ok: true, project, env };
+}
+
+async function deleteBranchForWorktree(wt, { force }) {
+  if (!wt.branch || wt.isDetached || !wt.parentRepoPath) {
+    return null;
+  }
+  const bRes = await deleteLocalBranch(wt.parentRepoPath, wt.branch, {
+    force: Boolean(force),
+    defaultBranch: wt.defaultBranch ?? null,
+  });
+  if (bRes.deleted) {
+    return null;
+  }
+  return {
+    code: bRes.errorCode || 'GIT_ERROR',
+    branch: wt.branch,
+    repoPath: wt.parentRepoPath,
+    defaultBranch: wt.defaultBranch ?? null,
+    message: bRes.message || 'Failed to delete local branch',
+  };
 }
 
 async function resolveRegisteredRepoForPath(projectsDir, repoPath, targetBranch) {
@@ -276,6 +307,22 @@ export async function getFullState(
     await loadProjectsAndReferencedPaths(projectsDir);
   const userProjectIds = new Set(rawProjects.map((p) => p.id));
   const allProjectRepos = includeCruftDetails ? collectAllGitRepos(rawProjects) : [];
+  const realpathCache = new Map();
+  let allRepoPathIndex = null;
+
+  if (includeCruftDetails) {
+    allRepoPathIndex = await createRepoPathIndex(allProjectRepos, { realpathCache });
+  } else {
+    const envProjectRepos = rawProjects.flatMap((project) =>
+      project.environments.some((env) => env.folderUris.length > 0)
+        ? collectGitReposFromProject(project)
+        : [],
+    );
+    if (envProjectRepos.length > 0) {
+      await createRepoPathIndex(envProjectRepos, { realpathCache });
+    }
+  }
+
   const [conversationMap, inspectedProjects, cruftResult] = await Promise.all([
     loadProjectConversations(resolvedAntigravityDir, {
       projectIds: userProjectIds,
@@ -283,13 +330,16 @@ export async function getFullState(
     }),
     Promise.all(
       rawProjects.map(async (project) => {
-        const projectRepos = collectGitReposFromProject(project);
+        const hasEnvFolders = project.environments.some((env) => env.folderUris.length > 0);
+        const projectRepoIndex = hasEnvFolders
+          ? await createRepoPathIndex(collectGitReposFromProject(project), { realpathCache })
+          : null;
         const environments = await Promise.all(
           project.environments.map(async (env) => {
             const worktrees = await inspectEnvironmentMembers(
               env.folderUris,
               worktreesDir,
-              projectRepos,
+              projectRepoIndex,
             );
             const { state, requiresForce } = aggregateEnvironmentState(worktrees);
             return {
@@ -309,6 +359,7 @@ export async function getFullState(
       worktreesDir,
       referencedWorktreePaths,
       projectRepos: allProjectRepos,
+      repoPathIndex: allRepoPathIndex,
       includeDetails: includeCruftDetails,
     }),
   ]);
@@ -354,15 +405,32 @@ export async function getFullState(
     });
   }
 
+  const counts = includeCruftDetails
+    ? {
+        unreferencedWorktrees: cruftResult.unreferencedWorktrees.length,
+        backupFiles: cruftResult.backupFiles.length,
+        emptyDirs: cruftResult.emptyDirs.length,
+        total:
+          cruftResult.unreferencedWorktrees.length +
+          cruftResult.backupFiles.length +
+          cruftResult.emptyDirs.length,
+      }
+    : (cruftResult.counts ?? {
+        unreferencedWorktrees: 0,
+        backupFiles: 0,
+        emptyDirs: 0,
+        total: 0,
+      });
+
   const cruft = {
     unreferencedWorktrees: cruftResult.unreferencedWorktrees,
     backupFiles: cruftResult.backupFiles,
     emptyDirs: cruftResult.emptyDirs,
+    counts,
+    detailsLoaded: Boolean(includeCruftDetails),
   };
 
-  const cruftCount = includeCruftDetails
-    ? cruft.unreferencedWorktrees.length + cruft.backupFiles.length + cruft.emptyDirs.length
-    : (cruftResult.counts?.total ?? 0);
+  const cruftCount = counts.total;
 
   return {
     projects,
@@ -381,6 +449,42 @@ export async function getFullState(
 }
 
 /**
+ * Inspect detailed disk cruft (unreferenced worktrees, backup files, empty directories)
+ * without re-inspecting active project environments or conversation stores.
+ * @param {{ projectsDir: string, worktreesDir: string }} config
+ */
+export async function getCruftDetails({ projectsDir, worktreesDir }) {
+  const { projects: rawProjects, referencedWorktreePaths } =
+    await loadProjectsAndReferencedPaths(projectsDir);
+  const allProjectRepos = collectAllGitRepos(rawProjects);
+  const cruftResult = await scanCruft({
+    projectsDir,
+    worktreesDir,
+    referencedWorktreePaths,
+    projectRepos: allProjectRepos,
+    includeDetails: true,
+  });
+
+  const counts = {
+    unreferencedWorktrees: cruftResult.unreferencedWorktrees.length,
+    backupFiles: cruftResult.backupFiles.length,
+    emptyDirs: cruftResult.emptyDirs.length,
+    total:
+      cruftResult.unreferencedWorktrees.length +
+      cruftResult.backupFiles.length +
+      cruftResult.emptyDirs.length,
+  };
+
+  return {
+    unreferencedWorktrees: cruftResult.unreferencedWorktrees,
+    backupFiles: cruftResult.backupFiles,
+    emptyDirs: cruftResult.emptyDirs,
+    counts,
+    detailsLoaded: true,
+  };
+}
+
+/**
  * Delete an environment's worktrees (or unlink out-of-containment folders), update project JSON atomically,
  * and optionally delete local branches without rolling back completed worktree/JSON removals.
  *
@@ -391,9 +495,8 @@ export async function deleteEnvironment(config, params) {
   const { projectsDir, worktreesDir } = config;
   const { projectId, envId, expectedMtimeMs, force = false, deleteBranch = false } = params;
 
-  const projects = await listUserProjects(projectsDir);
-  const project = projects.find((p) => p.id === projectId);
-  if (!project) {
+  const resolved = await resolveProjectEnvironment(projectsDir, projectId, envId, expectedMtimeMs);
+  if (!resolved.ok) {
     return {
       ok: false,
       envRemoved: false,
@@ -401,49 +504,10 @@ export async function deleteEnvironment(config, params) {
       jsonUpdated: false,
       results: [],
       branchDeleteErrors: [],
-      error: `Project not found: ${projectId}`,
+      error: resolved.error,
     };
   }
-
-  let currentFile;
-  try {
-    currentFile = await readProjectFile(project.filePath);
-  } catch (err) {
-    return {
-      ok: false,
-      envRemoved: false,
-      worktreeRemoved: false,
-      jsonUpdated: false,
-      results: [],
-      branchDeleteErrors: [],
-      error: err?.message || 'Failed to read project file',
-    };
-  }
-
-  if (!Number.isFinite(expectedMtimeMs) || Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
-    return {
-      ok: false,
-      envRemoved: false,
-      worktreeRemoved: false,
-      jsonUpdated: false,
-      results: [],
-      branchDeleteErrors: [],
-      error: 'MTIME_CONFLICT',
-    };
-  }
-
-  const env = project.environments.find((e) => e.id === envId);
-  if (!env) {
-    return {
-      ok: false,
-      envRemoved: false,
-      worktreeRemoved: false,
-      jsonUpdated: false,
-      results: [],
-      branchDeleteErrors: [],
-      error: `Environment not found: ${envId}`,
-    };
-  }
+  const { project, env } = resolved;
 
   const projectRepos = collectGitReposFromProject(project);
   const worktrees = await inspectEnvironmentMembers(env.folderUris, worktreesDir, projectRepos);
@@ -583,21 +647,9 @@ export async function deleteEnvironment(config, params) {
   const branchDeleteErrors = [];
   if (deleteBranch) {
     for (const wt of removedGitMembers) {
-      if (!wt.branch || wt.isDetached || !wt.parentRepoPath) {
-        continue;
-      }
-      const bRes = await deleteLocalBranch(wt.parentRepoPath, wt.branch, {
-        force: Boolean(force),
-        defaultBranch: wt.defaultBranch ?? null,
-      });
-      if (!bRes.deleted) {
-        branchDeleteErrors.push({
-          code: bRes.errorCode || 'GIT_ERROR',
-          branch: wt.branch,
-          repoPath: wt.parentRepoPath,
-          defaultBranch: wt.defaultBranch ?? null,
-          message: bRes.message || 'Failed to delete local branch',
-        });
+      const err = await deleteBranchForWorktree(wt, { force });
+      if (err) {
+        branchDeleteErrors.push(err);
       }
     }
   }
@@ -655,51 +707,17 @@ async function pruneMissingEnv(config, params) {
   const { projectsDir, worktreesDir } = config;
   const { projectId, envId, expectedMtimeMs } = params;
 
-  const projects = await listUserProjects(projectsDir);
-  const project = projects.find((p) => p.id === projectId);
-  if (!project) {
+  const resolved = await resolveProjectEnvironment(projectsDir, projectId, envId, expectedMtimeMs);
+  if (!resolved.ok) {
     return {
       ok: false,
       removed: false,
       jsonUpdated: false,
       branchDeleteErrors: [],
-      error: `Project not found: ${projectId}`,
+      error: resolved.error,
     };
   }
-
-  let currentFile;
-  try {
-    currentFile = await readProjectFile(project.filePath);
-  } catch (err) {
-    return {
-      ok: false,
-      removed: false,
-      jsonUpdated: false,
-      branchDeleteErrors: [],
-      error: err?.message || 'Failed to read project file',
-    };
-  }
-
-  if (!Number.isFinite(expectedMtimeMs) || Math.abs(currentFile.mtimeMs - expectedMtimeMs) > 1) {
-    return {
-      ok: false,
-      removed: false,
-      jsonUpdated: false,
-      branchDeleteErrors: [],
-      error: 'MTIME_CONFLICT',
-    };
-  }
-
-  const env = project.environments.find((e) => e.id === envId);
-  if (!env) {
-    return {
-      ok: false,
-      removed: false,
-      jsonUpdated: false,
-      branchDeleteErrors: [],
-      error: `Environment not found: ${envId}`,
-    };
-  }
+  const { project, env } = resolved;
 
   const projectRepos = collectGitReposFromProject(project);
   const worktrees = await inspectEnvironmentMembers(env.folderUris, worktreesDir, projectRepos);
@@ -790,14 +808,7 @@ async function pruneUnreferencedWorktree(config, params) {
     };
   }
 
-  const needsForce =
-    !status.parentRepoPath ||
-    status.state === 'dirty' ||
-    status.state === 'unpushed' ||
-    status.state === 'non-git' ||
-    status.state === 'error';
-
-  if (needsForce && !force) {
+  if (memberRequiresForce(status) && !force) {
     return {
       ok: false,
       requiresForce: true,
@@ -824,19 +835,10 @@ async function pruneUnreferencedWorktree(config, params) {
     }
 
     const branchDeleteErrors = [];
-    if (deleteBranch && status.branch && !status.isDetached) {
-      const bRes = await deleteLocalBranch(status.parentRepoPath, status.branch, {
-        force: Boolean(force),
-        defaultBranch: status.defaultBranch ?? null,
-      });
-      if (!bRes.deleted) {
-        branchDeleteErrors.push({
-          code: bRes.errorCode || 'GIT_ERROR',
-          branch: status.branch,
-          repoPath: status.parentRepoPath,
-          defaultBranch: status.defaultBranch ?? null,
-          message: bRes.message || 'Failed to delete local branch',
-        });
+    if (deleteBranch) {
+      const err = await deleteBranchForWorktree(status, { force });
+      if (err) {
+        branchDeleteErrors.push(err);
       }
     }
 

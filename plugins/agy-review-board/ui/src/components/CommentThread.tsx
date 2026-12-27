@@ -3,6 +3,7 @@ import type { AnchoredComment, CommentSide } from '../api/types';
 import { getErrorMessage } from '../lib/format';
 import { CommentItem } from './CommentItem';
 import styles from './CommentThread.module.css';
+import controls from './controls.module.css';
 
 export interface CommentThreadData {
   side: CommentSide;
@@ -168,7 +169,7 @@ export function CommentThread({
           {replyExpanded || replyBody.trim() ? (
             <button
               type="button"
-              className={`${styles.btn} ${styles.btnPrimary}`}
+              className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
               disabled={replyBusy || !replyBody.trim()}
               onClick={() => void submitReply()}
             >

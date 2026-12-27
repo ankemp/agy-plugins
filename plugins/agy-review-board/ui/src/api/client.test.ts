@@ -261,7 +261,7 @@ describe('api client auth & transport', () => {
     initAuthFromUrl();
 
     const encoder = new TextEncoder();
-    const snapPayload = { unchanged: false, etag: 'e-1', latestSeq: 2 };
+    const snapPayload = { unchanged: false, etag: 'e-1' };
     const chunks = [
       ': keepalive\n\n',
       'event: snapshot\r\n',
@@ -360,7 +360,7 @@ describe('api client auth & transport', () => {
     initAuthFromUrl();
 
     const encoder = new TextEncoder();
-    const snapPayload = { unchanged: false, etag: 'e-split', latestSeq: 5 };
+    const snapPayload = { unchanged: false, etag: 'e-split' };
     const chunks = [
       ': keepalive\r',
       '\n\r\n',

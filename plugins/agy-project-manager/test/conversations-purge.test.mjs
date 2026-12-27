@@ -667,3 +667,169 @@ test('purgeArchivedConversations reuses conv.diskBytes on clean disk fallback an
     await sandbox.cleanup();
   }
 });
+
+test('purgeArchivedConversations never walks brain/ directories of excluded conversations in dryRun or live purge', async (t) => {
+  const sandbox = await createTestSandbox();
+  const now = Date.UTC(2026, 11, 8, 0, 0, 0);
+  const oldSec = Math.floor((now - 45 * 86_400_000) / 1000);
+  const recentSec = Math.floor((now - 5 * 86_400_000) / 1000);
+  try {
+    createConversationDb(sandbox.rootDir, [
+      {
+        conversation_id: 'c-match-old',
+        project_id: 'proj-defer',
+        parent_conversation_id: '',
+        title: 'Matched old',
+        last_modified_time: '2026-10-01 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+      {
+        conversation_id: 'c-excluded-recent',
+        project_id: 'proj-defer',
+        parent_conversation_id: '',
+        title: 'Excluded recent',
+        last_modified_time: '2026-12-03 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0,
+      },
+      {
+        conversation_id: 'c-excluded-running',
+        project_id: 'proj-defer',
+        parent_conversation_id: '',
+        title: 'Excluded running',
+        last_modified_time: '2026-10-01 00:00:00+00:00',
+        last_user_input_time: '',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        not_fully_idle: 1,
+      },
+    ]);
+
+    const oldPbtxt = `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`;
+    const recentPbtxt = `archived:true archival_status_timestamp:{seconds:${recentSec} nanos:0}`;
+    await writeAnnotationPbtxt(sandbox.rootDir, 'c-match-old', oldPbtxt);
+    await writeAnnotationPbtxt(sandbox.rootDir, 'c-excluded-recent', recentPbtxt);
+    await writeAnnotationPbtxt(sandbox.rootDir, 'c-excluded-running', oldPbtxt);
+
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    for (const id of ['c-match-old', 'c-excluded-recent', 'c-excluded-running']) {
+      await fs.writeFile(
+        path.join(sandbox.rootDir, 'conversations', `${id}.db`),
+        Buffer.alloc(512),
+      );
+      const brainDir = path.join(sandbox.rootDir, 'brain', id, 'nested');
+      await fs.mkdir(brainDir, { recursive: true });
+      await fs.writeFile(path.join(brainDir, 'artifact.md'), Buffer.alloc(256));
+    }
+
+    const excludedBrainDirs = [
+      path.join(sandbox.rootDir, 'brain', 'c-excluded-recent'),
+      path.join(sandbox.rootDir, 'brain', 'c-excluded-running'),
+    ];
+    const touchedExcludedPaths = [];
+
+    const origReaddir = fs.readdir.bind(fs);
+    const origLstat = fs.lstat.bind(fs);
+    t.mock.method(fs, 'readdir', async (targetPath, options) => {
+      const targetStr = String(targetPath);
+      if (
+        excludedBrainDirs.some(
+          (dir) => targetStr === dir || targetStr.startsWith(`${dir}${path.sep}`),
+        )
+      ) {
+        touchedExcludedPaths.push(`readdir:${targetStr}`);
+      }
+      return origReaddir(targetPath, options);
+    });
+    t.mock.method(fs, 'lstat', async (targetPath, options) => {
+      const targetStr = String(targetPath);
+      if (
+        excludedBrainDirs.some(
+          (dir) => targetStr === dir || targetStr.startsWith(`${dir}${path.sep}`),
+        )
+      ) {
+        touchedExcludedPaths.push(`lstat:${targetStr}`);
+      }
+      return origLstat(targetPath, options);
+    });
+
+    const dryRes = await purgeArchivedConversations(
+      { antigravityDir: sandbox.rootDir },
+      { projectId: 'proj-defer', amount: 30, unit: 'days', dryRun: true, nowMs: now, env: {} },
+    );
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.matchedCount, 1);
+    assert.equal(dryRes.skippedRunningCount, 1);
+    assert.equal(dryRes.matchedBytes, 512 + 256 + Buffer.byteLength(oldPbtxt, 'utf8'));
+    assert.deepEqual(touchedExcludedPaths, []);
+
+    const liveRes = await purgeArchivedConversations(
+      { antigravityDir: sandbox.rootDir },
+      { projectId: 'proj-defer', amount: 30, unit: 'days', dryRun: false, nowMs: now, env: {} },
+    );
+    assert.equal(liveRes.ok, true);
+    assert.equal(liveRes.deletedCount, 1);
+    assert.equal(liveRes.freedBytes, dryRes.matchedBytes);
+    assert.deepEqual(touchedExcludedPaths, []);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test('purgeArchivedConversations skips archived parent when running subagent descendant has empty project_id', async () => {
+  const sandbox = await createTestSandbox();
+  const now = Date.UTC(2026, 11, 8, 0, 0, 0);
+  const oldSec = Math.floor((now - 45 * 86_400_000) / 1000);
+  try {
+    createConversationDb(
+      sandbox.rootDir,
+      [
+        {
+          conversation_id: 'c-parent-idle',
+          project_id: 'proj-sub-run',
+          parent_conversation_id: '',
+          title: 'Parent idle',
+          last_modified_time: '2026-10-01 00:00:00+00:00',
+          last_user_input_time: '',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          not_fully_idle: 0,
+        },
+        {
+          conversation_id: 'c-child-running-empty-proj',
+          project_id: '',
+          parent_conversation_id: 'c-parent-idle',
+          title: 'Child running with empty project_id',
+          last_modified_time: '2026-10-01 00:01:00+00:00',
+          last_user_input_time: '',
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          not_fully_idle: 1,
+        },
+      ],
+      [],
+    );
+    await writeAnnotationPbtxt(
+      sandbox.rootDir,
+      'c-parent-idle',
+      `archived:true archival_status_timestamp:{seconds:${oldSec} nanos:0}`,
+    );
+    await fs.mkdir(path.join(sandbox.rootDir, 'conversations'), { recursive: true });
+    await fs.writeFile(
+      path.join(sandbox.rootDir, 'conversations', 'c-parent-idle.db'),
+      Buffer.alloc(512),
+    );
+
+    const res = await purgeArchivedConversations(
+      { antigravityDir: sandbox.rootDir },
+      { projectId: 'proj-sub-run', amount: 30, unit: 'days', dryRun: false, nowMs: now, env: {} },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.matchedCount, 0);
+    assert.equal(res.skippedRunningCount, 1);
+    assert.equal(res.deletedCount, 0);
+    await fs.access(path.join(sandbox.rootDir, 'conversations', 'c-parent-idle.db'));
+  } finally {
+    await sandbox.cleanup();
+  }
+});

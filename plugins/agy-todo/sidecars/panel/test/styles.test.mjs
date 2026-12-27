@@ -314,3 +314,114 @@ test('styles.css styles hybrid Markdown notes editor, Live Preview tokens, Sourc
   );
   assert.match(css, /--ui-line/, 'Expected indent guides/dividers to use var(--ui-line)');
 });
+
+test('styles.css styles Kanban full-bleed track, lanes, cards, drawer, modal, and List progressive disclosure', () => {
+  const css = readStyles();
+
+  const requiredKanbanSelectors = [
+    '.todos-section.is-kanban',
+    '.todos-board-track',
+    '.kanban-lane',
+    '.kanban-lane-header',
+    '.kanban-lane-role',
+    '.kanban-card',
+    '.kanban-card-dragging',
+    '.kanban-drop-target',
+    '.kanban-drop-before',
+    '.kanban-drop-after',
+    '.kanban-jump-pills',
+    '.kanban-jump-pill',
+    '.kanban-lanes-drawer',
+    '.kanban-modal-backdrop',
+    '.kanban-modal',
+    '.kanban-modal-header',
+    '.kanban-modal-body',
+    '.kanban-modal-footer',
+    '.feed-empty',
+    '.todo-details-toggle',
+    '.todo-desc-preview',
+    '.todo-inline-editor',
+  ];
+
+  for (const sel of requiredKanbanSelectors) {
+    assert.ok(css.includes(sel), `Expected styles.css to include ${sel}`);
+  }
+
+  assert.match(
+    css,
+    /\.todos-section\.is-kanban\s*\{[^}]*padding:\s*12px\s+var\(--pad-x\);/,
+    'Expected full-bleed breakout padding: 12px var(--pad-x) on .todos-section.is-kanban',
+  );
+  assert.match(
+    css,
+    /\.kanban-modal-backdrop\s*\{[^}]*z-index:\s*45;/,
+    'Expected z-index: 45 on .kanban-modal-backdrop',
+  );
+  assert.match(
+    css,
+    /\.todos-board-track\s*\{[^}]*overflow-x:\s*auto;/,
+    'Expected horizontal scroll containment on .todos-board-track',
+  );
+});
+
+test('styles.css defines loading caption, live/stale warning indicator, and export modal reusing modal primitives', () => {
+  const css = readStyles();
+
+  const requiredDriftSelectors = ['.loading-caption', '.live', '.live.stale', '.export-modal'];
+
+  for (const sel of requiredDriftSelectors) {
+    assert.ok(css.includes(sel), `Expected styles.css to include ${sel}`);
+  }
+
+  assert.match(
+    css,
+    /\.live\.stale\s*\{[^}]*var\(--ui-warning\)/,
+    'Expected .live.stale to use var(--ui-warning)',
+  );
+  assert.match(css, /\.empty-card\s*\{/, 'Expected .empty-card selector to remain preserved');
+});
+
+test('styles.css places CM6 editor overrides after .notes-editor .cm-content and styles disabled buttons, active mode buttons, and todo description layout', () => {
+  const css = readStyles();
+
+  const cmContentIdx = css.indexOf('.notes-editor .cm-content');
+  const kanbanModalEditorIdx = css.indexOf('.notes-editor.kanban-modal-editor');
+  const todoInlineEditorIdx = css.indexOf('.notes-editor.todo-inline-desc-editor');
+  assert.ok(cmContentIdx !== -1, 'Expected .notes-editor .cm-content rule');
+  assert.ok(
+    kanbanModalEditorIdx > cmContentIdx,
+    'Expected .notes-editor.kanban-modal-editor after .notes-editor .cm-content',
+  );
+  assert.ok(
+    todoInlineEditorIdx > cmContentIdx,
+    'Expected .notes-editor.todo-inline-desc-editor after .notes-editor .cm-content',
+  );
+
+  assert.match(
+    css,
+    /\.notes-editor\.kanban-modal-editor:focus-within\s*\{[^}]*border-color:/,
+    'Expected .notes-editor.kanban-modal-editor:focus-within focus border rule',
+  );
+  assert.match(
+    css,
+    /\.todo-desc-wrap\s*\{[^}]*flex-direction:\s*column;/,
+    'Expected .todo-desc-wrap to use flex-direction: column',
+  );
+  assert.match(
+    css,
+    /\.todo-desc-row\s*\{[^}]*display:\s*flex;/,
+    'Expected .todo-desc-row horizontal flex rule',
+  );
+  assert.match(css, /\.btn:disabled\s*\{/, 'Expected .btn:disabled rule');
+  assert.match(css, /\.icon-btn:disabled\s*\{/, 'Expected .icon-btn:disabled rule');
+  assert.match(
+    css,
+    /\.kanban-modal-mode-btn\[aria-pressed="true"\]/,
+    'Expected .kanban-modal-mode-btn[aria-pressed="true"] rule',
+  );
+  assert.match(
+    css,
+    /\.todo-inline-mode-btn\[aria-pressed="true"\]/,
+    'Expected .todo-inline-mode-btn[aria-pressed="true"] rule',
+  );
+});

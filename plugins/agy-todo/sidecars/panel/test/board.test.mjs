@@ -1,0 +1,1381 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const publicDir = join(__dirname, '..', 'public');
+const boardPath = join(publicDir, 'board.js');
+const helpersPath = join(publicDir, 'helpers.js');
+
+const loadHelpers = vm.runInThisContext(
+  `(function (window, globalThis) {\n${readFileSync(helpersPath, 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
+  { filename: 'public/helpers.js' },
+);
+const helpersTarget = {};
+const helpers = loadHelpers(helpersTarget, helpersTarget);
+
+const loadBoard = vm.runInThisContext(
+  `(function (window, globalThis) {\n${readFileSync(boardPath, 'utf8')}\nreturn window.AGYTodoBoard;\n})`,
+  { filename: 'public/board.js' },
+);
+const boardTarget = {};
+const boardApi = loadBoard(boardTarget, boardTarget);
+
+class MockClassList {
+  constructor(owner) {
+    this.owner = owner;
+    this.set = new Set();
+  }
+  _sync(className) {
+    this.set = new Set(
+      String(className || '')
+        .split(/\s+/)
+        .filter(Boolean),
+    );
+  }
+  _write() {
+    this.owner._className = Array.from(this.set).join(' ');
+  }
+  add(...names) {
+    for (const n of names) {
+      if (n) this.set.add(n);
+    }
+    this._write();
+  }
+  remove(...names) {
+    for (const n of names) {
+      this.set.delete(n);
+    }
+    this._write();
+  }
+  toggle(name, force) {
+    const has = this.set.has(name);
+    const next = force === undefined ? !has : Boolean(force);
+    if (next) this.set.add(name);
+    else this.set.delete(name);
+    this._write();
+    return next;
+  }
+  contains(name) {
+    return this.set.has(name);
+  }
+}
+
+class MockEventTarget {
+  constructor() {
+    this._listeners = new Map();
+  }
+  addEventListener(type, fn, capture = false) {
+    const key = `${type}:${capture ? 'cap' : 'bub'}`;
+    let list = this._listeners.get(key);
+    if (!list) {
+      list = [];
+      this._listeners.set(key, list);
+    }
+    if (!list.includes(fn)) list.push(fn);
+  }
+  removeEventListener(type, fn, capture = false) {
+    const key = `${type}:${capture ? 'cap' : 'bub'}`;
+    const list = this._listeners.get(key);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+  dispatchEvent(rawEvent) {
+    const event = {
+      type: rawEvent.type,
+      target: rawEvent.target || this,
+      currentTarget: this,
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        this.propagationStopped = true;
+      },
+      ...rawEvent,
+    };
+    const path = [];
+    let cur = this;
+    while (cur) {
+      path.push(cur);
+      cur =
+        cur.parentNode ||
+        (cur.ownerDocument && cur !== cur.ownerDocument ? cur.ownerDocument : null);
+    }
+    // Capture phase (root -> target)
+    for (let i = path.length - 1; i >= 0; i -= 1) {
+      const node = path[i];
+      const list = node._listeners?.get(`${event.type}:cap`);
+      if (list) {
+        event.currentTarget = node;
+        for (const fn of [...list]) {
+          fn.call(node, event);
+        }
+      }
+      if (event.propagationStopped) return event;
+    }
+    // Bubble phase (target -> root)
+    for (let i = 0; i < path.length; i += 1) {
+      const node = path[i];
+      const list = node._listeners?.get(`${event.type}:bub`);
+      if (list) {
+        event.currentTarget = node;
+        for (const fn of [...list]) {
+          fn.call(node, event);
+        }
+      }
+      if (event.propagationStopped) return event;
+    }
+    return event;
+  }
+}
+
+class MockElement extends MockEventTarget {
+  constructor(tagName, doc) {
+    super();
+    this.tagName = String(tagName).toUpperCase();
+    this.ownerDocument = doc;
+    this.parentNode = null;
+    this.children = [];
+    this._attrs = new Map();
+    this._dataset = {};
+    this.dataset = new Proxy(this._dataset, {
+      get: (target, prop) => {
+        if (typeof prop === 'string' && prop in target) return target[prop];
+        const attr = `data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+        return this._attrs.get(attr);
+      },
+      set: (target, prop, value) => {
+        const str = String(value);
+        target[prop] = str;
+        const attr = `data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+        this._attrs.set(attr, str);
+        return true;
+      },
+    });
+    this.style = {};
+    this.classList = new MockClassList(this);
+    this._className = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.draggable = false;
+    this.checked = false;
+    this.selected = false;
+    this.value = '';
+    this.placeholder = '';
+    this.textContent = '';
+    this.type = '';
+    this.name = '';
+    this.id = '';
+    this.role = '';
+    this.scrollLeft = 0;
+    this.scrollWidth = 1000;
+    this.clientWidth = 360;
+    this.offsetLeft = 0;
+    this.isConnected = true;
+    this.scrollIntoViewCalls = [];
+    this._rect = { left: 0, right: 360, top: 0, bottom: 100, width: 360, height: 100 };
+  }
+  get className() {
+    return this._className;
+  }
+  set className(val) {
+    this._className = String(val || '');
+    this.classList._sync(this._className);
+  }
+  get firstChild() {
+    return this.children[0] || null;
+  }
+  get parentElement() {
+    return this.parentNode;
+  }
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    const markConnected = (node, connected) => {
+      node.isConnected = connected;
+      for (const c of node.children) markConnected(c, connected);
+    };
+    markConnected(child, this.isConnected);
+    this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx !== -1) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+      const markConnected = (node, connected) => {
+        node.isConnected = connected;
+        for (const c of node.children) markConnected(c, connected);
+      };
+      markConnected(child, false);
+    }
+    return child;
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+  contains(target) {
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  setAttribute(name, value) {
+    const str = String(value);
+    this._attrs.set(name, str);
+    if (name === 'id') this.id = str;
+    if (name === 'role') this.role = str;
+    if (name === 'placeholder') this.placeholder = str;
+    if (name === 'type') this.type = str;
+    if (name === 'name') this.name = str;
+    if (name === 'draggable') this.draggable = str === 'true';
+    if (name.startsWith('data-')) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      this._dataset[camel] = str;
+    }
+  }
+  getAttribute(name) {
+    if (name === 'id') return this.id || null;
+    if (name === 'role') return this.role || null;
+    return this._attrs.has(name) ? this._attrs.get(name) : null;
+  }
+  hasAttribute(name) {
+    return this._attrs.has(name);
+  }
+  focus() {
+    if (this.ownerDocument) {
+      this.ownerDocument.activeElement = this;
+    }
+  }
+  blur() {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = null;
+    }
+  }
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({ type: 'click', target: this });
+  }
+  scrollIntoView(opts) {
+    this.scrollIntoViewCalls.push(opts);
+  }
+  getBoundingClientRect() {
+    return this._rect;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  closest(selector) {
+    const parts = String(selector || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let cur = this;
+    while (cur?.tagName) {
+      for (const part of parts) {
+        if (matchesSimple(cur, part)) return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (matchesSimple(child, selector)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+function matchesSimple(el, selector) {
+  if (!el?.classList) return false;
+  if (selector.startsWith('.')) return el.classList.contains(selector.slice(1));
+  if (selector.startsWith('#')) return el.id === selector.slice(1);
+  if (selector.startsWith('[')) {
+    const m = selector.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+    if (!m) return false;
+    const val = el.getAttribute(m[1]);
+    return m[2] === undefined ? val !== null : val === m[2];
+  }
+  return el.tagName === selector.toUpperCase();
+}
+
+function createMockHarness(options = {}) {
+  const doc = new MockEventTarget();
+  doc.activeElement = null;
+  doc.documentElement = new MockElement('html', doc);
+  doc.documentElement.parentNode = doc;
+  doc.body = new MockElement('body', doc);
+  doc.documentElement.appendChild(doc.body);
+  doc.createElement = (tag) => new MockElement(tag, doc);
+
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  const win = new MockEventTarget();
+  win.document = doc;
+  win.matchMedia = () => ({ matches: Boolean(options.prefersReducedMotion) });
+  if (options.disableRaf !== true) {
+    win.requestAnimationFrame = (cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    };
+    win.cancelAnimationFrame = (id) => {
+      rafQueue.delete(id);
+    };
+  }
+
+  const rootEl = doc.createElement('div');
+  rootEl.id = 'todos-board-wrap';
+  rootEl.className = 'todos-board-wrap';
+  const drawerEl = doc.createElement('div');
+  drawerEl.id = 'todos-lanes-drawer';
+  drawerEl.className = 'kanban-lanes-drawer';
+  drawerEl.hidden = true;
+  const jumpPillsEl = doc.createElement('div');
+  jumpPillsEl.id = 'todos-jump-pills';
+  jumpPillsEl.className = 'kanban-jump-pills';
+  const boardEl = doc.createElement('div');
+  boardEl.id = 'todos-board';
+  boardEl.className = 'todos-board-track';
+  boardEl.scrollWidth = 1200;
+  boardEl.clientWidth = 360;
+  boardEl._rect = { left: 0, right: 360, top: 0, bottom: 500, width: 360, height: 500 };
+
+  rootEl.appendChild(drawerEl);
+  rootEl.appendChild(jumpPillsEl);
+  rootEl.appendChild(boardEl);
+  doc.body.appendChild(rootEl);
+
+  const calls = {
+    addCard: [],
+    updateCard: [],
+    moveCard: [],
+    deleteCard: [],
+    configureBoard: [],
+    toasts: [],
+    interactionChanges: [],
+    editorCalls: [],
+  };
+
+  const controller = boardApi.createKanbanBoard({
+    rootEl,
+    drawerEl,
+    jumpPillsEl,
+    boardEl,
+    document: doc,
+    window: win,
+    helpers,
+    openUrl: () => {},
+    notesEditorFactory:
+      options.notesEditorFactory ||
+      ((editorOpts) => {
+        const record = {
+          opts: editorOpts,
+          fallbackValueAtCreate: editorOpts.fallbackEl ? editorOpts.fallbackEl.value : undefined,
+          setValues: [],
+          value: editorOpts.fallbackEl ? editorOpts.fallbackEl.value : '',
+          destroyed: false,
+          focused: false,
+        };
+        calls.editorCalls.push(record);
+        return {
+          getValue: () => record.value,
+          setValue: (val) => {
+            record.setValues.push(val);
+            record.value = val;
+            if (editorOpts.fallbackEl) editorOpts.fallbackEl.value = val;
+          },
+          setDisabled: (d) => {
+            if (editorOpts.fallbackEl) editorOpts.fallbackEl.disabled = Boolean(d);
+          },
+          isFocused: () => record.focused,
+          focus: () => {
+            record.focused = true;
+          },
+          destroy: () => {
+            record.destroyed = true;
+          },
+        };
+      }),
+    onAddCard: async (...args) => {
+      calls.addCard.push(args);
+      if (options.onAddCard) return options.onAddCard(...args);
+    },
+    onUpdateCard: async (...args) => {
+      calls.updateCard.push(args);
+      if (options.onUpdateCard) return options.onUpdateCard(...args);
+    },
+    onMoveCard: async (...args) => {
+      calls.moveCard.push(args);
+      if (options.onMoveCard) return options.onMoveCard(...args);
+    },
+    onDeleteCard: async (...args) => {
+      calls.deleteCard.push(args);
+      if (options.onDeleteCard) return options.onDeleteCard(...args);
+    },
+    onConfigureBoard: async (...args) => {
+      calls.configureBoard.push(args);
+      if (options.onConfigureBoard) return options.onConfigureBoard(...args);
+    },
+    onToast: (msg) => calls.toasts.push(msg),
+    onInteractionChange: (active) => calls.interactionChanges.push(active),
+  });
+
+  return {
+    doc,
+    win,
+    rootEl,
+    drawerEl,
+    jumpPillsEl,
+    boardEl,
+    calls,
+    controller,
+    flushRaf() {
+      const batch = Array.from(rafQueue.entries());
+      rafQueue.clear();
+      for (const [, cb] of batch) cb(16);
+    },
+    pendingRafCount() {
+      return rafQueue.size;
+    },
+  };
+}
+
+function makeScratchpad(overrides = {}) {
+  return {
+    version: 1,
+    displayName: 'Test Project',
+    board: {
+      mode: 'kanban',
+      lanes: [
+        { id: 'lane_todo', title: 'To Do', role: 'default' },
+        { id: 'lane_in_progress', title: 'In Progress', role: 'active' },
+        { id: 'lane_done', title: 'Done', role: 'done' },
+      ],
+    },
+    todos: [
+      {
+        id: 't1',
+        text: 'First card',
+        description: '**Bold** `code` [link](https://example.com)',
+        laneId: 'lane_todo',
+        order: 0,
+        done: false,
+      },
+      { id: 't2', text: 'Second card', laneId: 'lane_todo', order: 1, done: false },
+      { id: 't3', text: 'Shipped item', laneId: 'lane_done', order: 0, done: true },
+    ],
+    ...overrides,
+  };
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+test('board.js contains no unsafe HTML sinks and exports AGYTodoBoard in split VM context', () => {
+  const src = readFileSync(boardPath, 'utf8');
+  assert.doesNotMatch(src, /\binnerHTML\b/);
+  assert.doesNotMatch(src, /\bouterHTML\b/);
+  assert.doesNotMatch(src, /\binsertAdjacentHTML\b/);
+  assert.doesNotMatch(src, /\bdocument\.write\b/);
+
+  const win = {};
+  const sandbox = { window: win };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(src, sandbox, { filename: 'public/board.js' });
+  assert.equal(typeof sandbox.AGYTodoBoard?.createKanbanBoard, 'function');
+  assert.equal(typeof win.AGYTodoBoard?.createKanbanBoard, 'function');
+
+  const cjsMod = { exports: {} };
+  vm.runInNewContext(
+    src,
+    { module: cjsMod, exports: cjsMod.exports, globalThis: {} },
+    { filename: 'public/board.js' },
+  );
+  assert.equal(typeof cjsMod.exports.createKanbanBoard, 'function');
+});
+
+test('renders horizontal lanes, jump pills, role badges, empty states, and stripped card previews', () => {
+  const h = createMockHarness();
+  h.controller.render(makeScratchpad());
+
+  const pills = h.jumpPillsEl.querySelectorAll('.kanban-jump-pill');
+  assert.equal(pills.length, 3);
+  assert.equal(pills[0].classList.contains('is-active'), true);
+  assert.equal(pills[0].children[0].textContent, 'To Do');
+  assert.equal(pills[0].querySelector('.kanban-lane-count').textContent, '2');
+  assert.equal(pills[1].querySelector('.kanban-lane-count').textContent, '0');
+  assert.equal(pills[2].querySelector('.kanban-lane-count').textContent, '1');
+
+  const lanes = h.boardEl.querySelectorAll('.kanban-lane');
+  assert.equal(lanes.length, 3);
+  assert.equal(lanes[0].querySelector('.kanban-lane-role').textContent, 'Default');
+  assert.equal(lanes[1].querySelector('.kanban-lane-role'), null);
+  assert.equal(lanes[2].querySelector('.kanban-lane-role').textContent, 'Done');
+
+  // Empty lane placeholder
+  assert.ok(lanes[1].querySelector('.feed-empty'));
+  assert.equal(lanes[0].querySelector('.feed-empty'), null);
+
+  // Card content
+  const cards = lanes[0].querySelectorAll('.kanban-card');
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].querySelector('.kanban-card-title').textContent, 'First card');
+  assert.equal(cards[0].querySelector('.kanban-card-desc').textContent, 'Bold code link');
+  assert.equal(cards[1].querySelector('.kanban-card-desc'), null);
+
+  const doneCard = lanes[2].querySelector('.kanban-card');
+  assert.equal(doneCard.classList.contains('is-done'), true);
+
+  // Jump pill click calls scrollIntoView with smooth behavior
+  pills[1].click();
+  assert.equal(pills[1].classList.contains('is-active'), true);
+  assert.equal(pills[0].classList.contains('is-active'), false);
+  assert.deepEqual(lanes[1].scrollIntoViewCalls[0], {
+    behavior: 'smooth',
+    block: 'nearest',
+    inline: 'start',
+  });
+
+  // Lane select change moves card
+  const laneSelect = cards[0].querySelector('.kanban-card-lane-select');
+  laneSelect.value = 'lane_todo';
+  laneSelect.dispatchEvent({ type: 'change', target: laneSelect });
+  assert.equal(h.calls.moveCard.length, 0);
+  laneSelect.value = 'lane_in_progress';
+  laneSelect.dispatchEvent({ type: 'change', target: laneSelect });
+  assert.deepEqual(h.calls.moveCard[0], ['t1', 'lane_in_progress']);
+});
+
+test('jump pill respects prefers-reduced-motion and falls back to scrollLeft when scrollIntoView absent', () => {
+  const h = createMockHarness({ prefersReducedMotion: true });
+  h.controller.render(makeScratchpad());
+
+  const lanes = h.boardEl.querySelectorAll('.kanban-lane');
+  const pills = h.jumpPillsEl.querySelectorAll('.kanban-jump-pill');
+
+  pills[2].click();
+  assert.equal(lanes[2].scrollIntoViewCalls[0].behavior, 'auto');
+
+  lanes[1].scrollIntoView = undefined;
+  lanes[1].offsetLeft = 284;
+  pills[1].click();
+  assert.equal(h.boardEl.scrollLeft, 284);
+});
+
+test('inline + Add card composer tracks interaction state, preserves input on reject, and closes on resolve/cancel', async () => {
+  let rejectNext = true;
+  const h = createMockHarness({
+    onAddCard: async () => {
+      if (rejectNext) throw new Error('Network down');
+    },
+  });
+  h.controller.render(makeScratchpad());
+
+  const todoLane = h.boardEl.querySelectorAll('.kanban-lane')[0];
+  todoLane.querySelector('.kanban-add-btn').click();
+  assert.equal(h.controller.isInteractionActive(), true);
+  assert.deepEqual(h.calls.interactionChanges, [true]);
+
+  const form = h.boardEl.querySelectorAll('.kanban-lane')[0].querySelector('.kanban-add-form');
+  assert.ok(form);
+  const titleInput = form.querySelector('input');
+  const descInput = form.querySelector('textarea');
+  titleInput.value = 'New card';
+  descInput.value = 'Details here';
+
+  form.dispatchEvent({ type: 'submit', target: form });
+  await flushMicrotasks();
+
+  // Rejected: composer stays open, values preserved, toast shown
+  assert.equal(h.controller.isInteractionActive(), true);
+  assert.ok(h.boardEl.querySelector('.kanban-add-form'));
+  assert.equal(titleInput.value, 'New card');
+  assert.equal(descInput.value, 'Details here');
+  assert.deepEqual(h.calls.addCard[0], ['New card', 'Details here', 'lane_todo']);
+  assert.deepEqual(h.calls.toasts, ['Network down']);
+
+  // Now resolve
+  rejectNext = false;
+  form.dispatchEvent({ type: 'submit', target: form });
+  await flushMicrotasks();
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.boardEl.querySelector('.kanban-add-form'), null);
+  assert.deepEqual(h.calls.interactionChanges, [true, false]);
+
+  // Cancel flow
+  h.boardEl.querySelectorAll('.kanban-lane')[1].querySelector('.kanban-add-btn').click();
+  assert.equal(h.controller.isInteractionActive(), true);
+  const cancelBtn = h.boardEl
+    .querySelectorAll('.kanban-lane')[1]
+    .querySelector('.kanban-add-form')
+    .querySelectorAll('button')
+    .find((b) => b.textContent === 'Cancel');
+  cancelBtn.click();
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.deepEqual(h.calls.interactionChanges, [true, false, true, false]);
+});
+
+test('drag-and-drop handles edge auto-scroll, drop indicators, post-removal index, and cleanup', async () => {
+  const h = createMockHarness();
+  h.controller.render(
+    makeScratchpad({
+      todos: [
+        { id: 't1', text: 'One', laneId: 'lane_todo', order: 0, done: false },
+        { id: 't2', text: 'Two', laneId: 'lane_todo', order: 1, done: false },
+        { id: 't3', text: 'Three', laneId: 'lane_todo', order: 2, done: false },
+        { id: 't4', text: 'Four', laneId: 'lane_in_progress', order: 0, done: false },
+      ],
+    }),
+  );
+
+  const lanes = h.boardEl.querySelectorAll('.kanban-lane');
+  const todoCards = lanes[0].querySelectorAll('.kanban-card');
+  const inProgCard = lanes[1].querySelectorAll('.kanban-card')[0];
+  todoCards[0]._rect = { left: 10, right: 260, top: 0, bottom: 100, width: 250, height: 100 };
+  todoCards[2]._rect = { left: 10, right: 260, top: 200, bottom: 300, width: 250, height: 100 };
+  inProgCard._rect = { left: 280, right: 530, top: 0, bottom: 100, width: 250, height: 100 };
+
+  const dataTransfer = {
+    effectAllowed: '',
+    dropEffect: '',
+    store: new Map(),
+    setData(k, v) {
+      this.store.set(k, v);
+    },
+    getData(k) {
+      return this.store.get(k) || '';
+    },
+  };
+
+  // Drag t1 downward after t3 in same lane: remainingIds = [t2, t3] => after t3 => index 2
+  todoCards[0].dispatchEvent({ type: 'dragstart', target: todoCards[0], dataTransfer });
+  assert.equal(todoCards[0].classList.contains('kanban-card-dragging'), true);
+  assert.equal(h.controller.isInteractionActive(), true);
+
+  // Near right edge triggers auto-scroll loop
+  todoCards[2].dispatchEvent({
+    type: 'dragover',
+    target: todoCards[2],
+    clientX: 350,
+    clientY: 280,
+    dataTransfer,
+  });
+  assert.equal(lanes[0].classList.contains('kanban-drop-target'), true);
+  assert.equal(todoCards[2].classList.contains('kanban-drop-after'), true);
+  assert.ok(h.pendingRafCount() > 0);
+  h.flushRaf();
+  assert.equal(h.boardEl.scrollLeft, 14);
+
+  // Drop after t3
+  todoCards[2].dispatchEvent({
+    type: 'drop',
+    target: todoCards[2],
+    clientX: 100,
+    clientY: 280,
+    dataTransfer,
+  });
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.moveCard[0], ['t1', 'lane_todo', 2]);
+  assert.equal(lanes[0].classList.contains('kanban-drop-target'), false);
+  assert.equal(todoCards[2].classList.contains('kanban-drop-after'), false);
+  assert.equal(todoCards[0].classList.contains('kanban-card-dragging'), false);
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.pendingRafCount(), 0);
+
+  // Cross-lane drop before t4
+  todoCards[1].dispatchEvent({ type: 'dragstart', target: todoCards[1], dataTransfer });
+  inProgCard.dispatchEvent({
+    type: 'dragover',
+    target: inProgCard,
+    clientX: 10,
+    clientY: 10,
+    dataTransfer,
+  });
+  assert.equal(inProgCard.classList.contains('kanban-drop-before'), true);
+  inProgCard.dispatchEvent({
+    type: 'drop',
+    target: inProgCard,
+    clientX: 100,
+    clientY: 10,
+    dataTransfer,
+  });
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.moveCard[1], ['t2', 'lane_in_progress', 0]);
+
+  // Empty lane drop appends
+  todoCards[0].dispatchEvent({ type: 'dragstart', target: todoCards[0], dataTransfer });
+  lanes[2].dispatchEvent({
+    type: 'dragover',
+    target: lanes[2],
+    clientX: 180,
+    clientY: 50,
+    dataTransfer,
+  });
+  assert.equal(lanes[2].classList.contains('kanban-drop-target'), true);
+  lanes[2].dispatchEvent({
+    type: 'drop',
+    target: lanes[2],
+    clientX: 180,
+    clientY: 50,
+    dataTransfer,
+  });
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.moveCard[2], ['t1', 'lane_done', 0]);
+});
+
+test('edge auto-scroll falls back to setTimeout when requestAnimationFrame is unavailable', () => {
+  const h = createMockHarness({ disableRaf: true });
+  h.controller.render(makeScratchpad());
+  const lanes = h.boardEl.querySelectorAll('.kanban-lane');
+  const card = lanes[0].querySelectorAll('.kanban-card')[0];
+  card.dispatchEvent({ type: 'dragstart', target: card });
+  lanes[1].dispatchEvent({ type: 'dragover', target: lanes[1], clientX: 355, clientY: 50 });
+  card.dispatchEvent({ type: 'dragend', target: card });
+  assert.equal(h.controller.isInteractionActive(), false);
+  h.controller.destroy();
+});
+
+test('lane manager drawer supports add, rename, reorder, done lane, delete, and focus tracking', async () => {
+  const h = createMockHarness();
+  h.controller.render(makeScratchpad());
+  assert.equal(h.controller.isLanesDrawerOpen(), false);
+  assert.equal(h.drawerEl.hidden, true);
+
+  h.controller.toggleLanesDrawer();
+  assert.equal(h.controller.isLanesDrawerOpen(), true);
+  assert.equal(h.drawerEl.hidden, false);
+
+  const rows = h.drawerEl.querySelectorAll('.kanban-lane-row');
+  assert.equal(rows.length, 3);
+
+  // Focus tracking
+  const renameInput = rows[0].querySelector('.kanban-lane-rename-input');
+  renameInput.dispatchEvent({ type: 'focus', target: renameInput });
+  assert.equal(h.controller.isInteractionActive(), true);
+  renameInput.value = 'Backlog';
+  renameInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: renameInput });
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.configureBoard[0], [
+    { renameLane: { lane: 'lane_todo', title: 'Backlog' } },
+  ]);
+  renameInput.dispatchEvent({ type: 'blur', target: renameInput });
+  assert.equal(h.controller.isInteractionActive(), false);
+
+  // Done lane radio
+  const inProgRadio = rows[1].querySelector('.kanban-lane-done-label').querySelector('input');
+  inProgRadio.checked = true;
+  inProgRadio.dispatchEvent({ type: 'change', target: inProgRadio });
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.configureBoard[1], [{ setDoneLane: 'lane_in_progress' }]);
+
+  // Reorder arrows
+  const actions0 = rows[0].querySelector('.kanban-lane-actions').querySelectorAll('button');
+  assert.equal(actions0[0].disabled, true); // Move left disabled on first lane
+  actions0[1].click(); // Move right
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.configureBoard[2], [
+    { reorderLanes: ['lane_in_progress', 'lane_todo', 'lane_done'] },
+  ]);
+
+  // Delete button
+  actions0[2].click();
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.configureBoard[3], [{ deleteLane: 'lane_todo' }]);
+
+  // Add lane form
+  const addForm = h.drawerEl.querySelector('.kanban-lane-add-form');
+  const addInput = addForm.querySelector('input');
+  addInput.value = 'QA';
+  addForm.dispatchEvent({ type: 'submit', target: addForm });
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.configureBoard[4], [{ addLane: 'QA' }]);
+  assert.equal(addInput.value, '');
+
+  // Single lane disables Delete
+  h.controller.render(
+    makeScratchpad({
+      board: {
+        mode: 'kanban',
+        lanes: [{ id: 'only', title: 'Only', role: 'default' }],
+      },
+      todos: [],
+    }),
+  );
+  const singleRowActions = h.drawerEl
+    .querySelector('.kanban-lane-row')
+    .querySelector('.kanban-lane-actions')
+    .querySelectorAll('button');
+  assert.equal(singleRowActions[2].disabled, true);
+});
+
+test('card detail modal mounts on body, initializes notesEditorFactory with storage:null, saves, deletes, closes on Escape, and restores focus', async () => {
+  let rejectUpdate = true;
+  const h = createMockHarness({
+    onUpdateCard: async () => {
+      if (rejectUpdate) throw new Error('Save failed');
+    },
+  });
+  const pad = makeScratchpad();
+  h.controller.render(pad);
+
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const editBtn = firstCard
+    .querySelector('.kanban-card-footer')
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('aria-label') === 'Edit card');
+  editBtn.focus();
+  editBtn.click();
+
+  assert.equal(h.controller.isInteractionActive(), true);
+  const backdrop = h.doc.body.querySelector('.kanban-modal-backdrop');
+  assert.ok(backdrop);
+  const modal = backdrop.querySelector('.kanban-modal');
+  assert.equal(modal.getAttribute('role'), 'dialog');
+  assert.equal(modal.getAttribute('aria-modal'), 'true');
+  assert.ok(modal.getAttribute('aria-labelledby'));
+  assert.ok(modal.querySelector('.kanban-modal-header'));
+  assert.ok(modal.querySelector('.kanban-modal-body'));
+  assert.ok(modal.querySelector('.kanban-modal-footer'));
+  assert.ok(modal.querySelector('.kanban-modal-editor'));
+
+  // notesEditorFactory exact contract
+  const ed = h.calls.editorCalls[0];
+  assert.ok(ed);
+  assert.equal(ed.opts.storage, null);
+  assert.equal(ed.opts.initialValue, pad.todos[0].description);
+  assert.equal(ed.fallbackValueAtCreate, pad.todos[0].description);
+  assert.deepEqual(ed.setValues, [pad.todos[0].description]);
+  assert.equal(ed.opts.placeholderText, 'Add description (Markdown supported)…');
+  assert.equal(ed.opts.ariaLabel, 'Card description');
+  assert.equal(typeof ed.opts.openUrl, 'function');
+  assert.ok(ed.opts.mountEl);
+  assert.ok(ed.opts.fallbackEl);
+  assert.ok(ed.opts.modeToggleEl);
+
+  // Edit title, description, lane
+  const titleInput = modal.querySelector('.kanban-modal-title-input');
+  const laneSelect = modal.querySelector('.kanban-modal-lane-select');
+  titleInput.value = 'Updated card';
+  laneSelect.value = 'lane_in_progress';
+  ed.value = 'Updated **markdown**';
+
+  const footerBtns = modal.querySelector('.kanban-modal-footer').querySelectorAll('button');
+  const saveBtn = footerBtns.find((b) => b.textContent === 'Save');
+  assert.ok(footerBtns.find((b) => b.textContent === 'Delete'));
+
+  // Rejected save keeps modal open + calls toast
+  saveBtn.click();
+  await flushMicrotasks();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  assert.deepEqual(h.calls.updateCard[0], [
+    't1',
+    { text: 'Updated card', description: 'Updated **markdown**', laneId: 'lane_in_progress' },
+  ]);
+  assert.deepEqual(h.calls.toasts, ['Save failed']);
+
+  // Resolved save closes modal, destroys editor, restores focus
+  rejectUpdate = false;
+  saveBtn.click();
+  await flushMicrotasks();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(ed.destroyed, true);
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.doc.activeElement, editBtn);
+
+  // Escape in capture phase closes modal and restores focus
+  editBtn.click();
+  const ed2 = h.calls.editorCalls[1];
+  const escEv = h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(escEv.defaultPrevented, true);
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(ed2.destroyed, true);
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.doc.activeElement, editBtn);
+
+  // Delete inside modal closes modal
+  editBtn.click();
+  const ed3 = h.calls.editorCalls[2];
+  const delBtn2 = h.doc.body
+    .querySelector('.kanban-modal-footer')
+    .querySelectorAll('button')
+    .find((b) => b.textContent === 'Delete');
+  delBtn2.click();
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.deleteCard[0], ['t1']);
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(ed3.destroyed, true);
+  assert.equal(h.controller.isInteractionActive(), false);
+});
+
+test('resetTransientState({ closeDrawer: true }) tears down modal, composer, drag, timer, and drawer', () => {
+  const h = createMockHarness();
+  const pad = makeScratchpad();
+  h.controller.render(pad);
+
+  h.controller.toggleLanesDrawer(true);
+  h.boardEl.querySelectorAll('.kanban-lane')[0].querySelector('.kanban-add-btn').click();
+  const activeLane0 = h.boardEl.querySelectorAll('.kanban-lane')[0];
+  const card0 = activeLane0.querySelectorAll('.kanban-card')[0];
+  card0.dispatchEvent({ type: 'dragstart', target: card0 });
+  activeLane0.dispatchEvent({ type: 'dragover', target: activeLane0, clientX: 355, clientY: 20 });
+  h.controller.openCardModal(pad.todos[0], pad.board);
+
+  assert.equal(h.controller.isInteractionActive(), true);
+  assert.equal(h.controller.isLanesDrawerOpen(), true);
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  assert.ok(h.pendingRafCount() > 0);
+
+  h.controller.resetTransientState({ closeDrawer: true });
+
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.controller.isLanesDrawerOpen(), false);
+  assert.equal(h.drawerEl.hidden, true);
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(h.calls.editorCalls[0].destroyed, true);
+  assert.equal(h.boardEl.querySelector('.kanban-add-form'), null);
+  assert.equal(h.pendingRafCount(), 0);
+  assert.equal(h.calls.interactionChanges.at(-1), false);
+});
+
+test('XSS payloads in lane title, card title, and card description render as plain text', () => {
+  const payload = '<img src=x onerror=alert(1)>';
+  const h = createMockHarness();
+  h.controller.render(
+    makeScratchpad({
+      board: {
+        mode: 'kanban',
+        lanes: [{ id: 'l1', title: payload, role: 'default' }],
+      },
+      todos: [
+        { id: 't1', text: payload, description: payload, laneId: 'l1', order: 0, done: false },
+      ],
+    }),
+  );
+
+  assert.equal(h.boardEl.querySelector('.kanban-lane-title').textContent, payload);
+  assert.equal(h.boardEl.querySelector('.kanban-card-title').textContent, payload);
+  assert.equal(h.boardEl.querySelector('.kanban-card-desc').textContent, payload);
+  assert.equal(h.boardEl.querySelector('img'), null);
+});
+
+test('clicking a kanban card body or title opens the detail modal while interactive controls and text selections do not', async () => {
+  const h = createMockHarness();
+  h.controller.render(makeScratchpad());
+
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const titleEl = firstCard.querySelector('.kanban-card-title');
+  const descEl = firstCard.querySelector('.kanban-card-desc');
+  const selectEl = firstCard.querySelector('.kanban-card-lane-select');
+  const deleteBtn = firstCard
+    .querySelector('.kanban-card-footer')
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('aria-label') === 'Delete card');
+
+  // Clicking card title opens the modal
+  titleEl.click();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  assert.equal(h.doc.body.querySelector('.kanban-modal-title-input').value, 'First card');
+  assert.equal(h.controller.isInteractionActive(), true);
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(h.doc.activeElement, firstCard);
+
+  // Clicking card description opens the modal
+  descEl.click();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Clicking card container itself opens the modal
+  firstCard.click();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Clicking lane select or its option does NOT open the modal
+  selectEl.click();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  selectEl.children[0].click();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Clicking Delete button deletes card and does NOT open the modal
+  deleteBtn.click();
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.deleteCard, [['t1']]);
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Non-empty text selection prevents card click from opening the modal
+  h.win.getSelection = () => ({ toString: () => 'First' });
+  titleEl.click();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+
+  // Empty selection allows opening again
+  h.win.getSelection = () => ({ toString: () => '' });
+  titleEl.click();
+  assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+
+  // Lightweight mock DOM targets without .closest() still work cleanly
+  const savedClosest = MockElement.prototype.closest;
+  try {
+    MockElement.prototype.closest = undefined;
+    selectEl.click();
+    assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+    deleteBtn.click();
+    await flushMicrotasks();
+    assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+    titleEl.click();
+    assert.ok(h.doc.body.querySelector('.kanban-modal-backdrop'));
+    h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  } finally {
+    MockElement.prototype.closest = savedClosest;
+  }
+});
+
+test('modal mountEl includes notes-editor and survives throwing notesEditorFactory', () => {
+  const h = createMockHarness({
+    notesEditorFactory: () => {
+      throw new Error('CM6 init failed');
+    },
+  });
+  h.controller.render(makeScratchpad());
+
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const editBtn = firstCard
+    .querySelector('.kanban-card-footer')
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('aria-label') === 'Edit card');
+  editBtn.focus();
+  editBtn.click();
+
+  const backdrop = h.doc.body.querySelector('.kanban-modal-backdrop');
+  assert.ok(backdrop);
+  const mountEl = backdrop.querySelector('.kanban-modal-editor');
+  assert.ok(mountEl);
+  assert.equal(mountEl.classList.contains('notes-editor'), true);
+  assert.equal(mountEl.classList.contains('kanban-modal-editor'), true);
+
+  const fallbackEl = backdrop.querySelector('.kanban-modal-fallback');
+  assert.ok(fallbackEl);
+  assert.equal(fallbackEl.hidden, false);
+  assert.equal(fallbackEl.disabled, false);
+
+  // Close via Escape
+  const escEv = h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.doc.body });
+  assert.equal(escEv.defaultPrevented, true);
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.doc.activeElement, editBtn);
+
+  // Close via Close button
+  editBtn.click();
+  const backdrop2 = h.doc.body.querySelector('.kanban-modal-backdrop');
+  assert.ok(backdrop2);
+  const closeBtn = backdrop2.querySelector('[aria-label="Close"]');
+  closeBtn.click();
+  assert.equal(h.doc.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(h.controller.isInteractionActive(), false);
+});
+
+test('toolkit button classes use btn/btn-xs/icon-btn without legacy sm class', () => {
+  const h = createMockHarness();
+  h.controller.render(makeScratchpad());
+
+  // Card buttons
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const cardBtns = firstCard.querySelector('.kanban-card-footer').querySelectorAll('button');
+  const cardEdit = cardBtns.find((b) => b.textContent === 'Edit');
+  const cardDelete = cardBtns.find((b) => b.textContent === 'Delete');
+  for (const btn of [cardEdit, cardDelete]) {
+    assert.equal(btn.classList.contains('btn'), true);
+    assert.equal(btn.classList.contains('btn-ghost'), true);
+    assert.equal(btn.classList.contains('btn-xs'), true);
+    assert.equal(btn.classList.contains('sm'), false);
+  }
+
+  // Composer buttons
+  h.boardEl.querySelectorAll('.kanban-lane')[0].querySelector('.kanban-add-btn').click();
+  const composerBtns = h.boardEl
+    .querySelectorAll('.kanban-lane')[0]
+    .querySelector('.kanban-add-form')
+    .querySelectorAll('button');
+  const addCardBtn = composerBtns.find((b) => b.textContent === 'Add card');
+  const cancelComposerBtn = composerBtns.find((b) => b.textContent === 'Cancel');
+  assert.equal(addCardBtn.classList.contains('btn'), true);
+  assert.equal(addCardBtn.classList.contains('btn-primary'), true);
+  assert.equal(addCardBtn.classList.contains('btn-xs'), true);
+  assert.equal(addCardBtn.classList.contains('sm'), false);
+  assert.equal(cancelComposerBtn.classList.contains('btn'), true);
+  assert.equal(cancelComposerBtn.classList.contains('btn-ghost'), true);
+  assert.equal(cancelComposerBtn.classList.contains('btn-xs'), true);
+  assert.equal(cancelComposerBtn.classList.contains('sm'), false);
+  cancelComposerBtn.click();
+
+  // Drawer buttons
+  h.controller.toggleLanesDrawer(true);
+  const firstRowActions = h.drawerEl
+    .querySelector('.kanban-lane-row')
+    .querySelector('.kanban-lane-actions')
+    .querySelectorAll('button');
+  assert.equal(firstRowActions[0].classList.contains('icon-btn'), true);
+  assert.equal(firstRowActions[0].classList.contains('sm'), false);
+  assert.equal(firstRowActions[1].classList.contains('icon-btn'), true);
+  assert.equal(firstRowActions[1].classList.contains('sm'), false);
+  assert.equal(firstRowActions[2].classList.contains('btn'), true);
+  assert.equal(firstRowActions[2].classList.contains('btn-ghost'), true);
+  assert.equal(firstRowActions[2].classList.contains('btn-xs'), true);
+  assert.equal(firstRowActions[2].classList.contains('sm'), false);
+  const addLaneBtn = h.drawerEl.querySelector('.kanban-lane-add-form').querySelector('button');
+  assert.equal(addLaneBtn.classList.contains('btn'), true);
+  assert.equal(addLaneBtn.classList.contains('btn-secondary'), true);
+  assert.equal(addLaneBtn.classList.contains('btn-xs'), true);
+  assert.equal(addLaneBtn.classList.contains('sm'), false);
+
+  // Modal buttons
+  h.boardEl.querySelectorAll('.kanban-card')[0].querySelector('[aria-label="Edit card"]').click();
+  const modal = h.doc.body.querySelector('.kanban-modal');
+  const modeToggleEl = modal.querySelector('.kanban-modal-mode-btn');
+  const modalFooterBtns = modal.querySelector('.kanban-modal-footer').querySelectorAll('button');
+  const modalDeleteBtn = modalFooterBtns.find((b) => b.textContent === 'Delete');
+  const modalCancelBtn = modalFooterBtns.find((b) => b.textContent === 'Cancel');
+  const modalSaveBtn = modalFooterBtns.find((b) => b.textContent === 'Save');
+  for (const btn of [modeToggleEl, modalDeleteBtn, modalCancelBtn]) {
+    assert.equal(btn.classList.contains('btn'), true);
+    assert.equal(btn.classList.contains('btn-ghost'), true);
+    assert.equal(btn.classList.contains('btn-xs'), true);
+    assert.equal(btn.classList.contains('sm'), false);
+  }
+  assert.equal(modalDeleteBtn.classList.contains('kanban-modal-delete-btn'), true);
+  assert.equal(modalSaveBtn.classList.contains('btn'), true);
+  assert.equal(modalSaveBtn.classList.contains('btn-primary'), true);
+  assert.equal(modalSaveBtn.classList.contains('btn-xs'), true);
+  assert.equal(modalSaveBtn.classList.contains('sm'), false);
+  h.controller.closeCardModal();
+});
+
+test('drag safety: mid-drag render ends drag, orphan drop is ignored, and window dragend clears activeDrag', () => {
+  const h = createMockHarness();
+  const pad = makeScratchpad();
+  h.controller.render(pad);
+
+  const lanes = h.boardEl.querySelectorAll('.kanban-lane');
+  const card0 = lanes[0].querySelectorAll('.kanban-card')[0];
+
+  // Orphan drop when activeDrag === null does not preventDefault or call onMoveCard
+  const orphanDrop = lanes[1].dispatchEvent({ type: 'drop', target: lanes[1] });
+  assert.equal(orphanDrop.defaultPrevented, false);
+  assert.equal(h.calls.moveCard.length, 0);
+
+  // Mid-drag render terminates activeDrag and stops auto-scroll rAF
+  card0.dispatchEvent({ type: 'dragstart', target: card0 });
+  lanes[0].dispatchEvent({ type: 'dragover', target: lanes[0], clientX: 355, clientY: 20 });
+  assert.equal(h.controller.isInteractionActive(), true);
+  assert.ok(h.pendingRafCount() > 0);
+
+  h.controller.render(makeScratchpad());
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.pendingRafCount(), 0);
+
+  // Window dragend fallback clears activeDrag if card dragend never fires
+  const newCard0 = h.boardEl.querySelectorAll('.kanban-card')[0];
+  newCard0.dispatchEvent({ type: 'dragstart', target: newCard0 });
+  assert.equal(h.controller.isInteractionActive(), true);
+  h.win.dispatchEvent({ type: 'dragend', target: h.win });
+  assert.equal(h.controller.isInteractionActive(), false);
+});
+
+test('scroll preservation, card tabIndex, fresh todo lookup, omitted unchanged laneId, and re-rendered focus restoration', async () => {
+  let h;
+  h = createMockHarness({
+    onUpdateCard: async () => {
+      // Simulate host re-rendering board before save resolves, detaching original editBtn
+      h.controller.render(
+        makeScratchpad({
+          todos: [
+            {
+              id: 't1',
+              text: 'Fresh server title',
+              description: 'Updated',
+              laneId: 'lane_todo',
+              order: 0,
+              done: false,
+            },
+            { id: 't2', text: 'Second card', laneId: 'lane_todo', order: 1, done: false },
+            { id: 't3', text: 'Shipped item', laneId: 'lane_done', order: 0, done: true },
+          ],
+        }),
+      );
+    },
+  });
+  const initialPad = makeScratchpad();
+  h.controller.render(initialPad);
+
+  // ScrollLeft is preserved across re-render
+  h.boardEl.scrollLeft = 240;
+  h.controller.render(initialPad);
+  assert.equal(h.boardEl.scrollLeft, 240);
+
+  const firstCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  assert.equal(firstCard.tabIndex, -1);
+
+  // Re-render with updated todo text before opening modal with stale todo reference
+  h.controller.render(
+    makeScratchpad({
+      todos: [
+        {
+          id: 't1',
+          text: 'Latest title',
+          description: 'Latest desc',
+          laneId: 'lane_todo',
+          order: 0,
+          done: false,
+        },
+      ],
+    }),
+  );
+
+  const latestCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  const editBtn = latestCard.querySelector('[aria-label="Edit card"]');
+  editBtn.focus();
+  h.controller.openCardModal(initialPad.todos[0], initialPad.board, editBtn);
+
+  const modal = h.doc.body.querySelector('.kanban-modal');
+  assert.equal(modal.querySelector('.kanban-modal-title-input').value, 'Latest title');
+  assert.equal(h.calls.editorCalls[0].opts.initialValue, 'Latest desc');
+
+  // Save without changing laneSelect omits laneId
+  modal.querySelector('.kanban-modal-title-input').value = 'Renamed only';
+  const saveBtn = modal
+    .querySelector('.kanban-modal-footer')
+    .querySelectorAll('button')
+    .find((b) => b.textContent === 'Save');
+  saveBtn.click();
+  await flushMicrotasks();
+
+  assert.deepEqual(h.calls.updateCard[0], [
+    't1',
+    { text: 'Renamed only', description: 'Latest desc' },
+  ]);
+
+  // Original editBtn was detached by re-render; focus restores to re-rendered card element
+  const rerenderedCard = h.boardEl.querySelectorAll('.kanban-card')[0];
+  assert.equal(editBtn.isConnected, false);
+  assert.equal(h.doc.activeElement, rerenderedCard);
+});
+
+test('drawer polish: single-lane done radio disabled, rejected done radio reverts, rename blur/escape/no-double-commit, and focusedDrawerEl reset notifies false', async () => {
+  const rejectDone = true;
+  const h = createMockHarness({
+    onConfigureBoard: async (cfg) => {
+      if (rejectDone && cfg.setDoneLane) {
+        throw new Error('Cannot set done lane');
+      }
+    },
+  });
+  h.controller.render(makeScratchpad());
+  h.controller.toggleLanesDrawer(true);
+
+  // Re-rendering an open drawer while a drawer input is focused notifies interaction false
+  let rows = h.drawerEl.querySelectorAll('.kanban-lane-row');
+  const rename0 = rows[0].querySelector('.kanban-lane-rename-input');
+  rename0.dispatchEvent({ type: 'focus', target: rename0 });
+  assert.equal(h.controller.isInteractionActive(), true);
+  h.controller.render(makeScratchpad());
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.calls.interactionChanges.at(-1), false);
+
+  // Rejecting done radio re-syncs checked state back to previous done lane
+  rows = h.drawerEl.querySelectorAll('.kanban-lane-row');
+  const inProgRadio = rows[1].querySelector('.kanban-lane-done-label').querySelector('input');
+  inProgRadio.checked = true;
+  inProgRadio.dispatchEvent({ type: 'change', target: inProgRadio });
+  await flushMicrotasks();
+  const resyncedRows = h.drawerEl.querySelectorAll('.kanban-lane-row');
+  assert.equal(
+    resyncedRows[1].querySelector('.kanban-lane-done-label').querySelector('input').checked,
+    false,
+  );
+  assert.equal(
+    resyncedRows[2].querySelector('.kanban-lane-done-label').querySelector('input').checked,
+    true,
+  );
+
+  // renameInput reverts on Escape without committing
+  const renameEsc = resyncedRows[0].querySelector('.kanban-lane-rename-input');
+  const countBeforeEsc = h.calls.configureBoard.length;
+  renameEsc.value = 'Temp Name';
+  renameEsc.dispatchEvent({ type: 'keydown', key: 'Escape', target: renameEsc });
+  assert.equal(renameEsc.value, 'To Do');
+  assert.equal(h.calls.configureBoard.length, countBeforeEsc);
+
+  // renameInput commits once on blur when changed
+  renameEsc.value = 'Committed On Blur';
+  renameEsc.dispatchEvent({ type: 'blur', target: renameEsc });
+  await flushMicrotasks();
+  assert.equal(h.calls.configureBoard.length, countBeforeEsc + 1);
+  assert.deepEqual(h.calls.configureBoard.at(-1), [
+    { renameLane: { lane: 'lane_todo', title: 'Committed On Blur' } },
+  ]);
+
+  // Enter followed by blur does NOT double-commit
+  renameEsc.value = 'Enter Then Blur';
+  renameEsc.dispatchEvent({ type: 'keydown', key: 'Enter', target: renameEsc });
+  renameEsc.dispatchEvent({ type: 'blur', target: renameEsc });
+  await flushMicrotasks();
+  assert.equal(h.calls.configureBoard.length, countBeforeEsc + 2);
+  assert.deepEqual(h.calls.configureBoard.at(-1), [
+    { renameLane: { lane: 'lane_todo', title: 'Enter Then Blur' } },
+  ]);
+
+  // Single lane disables doneRadio
+  h.controller.render(
+    makeScratchpad({
+      board: { mode: 'kanban', lanes: [{ id: 'only', title: 'Only', role: 'default' }] },
+      todos: [],
+    }),
+  );
+  const singleDoneRadio = h.drawerEl
+    .querySelector('.kanban-lane-row')
+    .querySelector('.kanban-lane-done-label')
+    .querySelector('input');
+  assert.equal(singleDoneRadio.disabled, true);
+});
+
+test('destroy() with open composer does not trigger redundant board re-render and removes window dragend listener', () => {
+  const h = createMockHarness();
+  h.controller.render(makeScratchpad());
+
+  // Open composer
+  h.boardEl.querySelectorAll('.kanban-lane')[0].querySelector('.kanban-add-btn').click();
+  assert.ok(h.boardEl.querySelector('.kanban-add-form'));
+
+  let appendCalls = 0;
+  const origAppend = h.boardEl.appendChild.bind(h.boardEl);
+  h.boardEl.appendChild = (child) => {
+    appendCalls += 1;
+    return origAppend(child);
+  };
+
+  h.controller.destroy();
+  assert.equal(appendCalls, 0);
+  assert.equal((h.win._listeners.get('dragend:bub') || []).length, 0);
+});
