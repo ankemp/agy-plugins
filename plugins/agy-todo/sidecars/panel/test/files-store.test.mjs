@@ -30,8 +30,11 @@ function makeTempDir(prefix = 'agy-todo-files-') {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-test('1. sanitizeFileName rejects traversal, separators, empty names, and control chars', () => {
+test('1. sanitizeFileName rejects traversal, separators, empty names, control chars, shell metacharacters, and reserved Windows names', () => {
   assert.equal(sanitizeFileName('  notes.md  '), 'notes.md');
+  assert.equal(sanitizeFileName('CONSOLE.md'), 'CONSOLE.md');
+  assert.equal(sanitizeFileName('COM10.txt'), 'COM10.txt');
+  assert.equal(sanitizeFileName('notes (1).md'), 'notes (1).md');
   for (const bad of [
     '',
     '   ',
@@ -42,6 +45,30 @@ test('1. sanitizeFileName rejects traversal, separators, empty names, and contro
     'a\\b.md',
     'bad\0.md',
     'bad\n.md',
+    'notes&calc.txt',
+    'notes|whoami.txt',
+    'notes^caret.txt',
+    'notes%TEMP%.txt',
+    'notes!bang.txt',
+    'notes<in.txt',
+    'notes>out.txt',
+    'notes:stream.txt',
+    'notes"quote.txt',
+    'notes?query.txt',
+    'notes*glob.txt',
+    'CON',
+    'con.txt',
+    'PRN',
+    'prn.md',
+    'AUX',
+    'aux.log',
+    'NUL',
+    'nul.tar.gz',
+    'COM1',
+    'com9.txt',
+    'LPT1',
+    'lpt9.md',
+    'CON .txt',
     null,
     123,
   ]) {

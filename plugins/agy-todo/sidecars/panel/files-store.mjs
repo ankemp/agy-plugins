@@ -12,9 +12,13 @@ export const DEFAULT_MAX_READ_LINES = 800;
 export const DEFAULT_MAX_READ_BYTES = 46080;
 export const VALID_EDITORS = ['system', 'subl', 'code', 'cursor', 'agy', 'custom'];
 
+const WINDOWS_UNSAFE_FILENAME_RE = /[&|^%!<>:"?*]/;
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*\.|$)/i;
+
 /**
  * Validate and normalize a single-segment managed filename.
- * Rejects empty names, dot segments, path separators, and control characters.
+ * Rejects empty names, dot segments, path separators, control characters,
+ * Windows-unsafe filesystem/shell characters, and Windows reserved device names.
  */
 export function sanitizeFileName(rawName) {
   if (typeof rawName !== 'string') {
@@ -27,6 +31,12 @@ export function sanitizeFileName(rawName) {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in filenames
   if (/[/\\]/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) {
     throw new ValidationError('Filename contains forbidden path separators or control characters');
+  }
+  if (WINDOWS_UNSAFE_FILENAME_RE.test(trimmed)) {
+    throw new ValidationError('Filename contains forbidden characters');
+  }
+  if (WINDOWS_RESERVED_NAME_RE.test(trimmed)) {
+    throw new ValidationError('Filename uses a reserved Windows device name');
   }
   if (basename(trimmed) !== trimmed) {
     throw new ValidationError('Filename must be a single path segment');

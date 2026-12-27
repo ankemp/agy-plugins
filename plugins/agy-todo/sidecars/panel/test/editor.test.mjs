@@ -122,9 +122,17 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
     args: [filePath],
   });
   assert.deepEqual(resolveEditorInvocation(filePath, { editor: 'system', platform: 'win32' }), {
-    command: 'cmd',
-    args: ['/c', 'start', '', filePath],
+    command: 'explorer.exe',
+    args: [filePath],
   });
+  const winSpecialPath = 'C:\\Users\\Demo User\\notes&100%done.txt';
+  assert.deepEqual(
+    resolveEditorInvocation(winSpecialPath, { editor: 'system', platform: 'win32' }),
+    {
+      command: 'explorer.exe',
+      args: [winSpecialPath],
+    },
+  );
 
   // Non-macOS without CLI throws ValidationError
   assert.throws(
