@@ -82,7 +82,6 @@ input {
   display: none !important;
 }
 
-.tabular-nums,
 .count-pill,
 .stat-num {
   font-variant-numeric: tabular-nums;
@@ -302,12 +301,6 @@ input {
 
 .btn-danger:hover:not(:disabled) {
   filter: brightness(0.96);
-}
-
-.btn-warning {
-  background: var(--color-background-warning, var(--pm-bg-warning));
-  color: var(--color-text-warning, var(--pm-text-warning));
-  border-color: var(--color-text-warning, var(--pm-text-warning));
 }
 
 .count-pill {

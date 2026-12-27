@@ -176,11 +176,6 @@
   color: var(--ui-success);
 }
 
-.pillDanger {
-  background: var(--ui-danger-soft);
-  color: var(--ui-danger);
-}
-
 /* Inline Comment Rows (General & File-Level) */
 
 .simpleCommentList {
