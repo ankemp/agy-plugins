@@ -959,6 +959,54 @@ test('standalone mode compresses large responses with gzip and sets Vary: Accept
   assert.match(String(headers.vary || ''), /accept-encoding/i);
   const decompressed = gunzipSync(rawBody).toString('utf8');
   assert.ok(decompressed.includes('/api/scratchpad'));
+
+  // Verify every static route returns gzip + Vary: Accept-Encoding and identical uncompressed bytes
+  const staticPaths = [
+    '/',
+    '/styles.css',
+    '/app.js',
+    '/helpers.js',
+    '/notes-editor.js',
+    '/board.js',
+    '/vendor/sidecar-ui.js',
+    '/vendor/cm6-bundle.js',
+  ];
+  const rawGet = (path, reqHeaders = {}) =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest(
+        { hostname: '127.0.0.1', port: handle.port, path, method: 'GET', headers: reqHeaders },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () =>
+            resolve({
+              statusCode: res.statusCode,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            }),
+          );
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  for (const staticPath of staticPaths) {
+    const [plain, compressed] = await Promise.all([
+      rawGet(staticPath, { 'Accept-Encoding': 'identity' }),
+      rawGet(staticPath, { 'Accept-Encoding': 'gzip' }),
+    ]);
+    assert.equal(plain.statusCode, 200, `Expected 200 for plain ${staticPath}`);
+    assert.equal(plain.headers['content-encoding'], undefined);
+    assert.equal(compressed.statusCode, 200, `Expected 200 for gzip ${staticPath}`);
+    assert.equal(compressed.headers['content-encoding'], 'gzip');
+    assert.match(String(compressed.headers.vary || ''), /accept-encoding/i);
+    assert.deepEqual(
+      gunzipSync(compressed.body),
+      plain.body,
+      `Expected gzipped body to match plain bytes for ${staticPath}`,
+    );
+  }
 });
 
 for (const mode of ['standalone', 'sidecar_sdk']) {

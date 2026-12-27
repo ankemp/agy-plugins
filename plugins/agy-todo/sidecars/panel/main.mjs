@@ -1,6 +1,8 @@
 import { createServer } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import {
   attachHttpRouter,
   createMockPreloadScript,
@@ -21,9 +23,8 @@ const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 const PANEL_DIR = import.meta.dirname;
 const LOCAL_PUBLIC_DIR = join(PANEL_DIR, 'public');
 const BUILT_PUBLIC_DIR = join(PANEL_DIR, '../../../../dist/plugins/agy-todo/sidecars/panel/public');
-const PUBLIC_DIR = existsSync(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'))
-  ? LOCAL_PUBLIC_DIR
-  : BUILT_PUBLIC_DIR;
+const gzipAsync = promisify(gzip);
+let staticAssetsPromise = null;
 
 const STATIC_ROUTES = [
   { path: '/', file: 'index.html', contentType: 'text/html; charset=utf-8' },
@@ -62,8 +63,40 @@ function pickDefined(source, keys) {
   return out;
 }
 
-function readPublicAsset(filename) {
-  return readFileSync(join(PUBLIC_DIR, filename), 'utf8');
+async function resolvePublicDir() {
+  try {
+    await fsp.access(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'));
+    return LOCAL_PUBLIC_DIR;
+  } catch {
+    return BUILT_PUBLIC_DIR;
+  }
+}
+
+async function loadStaticAssets() {
+  if (!staticAssetsPromise) {
+    staticAssetsPromise = (async () => {
+      const publicDir = await resolvePublicDir();
+      const entries = await Promise.all(
+        STATIC_ROUTES.map(async (route) => {
+          const body = await fsp.readFile(join(publicDir, route.file));
+          const gzipBody = await gzipAsync(body);
+          return [
+            route.path,
+            {
+              contentType: route.contentType,
+              body,
+              gzipBody,
+            },
+          ];
+        }),
+      );
+      return new Map(entries);
+    })().catch((err) => {
+      staticAssetsPromise = null;
+      throw err;
+    });
+  }
+  return staticAssetsPromise;
 }
 
 function buildResponse(ResponseCtor, status, contentType, body) {
@@ -304,19 +337,12 @@ function sendJson(req, res, statusCode, payload) {
   });
 }
 
-function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '') {
+function startStandaloneServer(store, port, fileStore, editorRunner, staticAssets, uiToken = '') {
   const mockPreloadJs = createMockPreloadScript({
     token: uiToken,
     includeUi: true,
     includeAuth: true,
   });
-
-  const staticHandlers = new Map();
-  for (const route of STATIC_ROUTES) {
-    staticHandlers.set(route.path, () =>
-      buildResponse(null, 200, route.contentType, readPublicAsset(route.file)),
-    );
-  }
 
   const apiHandlers = new Map();
   for (const route of createApiRoutes(store, null, fileStore, editorRunner)) {
@@ -354,16 +380,17 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
           return;
         }
 
-        if (staticHandlers.has(url.pathname)) {
+        if (staticAssets.has(url.pathname)) {
           if (method !== 'GET') {
             sendJson(req, res, 405, { error: 'Method Not Allowed' });
             return;
           }
-          const result = staticHandlers.get(url.pathname)();
+          const asset = staticAssets.get(url.pathname);
           sendGzippableResponse(req, res, {
-            statusCode: result.status,
-            headers: { 'Content-Type': result.contentType },
-            body: result.body,
+            statusCode: 200,
+            headers: { 'Content-Type': asset.contentType },
+            body: asset.body,
+            gzipBody: asset.gzipBody,
           });
           return;
         }
@@ -460,7 +487,10 @@ export async function startServer(options = {}) {
   const store = createStore({ dataDir: options.dataDir });
   const fileStore = createFileStore({ dataDir: options.dataDir });
   const editorRunner = options.editorRunner || openFileInEditor;
-  const sidecarSdk = await loadSidecarSdk(options.sidecarSdk);
+  const [sidecarSdk, staticAssets] = await Promise.all([
+    loadSidecarSdk(options.sidecarSdk),
+    loadStaticAssets(),
+  ]);
   const useSidecarSdk = Boolean(
     sidecarSdk?.SidecarApp && (options.forceSidecarSdk || hasSidecarEnv()),
   );
@@ -470,9 +500,8 @@ export async function startServer(options = {}) {
     const app = new sidecarSdk.SidecarApp();
 
     for (const route of STATIC_ROUTES) {
-      app.page(route.path, () =>
-        buildResponse(ResponseCtor, 200, route.contentType, readPublicAsset(route.file)),
-      );
+      const asset = staticAssets.get(route.path);
+      app.page(route.path, () => buildResponse(ResponseCtor, 200, asset.contentType, asset.body));
     }
 
     for (const route of createApiRoutes(store, ResponseCtor, fileStore, editorRunner)) {
@@ -501,7 +530,7 @@ export async function startServer(options = {}) {
       : DEFAULT_STANDALONE_PORT);
   const uiToken = options.uiToken ?? '';
 
-  return startStandaloneServer(store, port, fileStore, editorRunner, uiToken);
+  return startStandaloneServer(store, port, fileStore, editorRunner, staticAssets, uiToken);
 }
 
 if (isDirectExecution(import.meta.url)) {
