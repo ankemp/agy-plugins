@@ -2,6 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { assertSafeContainedPath } from './paths.mjs';
+import { mapPool } from './async-utils.mjs';
+
+export { mapPool };
 
 const SAFE_CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/;
 
@@ -138,31 +141,6 @@ export async function safeLstat(targetPath) {
     }
     throw err;
   }
-}
-
-/**
- * Run an async worker function over items with bounded concurrency.
- * @template T
- * @param {T[]} items
- * @param {number} limit
- * @param {(item: T, index: number) => Promise<void>} fn
- * @returns {Promise<void>}
- */
-export async function mapPool(items, limit, fn) {
-  if (items.length === 0) {
-    return;
-  }
-  const normalizedLimit = Number.isInteger(limit) && limit > 0 ? limit : 1;
-  const workerCount = Math.min(normalizedLimit, items.length);
-  let nextIdx = 0;
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
-        const idx = nextIdx++;
-        await fn(items[idx], idx);
-      }
-    }),
-  );
 }
 
 async function sumDirectoryBytes(safeDir) {
@@ -377,18 +355,34 @@ function maxTimestamp(current, candidate) {
   return Math.max(current, candidate);
 }
 
+/**
+ * Create an empty project conversation summary object.
+ * @returns {{
+ *   totalCount: number,
+ *   activeCount: number,
+ *   archivedCount: number,
+ *   archivedBytes: number,
+ *   lastUpdatedMs: number | null,
+ *   lastPromptedMs: number | null,
+ *   archivedConversations: Array<Record<string, unknown>>,
+ * }}
+ */
+export function createEmptyProjectConversationSummary() {
+  return {
+    totalCount: 0,
+    activeCount: 0,
+    archivedCount: 0,
+    archivedBytes: 0,
+    lastUpdatedMs: null,
+    lastPromptedMs: null,
+    archivedConversations: [],
+  };
+}
+
 function getOrCreateProjectSummary(map, projectId) {
   let summary = map.get(projectId);
   if (!summary) {
-    summary = {
-      totalCount: 0,
-      activeCount: 0,
-      archivedCount: 0,
-      archivedBytes: 0,
-      lastUpdatedMs: null,
-      lastPromptedMs: null,
-      archivedConversations: [],
-    };
+    summary = createEmptyProjectConversationSummary();
     map.set(projectId, summary);
   }
   return summary;

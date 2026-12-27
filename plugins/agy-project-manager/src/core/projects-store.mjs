@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileUriToPath } from './paths.mjs';
+import { mapPool } from './async-utils.mjs';
 
 export const EXCLUDED_PROJECT_FILES = new Set([
   'default-cli-project.json',
@@ -9,31 +10,6 @@ export const EXCLUDED_PROJECT_FILES = new Set([
 ]);
 
 const PROJECT_IO_CONCURRENCY = 64;
-
-/**
- * Run an async worker across items with a bounded worker pool.
- * @template T
- * @param {T[]} items
- * @param {number} limit
- * @param {(item: T, index: number) => Promise<void>} fn
- * @returns {Promise<void>}
- */
-async function mapPool(items, limit, fn) {
-  if (items.length === 0) {
-    return;
-  }
-  const normalizedLimit = Number.isInteger(limit) && limit > 0 ? limit : 1;
-  const workerCount = Math.min(normalizedLimit, items.length);
-  let nextIdx = 0;
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
-        const idx = nextIdx++;
-        await fn(items[idx], idx);
-      }
-    }),
-  );
-}
 
 /**
  * Read and parse a single project JSON file along with its mtimeMs.
