@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  promises as fsp,
   readdirSync,
   readFileSync,
   rmSync,
@@ -761,4 +762,83 @@ test('12. readFile supports startLine/endLine/byteOffset, preserves CRLF/no-trai
       store.readFile({ scope: 'global', filename: 'lines.txt', encoding: 'base64', startLine: 1 }),
     (err) => err instanceof ValidationError,
   );
+});
+
+test('saveFile includeListing defaults to true, omits files and skips directory rescans when false, and validates boolean', async (t) => {
+  const root = makeTempDir('agy-todo-include-listing-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const wsDir = join(root, 'repo');
+  mkdirSync(wsDir, { recursive: true });
+  const wsUri = pathToFileURL(wsDir).href;
+
+  const store = createFileStore({ dataDir });
+
+  // Seed 50 existing files
+  for (let i = 0; i < 50; i += 1) {
+    await store.saveFile({
+      scope: 'project',
+      workspaceUri: wsUri,
+      filename: `seed-${i}.txt`,
+      content: `seed ${i}`,
+      includeListing: false,
+    });
+  }
+
+  // Non-boolean includeListing throws ValidationError
+  await assert.rejects(
+    () =>
+      store.saveFile({
+        scope: 'project',
+        workspaceUri: wsUri,
+        filename: 'bad.txt',
+        content: 'x',
+        includeListing: 'false',
+      }),
+    (err) => err instanceof ValidationError,
+  );
+
+  // Default (includeListing omitted) returns full files array
+  const withDefault = await store.saveFile({
+    scope: 'project',
+    workspaceUri: wsUri,
+    filename: 'default-true.txt',
+    content: 'hello',
+  });
+  assert.equal(Array.isArray(withDefault.files), true);
+  assert.equal(withDefault.files.length, 51);
+  assert.equal(withDefault.savedFile.name, 'default-true.txt');
+
+  // Upload 20 files with includeListing: false -> 0 lstat calls during saves, files omitted
+  const origLstat = fsp.lstat;
+  let lstatCalls = 0;
+  fsp.lstat = (...args) => {
+    lstatCalls += 1;
+    return origLstat.apply(fsp, args);
+  };
+  t.after(() => {
+    fsp.lstat = origLstat;
+  });
+
+  for (let i = 0; i < 20; i += 1) {
+    const res = await store.saveFile({
+      scope: 'project',
+      workspaceUri: wsUri,
+      filename: `batch-${i}.txt`,
+      content: `batch ${i}`,
+      includeListing: false,
+    });
+    assert.equal(Object.hasOwn(res, 'files'), false);
+    assert.equal(res.savedFile.name, `batch-${i}.txt`);
+  }
+  assert.equal(
+    lstatCalls,
+    0,
+    'saveFile({ includeListing: false }) must skip readFilesList() directory scans',
+  );
+
+  // Single trailing listFiles() performs one scan across all 71 files
+  const listing = await store.listFiles('project', wsUri);
+  assert.equal(listing.files.length, 71);
+  assert.equal(lstatCalls, 71);
 });
