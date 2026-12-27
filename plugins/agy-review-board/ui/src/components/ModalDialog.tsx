@@ -1,5 +1,5 @@
-import type { ReactNode, RefObject } from 'react';
-import { useOverlayDismiss } from '../lib/useOverlayDismiss';
+import { useCallback, useRef, type MouseEvent, type ReactNode, type RefObject } from 'react';
+import { useDialogFocusTrap } from '../lib/useDialogFocusTrap';
 import controls from './controls.module.css';
 import styles from './ModalDialog.module.css';
 
@@ -28,11 +28,23 @@ export function ModalDialog({
   footer,
   children,
 }: ModalDialogProps) {
-  const handleBackdropClick = useOverlayDismiss({
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useDialogFocusTrap({
     open,
+    containerRef: dialogRef,
     onClose,
     disabledRef: dismissDisabledRef,
   });
+
+  const handleBackdropClick = useCallback(
+    (e: MouseEvent<HTMLElement>) => {
+      if (e.target === e.currentTarget && !dismissDisabledRef?.current) {
+        onClose();
+      }
+    },
+    [dismissDisabledRef, onClose],
+  );
 
   if (!open) return null;
 
@@ -40,7 +52,14 @@ export function ModalDialog({
     // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click dismisses modal; Escape key handled at window level
     // biome-ignore lint/a11y/useKeyWithClickEvents: Escape key dismisses modal at window level
     <div className={styles.backdrop} onClick={handleBackdropClick}>
-      <div className={styles.modal} role="dialog" aria-modal="true" aria-label={ariaLabel}>
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className={styles.modal}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ariaLabel}
+      >
         <div className={styles.header}>
           <h2 className={styles.title}>{title}</h2>
           <button

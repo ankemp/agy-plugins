@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CommitInfo, ReviewRound } from '../api/types';
 import { formatRoundStatus, getErrorMessage } from '../lib/format';
+import { useRovingTablist } from '../lib/useRovingTablist';
 import { useSubmitGuard } from '../lib/useSubmitGuard';
 import controls from './controls.module.css';
 import { ModalDialog } from './ModalDialog';
 import modalStyles from './ModalDialog.module.css';
 import styles from './ReclassifyRoundModal.module.css';
+
+const RECLASSIFY_TABS = ['close', 'reclassify'] as const;
 
 export interface ReclassifyRoundModalProps {
   open: boolean;
@@ -35,6 +38,11 @@ export function ReclassifyRoundModal({
 
   const completedRounds = useMemo(() => rounds.filter((r) => r.status === 'completed'), [rounds]);
   const [reclassifyTab, setReclassifyTab] = useState<'close' | 'reclassify'>('close');
+  const { getTabProps } = useRovingTablist({
+    ids: RECLASSIFY_TABS,
+    activeId: reclassifyTab,
+    onSelect: setReclassifyTab,
+  });
   const [selectedRoundId, setSelectedRoundId] = useState<string>('');
   const [keptShas, setKeptShas] = useState<Set<string>>(() => new Set());
   const [reclassifyKind, setReclassifyKind] = useState<'one-off' | 'plan'>('one-off');
@@ -191,13 +199,14 @@ export function ReclassifyRoundModal({
       dismissDisabledRef={submittingRef}
       subheader={
         isActiveOpenRound && openRound && completedRounds.length > 0 ? (
-          <div className={styles.tabs} role="tablist">
+          <div className={styles.tabs} role="tablist" aria-label="Round action">
             <button
               type="button"
               role="tab"
               aria-selected={reclassifyTab === 'close'}
               className={`${styles.tab} ${reclassifyTab === 'close' ? styles.tabActive : ''}`}
               onClick={() => setReclassifyTab('close')}
+              {...getTabProps('close')}
             >
               Close {openRound.roundId} ({formatRoundStatus(openRound.status)})
             </button>
@@ -207,6 +216,7 @@ export function ReclassifyRoundModal({
               aria-selected={reclassifyTab === 'reclassify'}
               className={`${styles.tab} ${reclassifyTab === 'reclassify' ? styles.tabActive : ''}`}
               onClick={() => setReclassifyTab('reclassify')}
+              {...getTabProps('reclassify')}
             >
               Reclassify completed round
             </button>
@@ -236,7 +246,11 @@ export function ReclassifyRoundModal({
         </>
       }
     >
-      {error ? <div className={modalStyles.errorBox}>{error}</div> : null}
+      {error ? (
+        <div className={modalStyles.errorBox} role="alert">
+          {error}
+        </div>
+      ) : null}
 
       {reclassifyTab === 'close' && isActiveOpenRound && openRound ? (
         <>
