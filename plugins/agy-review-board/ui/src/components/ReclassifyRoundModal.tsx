@@ -1,7 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { CommitInfo, ReviewRound } from '../api/types';
 import { formatRoundStatus, getErrorMessage } from '../lib/format';
-import styles from './SendReviewModal.module.css';
+import { useSubmitGuard } from '../lib/useSubmitGuard';
+import controls from './controls.module.css';
+import { ModalDialog } from './ModalDialog';
+import modalStyles from './ModalDialog.module.css';
+import styles from './ReclassifyRoundModal.module.css';
 
 export interface ReclassifyRoundModalProps {
   open: boolean;
@@ -26,8 +30,7 @@ export function ReclassifyRoundModal({
   commits,
   onCloseOrReclassify,
 }: ReclassifyRoundModalProps) {
-  const [submitting, setSubmitting] = useState(false);
-  const submittingRef = useRef(false);
+  const { submitting, submittingRef, run: runSubmit } = useSubmitGuard();
   const [error, setError] = useState<string | null>(null);
 
   const completedRounds = useMemo(() => rounds.filter((r) => r.status === 'completed'), [rounds]);
@@ -112,17 +115,6 @@ export function ReclassifyRoundModal({
     }
   }, [reclassifyTab, activeCompletedRound?.roundId, open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submittingRef.current) {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, open]);
-
   if (!open) return null;
 
   const toggleSha = (sha: string) => {
@@ -134,72 +126,71 @@ export function ReclassifyRoundModal({
     });
   };
 
-  const handleSubmit = async () => {
-    if (submittingRef.current) return;
-    submittingRef.current = true;
-    setError(null);
-    setSubmitting(true);
-    try {
-      if (reclassifyTab === 'close' && openRound && isActiveOpenRound) {
-        const keepShas = openRoundCandidates.filter((c) => keptShas.has(c.sha)).map((c) => c.sha);
-        await onCloseOrReclassify({
-          roundId: openRound.roundId,
-          action: 'close',
-          keepShas,
-          postReviewSha: keepShas.at(-1) ?? openRound.preReviewSha,
-        });
-        onClose();
-        return;
-      }
+  const handleSubmit = () =>
+    runSubmit(async () => {
+      setError(null);
+      try {
+        if (reclassifyTab === 'close' && openRound && isActiveOpenRound) {
+          const keepShas = openRoundCandidates.filter((c) => keptShas.has(c.sha)).map((c) => c.sha);
+          await onCloseOrReclassify({
+            roundId: openRound.roundId,
+            action: 'close',
+            keepShas,
+            postReviewSha: keepShas.at(-1) ?? openRound.preReviewSha,
+          });
+          onClose();
+          return;
+        }
 
-      if (reclassifyTab === 'reclassify' && activeCompletedRound) {
-        const keepShas = completedRoundCommits.filter((c) => keptShas.has(c.sha)).map((c) => c.sha);
-        await onCloseOrReclassify({
-          roundId: activeCompletedRound.roundId,
-          action: 'reclassify',
-          keepShas,
-          reclassifyKind,
-          postReviewSha: keepShas.at(-1) ?? activeCompletedRound.preReviewSha,
-        });
-        onClose();
+        if (reclassifyTab === 'reclassify' && activeCompletedRound) {
+          const keepShas = completedRoundCommits
+            .filter((c) => keptShas.has(c.sha))
+            .map((c) => c.sha);
+          await onCloseOrReclassify({
+            roundId: activeCompletedRound.roundId,
+            action: 'reclassify',
+            keepShas,
+            reclassifyKind,
+            postReviewSha: keepShas.at(-1) ?? activeCompletedRound.preReviewSha,
+          });
+          onClose();
+        }
+      } catch (err) {
+        setError(getErrorMessage(err, 'Failed to update review round.'));
       }
-    } catch (err) {
-      setError(getErrorMessage(err, 'Failed to update review round.'));
-    } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
-    }
+    });
+
+  const renderCommitRow = (commit: CommitInfo) => {
+    const meta = commitsBySha.get(commit.sha) ?? commit;
+    return (
+      <label key={commit.sha} className={modalStyles.commentItem}>
+        <input
+          type="checkbox"
+          className={modalStyles.checkbox}
+          checked={keptShas.has(commit.sha)}
+          onChange={() => toggleSha(commit.sha)}
+        />
+        <div className={modalStyles.itemContent}>
+          <div className={modalStyles.itemMeta}>
+            <code>{meta.shortSha}</code>
+            {meta.author ? <span>{meta.author}</span> : null}
+          </div>
+          <div className={modalStyles.itemBody}>{meta.subject}</div>
+        </div>
+      </label>
+    );
   };
 
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click dismisses modal; Escape key handled at window level
-    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape key dismisses modal at window level
-    <div
-      className={styles.backdrop}
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !submittingRef.current) onClose();
-      }}
-    >
-      <div
-        className={styles.modal}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Close or reclassify review round"
-      >
-        <div className={styles.header}>
-          <h2 className={styles.title}>Close / Reclassify Round</h2>
-          <button
-            type="button"
-            className={styles.closeBtn}
-            onClick={onClose}
-            disabled={submitting}
-            aria-label="Close modal"
-          >
-            ×
-          </button>
-        </div>
-
-        {isActiveOpenRound && openRound && completedRounds.length > 0 ? (
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      title="Close / Reclassify Round"
+      ariaLabel="Close or reclassify review round"
+      dismissDisabled={submitting}
+      dismissDisabledRef={submittingRef}
+      subheader={
+        isActiveOpenRound && openRound && completedRounds.length > 0 ? (
           <div className={styles.tabs} role="tablist">
             <button
               type="button"
@@ -220,142 +211,21 @@ export function ReclassifyRoundModal({
               Reclassify completed round
             </button>
           </div>
-        ) : null}
-
-        <div className={styles.body}>
-          {error ? <div className={styles.errorBox}>{error}</div> : null}
-
-          {reclassifyTab === 'close' && isActiveOpenRound && openRound ? (
-            <>
-              <div className={styles.section}>
-                <span className={styles.label}>
-                  Closing {openRound.roundId} ({formatRoundStatus(openRound.status)}) — pre-review
-                  SHA: <code>{openRound.preReviewSha?.slice(0, 7) ?? 'none'}</code>
-                </span>
-                <span className={styles.hint}>
-                  Select commits (oldest-first) that belong to this review round. Unchecked commits
-                  remain outside this round.
-                </span>
-              </div>
-
-              {openRoundCandidates.length === 0 ? (
-                <div className={styles.emptyState}>
-                  No new commits after <code>{openRound.preReviewSha?.slice(0, 7) ?? 'HEAD'}</code>.
-                  Closing will set post-review SHA to pre-review SHA.
-                </div>
-              ) : (
-                <div className={styles.commentList}>
-                  {openRoundCandidates.map((commit) => (
-                    <label key={commit.sha} className={styles.commentItem}>
-                      <input
-                        type="checkbox"
-                        className={styles.checkbox}
-                        checked={keptShas.has(commit.sha)}
-                        onChange={() => toggleSha(commit.sha)}
-                      />
-                      <div className={styles.itemContent}>
-                        <div className={styles.itemMeta}>
-                          <code>{commit.shortSha}</code>
-                          <span>{commit.author}</span>
-                        </div>
-                        <div className={styles.itemBody}>{commit.subject}</div>
-                      </div>
-                    </label>
-                  ))}
-                </div>
-              )}
-            </>
-          ) : activeCompletedRound ? (
-            <>
-              <div className={styles.section}>
-                <div className={styles.sectionHeader}>
-                  <span className={styles.label}>Completed round</span>
-                  <select
-                    className={styles.select}
-                    aria-label="Completed round"
-                    value={activeCompletedRound.roundId}
-                    onChange={(e) => setSelectedRoundId(e.target.value)}
-                  >
-                    {completedRounds.map((r) => (
-                      <option key={r.roundId} value={r.roundId}>
-                        {r.roundId} ({r.reportedShas.length} commits)
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <span className={styles.hint}>
-                  Uncheck any commits that should be reclassified out of{' '}
-                  {activeCompletedRound.roundId}.
-                </span>
-              </div>
-
-              {completedRoundCommits.length === 0 ? (
-                <div className={styles.emptyState}>
-                  No commits are currently attributed to {activeCompletedRound.roundId}.
-                </div>
-              ) : (
-                <div className={styles.commentList}>
-                  {completedRoundCommits.map((commit) => {
-                    const meta = commitsBySha.get(commit.sha) ?? commit;
-                    return (
-                      <label key={commit.sha} className={styles.commentItem}>
-                        <input
-                          type="checkbox"
-                          className={styles.checkbox}
-                          checked={keptShas.has(commit.sha)}
-                          onChange={() => toggleSha(commit.sha)}
-                        />
-                        <div className={styles.itemContent}>
-                          <div className={styles.itemMeta}>
-                            <code>{meta.shortSha}</code>
-                            {meta.author ? <span>{meta.author}</span> : null}
-                          </div>
-                          <div className={styles.itemBody}>{meta.subject}</div>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
-
-              <div className={styles.section}>
-                <span className={styles.label}>Reclassify unchecked commits as</span>
-                <div className={styles.radioRow}>
-                  <label className={styles.radioLabel}>
-                    <input
-                      type="radio"
-                      name="reclassifyKind"
-                      checked={reclassifyKind === 'one-off'}
-                      onChange={() => setReclassifyKind('one-off')}
-                    />
-                    <span>One-off / Unplanned</span>
-                  </label>
-                  <label className={styles.radioLabel}>
-                    <input
-                      type="radio"
-                      name="reclassifyKind"
-                      checked={reclassifyKind === 'plan'}
-                      onChange={() => setReclassifyKind('plan')}
-                    />
-                    <span>Plan</span>
-                  </label>
-                </div>
-              </div>
-            </>
-          ) : (
-            <div className={styles.emptyState}>
-              No open or completed review rounds available to manage.
-            </div>
-          )}
-        </div>
-
-        <div className={styles.footer}>
-          <button type="button" className={styles.btn} disabled={submitting} onClick={onClose}>
+        ) : null
+      }
+      footer={
+        <>
+          <button
+            type="button"
+            className={`${controls.btn} ${controls.btnLg}`}
+            disabled={submitting}
+            onClick={onClose}
+          >
             Cancel
           </button>
           <button
             type="button"
-            className={`${styles.btn} ${styles.btnPrimary}`}
+            className={`${controls.btn} ${controls.btnLg} ${controls.btnPrimary}`}
             disabled={
               submitting || (reclassifyTab === 'close' ? !isActiveOpenRound : !activeCompletedRound)
             }
@@ -363,8 +233,97 @@ export function ReclassifyRoundModal({
           >
             {reclassifyTab === 'close' ? 'Close Round' : 'Apply Reclassification'}
           </button>
+        </>
+      }
+    >
+      {error ? <div className={modalStyles.errorBox}>{error}</div> : null}
+
+      {reclassifyTab === 'close' && isActiveOpenRound && openRound ? (
+        <>
+          <div className={modalStyles.section}>
+            <span className={modalStyles.label}>
+              Closing {openRound.roundId} ({formatRoundStatus(openRound.status)}) — pre-review SHA:{' '}
+              <code>{openRound.preReviewSha?.slice(0, 7) ?? 'none'}</code>
+            </span>
+            <span className={styles.hint}>
+              Select commits (oldest-first) that belong to this review round. Unchecked commits
+              remain outside this round.
+            </span>
+          </div>
+
+          {openRoundCandidates.length === 0 ? (
+            <div className={modalStyles.emptyState}>
+              No new commits after <code>{openRound.preReviewSha?.slice(0, 7) ?? 'HEAD'}</code>.
+              Closing will set post-review SHA to pre-review SHA.
+            </div>
+          ) : (
+            <div className={modalStyles.commentList}>
+              {openRoundCandidates.map(renderCommitRow)}
+            </div>
+          )}
+        </>
+      ) : activeCompletedRound ? (
+        <>
+          <div className={modalStyles.section}>
+            <div className={modalStyles.sectionHeader}>
+              <span className={modalStyles.label}>Completed round</span>
+              <select
+                className={styles.select}
+                aria-label="Completed round"
+                value={activeCompletedRound.roundId}
+                onChange={(e) => setSelectedRoundId(e.target.value)}
+              >
+                {completedRounds.map((r) => (
+                  <option key={r.roundId} value={r.roundId}>
+                    {r.roundId} ({r.reportedShas.length} commits)
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span className={styles.hint}>
+              Uncheck any commits that should be reclassified out of {activeCompletedRound.roundId}.
+            </span>
+          </div>
+
+          {completedRoundCommits.length === 0 ? (
+            <div className={modalStyles.emptyState}>
+              No commits are currently attributed to {activeCompletedRound.roundId}.
+            </div>
+          ) : (
+            <div className={modalStyles.commentList}>
+              {completedRoundCommits.map(renderCommitRow)}
+            </div>
+          )}
+
+          <div className={modalStyles.section}>
+            <span className={modalStyles.label}>Reclassify unchecked commits as</span>
+            <div className={styles.radioRow}>
+              <label className={styles.radioLabel}>
+                <input
+                  type="radio"
+                  name="reclassifyKind"
+                  checked={reclassifyKind === 'one-off'}
+                  onChange={() => setReclassifyKind('one-off')}
+                />
+                <span>One-off / Unplanned</span>
+              </label>
+              <label className={styles.radioLabel}>
+                <input
+                  type="radio"
+                  name="reclassifyKind"
+                  checked={reclassifyKind === 'plan'}
+                  onChange={() => setReclassifyKind('plan')}
+                />
+                <span>Plan</span>
+              </label>
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className={modalStyles.emptyState}>
+          No open or completed review rounds available to manage.
         </div>
-      </div>
-    </div>
+      )}
+    </ModalDialog>
   );
 }

@@ -10,6 +10,7 @@ import type {
 } from '../api/types';
 import { formatRoundStatus } from '../lib/format';
 import { BaseRefCombobox } from './BaseRefCombobox';
+import controls from './controls.module.css';
 import styles from './TopBar.module.css';
 
 export interface TopBarProps {
@@ -180,11 +181,11 @@ export const TopBar = memo(function TopBar({
             </select>
             {selectedRound ? (
               // biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div
-              <div className={styles.segmented} role="group" aria-label="Round comparison point">
+              <div className={controls.segmented} role="group" aria-label="Round comparison point">
                 <button
                   type="button"
-                  className={`${styles.segmentBtn} ${
-                    compareRoundPoint === 'post' ? styles.segmentBtnActive : ''
+                  className={`${controls.segmentBtn} ${
+                    compareRoundPoint === 'post' ? controls.segmentBtnActive : ''
                   }`}
                   disabled={!selectedRound.postReviewSha}
                   onClick={() => onChangeCompareRoundPoint('post')}
@@ -193,8 +194,8 @@ export const TopBar = memo(function TopBar({
                 </button>
                 <button
                   type="button"
-                  className={`${styles.segmentBtn} ${
-                    compareRoundPoint === 'pre' ? styles.segmentBtnActive : ''
+                  className={`${controls.segmentBtn} ${
+                    compareRoundPoint === 'pre' ? controls.segmentBtnActive : ''
                   }`}
                   disabled={!selectedRound.preReviewSha}
                   onClick={() => onChangeCompareRoundPoint('pre')}
@@ -209,11 +210,11 @@ export const TopBar = memo(function TopBar({
 
       <div className={styles.group}>
         {/* biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div */}
-        <div className={styles.segmented} role="group" aria-label="Diff layout">
+        <div className={controls.segmented} role="group" aria-label="Diff layout">
           <button
             type="button"
-            className={`${styles.segmentBtn} ${
-              viewStyle === 'split' ? styles.segmentBtnActive : ''
+            className={`${controls.segmentBtn} ${
+              viewStyle === 'split' ? controls.segmentBtnActive : ''
             }`}
             aria-pressed={viewStyle === 'split'}
             onClick={() => onChangeViewStyle('split')}
@@ -222,8 +223,8 @@ export const TopBar = memo(function TopBar({
           </button>
           <button
             type="button"
-            className={`${styles.segmentBtn} ${
-              viewStyle === 'unified' ? styles.segmentBtnActive : ''
+            className={`${controls.segmentBtn} ${
+              viewStyle === 'unified' ? controls.segmentBtnActive : ''
             }`}
             aria-pressed={viewStyle === 'unified'}
             onClick={() => onChangeViewStyle('unified')}
@@ -242,14 +243,14 @@ export const TopBar = memo(function TopBar({
           {theme === 'dark' ? '☀' : '☾'}
         </button>
 
-        <button type="button" className={styles.btn} onClick={onOpenPlan}>
+        <button type="button" className={`${controls.btn} ${controls.btnMd}`} onClick={onOpenPlan}>
           Plan
         </button>
 
         {showCloseOrReclassify ? (
           <button
             type="button"
-            className={`${styles.btn} ${openRound ? styles.btnWarning : ''}`}
+            className={`${controls.btn} ${controls.btnMd} ${openRound ? controls.btnWarning : ''}`}
             onClick={onOpenCloseRound}
           >
             {openRound ? <span className={styles.openDot} aria-hidden="true" /> : null}
@@ -265,7 +266,7 @@ export const TopBar = memo(function TopBar({
 
         <button
           type="button"
-          className={`${styles.btn} ${styles.btnPrimary}`}
+          className={`${controls.btn} ${controls.btnMd} ${controls.btnPrimary}`}
           onClick={onOpenSendReview}
         >
           <span>Send Review</span>

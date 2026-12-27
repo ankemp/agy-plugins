@@ -2,25 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import { startPreview } from '../../../scripts/preview.mjs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { startPreview, assertBuiltBundle } from '../../../scripts/preview.mjs';
 
 test('startPreview seeds sample data, serves built assets, and cleans up temp dir on close', async () => {
   const preview = await startPreview({ port: 0 });
   try {
     assert.ok(preview.port > 0, 'expected ephemeral port > 0');
-    assert.ok(preview.uiToken && preview.uiToken.length >= 16, 'expected non-empty uiToken');
+    assert.equal(typeof preview.uiToken, 'string', 'expected preview.uiToken string');
+    assert.ok(preview.uiToken.length >= 16, 'expected non-empty preview.uiToken');
     assert.ok(preview.lightUrl.includes('theme=light'), 'lightUrl should include theme=light');
     assert.ok(preview.darkUrl.includes('theme=dark'), 'darkUrl should include theme=dark');
-    assert.ok(
-      preview.lightUrl.includes(`token=${encodeURIComponent(preview.uiToken)}`),
-      'lightUrl should include token=',
-    );
-    assert.ok(
-      preview.darkUrl.includes(`token=${encodeURIComponent(preview.uiToken)}`),
-      'darkUrl should include token=',
-    );
 
     const encodedWorkspace = encodeURIComponent(preview.workspaceDir);
+    const encodedToken = encodeURIComponent(preview.uiToken);
     assert.ok(
       preview.lightUrl.includes(`workspace=${encodedWorkspace}`),
       'lightUrl should include encoded workspace=',
@@ -28,6 +25,14 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
     assert.ok(
       preview.darkUrl.includes(`workspace=${encodedWorkspace}`),
       'darkUrl should include encoded workspace=',
+    );
+    assert.ok(
+      preview.lightUrl.includes(`token=${encodedToken}`),
+      'lightUrl should include encoded token=',
+    );
+    assert.ok(
+      preview.darkUrl.includes(`token=${encodedToken}`),
+      'darkUrl should include encoded token=',
     );
 
     const indexRes = await fetch(`${preview.url}/`);
@@ -51,6 +56,16 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
     const cm6Js = await cm6Res.text();
     assert.ok(cm6Js.trim().length > 0, 'cm6-bundle.js should be non-empty');
 
+    const sidecarUiRes = await fetch(`${preview.url}/vendor/sidecar-ui.js`);
+    assert.equal(sidecarUiRes.status, 200);
+    assert.match(sidecarUiRes.headers.get('content-type') || '', /javascript/i);
+    assert.ok((await sidecarUiRes.text()).trim().length > 0, 'sidecar-ui.js should be non-empty');
+
+    const boardRes = await fetch(`${preview.url}/board.js`);
+    assert.equal(boardRes.status, 200);
+    assert.match(boardRes.headers.get('content-type') || '', /javascript/i);
+    assert.ok((await boardRes.text()).trim().length > 0, 'board.js should be non-empty');
+
     const unauthRes = await fetch(`${preview.url}/api/scratchpad?workspaceUri=${encodedWorkspace}`);
     assert.equal(unauthRes.status, 401);
 
@@ -66,8 +81,32 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
     assert.ok(Array.isArray(scratchpad.todos) && scratchpad.todos.length >= 4);
     assert.ok(scratchpad.todos.some((todo) => todo.done === true));
     assert.ok(scratchpad.todos.some((todo) => todo.done === false));
+    assert.ok(
+      scratchpad.todos.filter((todo) => typeof todo.description === 'string' && todo.description)
+        .length >= 2,
+      'expected at least 2 seeded todos with Markdown descriptions',
+    );
+    assert.equal(scratchpad.board, undefined, 'preview should start without board (List mode)');
     assert.equal(typeof scratchpad.notes, 'string');
     assert.ok(scratchpad.notes.includes('# '), 'notes should contain a Markdown heading');
+
+    // Non-GET API routes require preview.uiToken
+    const unauthPost = await fetch(`${preview.url}/api/todos/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceUri: preview.workspaceDir, text: 'Unauthorized item' }),
+    });
+    assert.equal(unauthPost.status, 401);
+
+    const authPost = await fetch(`${preview.url}/api/todos/add`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Sidecar-Token': preview.uiToken,
+      },
+      body: JSON.stringify({ workspaceUri: preview.workspaceDir, text: 'Authorized item' }),
+    });
+    assert.equal(authPost.status, 200);
 
     const projectFilesRes = await fetch(
       `${preview.url}/api/files?scope=project&workspaceUri=${encodedWorkspace}`,
@@ -88,4 +127,23 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
   }
 
   assert.equal(fs.existsSync(preview.dataDir), false, 'temp dataDir should be removed on close');
+});
+
+test('assertBuiltBundle requires cm6-bundle.js, sidecar-ui.js, and board.js', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-todo-bundle-check-'));
+  try {
+    const vendorDir = path.join(tmpDir, 'vendor');
+    fs.mkdirSync(vendorDir, { recursive: true });
+    fs.writeFileSync(path.join(vendorDir, 'cm6-bundle.js'), '// cm6');
+
+    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+
+    fs.writeFileSync(path.join(vendorDir, 'sidecar-ui.js'), '// sidecar-ui');
+    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+
+    fs.writeFileSync(path.join(tmpDir, 'board.js'), '// board');
+    assert.doesNotThrow(() => assertBuiltBundle(tmpDir));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

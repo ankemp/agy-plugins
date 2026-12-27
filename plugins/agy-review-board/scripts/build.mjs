@@ -46,6 +46,14 @@ export async function build() {
       minify: true,
       banner: '/* Built @agy/sidecar-ui client bundle for AGY Review Board launcher. */',
     }),
+    bundleBrowserEntry({
+      entryPoint: path.join(pluginRoot, 'sidecars/review/launcher/launcher.js'),
+      outfile: path.join(outDir, 'sidecars/review/launcher/launcher.js'),
+      format: 'iife',
+      target: ['es2020'],
+      minify: true,
+      banner: '/* Built AGY Review Board AUX_PANE launcher bundle. */',
+    }),
   ]);
 
   // Run Vite after cleaning outDir (it outputs directly into dist/plugins/agy-review-board/sidecars/review/dist)
@@ -55,6 +63,7 @@ export async function build() {
   copyFiltered(
     path.join(pluginRoot, 'sidecars/review/launcher'),
     path.join(outDir, 'sidecars/review/launcher'),
+    { exclude: ['.DS_Store', '__pycache__', 'launcher.js'] },
   );
   const tokensCss = fs.readFileSync(TOKENS_CSS_PATH, 'utf8');
   const launcherCss = fs.readFileSync(

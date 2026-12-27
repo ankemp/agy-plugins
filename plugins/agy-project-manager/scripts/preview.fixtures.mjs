@@ -110,10 +110,17 @@ export function recomputeSummary(state) {
       convs.archivedCount > 0 || project.environments.some((env) => env.state !== 'clean');
   }
 
-  const cruftCount =
-    state.cruft.unreferencedWorktrees.length +
-    state.cruft.backupFiles.length +
-    state.cruft.emptyDirs.length;
+  const cruftCounts = {
+    unreferencedWorktrees: state.cruft.unreferencedWorktrees.length,
+    backupFiles: state.cruft.backupFiles.length,
+    emptyDirs: state.cruft.emptyDirs.length,
+    total:
+      state.cruft.unreferencedWorktrees.length +
+      state.cruft.backupFiles.length +
+      state.cruft.emptyDirs.length,
+  };
+  state.cruft.counts = cruftCounts;
+  state.cruft.detailsLoaded = true;
 
   state.summary = {
     projectCount: state.projects.length,
@@ -121,7 +128,7 @@ export function recomputeSummary(state) {
     dirtyCount,
     unpushedCount,
     missingCount,
-    cruftCount,
+    cruftCount: cruftCounts.total,
     archivedConversationCount,
     archivedConversationBytes,
   };

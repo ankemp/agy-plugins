@@ -1,14 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { assertSafeContainedPath } from './paths.mjs';
+import { mapPool } from './async-utils.mjs';
 import {
   buildConversationArtifactPaths,
   safeLstat,
   measureArtifactBytes,
   loadProjectConversations,
   computeConversationDiskBytes,
+  measureConversationSetDiskBytes,
   isSafeConversationId,
-  mapPool,
 } from './conversations-store.mjs';
 
 const DAY_MS = 86_400_000;
@@ -302,7 +303,8 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
 
   const conversationMap = await loadProjectConversations(antigravityDir, {
     projectId,
-    includeBrainBytes: true,
+    includeBrainBytes: false,
+    measureDiskBytes: false,
   });
   const projectSummary = conversationMap.get(projectId);
   if (!projectSummary) {
@@ -323,7 +325,10 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
   }
 
   const matchedCount = toPurge.length;
-  const matchedBytes = toPurge.reduce((sum, conv) => sum + (conv.diskBytes || 0), 0);
+  const matchedBytes =
+    matchedCount > 0
+      ? await measureConversationSetDiskBytes(antigravityDir, toPurge, { includeBrainBytes: true })
+      : 0;
 
   if (dryRun || matchedCount === 0) {
     return buildPurgeResult({

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef } from 'react';
 import DOMPurify from 'dompurify';
 import { Marked, type Token } from 'marked';
 import type { PlanArtifactFlags, PlanArtifactName, SwarmSnapshot } from '../api/types';
+import { useOverlayDismiss } from '../lib/useOverlayDismiss';
+import controls from './controls.module.css';
 import styles from './PlanDrawer.module.css';
 
 export interface PlanDrawerProps {
@@ -163,16 +165,7 @@ export function PlanDrawer({
     [content, open],
   );
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, open]);
+  const handleBackdropClick = useOverlayDismiss({ open, onClose });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-resolve plan anchor heading after sanitizedHtml updates the DOM
   useEffect(() => {
@@ -189,7 +182,14 @@ export function PlanDrawer({
 
     matched.setAttribute('data-anchor-match', 'true');
     if (typeof matched.scrollIntoView === 'function') {
-      matched.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      matched.scrollIntoView({
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        block: 'start',
+      });
     }
   }, [loading, open, sanitizedHtml, swarm, targetAnchor]);
 
@@ -198,12 +198,7 @@ export function PlanDrawer({
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click dismisses drawer; Escape key handled at window level
     // biome-ignore lint/a11y/useKeyWithClickEvents: Escape key dismisses drawer at window level
-    <div
-      className={styles.backdrop}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
+    <div className={styles.backdrop} onClick={handleBackdropClick}>
       <aside className={styles.drawer} role="dialog" aria-modal="true" aria-label="Plan artifacts">
         <div className={styles.header}>
           <div className={styles.titleGroup}>
@@ -211,7 +206,7 @@ export function PlanDrawer({
           </div>
           <button
             type="button"
-            className={styles.closeBtn}
+            className={controls.closeBtn}
             onClick={onClose}
             aria-label="Close plan drawer"
           >
@@ -246,7 +241,7 @@ export function PlanDrawer({
             <div className={styles.errorBox} role="alert">
               <div className={styles.errorText}>{error}</div>
               {onRetry ? (
-                <button type="button" className={styles.retryBtn} onClick={onRetry}>
+                <button type="button" className={controls.btn} onClick={onRetry}>
                   Retry
                 </button>
               ) : null}

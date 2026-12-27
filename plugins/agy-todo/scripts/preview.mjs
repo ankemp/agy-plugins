@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,10 +53,16 @@ Sample global-scoped file available across all workspaces.
 - [ ] Check dark/light mode parity after token updates
 `;
 
-function assertBuiltBundle() {
-  const cm6BundlePath = path.join(BUILT_PUBLIC_DIR, 'vendor', 'cm6-bundle.js');
-  if (!fs.existsSync(cm6BundlePath)) {
-    throw new Error('agy-todo is not built. Run "pnpm nx run agy-todo:build" first.');
+export function assertBuiltBundle(publicDir = BUILT_PUBLIC_DIR) {
+  const requiredAssets = [
+    path.join(publicDir, 'vendor', 'cm6-bundle.js'),
+    path.join(publicDir, 'vendor', 'sidecar-ui.js'),
+    path.join(publicDir, 'board.js'),
+  ];
+  for (const assetPath of requiredAssets) {
+    if (!fs.existsSync(assetPath)) {
+      throw new Error('agy-todo is not built. Run "pnpm nx run agy-todo:build" first.');
+    }
   }
 }
 
@@ -64,13 +71,22 @@ async function seedPreviewData({ dataDir, workspaceDir }) {
   await store.addLink(workspaceDir, 'Antigravity Docs', 'https://antigravity.google/docs');
   await store.addLink(workspaceDir, 'AGY Plugins Repo', 'https://github.com/ankemp/agy-plugins');
 
-  const firstPad = await store.addTodo(workspaceDir, 'Verify light and dark theme token contrast');
+  const firstPad = await store.addTodo(workspaceDir, 'Verify light and dark theme token contrast', {
+    description:
+      'Compare `--background`, `--card`, and `--muted-foreground` contrast ratios across both host presets.',
+  });
   const firstTodoId = firstPad.todos[0]?.id;
   if (firstTodoId) {
     await store.toggleTodo(workspaceDir, firstTodoId, true);
   }
-  await store.addTodo(workspaceDir, 'Check 360px narrow pane layout');
-  await store.addTodo(workspaceDir, 'Review keyboard navigation across tabs');
+  await store.addTodo(workspaceDir, 'Check 360px narrow pane layout', {
+    description:
+      '- Confirm `.pane-root` keeps `scrollWidth <= clientWidth`\n- Spot-check lane jump pills and horizontal scroll track',
+  });
+  await store.addTodo(workspaceDir, 'Review keyboard navigation across tabs', {
+    description:
+      'Verify `Tab`, arrow keys, and `Escape` close behavior across List, Kanban, and modals.',
+  });
   await store.addTodo(workspaceDir, 'Confirm project and global files load');
 
   await store.saveNotes(workspaceDir, SEED_NOTES);
@@ -120,10 +136,12 @@ export async function startPreview({
 
     await seedPreviewData({ dataDir: resolvedDataDir, workspaceDir: resolvedWorkspaceDir });
 
+    const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
     const started = await startServer({
       dataDir: resolvedDataDir,
       port,
       sidecarSdk: null,
+      uiToken,
     });
 
     const url = `http://${BIND_HOST}:${started.port}`;

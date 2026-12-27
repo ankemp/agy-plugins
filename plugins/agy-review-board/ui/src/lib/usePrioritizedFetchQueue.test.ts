@@ -6,9 +6,14 @@ import {
   getFilePatchKey,
   getFileSelectionKey,
   type DiffFileSummary,
+  type LiveWorktreeInfo,
   type ReviewSnapshotDataResponse,
 } from '../api/types';
 import {
+  getAllSnapshotFiles,
+  getSelectedPatchKey,
+  isPatchKeyActiveInSnapshot,
+  pruneCacheByKey,
   usePrioritizedFetchQueue,
   type FetchBatchParams,
   type PrioritizedFetchQueueResult,
@@ -50,7 +55,8 @@ function makeFile(overrides: Partial<DiffFileSummary> = {}): DiffFileSummary {
 
 function makeSnapshot(
   files: DiffFileSummary[],
-  baseSha = 'base-sha-1',
+  baseSha: string | null = 'base-sha-1',
+  worktrees: LiveWorktreeInfo[] = [],
 ): ReviewSnapshotDataResponse {
   return {
     unchanged: false,
@@ -80,10 +86,8 @@ function makeSnapshot(
     totalAdditions: files.length,
     totalDeletions: 0,
     commits: [],
-    worktrees: [],
+    worktrees,
     swarm: null,
-    latestSeq: 1,
-    deltaEntries: [],
     comments: [],
     viewed: {},
     rounds: [],
@@ -614,5 +618,158 @@ describe('usePrioritizedFetchQueue', () => {
     } finally {
       globalThis.AbortController = originalAbortController;
     }
+  });
+});
+
+function makeWorktree(
+  worktreePath: string,
+  files: DiffFileSummary[],
+  workerName = 'worker-1',
+): LiveWorktreeInfo {
+  return {
+    workerName,
+    wave: null,
+    worktreePath,
+    headSha: 'wt-head-1',
+    commits: [],
+    files,
+  };
+}
+
+describe('snapshot key index helpers', () => {
+  it('handles null snapshots and null selectedFileKey', () => {
+    const file = makeFile({ path: 'src/a.ts' });
+    const snapshot = makeSnapshot([file]);
+
+    expect(isPatchKeyActiveInSnapshot(null, getFilePatchKey('base-sha-1', file))).toBe(false);
+    expect(getSelectedPatchKey(null, getFileSelectionKey(file))).toBeNull();
+    expect(getSelectedPatchKey(snapshot, null)).toBeNull();
+    expect(getSelectedPatchKey(snapshot, '')).toBeNull();
+  });
+
+  it('indexes main repo and worktree files with inherited and explicit worktreePath', () => {
+    const mainFile = makeFile({ path: 'src/main.ts', contentHash: 'h-main' });
+    const inheritedWtFile = makeFile({ path: 'src/wt.ts', contentHash: 'h-wt-1' });
+    const explicitWtFile = makeFile({
+      path: 'src/override.ts',
+      contentHash: 'h-wt-2',
+      worktreePath: '/wt/custom',
+    });
+
+    const snapshot = makeSnapshot([mainFile], 'base-sha-1', [
+      makeWorktree('/wt/worker-a', [inheritedWtFile, explicitWtFile]),
+    ]);
+
+    const mainPatchKey = getFilePatchKey('base-sha-1', mainFile);
+    const inheritedWtPatchKey = getFilePatchKey('base-sha-1', {
+      ...inheritedWtFile,
+      worktreePath: '/wt/worker-a',
+    });
+    const explicitWtPatchKey = getFilePatchKey('base-sha-1', explicitWtFile);
+
+    expect(isPatchKeyActiveInSnapshot(snapshot, mainPatchKey)).toBe(true);
+    expect(isPatchKeyActiveInSnapshot(snapshot, inheritedWtPatchKey)).toBe(true);
+    expect(isPatchKeyActiveInSnapshot(snapshot, explicitWtPatchKey)).toBe(true);
+    // Inherited file should not match as a main-repo file or under a different baseSha.
+    expect(
+      isPatchKeyActiveInSnapshot(snapshot, getFilePatchKey('base-sha-1', inheritedWtFile)),
+    ).toBe(false);
+    expect(isPatchKeyActiveInSnapshot(snapshot, getFilePatchKey('other-sha', mainFile))).toBe(
+      false,
+    );
+
+    expect(getSelectedPatchKey(snapshot, getFileSelectionKey(mainFile))).toBe(mainPatchKey);
+    expect(
+      getSelectedPatchKey(
+        snapshot,
+        getFileSelectionKey({ path: inheritedWtFile.path, worktreePath: '/wt/worker-a' }),
+      ),
+    ).toBe(inheritedWtPatchKey);
+    expect(getSelectedPatchKey(snapshot, getFileSelectionKey(explicitWtFile))).toBe(
+      explicitWtPatchKey,
+    );
+    expect(getSelectedPatchKey(snapshot, 'repo:src/missing.ts')).toBeNull();
+
+    // getAllSnapshotFiles continues to return the flattened file list with worktreePath populated.
+    expect(getAllSnapshotFiles(snapshot)).toEqual([
+      mainFile,
+      { ...inheritedWtFile, worktreePath: '/wt/worker-a' },
+      explicitWtFile,
+    ]);
+  });
+
+  it('preserves first-match behavior in getSelectedPatchKey when duplicate selection keys exist', () => {
+    const first = makeFile({ path: 'src/dup.ts', contentHash: 'first-hash' });
+    const second = makeFile({ path: 'src/dup.ts', contentHash: 'second-hash' });
+    const snapshot = makeSnapshot([first, second], 'base-sha-1');
+
+    expect(getSelectedPatchKey(snapshot, getFileSelectionKey(first))).toBe(
+      getFilePatchKey('base-sha-1', first),
+    );
+    expect(isPatchKeyActiveInSnapshot(snapshot, getFilePatchKey('base-sha-1', first))).toBe(true);
+    expect(isPatchKeyActiveInSnapshot(snapshot, getFilePatchKey('base-sha-1', second))).toBe(true);
+  });
+
+  it('recomputes lookups independently for replaced snapshot objects', () => {
+    const f1 = makeFile({ path: 'src/a.ts', contentHash: 'v1' });
+    const f1Updated = makeFile({ path: 'src/a.ts', contentHash: 'v2' });
+    const wtFile = makeFile({ path: 'src/b.ts', contentHash: 'wt-v1' });
+
+    const snap1 = makeSnapshot([f1], 'base-1', [makeWorktree('/wt/1', [wtFile])]);
+    const snap2 = makeSnapshot([f1Updated], 'base-2');
+
+    const k1 = getFilePatchKey('base-1', f1);
+    const kWt = getFilePatchKey('base-1', { ...wtFile, worktreePath: '/wt/1' });
+    const k2 = getFilePatchKey('base-2', f1Updated);
+
+    expect(isPatchKeyActiveInSnapshot(snap1, k1)).toBe(true);
+    expect(isPatchKeyActiveInSnapshot(snap1, kWt)).toBe(true);
+    expect(getSelectedPatchKey(snap1, getFileSelectionKey(f1))).toBe(k1);
+
+    expect(isPatchKeyActiveInSnapshot(snap2, k1)).toBe(false);
+    expect(isPatchKeyActiveInSnapshot(snap2, kWt)).toBe(false);
+    expect(isPatchKeyActiveInSnapshot(snap2, k2)).toBe(true);
+    expect(getSelectedPatchKey(snap2, getFileSelectionKey(f1Updated))).toBe(k2);
+  });
+
+  it('prunes inactive keys, preserves referential stability when unchanged, and protects selected worktree files', () => {
+    const mainA = makeFile({ path: 'src/a.ts', contentHash: 'ha' });
+    const mainB = makeFile({ path: 'src/b.ts', contentHash: 'hb' });
+    const wtC = makeFile({ path: 'src/c.ts', contentHash: 'hc' });
+
+    const snap1 = makeSnapshot([mainA, mainB], null, [makeWorktree('/wt/1', [wtC])]);
+    const kA = getFilePatchKey(null, mainA);
+    const kB = getFilePatchKey(null, mainB);
+    const kC = getFilePatchKey(null, { ...wtC, worktreePath: '/wt/1' });
+
+    // Empty cache returns same reference.
+    const empty: Record<string, string | undefined> = {};
+    expect(pruneCacheByKey(empty, snap1, null, 10)).toBe(empty);
+
+    // Unchanged cache within maxEntries returns same reference.
+    const activeCache: Record<string, string | undefined> = { [kC]: 'c', [kA]: 'a', [kB]: 'b' };
+    expect(pruneCacheByKey(activeCache, snap1, null, 10)).toBe(activeCache);
+
+    // When trimming to maxEntries=2, selected worktree file (oldest entry kC) is protected,
+    // so kA is evicted while kC and newest entry kB are kept.
+    const onEvict = vi.fn();
+    const trimmed = pruneCacheByKey(
+      activeCache,
+      snap1,
+      getFileSelectionKey({ path: wtC.path, worktreePath: '/wt/1' }),
+      2,
+      onEvict,
+    );
+    expect(trimmed).toEqual({ [kC]: 'c', [kB]: 'b' });
+    expect(onEvict).toHaveBeenCalledTimes(1);
+    expect(onEvict).toHaveBeenCalledWith('a');
+
+    // Replacing snapshot drops kC and keeps only kB.
+    const snap2 = makeSnapshot([mainB], null);
+    const onEvict2 = vi.fn();
+    const prunedAfterReplace = pruneCacheByKey(trimmed, snap2, null, 10, onEvict2);
+    expect(prunedAfterReplace).toEqual({ [kB]: 'b' });
+    expect(onEvict2).toHaveBeenCalledTimes(1);
+    expect(onEvict2).toHaveBeenCalledWith('c');
   });
 });

@@ -87,6 +87,7 @@ test('MCP server enforces app-only visibility on destructive tools, registers en
       // All destructive/state tools strictly app-only
       for (const name of [
         'app_get_state',
+        'app_get_cruft_details',
         'app_delete_environment',
         'app_prune_orphans',
         'app_cleanup_cruft',
@@ -94,6 +95,7 @@ test('MCP server enforces app-only visibility on destructive tools, registers en
       ]) {
         assert.deepEqual(byName[name]._meta?.ui?.visibility, ['app'], `${name} must be app-only`);
       }
+      assert.equal(byName.app_get_cruft_details.annotations?.readOnlyHint, true);
 
       // Antigravity qualifies plugin tools as mcp_<plugin>_<server>_<tool> and enforces ^[a-zA-Z0-9_-]{1,64}$
       for (const tool of tools) {
@@ -742,6 +744,168 @@ test('app_delete_environment forceBranchOnly rejects unregistered repos and syml
       assert.equal(regRes.isError ?? false, false);
       assert.equal(regRes.structuredContent.ok, true);
       assert.equal(regRes.structuredContent.deleted, true);
+    } finally {
+      await conn.close();
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('UI resource resolves options.appHtmlPath, PROJECT_MANAGER_APP_HTML override, and bundled ui/app.html default', async () => {
+  const sb = await createTestSandbox();
+  const prevAppHtml = process.env.PROJECT_MANAGER_APP_HTML;
+  try {
+    const envHtmlPath = path.join(sb.rootDir, 'env-app.html');
+    const optHtmlPath = path.join(sb.rootDir, 'opt-app.html');
+    await fs.writeFile(envHtmlPath, '<!doctype html><html><body>FROM_ENV</body></html>');
+    await fs.writeFile(optHtmlPath, '<!doctype html><html><body>FROM_OPTION</body></html>');
+
+    process.env.PROJECT_MANAGER_APP_HTML = envHtmlPath;
+
+    // 1. PROJECT_MANAGER_APP_HTML is used when options.appHtmlPath is unset
+    const envConn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
+    try {
+      const res = await envConn.client.readResource({ uri: APP_RESOURCE_URI });
+      assert.equal(res.contents[0].mimeType, APP_MIME_TYPE);
+      assert.match(res.contents[0].text, /FROM_ENV/);
+    } finally {
+      await envConn.close();
+    }
+
+    // 2. options.appHtmlPath takes precedence over PROJECT_MANAGER_APP_HTML
+    const optConn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: optHtmlPath,
+    });
+    try {
+      const res = await optConn.client.readResource({ uri: APP_RESOURCE_URI });
+      assert.equal(res.contents[0].mimeType, APP_MIME_TYPE);
+      assert.match(res.contents[0].text, /FROM_OPTION/);
+    } finally {
+      await optConn.close();
+    }
+
+    // 3. When both overrides are unset, resolves bundled ../ui/app.html directly (no legacy dist/app.html fallback)
+    delete process.env.PROJECT_MANAGER_APP_HTML;
+    const defaultConn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+    });
+    try {
+      await assert.rejects(
+        () => defaultConn.client.readResource({ uri: APP_RESOURCE_URI }),
+        (err) => {
+          const msg = String(err?.message ?? err);
+          assert.match(msg, /ENOENT/);
+          assert.match(msg, /src[\\/]ui[\\/]app\.html/);
+          assert.doesNotMatch(msg, /dist[\\/]app\.html/);
+          return true;
+        },
+      );
+    } finally {
+      await defaultConn.close();
+    }
+  } finally {
+    if (prevAppHtml === undefined) {
+      delete process.env.PROJECT_MANAGER_APP_HTML;
+    } else {
+      process.env.PROJECT_MANAGER_APP_HTML = prevAppHtml;
+    }
+    await sb.cleanup();
+  }
+});
+
+test('open_project_manager and app_get_state return count-only cruft while app_get_cruft_details loads full details', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const htmlPath = path.join(sb.rootDir, 'app.html');
+    await fs.writeFile(htmlPath, '<!doctype html><html><body>OK</body></html>');
+
+    const active = await createGitRepoWithWorktree(sb, 'svc', 'env_active', { withRemote: true });
+    const orphan = await createGitRepoWithWorktree(sb, 'orphan-svc', 'orphan_wt', {
+      withRemote: true,
+    });
+    await fs.writeFile(path.join(orphan.worktreePath, 'dirty.txt'), 'uncommitted');
+
+    const backupFile = path.join(sb.projectsDir, 'p1.json.bak.123456');
+    const emptyDir = path.join(sb.worktreesDir, 'empty-cruft-dir');
+    await fs.writeFile(backupFile, '{}');
+    await fs.mkdir(emptyDir, { recursive: true });
+
+    await writeProjectJson(sb.projectsDir, 'p1.json', {
+      id: 'p1',
+      name: 'svc',
+      projectResources: {
+        resources: [
+          { gitFolder: { folderUri: pathToFileUri(active.repoPath), defaultBranch: 'main' } },
+        ],
+      },
+      environments: {
+        environments: [
+          {
+            id: 'e1',
+            name: 'env_active',
+            resources: { resources: [{ folderUri: pathToFileUri(active.worktreePath) }] },
+          },
+        ],
+      },
+    });
+
+    const conn = await connectTestPair({
+      projectsDir: sb.projectsDir,
+      worktreesDir: sb.worktreesDir,
+      appHtmlPath: htmlPath,
+    });
+
+    try {
+      const expectedCounts = {
+        unreferencedWorktrees: 1,
+        backupFiles: 1,
+        emptyDirs: 1,
+        total: 3,
+      };
+
+      const openRes = await conn.client.callTool({ name: 'open_project_manager', arguments: {} });
+      assert.equal(openRes.isError ?? false, false);
+      assert.equal(openRes.structuredContent.summary.cruftCount, 3);
+      assert.deepEqual(openRes.structuredContent.initialState.cruft, {
+        unreferencedWorktrees: [],
+        backupFiles: [],
+        emptyDirs: [],
+        counts: expectedCounts,
+        detailsLoaded: false,
+      });
+
+      const stateRes = await conn.client.callTool({ name: 'app_get_state', arguments: {} });
+      assert.equal(stateRes.isError ?? false, false);
+      assert.equal(stateRes.structuredContent.summary.cruftCount, 3);
+      assert.deepEqual(stateRes.structuredContent.cruft, {
+        unreferencedWorktrees: [],
+        backupFiles: [],
+        emptyDirs: [],
+        counts: expectedCounts,
+        detailsLoaded: false,
+      });
+
+      const detailsRes = await conn.client.callTool({
+        name: 'app_get_cruft_details',
+        arguments: {},
+      });
+      assert.equal(detailsRes.isError ?? false, false);
+      assert.equal(detailsRes.structuredContent.detailsLoaded, true);
+      assert.deepEqual(detailsRes.structuredContent.counts, expectedCounts);
+      assert.equal(detailsRes.structuredContent.unreferencedWorktrees.length, 1);
+      assert.equal(detailsRes.structuredContent.unreferencedWorktrees[0].envDirName, 'orphan_wt');
+      assert.equal(detailsRes.structuredContent.unreferencedWorktrees[0].state, 'dirty');
+      assert.equal(detailsRes.structuredContent.backupFiles.length, 1);
+      assert.equal(detailsRes.structuredContent.backupFiles[0].name, 'p1.json.bak.123456');
+      assert.equal(detailsRes.structuredContent.emptyDirs.length, 1);
+      assert.equal(detailsRes.structuredContent.emptyDirs[0].name, 'empty-cruft-dir');
     } finally {
       await conn.close();
     }

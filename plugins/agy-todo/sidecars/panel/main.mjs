@@ -3,11 +3,13 @@ import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  attachHttpRouter,
   createMockPreloadScript,
   hasSidecarEnv,
   isDirectExecution,
   isTokenValid,
   readRequestBody,
+  sendGzippableResponse,
 } from '@agy/sidecar-server';
 
 import { NotFoundError, ValidationError, createStore } from './store.mjs';
@@ -35,6 +37,11 @@ const STATIC_ROUTES = [
     contentType: 'application/javascript; charset=utf-8',
   },
   {
+    path: '/board.js',
+    file: 'board.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
+  {
     path: '/vendor/sidecar-ui.js',
     file: 'vendor/sidecar-ui.js',
     contentType: 'application/javascript; charset=utf-8',
@@ -46,48 +53,15 @@ const STATIC_ROUTES = [
   },
 ];
 
-const STANDALONE_THEME_PRESETS = {
-  light: {
-    '--background': '#f7f7f8',
-    '--foreground': '#1d1f21',
-    '--card': '#ffffff',
-    '--card-border': 'rgba(0, 0, 0, 0.10)',
-    '--border': 'rgba(0, 0, 0, 0.08)',
-    '--primary': '#007acc',
-    '--primary-foreground': '#ffffff',
-    '--secondary': '#e6e7e9',
-    '--secondary-foreground': '#3d4348',
-    '--muted': '#eff0f1',
-    '--muted-foreground': '#5d676f',
-    '--placeholder': '#9da5ab',
-    '--error': '#cb3d3d',
-    '--ring': 'rgba(0, 122, 204, 0.70)',
-    '--font-family':
-      '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-    '--editor-font-family':
-      '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-  },
-  dark: {
-    '--background': '#111318',
-    '--foreground': '#e5e7eb',
-    '--card': '#181b22',
-    '--card-border': 'rgba(255, 255, 255, 0.10)',
-    '--border': 'rgba(255, 255, 255, 0.08)',
-    '--primary': '#3b9eff',
-    '--primary-foreground': '#0b1017',
-    '--secondary': '#232732',
-    '--secondary-foreground': '#c7ccd4',
-    '--muted': '#1c2029',
-    '--muted-foreground': '#949ba6',
-    '--placeholder': '#69707d',
-    '--error': '#ef6461',
-    '--ring': 'rgba(59, 158, 255, 0.70)',
-    '--font-family':
-      '"Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-    '--editor-font-family':
-      '"Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-  },
-};
+function pickDefined(source, keys) {
+  const out = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) {
+      out[key] = source[key];
+    }
+  }
+  return out;
+}
 
 function readPublicAsset(filename) {
   return readFileSync(join(PUBLIC_DIR, filename), 'utf8');
@@ -144,7 +118,12 @@ export function createApiRoutes(
     {
       method: 'POST',
       path: '/api/todos/add',
-      handler: (d) => store.addTodo(d.workspaceUri, d.text),
+      handler: (d) => {
+        const opts = pickDefined(d, ['description', 'laneId', 'lane']);
+        return Object.keys(opts).length > 0
+          ? store.addTodo(d.workspaceUri, d.text, opts)
+          : store.addTodo(d.workspaceUri, d.text);
+      },
     },
     {
       method: 'POST',
@@ -154,7 +133,33 @@ export function createApiRoutes(
     {
       method: 'POST',
       path: '/api/todos/update',
-      handler: (d) => store.updateTodo(d.workspaceUri, d.id, d.text),
+      handler: (d) => {
+        const patch = pickDefined(d, ['text', 'description', 'laneId', 'lane']);
+        return store.updateTodo(d.workspaceUri, d.id, patch);
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/todos/move',
+      handler: (d) =>
+        store.moveTodo(d.workspaceUri, d.id, d.laneId !== undefined ? d.laneId : d.lane, d.index),
+    },
+    {
+      method: 'POST',
+      path: '/api/board/configure',
+      handler: async (d) => {
+        const config = pickDefined(d, [
+          'mode',
+          'addLane',
+          'renameLane',
+          'reorderLanes',
+          'deleteLane',
+          'setDoneLane',
+          'lanes',
+        ]);
+        const { scratchpad, migratedCount } = await store.configureBoard(d.workspaceUri, config);
+        return migratedCount > 0 ? { ...scratchpad, migratedCount } : scratchpad;
+      },
     },
     {
       method: 'POST',
@@ -329,30 +334,29 @@ function hasJsonContentType(req) {
   return mediaType === 'application/json';
 }
 
-function startStandaloneServer(store, port, fileStore, editorRunner, uiToken) {
+function sendJson(req, res, statusCode, payload) {
+  sendGzippableResponse(req, res, {
+    statusCode,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '') {
   const sessionToken =
     uiToken || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
-  const standalonePreloadJs = createMockPreloadScript({
+  const mockPreloadJs = createMockPreloadScript({
     token: sessionToken,
-    includeUi: false,
-    includeAuth: false,
-    themePresets: STANDALONE_THEME_PRESETS,
+    includeUi: true,
+    includeAuth: true,
   });
+
   const staticHandlers = new Map();
   for (const route of STATIC_ROUTES) {
     staticHandlers.set(route.path, () =>
       buildResponse(null, 200, route.contentType, readPublicAsset(route.file)),
     );
   }
-  staticHandlers.set('/preload.js', () => ({
-    status: 200,
-    contentType: 'application/javascript; charset=utf-8',
-    headers: {
-      'Cache-Control': 'no-store',
-      'Cross-Origin-Resource-Policy': 'same-origin',
-    },
-    body: standalonePreloadJs,
-  }));
 
   const apiHandlers = new Map();
   for (const route of createApiRoutes(store, null, fileStore, editorRunner)) {
@@ -362,108 +366,140 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken) {
     apiHandlers.get(route.path).set(route.method, route.handler);
   }
 
-  const server = createServer(async (req, res) => {
-    try {
+  const server = createServer();
+  attachHttpRouter(server, {
+    fallbackHandler: (req, res) => {
       const addr = server.address();
       const boundPort = addr && typeof addr === 'object' ? addr.port : port;
       const url = new URL(req.url || '/', `http://${BIND_HOST}:${boundPort}`);
-
-      if (req.method === 'GET' && staticHandlers.has(url.pathname)) {
-        const result = staticHandlers.get(url.pathname)();
-        res.writeHead(result.status, {
-          'Content-Type': result.contentType,
-          ...(result.headers || {}),
+      const method = (req.method || 'GET').toUpperCase();
+      if (method === 'GET' && url.pathname === '/preload.js') {
+        sendGzippableResponse(req, res, {
+          statusCode: 200,
+          headers: {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+          },
+          body: mockPreloadJs,
         });
-        res.end(result.body);
         return;
       }
+      sendJson(req, res, 404, { error: 'Not Found' });
+    },
+    handler: async (req, res, resolvedFallback) => {
+      try {
+        const addr = server.address();
+        const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+        const url = new URL(req.url || '/', `http://${BIND_HOST}:${boundPort}`);
+        const method = (req.method || 'GET').toUpperCase();
 
-      if (url.pathname.startsWith('/api/')) {
-        if (!isAllowedHostAndOrigin(req, boundPort)) {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Forbidden' }));
+        if (url.pathname.startsWith('/api/')) {
+          if (!isAllowedHostAndOrigin(req, boundPort)) {
+            sendJson(req, res, 403, { error: 'Forbidden' });
+            return;
+          }
+
+          if (!isTokenValid(req, url, sessionToken)) {
+            sendJson(req, res, 401, { error: 'Unauthorized' });
+            return;
+          }
+        } else if (method !== 'GET' && !isTokenValid(req, url, sessionToken)) {
+          sendJson(req, res, 401, { error: 'Unauthorized' });
           return;
         }
 
-        if (!isTokenValid(req, url, sessionToken)) {
-          res.writeHead(401, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Unauthorized' }));
-          return;
-        }
-      }
-
-      if (apiHandlers.has(url.pathname)) {
-        const methodMap = apiHandlers.get(url.pathname);
-        if (!methodMap.has(req.method)) {
-          res.writeHead(405, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Method Not Allowed' }));
-          return;
-        }
-
-        const contentLength = Number(req.headers['content-length']);
-        const hasDeclaredBody =
-          (Number.isFinite(contentLength) && contentLength > 0) ||
-          Boolean(req.headers['transfer-encoding']);
-        if (req.method === 'POST' && hasDeclaredBody && !hasJsonContentType(req)) {
-          res.writeHead(415, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Unsupported Media Type' }));
+        if (staticHandlers.has(url.pathname)) {
+          if (method !== 'GET') {
+            sendJson(req, res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          const result = staticHandlers.get(url.pathname)();
+          sendGzippableResponse(req, res, {
+            statusCode: result.status,
+            headers: { 'Content-Type': result.contentType },
+            body: result.body,
+          });
           return;
         }
 
-        const data = {};
-        if (req.method === 'GET' || url.searchParams.size > 0) {
-          for (const [key, value] of url.searchParams.entries()) {
-            if (key.toLowerCase() !== 'token') {
-              data[key] = value;
+        if (apiHandlers.has(url.pathname)) {
+          const methodMap = apiHandlers.get(url.pathname);
+          if (!methodMap.has(method)) {
+            sendJson(req, res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+
+          const contentLength = Number(req.headers['content-length']);
+          const hasDeclaredBody =
+            (Number.isFinite(contentLength) && contentLength > 0) ||
+            Boolean(req.headers['transfer-encoding']);
+          if (method === 'POST' && hasDeclaredBody && !hasJsonContentType(req)) {
+            sendJson(req, res, 415, { error: 'Unsupported Media Type' });
+            return;
+          }
+
+          const data = {};
+          if (method === 'GET' || url.searchParams.size > 0) {
+            for (const [key, value] of url.searchParams.entries()) {
+              if (key.toLowerCase() !== 'token') {
+                data[key] = value;
+              }
             }
           }
-        }
 
-        let rawBody;
-        try {
-          rawBody = await readRequestBody(req, { maxBytes: MAX_REQUEST_BODY_BYTES });
-        } catch (err) {
-          if (err?.statusCode === 413) {
-            res.writeHead(413, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: err.message }));
-            return;
-          }
-          throw err;
-        }
-        if (rawBody.trim() !== '') {
-          if (req.method === 'POST' && !hasJsonContentType(req)) {
-            res.writeHead(415, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Unsupported Media Type' }));
-            return;
-          }
-          let parsed;
+          let rawBody;
           try {
-            parsed = JSON.parse(rawBody);
-          } catch {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Invalid JSON body' }));
-            return;
+            rawBody = await readRequestBody(req, { maxBytes: MAX_REQUEST_BODY_BYTES });
+          } catch (err) {
+            if (err?.statusCode === 413) {
+              sendJson(req, res, 413, { error: err.message });
+              return;
+            }
+            throw err;
           }
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Request body must be a JSON object' }));
-            return;
+          if (rawBody.trim() !== '') {
+            if (method === 'POST' && !hasJsonContentType(req)) {
+              sendJson(req, res, 415, { error: 'Unsupported Media Type' });
+              return;
+            }
+            let parsed;
+            try {
+              parsed = JSON.parse(rawBody);
+            } catch {
+              sendJson(req, res, 400, { error: 'Invalid JSON body' });
+              return;
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              sendJson(req, res, 400, { error: 'Request body must be a JSON object' });
+              return;
+            }
+            Object.assign(data, parsed);
           }
-          Object.assign(data, parsed);
+
+          const result = await methodMap.get(method)(data);
+          sendGzippableResponse(req, res, {
+            statusCode: result.status,
+            headers: { 'Content-Type': result.contentType },
+            body: result.body,
+          });
+          return;
         }
 
-        const result = await methodMap.get(req.method)(data);
-        res.writeHead(result.status, { 'Content-Type': result.contentType });
-        res.end(result.body);
-        return;
-      }
+        if (typeof resolvedFallback === 'function') {
+          resolvedFallback(req, res);
+          return;
+        }
 
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Not Found' }));
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err?.message || 'Internal Server Error' }));
-    }
+        sendJson(req, res, 404, { error: 'Not Found' });
+      } catch (err) {
+        if (!res.headersSent) {
+          sendJson(req, res, 500, { error: err?.message || 'Internal Server Error' });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      }
+    },
   });
 
   return new Promise((resolveServer, rejectServer) => {
@@ -532,7 +568,6 @@ export async function startServer(options = {}) {
     (process.env.PORT !== undefined && process.env.PORT !== ''
       ? Number(process.env.PORT)
       : DEFAULT_STANDALONE_PORT);
-
   const uiToken =
     options.uiToken || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
 

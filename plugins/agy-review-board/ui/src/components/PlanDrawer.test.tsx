@@ -146,6 +146,81 @@ describe('PlanDrawer', () => {
     expect(targetHeading?.getAttribute('data-anchor-match')).toBe('true');
     expect(scrollSpy).toHaveBeenCalledTimes(1);
     expect(scrollSpy.mock.instances[0]).toBe(targetHeading);
+    expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+  });
+
+  it('uses behavior: "auto" when prefers-reduced-motion: reduce matches and "smooth" otherwise', async () => {
+    const markdown = ['# Plan', '', '## Task 2: Accessibility'].join('\n');
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollSpy,
+    });
+
+    const originalMatchMedia = window.matchMedia;
+    let reducedMotion = true;
+    const matchMediaMock = vi.fn((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)' ? reducedMotion : false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: matchMediaMock,
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <PlanDrawer
+            open
+            onClose={vi.fn()}
+            artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+            activeArtifact="implementation_plan.md"
+            content={markdown}
+            loading={false}
+            targetAnchor="task-2-accessibility"
+            swarm={null}
+            onSelectArtifact={vi.fn()}
+          />,
+        );
+      });
+
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(scrollSpy).toHaveBeenLastCalledWith({ behavior: 'auto', block: 'start' });
+
+      reducedMotion = false;
+      await act(async () => {
+        root.render(
+          <PlanDrawer
+            open
+            onClose={vi.fn()}
+            artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+            activeArtifact="implementation_plan.md"
+            content={`${markdown}\n\n## Task 3: Motion`}
+            loading={false}
+            targetAnchor="task-3-motion"
+            swarm={null}
+            onSelectArtifact={vi.fn()}
+          />,
+        );
+      });
+
+      expect(scrollSpy).toHaveBeenCalledTimes(2);
+      expect(scrollSpy).toHaveBeenLastCalledWith({ behavior: 'smooth', block: 'start' });
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+    }
   });
 
   it('resolves targetAnchor via Task <N> from swarm.briefs and substring fallback when exact slug is absent', async () => {
@@ -346,5 +421,43 @@ describe('PlanDrawer', () => {
       retryBtn!.click();
     });
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('dismisses on Escape key and backdrop click without dismissing on drawer content clicks', async () => {
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={onClose}
+          artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content="# Plan"
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    const drawer = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    const backdrop = drawer.parentElement!;
+
+    await act(async () => {
+      drawer.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      backdrop.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 });
