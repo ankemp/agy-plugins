@@ -149,10 +149,14 @@ async function fetchJson(baseUrl, path, options) {
   return { status: res.status, headers: res.headers, data };
 }
 
-function postJson(baseUrl, path, payload) {
+function postJson(baseUrl, path, payload, token) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) {
+    headers['X-Sidecar-Token'] = token;
+  }
   return fetchJson(baseUrl, path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
   });
 }
@@ -348,7 +352,10 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   const workspaceUri = pathToFileURL(workspaceDir).href;
   const handle = await startServer({ port: 0, dataDir });
   t.after(() => handle.close());
+  assert.equal(typeof handle.uiToken, 'string');
+  assert.ok(handle.uiToken.length > 0);
   const baseUrl = `http://127.0.0.1:${handle.port}`;
+  const authedPost = (path, payload) => postJson(baseUrl, path, payload, handle.uiToken);
 
   // Initial GET
   const initial = await fetchJson(
@@ -362,7 +369,7 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   assert.equal(initial.data.notes, '');
 
   // Add link (auto-prefix http:// for localhost)
-  const linkRes = await postJson(baseUrl, '/api/links/add', {
+  const linkRes = await authedPost('/api/links/add', {
     workspaceUri,
     label: 'Local API',
     url: 'localhost:4800/health',
@@ -373,16 +380,16 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   const linkId = linkRes.data.links[0].id;
 
   // Add two todos
-  const t1 = await postJson(baseUrl, '/api/todos/add', { workspaceUri, text: 'First task' });
+  const t1 = await authedPost('/api/todos/add', { workspaceUri, text: 'First task' });
   assert.equal(t1.status, 200);
-  const t2 = await postJson(baseUrl, '/api/todos/add', { workspaceUri, text: 'Second task' });
+  const t2 = await authedPost('/api/todos/add', { workspaceUri, text: 'Second task' });
   assert.equal(t2.status, 200);
   assert.equal(t2.data.todos.length, 2);
   const id1 = t2.data.todos[0].id;
   const id2 = t2.data.todos[1].id;
 
   // Toggle first todo
-  const toggled = await postJson(baseUrl, '/api/todos/toggle', {
+  const toggled = await authedPost('/api/todos/toggle', {
     workspaceUri,
     id: id1,
     done: true,
@@ -391,7 +398,7 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   assert.equal(toggled.data.todos[0].done, true);
 
   // Update second todo
-  const updated = await postJson(baseUrl, '/api/todos/update', {
+  const updated = await authedPost('/api/todos/update', {
     workspaceUri,
     id: id2,
     text: 'Second task edited',
@@ -400,13 +407,13 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   assert.equal(updated.data.todos[1].text, 'Second task edited');
 
   // Clear done
-  const cleared = await postJson(baseUrl, '/api/todos/clear-done', { workspaceUri });
+  const cleared = await authedPost('/api/todos/clear-done', { workspaceUri });
   assert.equal(cleared.status, 200);
   assert.equal(cleared.data.todos.length, 1);
   assert.equal(cleared.data.todos[0].id, id2);
 
   // Delete remaining todo
-  const deletedTodo = await postJson(baseUrl, '/api/todos/delete', {
+  const deletedTodo = await authedPost('/api/todos/delete', {
     workspaceUri,
     id: id2,
   });
@@ -414,7 +421,7 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   assert.equal(deletedTodo.data.todos.length, 0);
 
   // Delete link
-  const deletedLink = await postJson(baseUrl, '/api/links/delete', {
+  const deletedLink = await authedPost('/api/links/delete', {
     workspaceUri,
     id: linkId,
   });
@@ -422,7 +429,7 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   assert.equal(deletedLink.data.links.length, 0);
 
   // Save notes & re-read
-  const savedNotes = await postJson(baseUrl, '/api/notes', {
+  const savedNotes = await authedPost('/api/notes', {
     workspaceUri,
     notes: 'Check Redis TLS before deploy',
   });
@@ -437,7 +444,7 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   assert.equal(reloaded.data.notes, 'Check Redis TLS before deploy');
 
   // Error mappings: 400 and 404
-  const badUrl = await postJson(baseUrl, '/api/links/add', {
+  const badUrl = await authedPost('/api/links/add', {
     workspaceUri,
     label: 'XSS',
     url: 'javascript:alert(1)',
@@ -449,7 +456,7 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   assert.equal(missingWorkspace.status, 400);
   assert.ok(missingWorkspace.data?.error);
 
-  const missingTodo = await postJson(baseUrl, '/api/todos/toggle', {
+  const missingTodo = await authedPost('/api/todos/toggle', {
     workspaceUri,
     id: 'tod_does_not_exist',
   });
@@ -564,6 +571,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   });
   t.after(() => handle.close());
   const baseUrl = `http://127.0.0.1:${handle.port}`;
+  const authedPost = (path, payload) => postJson(baseUrl, path, payload, handle.uiToken);
   const workspaceUri = pathToFileURL(workspaceDir).href;
 
   // Initial GET /api/files for global scope
@@ -574,7 +582,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(initialGlobal.data.settings.defaultEditor, 'system');
 
   // Save inline UTF-8 + duplicate auto-rename in project scope
-  const s1 = await postJson(baseUrl, '/api/files/save', {
+  const s1 = await authedPost('/api/files/save', {
     scope: 'project',
     workspaceUri,
     filename: 'spec.md',
@@ -583,7 +591,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(s1.status, 200);
   assert.equal(s1.data.savedFile.name, 'spec.md');
 
-  const s2 = await postJson(baseUrl, '/api/files/save', {
+  const s2 = await authedPost('/api/files/save', {
     scope: 'project',
     workspaceUri,
     filename: 'spec.md',
@@ -594,7 +602,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
 
   // Save base64 binary in project scope
   const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const sBin = await postJson(baseUrl, '/api/files/save', {
+  const sBin = await authedPost('/api/files/save', {
     scope: 'project',
     workspaceUri,
     filename: 'logo.png',
@@ -615,7 +623,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(projList.data.settings.defaultEditor, 'system');
 
   // Import by path into global
-  const imp = await postJson(baseUrl, '/api/files/import', {
+  const imp = await authedPost('/api/files/import', {
     scope: 'global',
     sourcePath: externalFile,
   });
@@ -623,11 +631,11 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(imp.data.savedFile.name, 'external.md');
 
   // Settings + Open (default and override)
-  const setRes = await postJson(baseUrl, '/api/settings', { defaultEditor: 'subl' });
+  const setRes = await authedPost('/api/settings', { defaultEditor: 'subl' });
   assert.equal(setRes.status, 200);
   assert.equal(setRes.data.settings.defaultEditor, 'subl');
 
-  const openDefault = await postJson(baseUrl, '/api/files/open', {
+  const openDefault = await authedPost('/api/files/open', {
     scope: 'global',
     filename: 'external.md',
   });
@@ -635,7 +643,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(openedCalls.length, 1);
   assert.equal(openedCalls[0].opts.editor, 'subl');
 
-  const openOverride = await postJson(baseUrl, '/api/files/open', {
+  const openOverride = await authedPost('/api/files/open', {
     scope: 'global',
     filename: 'external.md',
     editor: 'code',
@@ -644,7 +652,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(openedCalls.length, 2);
   assert.equal(openedCalls[1].opts.editor, 'code');
 
-  const openCustom = await postJson(baseUrl, '/api/files/open', {
+  const openCustom = await authedPost('/api/files/open', {
     scope: 'global',
     filename: 'external.md',
     editor: 'custom',
@@ -656,7 +664,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(openedCalls[2].opts.customCommand, 'nvim -R');
 
   // Rename + Delete
-  const ren = await postJson(baseUrl, '/api/files/rename', {
+  const ren = await authedPost('/api/files/rename', {
     scope: 'global',
     filename: 'external.md',
     newFilename: 'renamed.md',
@@ -664,7 +672,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(ren.status, 200);
   assert.equal(ren.data.renamedFile.name, 'renamed.md');
 
-  const del = await postJson(baseUrl, '/api/files/delete', {
+  const del = await authedPost('/api/files/delete', {
     scope: 'global',
     filename: 'renamed.md',
   });
@@ -673,7 +681,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
 
   // Symlink escape inside managed directory is rejected with 400 and never invokes editorRunner
   symlinkSync(outsideSecret, join(dataDir, 'files', 'global', 'escape.txt'));
-  const openEscape = await postJson(baseUrl, '/api/files/open', {
+  const openEscape = await authedPost('/api/files/open', {
     scope: 'global',
     filename: 'escape.txt',
   });
@@ -681,14 +689,14 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   assert.equal(openedCalls.length, 3);
 
   // Error mappings: 400 traversal, 400 >10 MB decoded payload, 404 missing file/import, 413 >16 MB body
-  const bad = await postJson(baseUrl, '/api/files/save', {
+  const bad = await authedPost('/api/files/save', {
     scope: 'global',
     filename: '../evil.md',
     content: 'x',
   });
   assert.equal(bad.status, 400);
 
-  const tooBigDecoded = await postJson(baseUrl, '/api/files/save', {
+  const tooBigDecoded = await authedPost('/api/files/save', {
     scope: 'global',
     filename: 'huge.txt',
     content: 'a'.repeat(10 * 1024 * 1024 + 1),
@@ -696,13 +704,13 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   });
   assert.equal(tooBigDecoded.status, 400);
 
-  const missingDelete = await postJson(baseUrl, '/api/files/delete', {
+  const missingDelete = await authedPost('/api/files/delete', {
     scope: 'global',
     filename: 'nope.md',
   });
   assert.equal(missingDelete.status, 404);
 
-  const missingImport = await postJson(baseUrl, '/api/files/import', {
+  const missingImport = await authedPost('/api/files/import', {
     scope: 'global',
     sourcePath: join(root, 'does-not-exist.md'),
   });
@@ -715,7 +723,7 @@ test('standalone files API routes handle save, list, import, rename, open, delet
   });
   const overLimitRes = await fetchJson(baseUrl, '/api/files/save', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': handle.uiToken },
     body: oversizedBody,
   });
   assert.equal(overLimitRes.status, 413);
@@ -919,6 +927,25 @@ test('standalone mode enforces uiToken on non-GET routes and bakes token into /p
     headers: { 'X-Sidecar-Token': 'secret-tok' },
   });
   assert.equal(staticMethod.status, 405);
+
+  // Omitted or empty uiToken in standalone mode auto-generates a non-empty token and fails closed on unauthenticated POSTs
+  const autoHandle = await startServer({ port: 0, dataDir, uiToken: '' });
+  t.after(() => autoHandle.close());
+  assert.equal(typeof autoHandle.uiToken, 'string');
+  assert.ok(autoHandle.uiToken.length > 0);
+  const autoBaseUrl = `http://127.0.0.1:${autoHandle.port}`;
+  const autoUnauth = await postJson(autoBaseUrl, '/api/todos/add', {
+    workspaceUri,
+    text: 'Blocked without generated token',
+  });
+  assert.equal(autoUnauth.status, 401);
+  const autoAuthed = await postJson(
+    autoBaseUrl,
+    '/api/todos/add',
+    { workspaceUri, text: 'Allowed with generated token' },
+    autoHandle.uiToken,
+  );
+  assert.equal(autoAuthed.status, 200);
 });
 
 test('standalone mode compresses large responses with gzip and sets Vary: Accept-Encoding', async (t) => {
@@ -981,9 +1008,10 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     t.after(() => handle.close());
     assert.equal(handle.mode, mode);
     const baseUrl = `http://127.0.0.1:${handle.port}`;
+    const authedPost = (path, payload) => postJson(baseUrl, path, payload, handle.uiToken);
 
     // Add card with description and laneId (keeps mode: 'list' until explicitly switched)
-    const addA = await postJson(baseUrl, '/api/todos/add', {
+    const addA = await authedPost('/api/todos/add', {
       workspaceUri,
       text: 'Card A',
       description: 'First details',
@@ -996,7 +1024,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     const idA = addA.data.todos[0].id;
 
     // Add card via lane title alias
-    const addB = await postJson(baseUrl, '/api/todos/add', {
+    const addB = await authedPost('/api/todos/add', {
       workspaceUri,
       text: 'Card B',
       lane: 'In Progress',
@@ -1007,7 +1035,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     const idB = cardB.id;
 
     // Partial update: updating text omits undefined description/laneId without wiping them
-    const patchText = await postJson(baseUrl, '/api/todos/update', {
+    const patchText = await authedPost('/api/todos/update', {
       workspaceUri,
       id: idA,
       text: 'Card A renamed',
@@ -1019,7 +1047,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     assert.equal(cardAAfterText.laneId, 'lane_review');
 
     // Partial update: updating description & laneId preserves text
-    const patchDescLane = await postJson(baseUrl, '/api/todos/update', {
+    const patchDescLane = await authedPost('/api/todos/update', {
       workspaceUri,
       id: idA,
       description: 'Updated **Markdown**',
@@ -1032,7 +1060,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     assert.equal(cardAAfterPatch.laneId, 'lane_in_progress');
 
     // Move card intra-lane to index 0 (Card B before Card A)
-    const movedIntra = await postJson(baseUrl, '/api/todos/move', {
+    const movedIntra = await authedPost('/api/todos/move', {
       workspaceUri,
       id: idA,
       laneId: 'lane_in_progress',
@@ -1045,7 +1073,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     assert.equal(mB.order, 1);
 
     // Move card to Done lane syncs done: true
-    const movedDone = await postJson(baseUrl, '/api/todos/move', {
+    const movedDone = await authedPost('/api/todos/move', {
       workspaceUri,
       id: idB,
       laneId: 'lane_done',
@@ -1057,7 +1085,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     assert.ok(dB.doneAt);
 
     // Move card with invalid non-integer index -> 400
-    const badIndex = await postJson(baseUrl, '/api/todos/move', {
+    const badIndex = await authedPost('/api/todos/move', {
       workspaceUri,
       id: idA,
       laneId: 'lane_todo',
@@ -1075,13 +1103,13 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
       ['/api/todos/move', { workspaceUri, id: idA, laneId: null }],
       ['/api/todos/move', { workspaceUri, id: idA, laneId: null, lane: 'To Do' }],
     ]) {
-      const badNull = await postJson(baseUrl, route, body);
+      const badNull = await authedPost(route, body);
       assert.equal(badNull.status, 400, `Expected 400 for ${route} ${JSON.stringify(body)}`);
       assert.ok(badNull.data?.error);
     }
 
     // Forbidden lane id '__proto__' -> 400 on board configure
-    const badProto = await postJson(baseUrl, '/api/board/configure', {
+    const badProto = await authedPost('/api/board/configure', {
       workspaceUri,
       lanes: JSON.parse('[{"id":"__proto__","title":"Proto","role":"default"}]'),
     });
@@ -1089,7 +1117,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     assert.ok(badProto.data?.error);
 
     // Configure board: switch to kanban, add, rename, reorder, delete non-empty lane (migratedCount)
-    const cfgKanban = await postJson(baseUrl, '/api/board/configure', {
+    const cfgKanban = await authedPost('/api/board/configure', {
       workspaceUri,
       mode: 'kanban',
       addLane: 'QA',
@@ -1099,7 +1127,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     assert.equal(cfgKanban.data.migratedCount, undefined);
     assert.ok(cfgKanban.data.board.lanes.some((lane) => lane.title === 'QA'));
 
-    const delNonEmpty = await postJson(baseUrl, '/api/board/configure', {
+    const delNonEmpty = await authedPost('/api/board/configure', {
       workspaceUri,
       deleteLane: 'lane_in_progress',
     });
@@ -1112,7 +1140,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
 
     // Deleting down to the final remaining lane -> 400
     for (const lane of delNonEmpty.data.board.lanes.slice(0, -1)) {
-      const delRes = await postJson(baseUrl, '/api/board/configure', {
+      const delRes = await authedPost('/api/board/configure', {
         workspaceUri,
         deleteLane: lane.id,
       });
@@ -1123,7 +1151,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
       `/api/scratchpad?workspaceUri=${encodeURIComponent(workspaceUri)}`,
     );
     assert.equal(afterLast.data.board.lanes.length, 1);
-    const failLast = await postJson(baseUrl, '/api/board/configure', {
+    const failLast = await authedPost('/api/board/configure', {
       workspaceUri,
       deleteLane: afterLast.data.board.lanes[0].id,
     });
@@ -1131,7 +1159,7 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     assert.ok(failLast.data?.error);
 
     // 1-lane board setDoneLane -> 400
-    const failSoloDone = await postJson(baseUrl, '/api/board/configure', {
+    const failSoloDone = await authedPost('/api/board/configure', {
       workspaceUri,
       setDoneLane: afterLast.data.board.lanes[0].id,
     });
@@ -1145,14 +1173,14 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
 
       const badJson = await fetchJson(baseUrl, '/api/board/configure', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': handle.uiToken },
         body: '{not-json',
       });
       assert.equal(badJson.status, 400);
 
       const arrayJson = await fetchJson(baseUrl, '/api/board/configure', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': handle.uiToken },
         body: '[]',
       });
       assert.equal(arrayJson.status, 400);

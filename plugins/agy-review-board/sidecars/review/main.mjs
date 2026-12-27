@@ -92,12 +92,11 @@ async function readJsonRequestBody(req, res, url, onReady) {
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
  *   },
- *   uiToken: string,
+ *   uiToken?: string,
  *   fallbackHandler?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void,
  * }} options
  */
-export function attachRouterHttpHandler(server, { router, uiToken, fallbackHandler }) {
-  assertNonEmptyUiToken(uiToken, 'attachRouterHttpHandler');
+export function attachRouterHttpHandler(server, { router, uiToken = '', fallbackHandler }) {
   return attachHttpRouter(server, {
     fallbackHandler,
     onClose: () => router.close?.(),
@@ -295,14 +294,14 @@ async function startMain() {
   const hasSidecarEnv = hasHostSidecarEnv(process.env);
 
   if (hasSidecarEnv) {
-    const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
-    if (typeof uiToken !== 'string' || uiToken.length === 0) {
-      throw new Error(
-        'ANTIGRAVITY_SIDECAR_UI_TOKEN must be set to a non-empty string in host sidecar mode',
-      );
-    }
     const { SidecarApp } = await import('sidecar_sdk');
     const app = new SidecarApp();
+    const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
+    if (!uiToken) {
+      console.warn(
+        '[review-sidecar] ANTIGRAVITY_SIDECAR_UI_TOKEN is unset or empty; non-GET API routes will fail closed with 401',
+      );
+    }
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
     let boundPort = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
 
