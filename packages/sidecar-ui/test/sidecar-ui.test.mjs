@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { describe, test } from 'node:test';
 
 import {
+  BASE_CSS_PATH,
   CLIENT_ENTRY_PATH,
   TOKENS_CSS_PATH,
   computeThemeFromColor,
@@ -309,9 +310,10 @@ describe('@agy/sidecar-ui createSidecarClient', () => {
   });
 });
 
-describe('@agy/sidecar-ui tokens.css & exports', () => {
-  test('exports valid TOKENS_CSS_PATH and CLIENT_ENTRY_PATH', () => {
+describe('@agy/sidecar-ui tokens.css, base.css & exports', () => {
+  test('exports valid TOKENS_CSS_PATH, BASE_CSS_PATH, and CLIENT_ENTRY_PATH', () => {
     assert.equal(fs.existsSync(TOKENS_CSS_PATH), true);
+    assert.equal(fs.existsSync(BASE_CSS_PATH), true);
     assert.equal(fs.existsSync(CLIENT_ENTRY_PATH), true);
   });
 
@@ -386,5 +388,54 @@ describe('@agy/sidecar-ui tokens.css & exports', () => {
     assert.match(css, /body\s*\{[^}]*background:\s*var\(--ui-bg\)\s*!important;/s);
     assert.match(css, /body\s*\{[^}]*color:\s*var\(--ui-fg\)\s*!important;/s);
     assert.match(css, /body\s*\{[^}]*font-family:\s*var\(--ui-font\)\s*!important;/s);
+  });
+
+  test('base.css defines shared column tokens, scrollbars, typography, focus, animations, skeletons, selects, and reduced motion', () => {
+    const css = fs.readFileSync(BASE_CSS_PATH, 'utf8');
+
+    // Responsive shell column tokens
+    assert.match(css, /--pad-x:\s*16px;/);
+    assert.match(css, /--col:\s*760px;/);
+    assert.match(
+      css,
+      /--inline:\s*max\(var\(--pad-x\),\s*calc\(\(100%\s*-\s*var\(--col\)\)\s*\/\s*2\)\);/,
+    );
+    assert.match(css, /@media\s*\(max-width:\s*420px\)\s*\{\s*:root\s*\{\s*--pad-x:\s*14px;/);
+
+    // Box-sizing and thin Hub scrollbars
+    assert.match(css, /box-sizing:\s*border-box;/);
+    assert.match(css, /scrollbar-width:\s*thin;/);
+    assert.ok(css.includes('::-webkit-scrollbar'));
+    assert.ok(css.includes('::-webkit-scrollbar-thumb'));
+    assert.ok(css.includes('::-webkit-scrollbar-track'));
+
+    // Base typography & font variations
+    assert.match(css, /font-variant-ligatures:\s*no-contextual;/);
+    assert.match(css, /font-variation-settings:\s*"ROND"\s*0,\s*"slnt"\s*0,\s*"wdth"\s*92;/);
+    assert.match(css, /font-variation-settings:\s*"ROND"\s*20,\s*"slnt"\s*0,\s*"wdth"\s*100;/);
+    assert.ok(css.includes('.empty-title'));
+    assert.ok(css.includes('.mono'));
+
+    // Form resets, focus ring, selection
+    assert.match(css, /button,\s*input,\s*select,\s*textarea\s*\{[^}]*font:\s*inherit;/s);
+    assert.match(css, /:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--ui-ring\);/s);
+    assert.ok(css.includes('::selection'));
+
+    // Shared animations, skeleton, and borderless select primitives
+    assert.match(css, /@keyframes\s+ping\b/);
+    assert.match(css, /@keyframes\s+rise\b/);
+    assert.match(css, /@keyframes\s+shimmer\b/);
+    assert.ok(css.includes('.skel'));
+    assert.ok(css.includes('.select'));
+    assert.ok(css.includes('.select select'));
+    assert.ok(css.includes('.select select.set'));
+    assert.ok(css.includes('.select::after'));
+    assert.ok(css.includes('.select option'));
+
+    // Reduced motion
+    assert.match(
+      css,
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*animation:\s*none\s*!important;[^}]*transition:\s*none\s*!important;/s,
+    );
   });
 });
