@@ -1362,7 +1362,7 @@
       to > state.doc.length ||
       from >= to ||
       typeof text !== 'string' ||
-      !Object.prototype.hasOwnProperty.call(DELIMITER_PAIRS, text)
+      !Object.hasOwn(DELIMITER_PAIRS, text)
     ) {
       return null;
     }
@@ -1436,9 +1436,21 @@
     if (!event || event.altKey || event.shiftKey) {
       return false;
     }
+    var platform = null;
+    if (typeof navigator !== 'undefined' && navigator) {
+      if (
+        navigator.userAgentData &&
+        typeof navigator.userAgentData.platform === 'string' &&
+        navigator.userAgentData.platform.length > 0
+      ) {
+        platform = navigator.userAgentData.platform;
+      } else if (typeof navigator.platform === 'string') {
+        platform = navigator.platform;
+      }
+    }
     var hasMod;
-    if (typeof navigator !== 'undefined' && typeof navigator.platform === 'string') {
-      var isMac = /Mac|iPod|iPhone|iPad/i.test(navigator.platform);
+    if (platform !== null) {
+      var isMac = /Mac|iPod|iPhone|iPad/i.test(platform);
       hasMod = isMac
         ? Boolean(event.metaKey) && !event.ctrlKey
         : Boolean(event.ctrlKey) && !event.metaKey;
@@ -1449,9 +1461,7 @@
       return false;
     }
     var key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
-    return (
-      Object.prototype.hasOwnProperty.call(CLAIMED_MOD_KEYS, key) || event.code === 'Backquote'
-    );
+    return Object.hasOwn(CLAIMED_MOD_KEYS, key) || event.code === 'Backquote';
   }
 
   function makeCommandHandler(resolvedCm, computeFn) {
