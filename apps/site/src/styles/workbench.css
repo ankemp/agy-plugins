@@ -184,6 +184,7 @@
 
 .rb-diff-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
@@ -345,13 +346,24 @@
   z-index: 1;
 }
 
-.rb-reveal-input:focus-visible + * {
-  outline: none;
-}
-
 .rb-reveal:has(.rb-reveal-input:focus-visible) {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.rb-reveal-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.45rem;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.rb-reveal-after-label {
+  color: var(--accent);
 }
 
 /* Comment handoff */
@@ -381,6 +393,13 @@
 }
 
 /* Tab 2: Todo */
+.td-toolbar-groups {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .td-counter {
   font-size: var(--text-sm);
   font-weight: 600;
@@ -445,6 +464,83 @@
 .td-task-row[data-done="true"] .td-task-text {
   color: var(--ink-muted);
   text-decoration: line-through;
+}
+
+.td-kanban {
+  margin-top: 1rem;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.85rem;
+  align-items: start;
+}
+
+.td-lane {
+  padding: 0.7rem;
+  border-radius: 10px;
+  background-color: var(--surface-subtle);
+}
+
+.td-lane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.45rem;
+  margin-bottom: 0.55rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.td-lane-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.td-lane-count {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.td-lane-cards {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.td-card {
+  padding: 0.65rem;
+  border-radius: 8px;
+  background-color: var(--surface);
+  display: grid;
+  gap: 0.45rem;
+}
+
+.td-card-text {
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.td-card-move {
+  justify-self: start;
+  min-height: 30px;
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background-color: transparent;
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.td-card-move:hover {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.td-lane-empty {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
 }
 
 .td-source-pane {
@@ -694,6 +790,64 @@
   color: var(--accent);
 }
 
+.pm-cruft {
+  margin-top: 1rem;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 0.75rem;
+}
+
+.pm-cruft-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 36px;
+  padding: 0.4rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background-color: var(--surface-subtle);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.pm-cruft-toggle:hover {
+  border-color: var(--ink-muted);
+}
+
+.pm-cruft-chevron {
+  display: inline-block;
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.pm-cruft-toggle[aria-expanded="true"] .pm-cruft-chevron {
+  transform: rotate(180deg);
+}
+
+.pm-cruft-panel {
+  margin-top: 0.65rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: 8px;
+  background-color: var(--surface-subtle);
+  font-size: var(--text-sm);
+}
+
+.pm-cruft-list {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.pm-cruft-note {
+  margin-top: 0.55rem;
+  color: var(--ink-muted);
+}
+
 .pm-purge {
   padding-top: 0.1rem;
 }
@@ -756,6 +910,12 @@
   }
 }
 
+@media (max-width: 720px) {
+  .td-kanban {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 520px) {
   .wb-segmented {
     flex-wrap: nowrap;
@@ -769,7 +929,16 @@
   }
 
   .wb-seg-btn {
-    padding-inline: 0.45rem;
+    min-height: 36px;
+    padding-inline: 0.5rem;
+  }
+
+  .td-attach-btn,
+  .td-card-move,
+  .pm-action-btn,
+  .pm-guard-cancel,
+  .pm-guard-confirm {
+    min-height: 36px;
   }
 
   .pm-purge-metrics {

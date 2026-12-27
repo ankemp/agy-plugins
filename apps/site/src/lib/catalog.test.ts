@@ -16,11 +16,11 @@ function makePlugin(name: string, overrides: Partial<CatalogPlugin> = {}): Catal
   return {
     name,
     displayName: name,
-    version: '1.0.0',
+    version: '1.1.0',
     description: `${name} description`,
-    zipUrl: `https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/${name}-v1.0.0.zip`,
+    zipUrl: `https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/${name}-v1.1.0.zip`,
     sha256: SAMPLE_SHA,
-    archiveName: `${name}-v1.0.0.zip`,
+    archiveName: `${name}-v1.1.0.zip`,
     installCommand: `precomputed ${name}`,
     logoDataUri: 'data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E',
     author: 'ankemp',
@@ -64,16 +64,16 @@ describe('catalog helpers', () => {
     const cmd = getInstallCommand({
       name: 'agy-review-board',
       zipUrl:
-        'https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-review-board-v0.4.0.zip',
+        'https://github.com/ankemp/agy-plugins/releases/download/agy-review-board-v0.5.0/agy-review-board-v0.5.0.zip',
       sha256: SAMPLE_SHA,
-      archiveName: 'agy-review-board-v0.4.0.zip',
+      archiveName: 'agy-review-board-v0.5.0.zip',
     });
 
     expect(cmd).toBe(
       [
-        'curl -fLO https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-review-board-v0.4.0.zip',
-        `echo "${SAMPLE_SHA}  agy-review-board-v0.4.0.zip" | shasum -a 256 -c -`,
-        'unzip -q agy-review-board-v0.4.0.zip -d ./agy-review-board',
+        'curl -fLO https://github.com/ankemp/agy-plugins/releases/download/agy-review-board-v0.5.0/agy-review-board-v0.5.0.zip',
+        `echo "${SAMPLE_SHA}  agy-review-board-v0.5.0.zip" | shasum -a 256 -c -`,
+        'unzip -q agy-review-board-v0.5.0.zip -d ./agy-review-board',
         'agy plugin install ./agy-review-board',
       ].join('\n'),
     );
