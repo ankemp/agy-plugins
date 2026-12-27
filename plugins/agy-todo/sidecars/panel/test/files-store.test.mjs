@@ -22,7 +22,7 @@ import {
   MAX_FILE_BYTES,
   VALID_EDITORS,
   createFileStore,
-  resolveUniqueFileName,
+  resolveUniqueFileNameAsync,
   sanitizeFileName,
 } from '../files-store.mjs';
 
@@ -271,19 +271,19 @@ test('5. Settings persistence validates defaultEditor and survives reload', asyn
   );
 });
 
-test('6. resolveUniqueFileName handles extensions, no-extension files, and dotfiles', (t) => {
+test('6. resolveUniqueFileNameAsync handles extensions, no-extension files, and dotfiles', async (t) => {
   const dir = makeTempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  assert.equal(resolveUniqueFileName(dir, 'README'), 'README');
+  assert.equal(await resolveUniqueFileNameAsync(dir, 'README'), 'README');
   writeFileSync(join(dir, 'README'), '1');
-  assert.equal(resolveUniqueFileName(dir, 'README'), 'README-2');
+  assert.equal(await resolveUniqueFileNameAsync(dir, 'README'), 'README-2');
 
   writeFileSync(join(dir, '.env'), '1');
-  assert.equal(resolveUniqueFileName(dir, '.env'), '.env-2');
+  assert.equal(await resolveUniqueFileNameAsync(dir, '.env'), '.env-2');
 
   writeFileSync(join(dir, 'archive.tar.gz'), '1');
-  assert.equal(resolveUniqueFileName(dir, 'archive.tar.gz'), 'archive.tar-2.gz');
+  assert.equal(await resolveUniqueFileNameAsync(dir, 'archive.tar.gz'), 'archive.tar-2.gz');
 });
 
 test('7. saveFile supports opt-in overwrite while preserving default unique renaming and symlink safety', async (t) => {
