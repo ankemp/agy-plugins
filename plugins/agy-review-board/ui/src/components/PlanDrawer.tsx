@@ -182,7 +182,14 @@ export function PlanDrawer({
 
     matched.setAttribute('data-anchor-match', 'true');
     if (typeof matched.scrollIntoView === 'function') {
-      matched.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      matched.scrollIntoView({
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        block: 'start',
+      });
     }
   }, [loading, open, sanitizedHtml, swarm, targetAnchor]);
 
