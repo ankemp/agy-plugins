@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeConcurrency, mapWithConcurrency } from './async-utils.mjs';
-import { resolveRealOrResolved } from './paths.mjs';
+import { resolveRealOrResolved, tryRealpath } from './paths.mjs';
 import { inspectWorktree, createRepoPathIndex, isRepoPathIndex } from './git-worktree.mjs';
 
 export const IGNORED_WORKTREE_ENTRIES = new Set(['.DS_Store', '.pnpm-store']);
@@ -77,6 +77,7 @@ async function scanBackupFiles(
  * @param {{
  *   projectsDir: string,
  *   worktreesDir: string,
+ *   worktreesRootRealpath?: string | null,
  *   referencedWorktreePaths?: Set<string>,
  *   projectRepos?: Array<{ fsPath: string | null, defaultBranch: string | null }>,
  *   repoPathIndex?: Awaited<ReturnType<typeof createRepoPathIndex>> | null,
@@ -99,6 +100,7 @@ async function scanBackupFiles(
 export async function scanCruft({
   projectsDir,
   worktreesDir,
+  worktreesRootRealpath,
   referencedWorktreePaths = new Set(),
   projectRepos = [],
   repoPathIndex = null,
@@ -215,12 +217,17 @@ export async function scanCruft({
     };
   }
 
-  const resolvedRepoPathIndex =
+  const [resolvedRepoPathIndex, resolvedWorktreesRoot] =
     worktreeCandidates.length > 0
-      ? isRepoPathIndex(repoPathIndex)
-        ? repoPathIndex
-        : await createRepoPathIndex(projectRepos)
-      : null;
+      ? await Promise.all([
+          isRepoPathIndex(repoPathIndex) ? repoPathIndex : createRepoPathIndex(projectRepos),
+          worktreesRootRealpath !== undefined
+            ? worktreesRootRealpath
+            : worktreesDir
+              ? tryRealpath(worktreesDir)
+              : null,
+        ])
+      : [null, null];
 
   const unreferencedWorktrees = await mapWithConcurrency(
     worktreeCandidates,
@@ -228,6 +235,7 @@ export async function scanCruft({
     async ({ repoDirName, envDirName, envPath }) => {
       const status = await inspectWorktreeFn(envPath, {
         worktreesDir,
+        worktreesRootRealpath: resolvedWorktreesRoot,
         projectRepos,
         repoPathIndex: resolvedRepoPathIndex,
       });

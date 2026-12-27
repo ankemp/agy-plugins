@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { assertSafeContainedPath } from './paths.mjs';
+import { assertSafeContainedPathAsync, tryRealpath } from './paths.mjs';
 import { mapPool } from './async-utils.mjs';
 
 export { mapPool };
@@ -201,9 +201,10 @@ async function sumDirectoryBytes(safeDir, concurrency = DEFAULT_FS_CONCURRENCY) 
  * Measure on-disk byte size for a candidate artifact inside antigravityDir without following symlinks.
  * @param {string} candidatePath
  * @param {string} antigravityDir
+ * @param {{ rootRealpath?: string | null }} [options]
  * @returns {Promise<number>}
  */
-export async function measureArtifactBytes(candidatePath, antigravityDir) {
+export async function measureArtifactBytes(candidatePath, antigravityDir, options) {
   let lexicalStat;
   try {
     lexicalStat = await safeLstat(candidatePath);
@@ -219,7 +220,7 @@ export async function measureArtifactBytes(candidatePath, antigravityDir) {
   }
 
   try {
-    const safePath = assertSafeContainedPath(candidatePath, antigravityDir);
+    const safePath = await assertSafeContainedPathAsync(candidatePath, antigravityDir, options);
     if (lexicalStat.isFile()) {
       return lexicalStat.size;
     }
@@ -239,9 +240,10 @@ export async function measureArtifactBytes(candidatePath, antigravityDir) {
  * Compute total on-disk byte size across conversations, annotations, presence locks, and brain dirs.
  * @param {string} antigravityDir
  * @param {string[]} conversationIds
+ * @param {{ rootRealpath?: string | null }} [options]
  * @returns {Promise<number>}
  */
-export async function computeConversationDiskBytes(antigravityDir, conversationIds) {
+export async function computeConversationDiskBytes(antigravityDir, conversationIds, options) {
   if (!Array.isArray(conversationIds) || conversationIds.length === 0) {
     return 0;
   }
@@ -269,10 +271,16 @@ export async function computeConversationDiskBytes(antigravityDir, conversationI
     return 0;
   }
 
+  const antigravityRootRealpath =
+    options && Object.hasOwn(options, 'rootRealpath') && options.rootRealpath !== undefined
+      ? options.rootRealpath
+      : await tryRealpath(antigravityDir);
+  const containmentOpts = { rootRealpath: antigravityRootRealpath };
+
   let totalBytes = 0;
   for (const id of uniqueIds) {
     for (const candidate of buildConversationArtifactPaths(antigravityDir, id)) {
-      totalBytes += await measureArtifactBytes(candidate, antigravityDir);
+      totalBytes += await measureArtifactBytes(candidate, antigravityDir, containmentOpts);
     }
   }
 
@@ -559,14 +567,14 @@ function getOrCreateProjectSummary(map, projectId) {
   return summary;
 }
 
-async function indexSubdir(antigravityDir, subName) {
+async function indexSubdir(antigravityDir, subName, options) {
   const candidate = path.join(antigravityDir, subName);
   try {
     const stat = await safeLstat(candidate);
     if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
       return { dirPath: null, files: new Set(), entries: new Set() };
     }
-    const safeDir = assertSafeContainedPath(candidate, antigravityDir);
+    const safeDir = await assertSafeContainedPathAsync(candidate, antigravityDir, options);
     const dirents = await fs.readdir(safeDir, { withFileTypes: true });
     const files = new Set();
     const entries = new Set();
@@ -589,11 +597,13 @@ async function indexSubdir(antigravityDir, subName) {
 }
 
 async function prepareArtifactIndex(antigravityDir) {
+  const rootRealpath = await tryRealpath(antigravityDir);
+  const containmentOpts = { rootRealpath };
   const [conversations, annotations, brain, presence] = await Promise.all([
-    indexSubdir(antigravityDir, 'conversations'),
-    indexSubdir(antigravityDir, 'annotations'),
-    indexSubdir(antigravityDir, 'brain'),
-    indexSubdir(antigravityDir, 'presence'),
+    indexSubdir(antigravityDir, 'conversations', containmentOpts),
+    indexSubdir(antigravityDir, 'annotations', containmentOpts),
+    indexSubdir(antigravityDir, 'brain', containmentOpts),
+    indexSubdir(antigravityDir, 'presence', containmentOpts),
   ]);
   return { conversations, annotations, brain, presence };
 }
