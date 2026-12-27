@@ -7,11 +7,11 @@
     {
       "name": "agy-project-manager",
       "source": {
-        "url": "https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-project-manager-v0.2.1.zip",
-        "sha256": "81a478930b24eda43d6db4fc65750bd43774000fe2f243a8e376e32403ae714b"
+        "url": "https://github.com/ankemp/agy-plugins/releases/download/agy-project-manager-v0.3.0/agy-project-manager-v0.3.0.zip",
+        "sha256": "12f375ebb75ad720e3c0dc720463ac025a326d6be1ffd1d23690d0ab49db9d0d"
       },
       "description": "Inspect Antigravity projects and cleanly delete environments, git worktrees, local branches, orphans, and disk cruft.",
-      "version": "0.2.1"
+      "version": "0.3.0"
     },
     {
       "name": "agy-todo",
