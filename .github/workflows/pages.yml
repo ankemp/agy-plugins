@@ -6,8 +6,10 @@ on:
     paths:
       - 'apps/site/**'
       - 'marketplace.json'
+      - 'plugins/*/plugin.json'
       - 'plugins/*/assets/**'
       - '.github/workflows/pages.yml'
+      - 'nx.json'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
