@@ -102,16 +102,6 @@ export interface SwarmSnapshot {
   briefs: Record<string, SwarmBrief>;
 }
 
-export interface BoardEntry {
-  seq: number;
-  agent: string;
-  text: string;
-  time: string;
-  kind?: string;
-  request_id?: string;
-  channel?: string;
-}
-
 export interface CommentAnchor {
   before: string[];
   after: string[];
@@ -184,8 +174,6 @@ export interface ReviewSnapshotDataResponse {
   openRound: ReviewRound | null;
   viewed: Record<string, ViewedEntry>;
   artifacts: PlanArtifactFlags;
-  latestSeq: number;
-  deltaEntries: BoardEntry[];
 }
 
 export type ReviewSnapshotResponse = ReviewSnapshotUnchangedResponse | ReviewSnapshotDataResponse;
@@ -195,7 +183,6 @@ export interface ReviewSnapshotRequest {
   repoRoot?: string | null;
   compareRoundId?: string | null;
   compareRoundPoint?: RoundPoint;
-  sinceSeq?: number;
   etag?: string;
 }
 
@@ -204,7 +191,6 @@ export interface ReviewStreamRequest {
   repoRoot?: string | null;
   compareRoundId?: string | null;
   compareRoundPoint?: RoundPoint;
-  sinceSeq?: number;
   lastEtag?: string;
 }
 

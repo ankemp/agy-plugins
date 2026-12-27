@@ -219,7 +219,6 @@ export function App() {
 
   // Refs for SSE stream lifecycle and avoiding stale closures / race conditions.
   const etagRef = useRef<string | undefined>(undefined);
-  const sinceSeqRef = useRef<number>(0);
   const lastOkRef = useRef<number>(0);
   const requestGenRef = useRef<number>(0);
   const streamLoopRef = useRef<SseReconnectLoop | null>(null);
@@ -385,10 +384,6 @@ export function App() {
       streamLoopRef.current?.resetBackoff();
       setLiveStatus('live');
 
-      if (res.latestSeq > sinceSeqRef.current) {
-        sinceSeqRef.current = res.latestSeq;
-      }
-
       const prevRepoRoot = snapshotRef.current?.activeRepo?.repoRoot ?? null;
       const prevBaseSha = snapshotRef.current?.baseRefInfo.baseSha ?? null;
       const nextRepoRoot = res.activeRepo?.repoRoot ?? null;
@@ -433,7 +428,6 @@ export function App() {
             selectedRepoRoot,
           compareRoundId,
           compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
-          sinceSeq: sinceSeqRef.current > 0 ? sinceSeqRef.current : undefined,
         },
         controller ? { signal: controller.signal } : undefined,
       );
@@ -481,7 +475,6 @@ export function App() {
       snapshotAbortRef.current?.abort();
       snapshotAbortRef.current = null;
       etagRef.current = undefined;
-      sinceSeqRef.current = 0;
       cancelAllDiffRequests(true);
     }
 
@@ -503,7 +496,6 @@ export function App() {
             repoRoot: streamRepoRoot,
             compareRoundId,
             compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
-            sinceSeq: sinceSeqRef.current > 0 ? sinceSeqRef.current : undefined,
             lastEtag: etagRef.current,
           },
           {
