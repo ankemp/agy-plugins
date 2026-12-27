@@ -563,6 +563,180 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     expect(onClose).toHaveBeenCalledTimes(3);
   });
 
+  it('traps and restores focus and exposes role=alert, role=status, and aria-expanded in SendReviewModal', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Send Review';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const onSubmitReview = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Network failure'))
+      .mockResolvedValueOnce({
+        round: makeRound({ roundId: 'round-10', index: 10, mode: 'copy', status: 'exported' }),
+        markdown: '# Round 10',
+        dispatched: false,
+      });
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={[
+            makeComment({ id: 'c-1', body: 'Open comment' }),
+            makeComment({ id: 'c-2', body: 'Resolved comment', resolved: true }),
+          ]}
+          openRound={null}
+          onSubmitReview={onSubmitReview}
+        />,
+      );
+    });
+
+    const closeBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close modal"]',
+    )!;
+    expect(document.activeElement).toBe(closeBtn);
+
+    const toggleOtherBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('resolved / sent'),
+    )!;
+    expect(toggleOtherBtn.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => {
+      toggleOtherBtn.click();
+    });
+    expect(toggleOtherBtn.getAttribute('aria-expanded')).toBe('true');
+
+    // Trigger error to verify role="alert".
+    const quickFixBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'Quick Fix (Send to Agent)',
+    )!;
+    await act(async () => {
+      quickFixBtn.click();
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Network failure');
+
+    // Trigger copy to verify role="status".
+    const copyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'Copy Markdown',
+    )!;
+    await act(async () => {
+      copyBtn.click();
+    });
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+      'Copied Markdown to clipboard',
+    );
+
+    // Tab wrap inside modal: Shift+Tab from first -> last (quickFixBtn).
+    closeBtn.focus();
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(quickFixBtn);
+
+    // Closing modal restores focus to trigger.
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open={false}
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={[]}
+          openRound={null}
+          onSubmitReview={onSubmitReview}
+        />,
+      );
+    });
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  it('supports focus trap/restore, labeled roving tablist, and role=alert in ReclassifyRoundModal', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Close Round';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const preSha = '1111111111111111111111111111111111111111';
+    const completedSha = '3333333333333333333333333333333333333333';
+    const openRound = makeRound({
+      roundId: 'round-2',
+      index: 2,
+      status: 'open',
+      preReviewSha: preSha,
+    });
+    const completedRound = makeRound({
+      roundId: 'round-1',
+      index: 1,
+      status: 'completed',
+      preReviewSha: preSha,
+      postReviewSha: completedSha,
+      reportedShas: [completedSha],
+    });
+    const onCloseOrReclassify = vi.fn().mockRejectedValueOnce(new Error('Round update failed'));
+
+    await act(async () => {
+      root.render(
+        <ReclassifyRoundModal
+          open
+          onClose={vi.fn()}
+          openRound={openRound}
+          rounds={[completedRound, openRound]}
+          commits={[makeCommit(preSha, 'Base'), makeCommit(completedSha, 'Fix')]}
+          onCloseOrReclassify={onCloseOrReclassify}
+        />,
+      );
+    });
+
+    const tablist = container.querySelector('[role="tablist"]');
+    expect(tablist?.getAttribute('aria-label')).toBeTruthy();
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs).toHaveLength(2);
+    expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1]);
+
+    tabs[0].focus();
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs.map((t) => t.tabIndex)).toEqual([-1, 0]);
+
+    await act(async () => {
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1]);
+
+    // Trigger error to verify role="alert".
+    const submitBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'Close Round',
+    )!;
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Round update failed');
+
+    // Closing restores focus to trigger.
+    await act(async () => {
+      root.render(
+        <ReclassifyRoundModal
+          open={false}
+          onClose={vi.fn()}
+          openRound={openRound}
+          rounds={[completedRound, openRound]}
+          commits={[]}
+          onCloseOrReclassify={onCloseOrReclassify}
+        />,
+      );
+    });
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
   it('renders resolved and round badges only for otherComments when revealed', async () => {
     const comments = [
       makeComment({ id: 'c-unsent', body: 'Unsent unresolved comment' }),

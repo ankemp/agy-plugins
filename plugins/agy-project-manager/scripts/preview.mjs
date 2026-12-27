@@ -420,7 +420,45 @@ export function createPreviewRpcHandler(initialState = createPreviewFixtureState
       switch (toolName) {
         case 'app_get_state': {
           const snapshot = structuredClone(state);
+          const counts = {
+            unreferencedWorktrees: state.cruft.unreferencedWorktrees.length,
+            backupFiles: state.cruft.backupFiles.length,
+            emptyDirs: state.cruft.emptyDirs.length,
+            total:
+              state.cruft.unreferencedWorktrees.length +
+              state.cruft.backupFiles.length +
+              state.cruft.emptyDirs.length,
+          };
+          snapshot.cruft = {
+            unreferencedWorktrees: [],
+            backupFiles: [],
+            emptyDirs: [],
+            counts,
+            detailsLoaded: false,
+          };
           return makeToolResponse(msg.id, formatSummaryText(snapshot.summary), snapshot);
+        }
+        case 'app_get_cruft_details': {
+          const counts = {
+            unreferencedWorktrees: state.cruft.unreferencedWorktrees.length,
+            backupFiles: state.cruft.backupFiles.length,
+            emptyDirs: state.cruft.emptyDirs.length,
+            total:
+              state.cruft.unreferencedWorktrees.length +
+              state.cruft.backupFiles.length +
+              state.cruft.emptyDirs.length,
+          };
+          const cruft = {
+            unreferencedWorktrees: structuredClone(state.cruft.unreferencedWorktrees),
+            backupFiles: structuredClone(state.cruft.backupFiles),
+            emptyDirs: structuredClone(state.cruft.emptyDirs),
+            counts,
+            detailsLoaded: true,
+          };
+          const text =
+            `Cruft details: ${counts.total} item(s) ` +
+            `(${counts.unreferencedWorktrees} unreferenced worktrees, ${counts.backupFiles} backups, ${counts.emptyDirs} empty dirs).`;
+          return makeToolResponse(msg.id, text, cruft);
         }
         case 'app_delete_environment':
           return handleDeleteEnvironment(msg.id, args);

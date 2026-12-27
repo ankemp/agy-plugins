@@ -167,6 +167,39 @@ test('formatRelativeTime handles 360-364 days without returning 0y ago', () => {
   assert.equal(formatRelativeTime(now - 365 * 86_400_000, now), '1y ago');
 });
 
+test('filterAndSortProjects sorts names case-insensitively with base sensitivity parity and breaks timestamp ties by name', () => {
+  const mixed = [
+    { id: '1', name: 'zeta', lastUpdatedMs: 1000, lastPromptedMs: 2000 },
+    { id: '2', name: 'Alpha', lastUpdatedMs: 1000, lastPromptedMs: 2000 },
+    { id: '3', name: 'beta', lastUpdatedMs: 1000, lastPromptedMs: 2000 },
+    { id: '4', name: 'Éclair', lastUpdatedMs: 1000, lastPromptedMs: 2000 },
+    { id: '5', name: 'delta', lastUpdatedMs: 1000, lastPromptedMs: 2000 },
+    { id: '6', name: '', lastUpdatedMs: 1000, lastPromptedMs: 2000 },
+    { id: '7', name: null, lastUpdatedMs: 1000, lastPromptedMs: 2000 },
+  ];
+
+  const expectedByLocaleCompare = [...mixed]
+    .sort((a, b) =>
+      String(a.name ?? '').localeCompare(String(b.name ?? ''), undefined, {
+        sensitivity: 'base',
+      }),
+    )
+    .map((p) => p.id);
+
+  assert.deepEqual(
+    filterAndSortProjects(mixed, { sortBy: 'name' }).map((p) => p.id),
+    expectedByLocaleCompare,
+  );
+  assert.deepEqual(
+    filterAndSortProjects(mixed, { sortBy: 'last-updated' }).map((p) => p.id),
+    expectedByLocaleCompare,
+  );
+  assert.deepEqual(
+    filterAndSortProjects(mixed, { sortBy: 'last-prompted' }).map((p) => p.id),
+    expectedByLocaleCompare,
+  );
+});
+
 test('matchesQuery is exported and performs case-insensitive matching', () => {
   assert.equal(matchesQuery('', 'anything'), true);
   assert.equal(matchesQuery('foo', 'Bar', 'my-FOO-repo'), true);
