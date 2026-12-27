@@ -16,6 +16,7 @@
     "test": "nx run-many -t test",
     "typecheck": "nx run-many -t typecheck",
     "validate": "nx run-many -t validate && agy plugin validate ./marketplace.json",
+    "validate:contrast": "node scripts/check-contrast.mjs",
     "validate:strict": "nx run-many -t validate && agy plugin validate --strict ./marketplace.json",
     "plugins:link": "node scripts/link-plugins.mjs",
     "plugins:zip": "node scripts/zip-plugins.mjs",

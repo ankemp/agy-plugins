@@ -45,7 +45,7 @@
     "validate": {
       "dependsOn": ["build"],
       "cache": true,
-      "inputs": ["production", "^production"]
+      "inputs": ["default", "^production", "{workspaceRoot}/scripts/check-contrast.mjs"]
     },
     "release": {
       "cache": false

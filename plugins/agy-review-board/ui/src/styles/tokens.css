@@ -17,7 +17,7 @@
   --ui-fg: #1f2328;
   --ui-fg-2: #424a53;
   --ui-fg-muted: #59636e;
-  --ui-fg-faint: #8c959f;
+  --ui-fg-faint: #636c76;
 
   /* Borders */
   --ui-border: #d1d9e0;
@@ -94,7 +94,7 @@
   --ui-fg: #e6edf3;
   --ui-fg-2: #c9d1d9;
   --ui-fg-muted: #8b949e;
-  --ui-fg-faint: #6e7681;
+  --ui-fg-faint: #858f99;
 
   --ui-border: #30363d;
   --ui-border-subtle: #21262d;
@@ -102,7 +102,7 @@
 
   --ui-primary: #2f81f7;
   --ui-primary-hover: #58a6ff;
-  --ui-primary-fg: #ffffff;
+  --ui-primary-fg: #0d1117;
   --ui-primary-soft: rgba(47, 129, 247, 0.15);
   --ui-ring: rgba(88, 166, 255, 0.55);
 
