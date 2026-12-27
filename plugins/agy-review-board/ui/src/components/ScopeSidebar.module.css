@@ -320,45 +320,6 @@
   cursor: pointer;
 }
 
-.statusBadge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 3px;
-  font-family: var(--ui-mono);
-  font-size: 10px;
-  font-weight: 700;
-  flex-shrink: 0;
-}
-
-.statusA {
-  background: var(--ui-success-soft);
-  color: var(--ui-success);
-}
-
-.statusM {
-  background: var(--ui-warning-soft);
-  color: var(--ui-warning);
-}
-
-.statusD {
-  background: var(--ui-danger-soft);
-  color: var(--ui-danger);
-}
-
-.statusR,
-.statusC {
-  background: var(--ui-purple-soft);
-  color: var(--ui-purple);
-}
-
-.statusU {
-  background: var(--ui-fill);
-  color: var(--ui-fg-muted);
-}
-
 .fileName {
   flex: 1 1 auto;
   min-width: 0;

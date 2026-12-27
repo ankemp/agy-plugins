@@ -47,11 +47,13 @@ import { getErrorMessage, statusBadgeKey } from '../lib/format';
 import { isPreviewableRasterFile, isToggleableSvgFile } from '../lib/imageFiles';
 import { buildBaseDiffOptions } from '../lib/pierreConfig';
 import { CommentItem } from './CommentItem';
+import commentStyles from './commentPrimitives.module.css';
 import { CommentThread } from './CommentThread';
 import controls from './controls.module.css';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
 import styles from './DiffWorkspace.module.css';
 import { ImageDiffViewer } from './ImageDiffViewer';
+import statusBadges from './statusBadge.module.css';
 
 export interface ActiveBriefInfo {
   workerName: string;
@@ -235,7 +237,7 @@ function CommentComposer({
     <div className={`${styles.composerCard} ${className ?? ''}`}>
       <div className={styles.composerHeader}>{label}</div>
       <textarea
-        className={styles.composerTextarea}
+        className={`${commentStyles.textarea} ${commentStyles.textareaComposer}`}
         placeholder={placeholder}
         aria-label={label}
         value={body}
@@ -723,7 +725,9 @@ const FileDiffCard = memo(function FileDiffCard({
             {isExpanded ? '\u25be' : '\u25b8'}
           </button>
 
-          <span className={`${styles.statusBadge} ${styles[statusBadgeKey(file.status)]}`}>
+          <span
+            className={`${statusBadges.statusBadge} ${statusBadges[statusBadgeKey(file.status)]}`}
+          >
             {file.status}
           </span>
 
@@ -761,11 +765,11 @@ const FileDiffCard = memo(function FileDiffCard({
         <div className={styles.fileHeaderRight}>
           {isToggleableSvg ? (
             // biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div
-            <div className={styles.segmented} role="group" aria-label="SVG view mode">
+            <div className={controls.segmented} role="group" aria-label="SVG view mode">
               <button
                 type="button"
-                className={`${styles.segmentBtn} ${
-                  svgMode === 'preview' ? styles.segmentBtnActive : ''
+                className={`${controls.segmentBtn} ${controls.segmentBtnSm} ${
+                  svgMode === 'preview' ? controls.segmentBtnActive : ''
                 }`}
                 aria-pressed={svgMode === 'preview'}
                 onClick={() => {
@@ -780,8 +784,8 @@ const FileDiffCard = memo(function FileDiffCard({
               </button>
               <button
                 type="button"
-                className={`${styles.segmentBtn} ${
-                  svgMode === 'code' ? styles.segmentBtnActive : ''
+                className={`${controls.segmentBtn} ${controls.segmentBtnSm} ${
+                  svgMode === 'code' ? controls.segmentBtnActive : ''
                 }`}
                 aria-pressed={svgMode === 'code'}
                 onClick={() => {
