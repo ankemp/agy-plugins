@@ -1247,9 +1247,10 @@ export function createReviewRouter({
     return { conversationId, compareRoundId, compareRoundPoint };
   }
 
-  function finalizeReviewSnapshot(opts) {
+  function finalizeReviewSnapshot({ conversationId, branchState, requestEtag, streamCache }) {
     const {
-      conversationId,
+      compareRoundId,
+      compareRoundPoint,
       repos,
       activeRepo,
       baseRefInfo,
@@ -1258,10 +1259,24 @@ export function createReviewRouter({
       worktrees,
       swarmState,
       artifacts,
-      branchState,
-      streamCache = null,
-    } = opts;
-    const { openRound, etag, unchanged } = finalizeSnapshotEtag(opts, true);
+    } = streamCache;
+    const { openRound, etag, unchanged } = finalizeSnapshotEtag(
+      {
+        conversationId,
+        compareRoundId,
+        compareRoundPoint,
+        repos,
+        activeRepo,
+        baseRefInfo,
+        diffSummary,
+        worktrees,
+        swarmState,
+        artifacts,
+        branchState,
+        requestEtag,
+      },
+      true,
+    );
 
     const worktreePaths = worktrees.map((w) => w.worktreePath).filter(Boolean);
     if (unchanged) {
@@ -1325,8 +1340,9 @@ export function createReviewRouter({
     };
   }
 
-  function rebuildReviewSnapshotFromCache(data, cached) {
+  function validateReviewSnapshotCache(data, cached, { requireWorktrees = false } = {}) {
     if (!cached?.activeRepo?.repoRoot) return null;
+    if (requireWorktrees && !Array.isArray(cached.worktrees)) return null;
     const { conversationId, compareRoundId, compareRoundPoint } = parseReviewSnapshotParams(data);
 
     if (
@@ -1336,17 +1352,7 @@ export function createReviewRouter({
       return null;
     }
 
-    const {
-      repos,
-      activeRepo,
-      baseRefInfo,
-      rawCommits,
-      diffSummary,
-      worktrees,
-      swarmState,
-      artifacts,
-    } = cached;
-    const branchState = state.loadBranchState(activeRepo.repoRoot, activeRepo.branch);
+    const branchState = state.loadBranchState(cached.activeRepo.repoRoot, cached.activeRepo.branch);
     if (hasBaseStateDrifted(branchState, cached)) {
       return null;
     }
@@ -1364,63 +1370,26 @@ export function createReviewRouter({
       }
     }
 
+    return { conversationId, branchState };
+  }
+
+  function rebuildReviewSnapshotFromCache(data, cached) {
+    const validated = validateReviewSnapshotCache(data, cached);
+    if (!validated) return null;
+
     return finalizeReviewSnapshot({
-      conversationId,
-      compareRoundId,
-      compareRoundPoint,
-      repos,
-      activeRepo,
-      baseRefInfo,
-      rawCommits,
-      diffSummary,
-      worktrees,
-      swarmState,
-      artifacts,
-      branchState,
+      conversationId: validated.conversationId,
+      branchState: validated.branchState,
       requestEtag: data.etag,
       streamCache: cached,
     });
   }
 
   async function rebuildReviewSnapshotWorktreesFromCache(data, cached, { signal } = {}) {
-    if (!cached?.activeRepo?.repoRoot || !Array.isArray(cached.worktrees)) return null;
-    const { conversationId, compareRoundId, compareRoundPoint } = parseReviewSnapshotParams(data);
+    const validated = validateReviewSnapshotCache(data, cached, { requireWorktrees: true });
+    if (!validated) return null;
 
-    if (
-      compareRoundId !== cached.compareRoundId ||
-      compareRoundPoint !== cached.compareRoundPoint
-    ) {
-      return null;
-    }
-
-    const {
-      repos,
-      activeRepo,
-      baseRefInfo,
-      rawCommits,
-      diffSummary,
-      worktrees,
-      worktreeEpochs,
-      swarmState,
-      artifacts,
-    } = cached;
-    const branchState = state.loadBranchState(activeRepo.repoRoot, activeRepo.branch);
-    if (hasBaseStateDrifted(branchState, cached)) {
-      return null;
-    }
-
-    if (compareRoundId) {
-      const targetRound = branchState.rounds.find((r) => r.roundId === compareRoundId);
-      if (!targetRound) {
-        return null;
-      }
-      if (
-        (targetRound.preReviewSha ?? null) !== cached.comparedRoundPreReviewSha ||
-        (targetRound.postReviewSha ?? null) !== cached.comparedRoundPostReviewSha
-      ) {
-        return null;
-      }
-    }
+    const { activeRepo, baseRefInfo, worktrees, worktreeEpochs } = cached;
 
     const nextWorktreeEpochs = new Map();
     const settled = await Promise.all(
@@ -1466,18 +1435,8 @@ export function createReviewRouter({
     };
 
     return finalizeReviewSnapshot({
-      conversationId,
-      compareRoundId,
-      compareRoundPoint,
-      repos,
-      activeRepo,
-      baseRefInfo,
-      rawCommits,
-      diffSummary,
-      worktrees: nextWorktrees,
-      swarmState,
-      artifacts,
-      branchState,
+      conversationId: validated.conversationId,
+      branchState: validated.branchState,
       requestEtag: data.etag,
       streamCache: nextStreamCache,
     });
@@ -1661,16 +1620,6 @@ export function createReviewRouter({
 
     return finalizeReviewSnapshot({
       conversationId,
-      compareRoundId,
-      compareRoundPoint,
-      repos,
-      activeRepo,
-      baseRefInfo,
-      rawCommits,
-      diffSummary,
-      worktrees,
-      swarmState,
-      artifacts,
       branchState,
       requestEtag: data.etag,
       streamCache,
