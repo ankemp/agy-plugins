@@ -175,11 +175,6 @@
   color: var(--ui-success);
 }
 
-.pillDanger {
-  background: var(--ui-danger-soft);
-  color: var(--ui-danger);
-}
-
 /* Segmented Control (SVG Preview / Code Toggle) */
 
 .segmented {

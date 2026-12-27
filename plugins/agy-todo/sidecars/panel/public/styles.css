@@ -436,45 +436,18 @@ button {
   background: color-mix(in srgb, var(--ui-primary) 82%, #000 18%);
 }
 
-.btn-ghost,
-.ghost-btn {
+.btn-ghost {
   border-color: transparent;
   background: transparent;
   color: var(--ui-fg-muted);
 }
 
-.btn-ghost:hover,
-.ghost-btn:hover {
+.btn-ghost:hover {
   color: var(--ui-fg);
   background: var(--ui-hover);
 }
 
-.btn-ghost:active,
-.ghost-btn:active {
-  background: var(--ui-press);
-}
-
-.icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border: 0;
-  border-radius: var(--r-md);
-  background: transparent;
-  color: var(--ui-fg-muted);
-  transition:
-    background-color 0.12s ease,
-    color 0.12s ease;
-}
-
-.icon-btn:hover {
-  background: var(--ui-hover);
-  color: var(--ui-fg);
-}
-
-.icon-btn:active {
+.btn-ghost:active {
   background: var(--ui-press);
 }
 
