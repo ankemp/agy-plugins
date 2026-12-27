@@ -297,7 +297,7 @@ function registerDistFiles(staticRoutes, distDir, tryRealpathFn) {
       if (!stat.isFile()) continue;
 
       const ext = path.extname(realFullPath).toLowerCase();
-      if (!Object.prototype.hasOwnProperty.call(MIME_TYPES, ext)) continue;
+      if (!Object.hasOwn(MIME_TYPES, ext)) continue;
       if (stat.size > MAX_STATIC_ASSET_BYTES) continue;
 
       const relPosix = path.relative(realDistDir, realFullPath).split(path.sep).join('/');
