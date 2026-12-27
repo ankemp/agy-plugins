@@ -82,8 +82,6 @@ function makeSnapshot(
       designSpec: false,
       walkthrough: false,
     },
-    latestSeq: 0,
-    deltaEntries: [],
     ...overrides,
   };
 }

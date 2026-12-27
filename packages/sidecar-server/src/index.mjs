@@ -47,6 +47,9 @@ export const DEFAULT_THEME_PRESETS = {
     '--accent-foreground': '#1d1f21',
     '--error': '#cb3d3d',
     '--ring': 'rgba(0, 122, 204, 0.7)',
+    '--font-family':
+      "'Google Sans Flex', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    '--editor-font-family': "'Google Sans Code', ui-monospace, SFMono-Regular, Menlo, monospace",
   },
   dark: {
     '--background': '#141517',
@@ -67,6 +70,9 @@ export const DEFAULT_THEME_PRESETS = {
     '--accent-foreground': '#eceef0',
     '--error': '#e06c75',
     '--ring': 'rgba(74, 163, 240, 0.7)',
+    '--font-family':
+      "'Google Sans Flex', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    '--editor-font-family': "'Google Sans Code', ui-monospace, SFMono-Regular, Menlo, monospace",
   },
 };
 

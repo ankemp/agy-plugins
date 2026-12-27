@@ -47,10 +47,13 @@ import { getErrorMessage, statusBadgeKey } from '../lib/format';
 import { isPreviewableRasterFile, isToggleableSvgFile } from '../lib/imageFiles';
 import { buildBaseDiffOptions } from '../lib/pierreConfig';
 import { CommentItem } from './CommentItem';
+import commentStyles from './commentPrimitives.module.css';
 import { CommentThread } from './CommentThread';
+import controls from './controls.module.css';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
-import { ImageDiffViewer } from './ImageDiffViewer';
 import styles from './DiffWorkspace.module.css';
+import { ImageDiffViewer } from './ImageDiffViewer';
+import statusBadges from './statusBadge.module.css';
 
 export interface ActiveBriefInfo {
   workerName: string;
@@ -234,7 +237,7 @@ function CommentComposer({
     <div className={`${styles.composerCard} ${className ?? ''}`}>
       <div className={styles.composerHeader}>{label}</div>
       <textarea
-        className={styles.composerTextarea}
+        className={`${commentStyles.textarea} ${commentStyles.textareaComposer}`}
         placeholder={placeholder}
         aria-label={label}
         value={body}
@@ -252,12 +255,17 @@ function CommentComposer({
       <div className={styles.composerFooter}>
         <span className={styles.composerHint}>Cmd/Ctrl+Enter to submit &middot; Esc to cancel</span>
         <div className={styles.composerActions}>
-          <button type="button" className={styles.btn} disabled={busy} onClick={onCancel}>
+          <button
+            type="button"
+            className={`${controls.btn} ${controls.btnSm}`}
+            disabled={busy}
+            onClick={onCancel}
+          >
             Cancel
           </button>
           <button
             type="button"
-            className={`${styles.btn} ${styles.btnPrimary}`}
+            className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
             disabled={busy || !body.trim()}
             onClick={() => void handleSubmit()}
           >
@@ -717,7 +725,9 @@ const FileDiffCard = memo(function FileDiffCard({
             {isExpanded ? '\u25be' : '\u25b8'}
           </button>
 
-          <span className={`${styles.statusBadge} ${styles[statusBadgeKey(file.status)]}`}>
+          <span
+            className={`${statusBadges.statusBadge} ${statusBadges[statusBadgeKey(file.status)]}`}
+          >
             {file.status}
           </span>
 
@@ -755,11 +765,11 @@ const FileDiffCard = memo(function FileDiffCard({
         <div className={styles.fileHeaderRight}>
           {isToggleableSvg ? (
             // biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div
-            <div className={styles.segmented} role="group" aria-label="SVG view mode">
+            <div className={controls.segmented} role="group" aria-label="SVG view mode">
               <button
                 type="button"
-                className={`${styles.segmentBtn} ${
-                  svgMode === 'preview' ? styles.segmentBtnActive : ''
+                className={`${controls.segmentBtn} ${controls.segmentBtnSm} ${
+                  svgMode === 'preview' ? controls.segmentBtnActive : ''
                 }`}
                 aria-pressed={svgMode === 'preview'}
                 onClick={() => {
@@ -774,8 +784,8 @@ const FileDiffCard = memo(function FileDiffCard({
               </button>
               <button
                 type="button"
-                className={`${styles.segmentBtn} ${
-                  svgMode === 'code' ? styles.segmentBtnActive : ''
+                className={`${controls.segmentBtn} ${controls.segmentBtnSm} ${
+                  svgMode === 'code' ? controls.segmentBtnActive : ''
                 }`}
                 aria-pressed={svgMode === 'code'}
                 onClick={() => {
@@ -808,7 +818,7 @@ const FileDiffCard = memo(function FileDiffCard({
 
           <button
             type="button"
-            className={styles.btn}
+            className={`${controls.btn} ${controls.btnSm}`}
             onClick={() => setFileComposerOpen((prev) => !prev)}
           >
             Comment on File
@@ -912,7 +922,7 @@ const FileDiffCard = memo(function FileDiffCard({
           </span>
           <button
             type="button"
-            className={styles.btn}
+            className={`${controls.btn} ${controls.btnSm}`}
             onClick={() => {
               if (!isExpanded) onToggleExpand(selectionKey, true);
               setSvgMode('code');
@@ -958,7 +968,11 @@ const FileDiffCard = memo(function FileDiffCard({
                   ? 'Diff deferred for large review. Scroll into view or load on demand.'
                   : 'Diff not loaded yet.'}
               </span>
-              <button type="button" className={styles.btn} onClick={() => onRequestPatch(file)}>
+              <button
+                type="button"
+                className={`${controls.btn} ${controls.btnSm}`}
+                onClick={() => onRequestPatch(file)}
+              >
                 Load diff
               </button>
             </div>
@@ -1350,6 +1364,43 @@ export function DiffWorkspace({
   const hasScopeBanner = Boolean(activeBrief || contributingCommits.length > 0);
   const showGeneralBody = generalExpanded || generalComposerOpen;
 
+  const scopeBannerRef = useRef<HTMLElement | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure banner height when scopeExpanded toggles in environments without ResizeObserver
+  useEffect(() => {
+    if (!(scrollRoot instanceof HTMLElement)) return;
+    if (!hasScopeBanner) {
+      scrollRoot.style.setProperty('--scope-banner-offset', '0px');
+      return;
+    }
+
+    const bannerEl = scopeBannerRef.current;
+    if (!bannerEl) {
+      scrollRoot.style.setProperty('--scope-banner-offset', '0px');
+      return;
+    }
+
+    const measure = () => {
+      const height = bannerEl.getBoundingClientRect().height;
+      const offsetPx = Number.isFinite(height) && height > 0 ? Math.ceil(height) : 0;
+      scrollRoot.style.setProperty('--scope-banner-offset', `${offsetPx}px`);
+    };
+
+    measure();
+
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+
+    const resizeObserver = new ResizeObserver(() => {
+      measure();
+    });
+    resizeObserver.observe(bannerEl);
+
+    return () => {
+      resizeObserver.disconnect();
+    };
+  }, [hasScopeBanner, scopeExpanded, scrollRoot]);
+
   return (
     <Virtualizer
       className={styles.virtualizerRoot}
@@ -1382,7 +1433,7 @@ export function DiffWorkspace({
           <div className={styles.panelActions}>
             <button
               type="button"
-              className={styles.btn}
+              className={`${controls.btn} ${controls.btnSm}`}
               onClick={() => {
                 setGeneralExpanded(true);
                 setGeneralComposerOpen(true);
@@ -1437,7 +1488,7 @@ export function DiffWorkspace({
 
       {/* Sticky Scope Banner (Wave / Worker / Provenance) */}
       {hasScopeBanner ? (
-        <section className={styles.scopeBanner} aria-label="Scope details">
+        <section ref={scopeBannerRef} className={styles.scopeBanner} aria-label="Scope details">
           <div
             className={`${styles.panelHeader} ${scopeExpanded ? styles.panelHeaderExpanded : ''}`}
           >
@@ -1465,7 +1516,7 @@ export function DiffWorkspace({
               {activeBrief ? (
                 <button
                   type="button"
-                  className={styles.btn}
+                  className={`${controls.btn} ${controls.btnSm}`}
                   onClick={() => onJumpToPlan(activeBrief.workerName)}
                 >
                   View in Plan

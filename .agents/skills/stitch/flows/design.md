@@ -13,7 +13,7 @@ Run `stitch status --flow=design --json` to inspect:
 Act on `data.state`:
 - `NEEDS_MANIFEST`: No Stitch project is linked to this repository. Run `stitch config set project <project-id>` to record the project as the repository default in `.stitch.json`.
 - `NEEDS_DESIGN_MD`: Project is linked, but `DESIGN.md` does not exist locally. Author `DESIGN.md` following Step 2.
-- `READY`: Project is linked and `DESIGN.md` is present. Upload and synchronize with `stitch upload design DESIGN.md`.
+- `READY`: Project is linked and `DESIGN.md` is present. Upload and synchronize with `stitch upload design DESIGN.md` on classic projects; on Canvas projects, follow the design system steps in [../references/canvas-projects.md](../references/canvas-projects.md).
 
 ## 2. Author `DESIGN.md`
 
@@ -27,4 +27,4 @@ Save the authored design system to `.stitch/DESIGN.md` or `./DESIGN.md`.
 
 ## 3. Synchronize to Stitch Canvas
 
-Run `stitch upload design DESIGN.md` to upload and bind the specification to the linked project. `stitch upload design` resolves the target project ID from `.stitch/manifest.json`, uploads `DESIGN.md`, and creates or updates the project design system on Stitch Canvas. Re-run `stitch status --flow=design --json` to confirm `data.state` is `READY`.
+Run `stitch upload design DESIGN.md` to upload and bind the specification to the linked project. `stitch upload design` resolves the target project ID from `.stitch/manifest.json`, uploads `DESIGN.md`, and creates or updates the design system of a classic project. On Canvas projects (the default when `canvas` is enabled), `upload design` adds a second `design_system` node instead; edit the project's `DESIGN.md` file and ask the Stitch agent to apply it, following the design system steps in [../references/canvas-projects.md](../references/canvas-projects.md). Re-run `stitch status --flow=design --json` to confirm `data.state` is `READY`.

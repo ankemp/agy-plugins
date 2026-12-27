@@ -130,7 +130,7 @@
 .hero {
   position: relative;
   margin-top: -64px;
-  padding-top: calc(64px + clamp(2.5rem, 5vw, 4.25rem));
+  padding-top: calc(64px + clamp(1.75rem, 3.8vw, 3.25rem));
   padding-bottom: clamp(3rem, 6vw, 5rem);
   overflow-x: clip;
 }
@@ -184,7 +184,7 @@
 }
 
 .hero-stage {
-  margin-top: clamp(2.25rem, 4.5vw, 3.25rem);
+  margin-top: clamp(1.75rem, 3.5vw, 2.5rem);
 }
 
 /* Deep-dive sections */
@@ -300,7 +300,7 @@
 .archive-name {
   font-size: var(--text-sm);
   color: var(--ink-muted);
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .checksum-row {
@@ -546,7 +546,7 @@
   margin-top: 2.5rem;
   padding-top: 1.25rem;
   border-top: 1px solid var(--border-subtle);
-  max-width: 78ch;
+  max-width: 65ch;
   font-size: var(--text-sm);
   color: var(--ink-muted);
   line-height: 1.7;

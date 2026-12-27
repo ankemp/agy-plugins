@@ -30,7 +30,7 @@ See [workflow/understand.md](workflow/understand.md) for wiki analysis recipes.
 ## Act
 
 Act executes on findings based on insight type:
-- **Code findings** (config errors, dead code, missing tests): generate solutions that propose code changes, and let higher autonomy levels open branches and PRs.
+- **Code findings** (config errors, dead code, missing tests): generate solutions that propose code changes.
 - **Product findings** (workflow gaps, user friction, strategy insights): use findings to write specs and guide roadmap decisions; no automated execution path exists.
 
 See [workflow/act.md](workflow/act.md) for solution selection strategy.

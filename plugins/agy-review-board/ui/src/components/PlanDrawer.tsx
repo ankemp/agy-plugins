@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type MouseEvent } from 'react';
 import DOMPurify from 'dompurify';
 import { Marked, type Token } from 'marked';
 import type { PlanArtifactFlags, PlanArtifactName, SwarmSnapshot } from '../api/types';
+import { useDialogFocusTrap } from '../lib/useDialogFocusTrap';
+import { useRovingTablist } from '../lib/useRovingTablist';
+import controls from './controls.module.css';
 import styles from './PlanDrawer.module.css';
 
 export interface PlanDrawerProps {
@@ -151,28 +154,43 @@ export function PlanDrawer({
   swarm,
   onSelectArtifact,
 }: PlanDrawerProps) {
+  const drawerRef = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
 
   const availableArtifacts = useMemo(
     () => ARTIFACT_LIST.filter((item) => artifacts[item.flag]),
     [artifacts],
   );
+  const availableArtifactIds = useMemo(
+    () => availableArtifacts.map((item) => item.name),
+    [availableArtifacts],
+  );
+
+  const { getTabProps } = useRovingTablist({
+    ids: availableArtifactIds,
+    activeId: activeArtifact,
+    onSelect: onSelectArtifact,
+  });
 
   const sanitizedHtml = useMemo(
     () => (open && content ? renderSanitizedMarkdown(content) : ''),
     [content, open],
   );
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+  useDialogFocusTrap({
+    open,
+    containerRef: drawerRef,
+    onClose,
+  });
+
+  const handleBackdropClick = useCallback(
+    (e: MouseEvent<HTMLElement>) => {
+      if (e.target === e.currentTarget) {
         onClose();
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, open]);
+    },
+    [onClose],
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-resolve plan anchor heading after sanitizedHtml updates the DOM
   useEffect(() => {
@@ -189,7 +207,14 @@ export function PlanDrawer({
 
     matched.setAttribute('data-anchor-match', 'true');
     if (typeof matched.scrollIntoView === 'function') {
-      matched.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      matched.scrollIntoView({
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        block: 'start',
+      });
     }
   }, [loading, open, sanitizedHtml, swarm, targetAnchor]);
 
@@ -198,20 +223,22 @@ export function PlanDrawer({
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click dismisses drawer; Escape key handled at window level
     // biome-ignore lint/a11y/useKeyWithClickEvents: Escape key dismisses drawer at window level
-    <div
-      className={styles.backdrop}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <aside className={styles.drawer} role="dialog" aria-modal="true" aria-label="Plan artifacts">
+    <div className={styles.backdrop} onClick={handleBackdropClick}>
+      <aside
+        ref={drawerRef}
+        tabIndex={-1}
+        className={styles.drawer}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Plan artifacts"
+      >
         <div className={styles.header}>
           <div className={styles.titleGroup}>
             <h2 className={styles.title}>Plan &amp; Spec</h2>
           </div>
           <button
             type="button"
-            className={styles.closeBtn}
+            className={controls.closeBtn}
             onClick={onClose}
             aria-label="Close plan drawer"
           >
@@ -231,6 +258,7 @@ export function PlanDrawer({
                   aria-selected={active}
                   className={`${styles.tab} ${active ? styles.tabActive : ''}`}
                   onClick={() => onSelectArtifact(item.name)}
+                  {...getTabProps(item.name)}
                 >
                   {item.name}
                 </button>
@@ -241,12 +269,14 @@ export function PlanDrawer({
 
         <div className={styles.body}>
           {loading ? (
-            <div className={styles.statusMessage}>Loading {activeArtifact}…</div>
+            <div className={styles.statusMessage} role="status">
+              Loading {activeArtifact}…
+            </div>
           ) : error ? (
             <div className={styles.errorBox} role="alert">
               <div className={styles.errorText}>{error}</div>
               {onRetry ? (
-                <button type="button" className={styles.retryBtn} onClick={onRetry}>
+                <button type="button" className={controls.btn} onClick={onRetry}>
                   Retry
                 </button>
               ) : null}

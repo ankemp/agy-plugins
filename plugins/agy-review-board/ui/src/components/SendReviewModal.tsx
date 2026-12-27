@@ -1,6 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ReviewComment, ReviewRound, RoundMode, SendReviewRoundResponse } from '../api/types';
 import { buildRoundMarkdownPreview, formatCommentLocation, getErrorMessage } from '../lib/format';
+import { useSubmitGuard } from '../lib/useSubmitGuard';
+import controls from './controls.module.css';
+import { ModalDialog } from './ModalDialog';
+import modalStyles from './ModalDialog.module.css';
 import styles from './SendReviewModal.module.css';
 
 export interface SendReviewModalProps {
@@ -17,25 +21,12 @@ export interface SendReviewModalProps {
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fallback below
-    }
+  if (!navigator.clipboard?.writeText) {
+    return false;
   }
   try {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    document.body.appendChild(textarea);
-    textarea.focus();
-    textarea.select();
-    const ok = document.execCommand('copy');
-    textarea.remove();
-    return ok;
+    await navigator.clipboard.writeText(text);
+    return true;
   } catch {
     return false;
   }
@@ -51,8 +42,7 @@ export function SendReviewModal({
   const [selectedCommentIds, setSelectedCommentIds] = useState<Set<string>>(() => new Set());
   const [showOtherComments, setShowOtherComments] = useState(false);
   const [generalNote, setGeneralNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const submittingRef = useRef(false);
+  const { submitting, submittingRef, run: runSubmit } = useSubmitGuard();
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -83,17 +73,6 @@ export function SendReviewModal({
     });
   }, [comments, open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submittingRef.current) {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, open]);
-
   if (!open) return null;
 
   const unsentUnresolved = comments.filter((c) => !c.resolved && c.roundId === null);
@@ -115,175 +94,83 @@ export function SendReviewModal({
     });
   };
 
-  const handleSend = async (submitMode: RoundMode) => {
-    if (submittingRef.current) return;
-    submittingRef.current = true;
-    setError(null);
-    setToast(null);
-    setSubmitting(true);
+  const handleSend = (submitMode: RoundMode) =>
+    runSubmit(async () => {
+      setError(null);
+      setToast(null);
 
-    try {
-      const orderedIds = selectedComments.map((c) => c.id);
-      if (submitMode === 'copy') {
-        const res = await onSubmitReview({
-          mode: 'copy',
+      try {
+        const orderedIds = selectedComments.map((c) => c.id);
+        if (submitMode === 'copy') {
+          const res = await onSubmitReview({
+            mode: 'copy',
+            commentIds: orderedIds,
+            generalNote,
+          });
+          const textToCopy =
+            res && typeof res === 'object' && 'markdown' in res && res.markdown
+              ? res.markdown
+              : markdownPreview;
+          const copied = await copyToClipboard(textToCopy);
+          const exportedSet = new Set(orderedIds);
+          setSelectedCommentIds((prev) => {
+            const next = new Set<string>();
+            for (const id of prev) {
+              if (!exportedSet.has(id)) next.add(id);
+            }
+            return next;
+          });
+          setToast(
+            copied
+              ? 'Copied Markdown to clipboard and exported round.'
+              : 'Exported round (clipboard copy unavailable in this browser context).',
+          );
+          return;
+        }
+
+        await onSubmitReview({
+          mode: submitMode,
           commentIds: orderedIds,
           generalNote,
         });
-        const textToCopy =
-          res && typeof res === 'object' && 'markdown' in res && res.markdown
-            ? res.markdown
-            : markdownPreview;
-        const copied = await copyToClipboard(textToCopy);
-        const exportedSet = new Set(orderedIds);
-        setSelectedCommentIds((prev) => {
-          const next = new Set<string>();
-          for (const id of prev) {
-            if (!exportedSet.has(id)) next.add(id);
-          }
-          return next;
-        });
-        setToast(
-          copied
-            ? 'Copied Markdown to clipboard and exported round.'
-            : 'Exported round (clipboard copy unavailable in this browser context).',
-        );
-        return;
+        onClose();
+      } catch (err) {
+        setError(getErrorMessage(err, 'Failed to submit review round.'));
       }
+    });
 
-      await onSubmitReview({
-        mode: submitMode,
-        commentIds: orderedIds,
-        generalNote,
-      });
-      onClose();
-    } catch (err) {
-      setError(getErrorMessage(err, 'Failed to submit review round.'));
-    } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
-    }
-  };
+  const renderCommentRow = (comment: ReviewComment) => (
+    <label key={comment.id} className={modalStyles.commentItem}>
+      <input
+        type="checkbox"
+        className={modalStyles.checkbox}
+        checked={selectedCommentIds.has(comment.id)}
+        onChange={() => toggleComment(comment.id)}
+      />
+      <div className={modalStyles.itemContent}>
+        <div className={modalStyles.itemMeta}>
+          <span>{formatCommentLocation(comment)}</span>
+          {comment.resolved ? <span>[resolved]</span> : null}
+          {comment.roundId ? <span>[{comment.roundId}]</span> : null}
+        </div>
+        <div className={modalStyles.itemBody}>{comment.body}</div>
+      </div>
+    </label>
+  );
 
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click dismisses modal; Escape key handled at window level
-    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape key dismisses modal at window level
-    <div
-      className={styles.backdrop}
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !submittingRef.current) onClose();
-      }}
-    >
-      <div className={styles.modal} role="dialog" aria-modal="true" aria-label="Send review">
-        <div className={styles.header}>
-          <h2 className={styles.title}>Send Review Round</h2>
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      title="Send Review Round"
+      ariaLabel="Send review"
+      dismissDisabled={submitting}
+      dismissDisabledRef={submittingRef}
+      footer={
+        <>
           <button
             type="button"
-            className={styles.closeBtn}
-            onClick={onClose}
-            disabled={submitting}
-            aria-label="Close modal"
-          >
-            ×
-          </button>
-        </div>
-
-        <div className={styles.body}>
-          {error ? <div className={styles.errorBox}>{error}</div> : null}
-          {toast ? <div className={styles.toastBox}>{toast}</div> : null}
-
-          {conversationId === null ? (
-            <div className={styles.noticeBox}>{noConversationTooltip}</div>
-          ) : null}
-
-          <div className={styles.section}>
-            <div className={styles.sectionHeader}>
-              <span className={styles.label}>
-                Comments included ({selectedComments.length} selected)
-              </span>
-              {otherComments.length > 0 ? (
-                <button
-                  type="button"
-                  className={styles.linkBtn}
-                  onClick={() => setShowOtherComments((v) => !v)}
-                >
-                  {showOtherComments
-                    ? 'Hide resolved / sent'
-                    : `Show ${otherComments.length} resolved / sent`}
-                </button>
-              ) : null}
-            </div>
-
-            {unsentUnresolved.length === 0 && !showOtherComments ? (
-              <div className={styles.emptyState}>
-                No unsent unresolved comments. Add a general note below or include previous
-                comments.
-              </div>
-            ) : (
-              <div className={styles.commentList}>
-                {unsentUnresolved.map((comment) => (
-                  <label key={comment.id} className={styles.commentItem}>
-                    <input
-                      type="checkbox"
-                      className={styles.checkbox}
-                      checked={selectedCommentIds.has(comment.id)}
-                      onChange={() => toggleComment(comment.id)}
-                    />
-                    <div className={styles.itemContent}>
-                      <div className={styles.itemMeta}>
-                        <span>{formatCommentLocation(comment)}</span>
-                      </div>
-                      <div className={styles.itemBody}>{comment.body}</div>
-                    </div>
-                  </label>
-                ))}
-                {showOtherComments
-                  ? otherComments.map((comment) => (
-                      <label key={comment.id} className={styles.commentItem}>
-                        <input
-                          type="checkbox"
-                          className={styles.checkbox}
-                          checked={selectedCommentIds.has(comment.id)}
-                          onChange={() => toggleComment(comment.id)}
-                        />
-                        <div className={styles.itemContent}>
-                          <div className={styles.itemMeta}>
-                            <span>{formatCommentLocation(comment)}</span>
-                            {comment.resolved ? <span>[resolved]</span> : null}
-                            {comment.roundId ? <span>[{comment.roundId}]</span> : null}
-                          </div>
-                          <div className={styles.itemBody}>{comment.body}</div>
-                        </div>
-                      </label>
-                    ))
-                  : null}
-              </div>
-            )}
-          </div>
-
-          <div className={styles.section}>
-            <label className={styles.label} htmlFor="general-review-note">
-              General note (optional)
-            </label>
-            <textarea
-              id="general-review-note"
-              className={styles.textarea}
-              placeholder="Optional overall instructions or summary for this round…"
-              value={generalNote}
-              onChange={(e) => setGeneralNote(e.target.value)}
-            />
-          </div>
-
-          <div className={styles.section}>
-            <span className={styles.label}>Markdown preview</span>
-            <pre className={styles.preview}>{markdownPreview}</pre>
-          </div>
-        </div>
-
-        <div className={styles.footer}>
-          <button
-            type="button"
-            className={styles.btn}
+            className={`${controls.btn} ${controls.btnLg}`}
             disabled={submitting}
             onClick={() => void handleSend('copy')}
           >
@@ -292,7 +179,7 @@ export function SendReviewModal({
           <div className={styles.footerGroup}>
             <button
               type="button"
-              className={styles.btn}
+              className={`${controls.btn} ${controls.btnLg}`}
               disabled={submitting || conversationId === null}
               title={conversationId === null ? noConversationTooltip : undefined}
               onClick={() => void handleSend('plan')}
@@ -301,7 +188,7 @@ export function SendReviewModal({
             </button>
             <button
               type="button"
-              className={`${styles.btn} ${styles.btnPrimary}`}
+              className={`${controls.btn} ${controls.btnLg} ${controls.btnPrimary}`}
               disabled={submitting || conversationId === null}
               title={conversationId === null ? noConversationTooltip : undefined}
               onClick={() => void handleSend('quick-fix')}
@@ -309,8 +196,72 @@ export function SendReviewModal({
               Quick Fix (Send to Agent)
             </button>
           </div>
+        </>
+      }
+    >
+      {error ? (
+        <div className={modalStyles.errorBox} role="alert">
+          {error}
         </div>
+      ) : null}
+      {toast ? (
+        <div className={styles.toastBox} role="status">
+          {toast}
+        </div>
+      ) : null}
+
+      {conversationId === null ? (
+        <div className={styles.noticeBox}>{noConversationTooltip}</div>
+      ) : null}
+
+      <div className={modalStyles.section}>
+        <div className={modalStyles.sectionHeader}>
+          <span className={modalStyles.label}>
+            Comments included ({selectedComments.length} selected)
+          </span>
+          {otherComments.length > 0 ? (
+            <button
+              type="button"
+              className={styles.linkBtn}
+              aria-expanded={showOtherComments}
+              onClick={() => setShowOtherComments((v) => !v)}
+            >
+              {showOtherComments
+                ? 'Hide resolved / sent'
+                : `Show ${otherComments.length} resolved / sent`}
+            </button>
+          ) : null}
+        </div>
+
+        {unsentUnresolved.length === 0 && !showOtherComments ? (
+          <div className={modalStyles.emptyState}>
+            No unsent unresolved comments. Add a general note below or include previous comments.
+          </div>
+        ) : (
+          <div className={modalStyles.commentList}>
+            {unsentUnresolved.map(renderCommentRow)}
+            {showOtherComments ? otherComments.map(renderCommentRow) : null}
+          </div>
+        )}
       </div>
-    </div>
+
+      <div className={modalStyles.section}>
+        <label className={modalStyles.label} htmlFor="general-review-note">
+          General note (optional)
+        </label>
+        <textarea
+          id="general-review-note"
+          className={styles.textarea}
+          placeholder="Optional overall instructions or summary for this round…"
+          value={generalNote}
+          onChange={(e) => setGeneralNote(e.target.value)}
+        />
+      </div>
+
+      <div className={modalStyles.section}>
+        <span className={modalStyles.label}>Markdown preview</span>
+        <pre className={styles.preview}>{markdownPreview}</pre>
+      </div>
+    </ModalDialog>
   );
 }

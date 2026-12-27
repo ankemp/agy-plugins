@@ -7,6 +7,55 @@ import {
   type ReviewSnapshotDataResponse,
 } from '../api/types';
 
+interface SnapshotKeyIndex {
+  activePatchKeys: ReadonlySet<string>;
+  selectionToPatchKey: ReadonlyMap<string, string>;
+}
+
+const snapshotKeyIndexCache = new WeakMap<ReviewSnapshotDataResponse, SnapshotKeyIndex>();
+
+function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyIndex {
+  const cached = snapshotKeyIndexCache.get(snapshot);
+  if (cached) return cached;
+
+  const activePatchKeys = new Set<string>();
+  const selectionToPatchKey = new Map<string, string>();
+  const baseSha = snapshot.baseRefInfo.baseSha;
+
+  for (const file of snapshot.files) {
+    const patchKey = getFilePatchKey(baseSha, file);
+    activePatchKeys.add(patchKey);
+    const selectionKey = getFileSelectionKey(file);
+    if (!selectionToPatchKey.has(selectionKey)) {
+      selectionToPatchKey.set(selectionKey, patchKey);
+    }
+  }
+
+  for (const wt of snapshot.worktrees) {
+    for (const file of wt.files) {
+      const worktreePath = file.worktreePath ?? wt.worktreePath;
+      const keyTarget =
+        worktreePath === file.worktreePath
+          ? file
+          : {
+              path: file.path,
+              contentHash: file.contentHash,
+              worktreePath,
+            };
+      const patchKey = getFilePatchKey(baseSha, keyTarget);
+      activePatchKeys.add(patchKey);
+      const selectionKey = getFileSelectionKey(keyTarget);
+      if (!selectionToPatchKey.has(selectionKey)) {
+        selectionToPatchKey.set(selectionKey, patchKey);
+      }
+    }
+  }
+
+  const index: SnapshotKeyIndex = { activePatchKeys, selectionToPatchKey };
+  snapshotKeyIndexCache.set(snapshot, index);
+  return index;
+}
+
 export function getAllSnapshotFiles(res: ReviewSnapshotDataResponse): DiffFileSummary[] {
   return [
     ...res.files,
@@ -24,12 +73,7 @@ export function getSelectedPatchKey(
   selectedFileKey: string | null,
 ): string | null {
   if (!snapshot || !selectedFileKey) return null;
-  for (const file of getAllSnapshotFiles(snapshot)) {
-    if (getFileSelectionKey(file) === selectedFileKey) {
-      return getFilePatchKey(snapshot.baseRefInfo.baseSha, file);
-    }
-  }
-  return null;
+  return getSnapshotKeyIndex(snapshot).selectionToPatchKey.get(selectedFileKey) ?? null;
 }
 
 export function isPatchKeyActiveInSnapshot(
@@ -37,13 +81,7 @@ export function isPatchKeyActiveInSnapshot(
   patchKey: string,
 ): boolean {
   if (!snapshot) return false;
-  const currentBaseSha = snapshot.baseRefInfo.baseSha;
-  for (const file of getAllSnapshotFiles(snapshot)) {
-    if (getFilePatchKey(currentBaseSha, file) === patchKey) {
-      return true;
-    }
-  }
-  return false;
+  return getSnapshotKeyIndex(snapshot).activePatchKeys.has(patchKey);
 }
 
 export function trimCacheLru<T>(
@@ -75,20 +113,12 @@ export function pruneCacheByKey<T>(
   const prevKeys = Object.keys(prev);
   if (prevKeys.length === 0) return prev;
 
-  const currentBaseSha = res.baseRefInfo.baseSha;
-  const allFiles = getAllSnapshotFiles(res);
-  const activeKeys = new Set<string>();
-  let selectedPatchKey: string | null = null;
+  const { activePatchKeys, selectionToPatchKey } = getSnapshotKeyIndex(res);
+  const selectedPatchKey = selectedFileKey
+    ? (selectionToPatchKey.get(selectedFileKey) ?? null)
+    : null;
 
-  for (const file of allFiles) {
-    const patchKey = getFilePatchKey(currentBaseSha, file);
-    activeKeys.add(patchKey);
-    if (selectedFileKey && getFileSelectionKey(file) === selectedFileKey) {
-      selectedPatchKey = patchKey;
-    }
-  }
-
-  const keptKeys = prevKeys.filter((k) => activeKeys.has(k));
+  const keptKeys = prevKeys.filter((k) => activePatchKeys.has(k));
   const finalKeys =
     keptKeys.length <= maxEntries
       ? keptKeys

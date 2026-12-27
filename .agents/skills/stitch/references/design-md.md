@@ -31,4 +31,4 @@ Write `.stitch/DESIGN.md` or `./DESIGN.md` using [examples/DESIGN.md](examples/D
 
 ## 4. Upload to Stitch Canvas
 
-Follow [../flows/design.md](../flows/design.md) to bind a project if needed and synchronize `DESIGN.md` with `stitch upload design DESIGN.md`.
+Follow [../flows/design.md](../flows/design.md) to bind a project if needed and synchronize `DESIGN.md` with `stitch upload design DESIGN.md`. On Canvas projects (the default when `canvas` is enabled), edit the project's `DESIGN.md` file and ask the Stitch agent to apply it instead, following the design system steps in [canvas-projects.md](canvas-projects.md).

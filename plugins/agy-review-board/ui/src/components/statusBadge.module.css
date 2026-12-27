@@ -1,0 +1,45 @@
+.statusBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--r-sm);
+  font-family: var(--ui-mono);
+  font-size: var(--text-2xs);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.statusBadgeSm {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 10px;
+}
+
+.statusA {
+  background: var(--ui-success-soft);
+  color: var(--ui-success);
+}
+
+.statusM {
+  background: var(--ui-warning-soft);
+  color: var(--ui-warning);
+}
+
+.statusD {
+  background: var(--ui-danger-soft);
+  color: var(--ui-danger);
+}
+
+.statusR,
+.statusC {
+  background: var(--ui-purple-soft);
+  color: var(--ui-purple);
+}
+
+.statusU {
+  background: var(--ui-fill);
+  color: var(--ui-fg-muted);
+}

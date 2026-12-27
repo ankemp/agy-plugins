@@ -2,6 +2,8 @@
 
 List, inspect, create, update, and apply Stitch design systems, or upload `DESIGN.md` to set project tokens.
 
+**Canvas projects** (the default when `canvas` is enabled): the design system is the project's `DESIGN.md` file. Edit that file and ask the Stitch agent to apply it, following the design system steps in [canvas-projects.md](canvas-projects.md). The commands below (`upload design`, `create design-system`, `edit design-system`, `edit screen --design-system`) are for classic projects: on Canvas projects they fail with `CANVAS_INVALID_ARGUMENT`, and `upload design` adds a second `design_system` node instead of updating `DESIGN.md`.
+
 ## Design systems and `DESIGN.md`
 
 Set up a project's design system in one of two ways:

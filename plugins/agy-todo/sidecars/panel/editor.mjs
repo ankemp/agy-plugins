@@ -187,7 +187,7 @@ export function resolveEditorInvocation(filePath, options = {}) {
       return { command: 'open', args: [filePath] };
     }
     if (platform === 'win32') {
-      return { command: 'cmd', args: ['/c', 'start', '', filePath] };
+      return { command: 'explorer.exe', args: [filePath] };
     }
     return { command: 'xdg-open', args: [filePath] };
   }

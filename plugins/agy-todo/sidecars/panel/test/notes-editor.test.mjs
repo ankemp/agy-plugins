@@ -59,11 +59,15 @@ function loadVendorBundle() {
   return { code, cm: ctx.AGYCodeMirror || ctx.window.AGYCodeMirror };
 }
 
-function loadNotesEditor() {
+function loadNotesEditor(options = {}) {
   const code = readFileSync(join(publicDir, 'notes-editor.js'), 'utf8');
   new vm.Script(code, { filename: 'public/notes-editor.js' });
 
+  const hasNavigator = Object.hasOwn(options, 'navigator');
   const browserCtx = { window: {}, globalThis: null, self: null, console };
+  if (hasNavigator) {
+    browserCtx.navigator = options.navigator;
+  }
   browserCtx.globalThis = browserCtx;
   browserCtx.self = browserCtx;
   vm.runInNewContext(code, browserCtx, { filename: 'public/notes-editor.js' });
@@ -77,6 +81,9 @@ function loadNotesEditor() {
     console,
     URL,
   };
+  if (hasNavigator) {
+    cjsCtx.navigator = options.navigator;
+  }
   vm.runInNewContext(code, cjsCtx, { filename: 'public/notes-editor.js' });
 
   return {
@@ -1150,6 +1157,100 @@ test('createNotesKeymap binds all 7 Obsidian chords and prevents Hub forwarding 
     assert.equal(byKey.get('Enter').run(lockedView), false);
     assert.equal(lockedView.dispatched, 0);
   }
+});
+
+test('isClaimedModShortcut prefers navigator.userAgentData.platform, falls back to navigator.platform, and handles undefined navigator', () => {
+  const { cm } = loadVendorBundle();
+  const makeKeydownHarness = (navigatorOption) => {
+    const { browserGlobal: editor } =
+      navigatorOption === undefined
+        ? loadNotesEditor()
+        : loadNotesEditor({ navigator: navigatorOption });
+    let capturedDomHandlers = null;
+    const spyCm = {
+      ...cm,
+      EditorView: {
+        ...cm.EditorView,
+        domEventHandlers(handlers) {
+          capturedDomHandlers = handlers;
+          return cm.EditorView.domEventHandlers(handlers);
+        },
+      },
+    };
+    editor.createNotesKeymap(spyCm);
+    const view = {
+      state: cm.EditorState.create({
+        doc: 'word',
+        selection: { anchor: 0, head: 4 },
+        extensions: [cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] })],
+      }),
+    };
+    return (overrides) => {
+      const ev = {
+        key: 'b',
+        code: '',
+        metaKey: false,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        ...overrides,
+      };
+      capturedDomHandlers.keydown(ev, view);
+      return ev.defaultPrevented;
+    };
+  };
+
+  // 1. navigator.userAgentData.platform (macOS) takes precedence over legacy navigator.platform
+  const checkMacUad = makeKeydownHarness({
+    userAgentData: { platform: 'macOS' },
+    platform: 'Linux x86_64',
+  });
+  assert.equal(checkMacUad({ metaKey: true }), true);
+  assert.equal(checkMacUad({ ctrlKey: true }), false);
+  assert.equal(checkMacUad({ metaKey: true, ctrlKey: true }), false);
+
+  // 2. navigator.userAgentData.platform (Linux / Windows) requires ctrlKey without metaKey
+  for (const nonMacPlatform of ['Linux', 'Windows']) {
+    const checkNonMacUad = makeKeydownHarness({
+      userAgentData: { platform: nonMacPlatform },
+      platform: 'MacIntel',
+    });
+    assert.equal(checkNonMacUad({ ctrlKey: true }), true);
+    assert.equal(checkNonMacUad({ metaKey: true }), false);
+    assert.equal(checkNonMacUad({ metaKey: true, ctrlKey: true }), false);
+  }
+
+  // 3. Falls back to legacy navigator.platform when userAgentData is absent or empty
+  for (const macFallbackNav of [
+    { platform: 'MacIntel' },
+    { userAgentData: { platform: '' }, platform: 'MacIntel' },
+  ]) {
+    const checkMacFallback = makeKeydownHarness(macFallbackNav);
+    assert.equal(checkMacFallback({ metaKey: true }), true);
+    assert.equal(checkMacFallback({ ctrlKey: true }), false);
+    assert.equal(checkMacFallback({ metaKey: true, ctrlKey: true }), false);
+  }
+
+  for (const nonMacFallbackNav of [
+    { platform: 'Win32' },
+    { userAgentData: { platform: '' }, platform: 'Linux x86_64' },
+  ]) {
+    const checkNonMacFallback = makeKeydownHarness(nonMacFallbackNav);
+    assert.equal(checkNonMacFallback({ ctrlKey: true }), true);
+    assert.equal(checkNonMacFallback({ metaKey: true }), false);
+    assert.equal(checkNonMacFallback({ metaKey: true, ctrlKey: true }), false);
+  }
+
+  // 4. Undefined navigator preserves XOR modifier fallback
+  const checkNoNavigator = makeKeydownHarness(undefined);
+  assert.equal(checkNoNavigator({ metaKey: true }), true);
+  assert.equal(checkNoNavigator({ ctrlKey: true }), true);
+  assert.equal(checkNoNavigator({ metaKey: true, ctrlKey: true }), false);
+  assert.equal(checkNoNavigator({ metaKey: false, ctrlKey: false }), false);
 });
 
 // ============================================================================

@@ -692,9 +692,4 @@ html.launcher-unfocused .live-dot::after {
     animation: none !important;
     transition: none !important;
   }
-  .animate-shimmer-text {
-    -webkit-mask-image: none;
-    mask-image: none;
-    color: var(--ui-fg-muted);
-  }
 }

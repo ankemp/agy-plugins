@@ -428,6 +428,24 @@ export function BaseRefCombobox({
       }
       return;
     }
+    if (e.key === 'Home') {
+      if (options.length > 0) {
+        e.preventDefault();
+        setActiveIndex(0);
+      }
+      return;
+    }
+    if (e.key === 'End') {
+      if (options.length > 0) {
+        e.preventDefault();
+        setActiveIndex(options.length - 1);
+      }
+      return;
+    }
+    if (e.key === 'Tab') {
+      setOpen(false);
+      return;
+    }
     if (e.key === 'Enter') {
       e.preventDefault();
       const target = options[activeIndex];

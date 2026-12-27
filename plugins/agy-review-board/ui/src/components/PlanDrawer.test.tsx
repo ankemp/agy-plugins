@@ -146,6 +146,81 @@ describe('PlanDrawer', () => {
     expect(targetHeading?.getAttribute('data-anchor-match')).toBe('true');
     expect(scrollSpy).toHaveBeenCalledTimes(1);
     expect(scrollSpy.mock.instances[0]).toBe(targetHeading);
+    expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+  });
+
+  it('uses behavior: "auto" when prefers-reduced-motion: reduce matches and "smooth" otherwise', async () => {
+    const markdown = ['# Plan', '', '## Task 2: Accessibility'].join('\n');
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollSpy,
+    });
+
+    const originalMatchMedia = window.matchMedia;
+    let reducedMotion = true;
+    const matchMediaMock = vi.fn((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)' ? reducedMotion : false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: matchMediaMock,
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <PlanDrawer
+            open
+            onClose={vi.fn()}
+            artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+            activeArtifact="implementation_plan.md"
+            content={markdown}
+            loading={false}
+            targetAnchor="task-2-accessibility"
+            swarm={null}
+            onSelectArtifact={vi.fn()}
+          />,
+        );
+      });
+
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(scrollSpy).toHaveBeenLastCalledWith({ behavior: 'auto', block: 'start' });
+
+      reducedMotion = false;
+      await act(async () => {
+        root.render(
+          <PlanDrawer
+            open
+            onClose={vi.fn()}
+            artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+            activeArtifact="implementation_plan.md"
+            content={`${markdown}\n\n## Task 3: Motion`}
+            loading={false}
+            targetAnchor="task-3-motion"
+            swarm={null}
+            onSelectArtifact={vi.fn()}
+          />,
+        );
+      });
+
+      expect(scrollSpy).toHaveBeenCalledTimes(2);
+      expect(scrollSpy).toHaveBeenLastCalledWith({ behavior: 'smooth', block: 'start' });
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+    }
   });
 
   it('resolves targetAnchor via Task <N> from swarm.briefs and substring fallback when exact slug is absent', async () => {
@@ -346,5 +421,126 @@ describe('PlanDrawer', () => {
       retryBtn!.click();
     });
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('dismisses on Escape key and backdrop click without dismissing on drawer content clicks', async () => {
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={onClose}
+          artifacts={{ implementationPlan: true, designSpec: false, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content="# Plan"
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    const drawer = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    const backdrop = drawer.parentElement!;
+
+    await act(async () => {
+      drawer.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      backdrop.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it('traps focus inside drawer, restores focus on close, supports roving tablist navigation, and exposes role=status while loading', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Plan';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const onSelectArtifact = vi.fn();
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: true, walkthrough: true }}
+          activeArtifact="implementation_plan.md"
+          content=""
+          loading
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={onSelectArtifact}
+        />,
+      );
+    });
+
+    // Loading text exposes role="status".
+    const status = container.querySelector('[role="status"]');
+    expect(status?.textContent).toContain('Loading implementation_plan.md');
+
+    // Initial focus moves to the close button inside the drawer.
+    const closeBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close plan drawer"]',
+    )!;
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Tablist uses roving tabIndex and handles ArrowRight, End, ArrowLeft, Home.
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1, -1]);
+
+    // Shift+Tab from closeBtn wraps to last focusable control (active tab).
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(tabs[0]);
+
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(onSelectArtifact).toHaveBeenLastCalledWith('design_spec.md');
+
+    await act(async () => {
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(tabs[2]);
+    expect(onSelectArtifact).toHaveBeenLastCalledWith('walkthrough.md');
+
+    await act(async () => {
+      tabs[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(onSelectArtifact).toHaveBeenLastCalledWith('implementation_plan.md');
+
+    // Closing drawer restores focus to trigger button.
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open={false}
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: true, walkthrough: true }}
+          activeArtifact="implementation_plan.md"
+          content=""
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={onSelectArtifact}
+        />,
+      );
+    });
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });

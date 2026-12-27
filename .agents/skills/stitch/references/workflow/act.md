@@ -4,7 +4,7 @@ Execute on workspace insights by generating code solutions for technical finding
 
 ## Two execution paths
 
-- **Code-level insights** (such as disabled Turborepo caching or unused dependencies slowing CI): run `stitch generate solutions --insight <insight-id>` to propose code changes. The loop's autonomy level determines whether Stitch also opens branches and PRs (`CREATE_ASSETS`, `SUBMIT_ASSETS`).
+- **Code-level insights** (such as disabled Turborepo caching or unused dependencies slowing CI): run `stitch generate solutions --insight <insight-id>` to propose code changes.
 - **Product-level insights** (such as users switching tools for precise edits or distrusting targeted changes): document the findings to inform product specs and architecture decisions. No automated execution path exists for product insights.
 
 ## Selecting solutions
