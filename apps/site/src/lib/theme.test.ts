@@ -15,6 +15,7 @@ function createMemoryStorage(initial?: Record<string, string>) {
 
 describe('theme helpers', () => {
   afterEach(() => {
+    document.head.innerHTML = '';
     document.body.innerHTML = '';
     delete document.documentElement.dataset.theme;
     vi.useRealTimers();
@@ -34,9 +35,10 @@ describe('theme helpers', () => {
     expect(readStoredTheme(throwingStorage)).toBe('light');
   });
 
-  it('applyTheme updates data-theme, swaps screenshot srcs, and updates toggle aria-pressed', () => {
+  it('applyTheme updates data-theme, theme-color meta, swaps screenshot srcs, and updates toggle aria-pressed', () => {
+    document.head.innerHTML = '<meta name="theme-color" content="#f6f7f9" />';
     document.body.innerHTML = `
-      <button type="button" data-theme-toggle aria-pressed="false">
+      <button type="button" data-theme-toggle aria-pressed="false" aria-label="Dark theme">
         <span data-theme-label>Dark</span>
       </button>
       <img
@@ -56,9 +58,12 @@ describe('theme helpers', () => {
     applyTheme('dark', document);
 
     expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(
+      '#0c1118',
+    );
     const toggle = document.querySelector<HTMLButtonElement>('[data-theme-toggle]');
     expect(toggle?.getAttribute('aria-pressed')).toBe('true');
-    expect(toggle?.getAttribute('aria-label')).toContain('light');
+    expect(toggle?.getAttribute('aria-label')).toBe('Dark theme');
 
     const imgs = document.querySelectorAll<HTMLImageElement>('img[data-screenshot-plugin]');
     expect(imgs[0]?.getAttribute('src')).toBe(
@@ -69,8 +74,11 @@ describe('theme helpers', () => {
     applyTheme('light', document);
 
     expect(document.documentElement.dataset.theme).toBe('light');
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(
+      '#f6f7f9',
+    );
     expect(toggle?.getAttribute('aria-pressed')).toBe('false');
-    expect(toggle?.getAttribute('aria-label')).toContain('dark');
+    expect(toggle?.getAttribute('aria-label')).toBe('Dark theme');
     expect(imgs[0]?.getAttribute('src')).toBe(
       '/agy-plugins/screenshots/agy-review-board-light.webp',
     );

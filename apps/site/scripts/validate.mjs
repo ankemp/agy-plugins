@@ -52,6 +52,50 @@ function assertNonEmptyFile(filePath, label) {
   return true;
 }
 
+function readWebpDimensions(filePath) {
+  const buf = fs.readFileSync(filePath);
+  if (
+    buf.length < 30 ||
+    buf.toString('ascii', 0, 4) !== 'RIFF' ||
+    buf.toString('ascii', 8, 12) !== 'WEBP'
+  ) {
+    return null;
+  }
+  const chunk = buf.toString('ascii', 12, 16);
+  if (chunk === 'VP8X' && buf.length >= 30) {
+    const width = 1 + buf.readUIntLE(24, 3);
+    const height = 1 + buf.readUIntLE(27, 3);
+    return { width, height };
+  }
+  if (chunk === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+    const b1 = buf[21];
+    const b2 = buf[22];
+    const b3 = buf[23];
+    const b4 = buf[24];
+    const width = 1 + (((b2 & 0x3f) << 8) | b1);
+    const height = 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6));
+    return { width, height };
+  }
+  if (
+    chunk === 'VP8 ' &&
+    buf.length >= 30 &&
+    buf[23] === 0x9d &&
+    buf[24] === 0x01 &&
+    buf[25] === 0x2a
+  ) {
+    const width = buf.readUInt16LE(26) & 0x3fff;
+    const height = buf.readUInt16LE(28) & 0x3fff;
+    return { width, height };
+  }
+  return null;
+}
+
+const EXPECTED_SCREENSHOT_DIMENSIONS = {
+  'agy-review-board': { width: 1280, height: 800 },
+  'agy-todo': { width: 900, height: 800 },
+  'agy-project-manager': { width: 1280, height: 800 },
+};
+
 const catalog = loadCatalog(repoRoot);
 const indexHtmlPath = path.join(distRoot, 'index.html');
 
@@ -84,11 +128,22 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
 
   const requiredPlugins = ['agy-review-board', 'agy-todo', 'agy-project-manager'];
   for (const pluginName of requiredPlugins) {
+    const expectedDims = EXPECTED_SCREENSHOT_DIMENSIONS[pluginName];
     for (const theme of ['light', 'dark']) {
-      assertNonEmptyFile(
-        path.join(distRoot, 'screenshots', `${pluginName}-${theme}.webp`),
-        `screenshot ${pluginName}-${theme}.webp`,
-      );
+      const shotPath = path.join(distRoot, 'screenshots', `${pluginName}-${theme}.webp`);
+      if (assertNonEmptyFile(shotPath, `screenshot ${pluginName}-${theme}.webp`) && expectedDims) {
+        const actualDims = readWebpDimensions(shotPath);
+        if (!actualDims) {
+          fail(`Could not parse WebP dimensions for ${path.relative(repoRoot, shotPath)}`);
+        } else if (
+          actualDims.width !== expectedDims.width ||
+          actualDims.height !== expectedDims.height
+        ) {
+          fail(
+            `Unexpected dimensions for ${pluginName}-${theme}.webp: got ${actualDims.width}x${actualDims.height}, expected ${expectedDims.width}x${expectedDims.height}`,
+          );
+        }
+      }
     }
   }
 
@@ -127,11 +182,18 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
     }
   }
 
+  let hasReducedMotion = false;
   for (const cssFile of cssFiles) {
     const css = fs.readFileSync(cssFile, 'utf8');
     if (/transition\s*:\s*all\b/i.test(css)) {
       fail(`Forbidden "transition: all" found in built CSS: ${path.relative(repoRoot, cssFile)}`);
     }
+    if (css.includes('prefers-reduced-motion')) {
+      hasReducedMotion = true;
+    }
+  }
+  if (!hasReducedMotion) {
+    fail('Built CSS is missing @media (prefers-reduced-motion) handling');
   }
 }
 
@@ -139,7 +201,9 @@ const authoredFiles = [
   path.join(siteRoot, 'index.html'),
   ...walkFiles(
     path.join(siteRoot, 'src'),
-    (file) => file.endsWith('.ts') && !file.endsWith('.test.ts') && !file.endsWith('.d.ts'),
+    (file) =>
+      (file.endsWith('.ts') && !file.endsWith('.test.ts') && !file.endsWith('.d.ts')) ||
+      file.endsWith('.css'),
   ),
 ];
 

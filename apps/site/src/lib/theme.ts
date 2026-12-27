@@ -1,6 +1,7 @@
 export type Theme = 'light' | 'dark';
 
 export const THEME_STORAGE_KEY = 'agy-site-theme';
+export const THEME_COLORS = { light: '#f6f7f9', dark: '#0c1118' } as const;
 
 type StorageReader = Pick<Storage, 'getItem'>;
 type StorageAdapter = Pick<Storage, 'getItem' | 'setItem'>;
@@ -40,6 +41,11 @@ export function applyTheme(theme: Theme, doc?: Document): void {
 
   targetDoc.documentElement.dataset.theme = theme;
 
+  const themeMeta = targetDoc.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.setAttribute('content', THEME_COLORS[theme]);
+  }
+
   const screenshots = targetDoc.querySelectorAll<HTMLImageElement>('img[data-screenshot-plugin]');
   for (const img of screenshots) {
     const nextSrc = img.getAttribute(theme === 'dark' ? 'data-dark-src' : 'data-light-src');
@@ -51,10 +57,7 @@ export function applyTheme(theme: Theme, doc?: Document): void {
   const toggles = targetDoc.querySelectorAll<HTMLElement>('[data-theme-toggle]');
   for (const toggle of toggles) {
     toggle.setAttribute('aria-pressed', String(theme === 'dark'));
-    toggle.setAttribute(
-      'aria-label',
-      theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme',
-    );
+    toggle.setAttribute('aria-label', 'Dark theme');
     const labelEl = toggle.querySelector<HTMLElement>('[data-theme-label]');
     if (labelEl) {
       labelEl.textContent = theme === 'dark' ? 'Light' : 'Dark';

@@ -73,7 +73,7 @@ input {
   padding: 0;
   margin: -1px;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
 }
@@ -82,7 +82,6 @@ input {
   display: none !important;
 }
 
-.tabular-nums,
 .count-pill,
 .stat-num {
   font-variant-numeric: tabular-nums;
@@ -302,12 +301,6 @@ input {
 
 .btn-danger:hover:not(:disabled) {
   filter: brightness(0.96);
-}
-
-.btn-warning {
-  background: var(--color-background-warning, var(--pm-bg-warning));
-  color: var(--color-text-warning, var(--pm-text-warning));
-  border-color: var(--color-text-warning, var(--pm-text-warning));
 }
 
 .count-pill {

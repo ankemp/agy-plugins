@@ -39,7 +39,7 @@ const sampleCatalog: AgyCatalog = {
     makePlugin({
       name: 'agy-project-manager',
       displayName: 'AGY Project Manager',
-      version: '0.2.1',
+      version: '0.3.0',
       sha256: '81a478930b24eda43d6db4fc65750bd43774000fe2f243a8e376e32403ae714b',
       description:
         'Inspect Antigravity projects and cleanly delete environments, git worktrees, local branches, orphans, and disk cruft.',
@@ -47,7 +47,7 @@ const sampleCatalog: AgyCatalog = {
     makePlugin({
       name: 'agy-todo',
       displayName: 'AGY Todo',
-      version: '1.0.0',
+      version: '1.1.0',
       sha256: '904cdc80bd8126d3076bb568f1cdf521240c37ee0f32cad5d9cfe4d7858c21a9',
       description:
         'Personal per-project scratchpad sidecar for quick links, todo lists, and notes.',
@@ -55,7 +55,7 @@ const sampleCatalog: AgyCatalog = {
     makePlugin({
       name: 'agy-review-board',
       displayName: 'AGY Review Board',
-      version: '0.4.0',
+      version: '0.5.0',
       sha256: '9fd87effc55862b57bec8de81cea7a01eeb36c532148f07aadde5830d47ec3a0',
       description:
         'Plan- and Swarm-aware local code review board with a compact AUX_PANE launcher and a full-width browser diff workspace.',
@@ -93,6 +93,7 @@ describe('renderPage', () => {
     const themeToggle = header?.querySelector<HTMLButtonElement>('[data-theme-toggle]');
     expect(themeToggle).not.toBeNull();
     expect(themeToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(themeToggle?.getAttribute('aria-label')).toBe('Dark theme');
   });
 
   it('renders centered hero with concise supporting copy, single primary CTA, interactive workbench, and zero stat strip', () => {
@@ -125,27 +126,27 @@ describe('renderPage', () => {
       {
         id: 'review-board',
         name: 'agy-review-board',
-        version: '0.4.0',
+        version: '0.5.0',
         sha256: '9fd87effc55862b57bec8de81cea7a01eeb36c532148f07aadde5830d47ec3a0',
-        archive: 'agy-review-board-v0.4.0.zip',
+        archive: 'agy-review-board-v0.5.0.zip',
         width: '1280',
         height: '800',
       },
       {
         id: 'todo',
         name: 'agy-todo',
-        version: '1.0.0',
+        version: '1.1.0',
         sha256: '904cdc80bd8126d3076bb568f1cdf521240c37ee0f32cad5d9cfe4d7858c21a9',
-        archive: 'agy-todo-v1.0.0.zip',
+        archive: 'agy-todo-v1.1.0.zip',
         width: '900',
         height: '800',
       },
       {
         id: 'project-manager',
         name: 'agy-project-manager',
-        version: '0.2.1',
+        version: '0.3.0',
         sha256: '81a478930b24eda43d6db4fc65750bd43774000fe2f243a8e376e32403ae714b',
-        archive: 'agy-project-manager-v0.2.1.zip',
+        archive: 'agy-project-manager-v0.3.0.zip',
         width: '1280',
         height: '800',
       },
@@ -201,13 +202,16 @@ describe('renderPage', () => {
 
     const todoText = doc.getElementById('todo')?.textContent ?? '';
     expect(todoText).toContain('CodeMirror 6');
-    expect(todoText).toContain('9 MCP tools');
+    expect(todoText).toContain('13 MCP tools');
+    expect(todoText).toContain('Kanban');
     expect(todoText).toContain('/todo');
-    expect(todoText.toLowerCase()).toContain('worktree unification');
+    expect(todoText.toLowerCase()).toContain('worktrees');
 
     const pmText = doc.getElementById('project-manager')?.textContent ?? '';
     expect(pmText.toLowerCase()).toContain('read-only');
-    expect(pmText).toContain('7');
+    expect(pmText).toContain('8-tool');
+    expect(pmText).toContain('7 environment states');
+    expect(pmText).toContain('app_get_cruft_details');
     expect(pmText.toLowerCase()).toContain('archived conversation');
   });
 
@@ -225,6 +229,10 @@ describe('renderPage', () => {
     const installSection = doc.getElementById('install')!;
     expect(installSection.textContent).toContain('agy');
     expect(installSection.textContent).toContain('>=22.20.0');
+
+    const tableScroll = installSection.querySelector('.table-scroll');
+    expect(tableScroll?.getAttribute('tabindex')).toBe('0');
+    expect(tableScroll?.getAttribute('role')).toBe('region');
 
     const rows = Array.from(installSection.querySelectorAll('tbody tr'));
     expect(rows.length).toBe(3);
@@ -266,6 +274,7 @@ describe('renderPage', () => {
     const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins/', 'dark'));
     const toggle = doc.querySelector<HTMLButtonElement>('[data-theme-toggle]');
     expect(toggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle?.getAttribute('aria-label')).toBe('Dark theme');
 
     const screenshots = Array.from(
       doc.querySelectorAll<HTMLImageElement>('img[data-screenshot-plugin]'),
