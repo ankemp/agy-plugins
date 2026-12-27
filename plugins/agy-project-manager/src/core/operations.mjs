@@ -405,15 +405,32 @@ export async function getFullState(
     });
   }
 
+  const counts = includeCruftDetails
+    ? {
+        unreferencedWorktrees: cruftResult.unreferencedWorktrees.length,
+        backupFiles: cruftResult.backupFiles.length,
+        emptyDirs: cruftResult.emptyDirs.length,
+        total:
+          cruftResult.unreferencedWorktrees.length +
+          cruftResult.backupFiles.length +
+          cruftResult.emptyDirs.length,
+      }
+    : (cruftResult.counts ?? {
+        unreferencedWorktrees: 0,
+        backupFiles: 0,
+        emptyDirs: 0,
+        total: 0,
+      });
+
   const cruft = {
     unreferencedWorktrees: cruftResult.unreferencedWorktrees,
     backupFiles: cruftResult.backupFiles,
     emptyDirs: cruftResult.emptyDirs,
+    counts,
+    detailsLoaded: Boolean(includeCruftDetails),
   };
 
-  const cruftCount = includeCruftDetails
-    ? cruft.unreferencedWorktrees.length + cruft.backupFiles.length + cruft.emptyDirs.length
-    : (cruftResult.counts?.total ?? 0);
+  const cruftCount = counts.total;
 
   return {
     projects,
@@ -428,6 +445,42 @@ export async function getFullState(
       archivedConversationCount,
       archivedConversationBytes,
     },
+  };
+}
+
+/**
+ * Inspect detailed disk cruft (unreferenced worktrees, backup files, empty directories)
+ * without re-inspecting active project environments or conversation stores.
+ * @param {{ projectsDir: string, worktreesDir: string }} config
+ */
+export async function getCruftDetails({ projectsDir, worktreesDir }) {
+  const { projects: rawProjects, referencedWorktreePaths } =
+    await loadProjectsAndReferencedPaths(projectsDir);
+  const allProjectRepos = collectAllGitRepos(rawProjects);
+  const cruftResult = await scanCruft({
+    projectsDir,
+    worktreesDir,
+    referencedWorktreePaths,
+    projectRepos: allProjectRepos,
+    includeDetails: true,
+  });
+
+  const counts = {
+    unreferencedWorktrees: cruftResult.unreferencedWorktrees.length,
+    backupFiles: cruftResult.backupFiles.length,
+    emptyDirs: cruftResult.emptyDirs.length,
+    total:
+      cruftResult.unreferencedWorktrees.length +
+      cruftResult.backupFiles.length +
+      cruftResult.emptyDirs.length,
+  };
+
+  return {
+    unreferencedWorktrees: cruftResult.unreferencedWorktrees,
+    backupFiles: cruftResult.backupFiles,
+    emptyDirs: cruftResult.emptyDirs,
+    counts,
+    detailsLoaded: true,
   };
 }
 
