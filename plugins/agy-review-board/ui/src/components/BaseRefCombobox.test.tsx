@@ -401,4 +401,53 @@ describe('BaseRefCombobox', () => {
     expect(autoOption.textContent).toBe('AutoAutomatic fork-point / merge-base');
     expect(autoOption.querySelector('[class*="miniTag"]')).toBeNull();
   });
+
+  it('supports Home and End option navigation and closes popover on Tab', async () => {
+    const info: BaseRefInfo = {
+      baseRef: 'main',
+      baseSha: '1111111222222222222222222222222222222222',
+      source: 'fork-point',
+      availableRefs: ['develop', 'main', 'origin/main'],
+      localRefs: ['develop', 'main'],
+      remoteRefs: ['origin/main'],
+      autoBase: {
+        baseRef: 'main',
+        baseSha: '1111111222222222222222222222222222222222',
+        source: 'fork-point',
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <BaseRefCombobox baseRefInfo={info} currentBranch="feat/x" onChangeBaseRef={vi.fn()} />,
+      );
+    });
+
+    const trigger = container.querySelector('button[aria-label="Base ref"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+
+    const input = container.querySelector('input[role="combobox"]') as HTMLInputElement;
+    const options = Array.from(container.querySelectorAll<HTMLElement>('[role="option"]'));
+    expect(options.length).toBeGreaterThanOrEqual(3);
+
+    // End jumps to last option.
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(input.getAttribute('aria-activedescendant')).toBe(options[options.length - 1].id);
+
+    // Home jumps to first option.
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(input.getAttribute('aria-activedescendant')).toBe(options[0].id);
+
+    // Tab closes the popover without preventing default focus movement.
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(container.querySelector('input[role="combobox"]')).toBeNull();
+  });
 });

@@ -9,6 +9,7 @@ import type {
   RoundPoint,
 } from '../api/types';
 import { formatRoundStatus } from '../lib/format';
+import { useRovingTablist } from '../lib/useRovingTablist';
 import { BaseRefCombobox } from './BaseRefCombobox';
 import controls from './controls.module.css';
 import styles from './TopBar.module.css';
@@ -33,6 +34,7 @@ export interface TopBarProps {
   onChangeCompareRoundPoint: (point: RoundPoint) => void;
   openRound: ReviewRound | null;
   unresolvedCount: number;
+  planOpen?: boolean;
   onOpenPlan: () => void;
   onOpenCloseRound: () => void;
   onOpenSendReview: () => void;
@@ -46,6 +48,7 @@ const PIVOT_OPTIONS: Array<{ id: PivotMode; label: string }> = [
   { id: 'provenance', label: 'Provenance' },
   { id: 'round', label: 'Round' },
 ];
+const PIVOT_IDS: readonly PivotMode[] = PIVOT_OPTIONS.map((opt) => opt.id);
 
 const LIVE_LABELS: Record<TopBarProps['liveStatus'], string> = {
   live: 'Live sync active',
@@ -74,11 +77,17 @@ export const TopBar = memo(function TopBar({
   onChangeCompareRoundPoint,
   openRound,
   unresolvedCount,
+  planOpen = false,
   onOpenPlan,
   onOpenCloseRound,
   onOpenSendReview,
   liveStatus,
 }: TopBarProps) {
+  const { getTabProps } = useRovingTablist({
+    ids: PIVOT_IDS,
+    activeId: pivot,
+    onSelect: onChangePivot,
+  });
   const activeRepo = repos.find((r) => r.repoRoot === activeRepoRoot) ?? repos[0] ?? null;
   const hasCompletedRounds = rounds.some((r) => r.status === 'completed');
   const showCloseOrReclassify = Boolean(openRound || hasCompletedRounds);
@@ -157,6 +166,7 @@ export const TopBar = memo(function TopBar({
                 aria-selected={active}
                 className={`${styles.pivotTab} ${active ? styles.pivotTabActive : ''}`}
                 onClick={() => onChangePivot(opt.id)}
+                {...getTabProps(opt.id)}
               >
                 {opt.label}
               </button>
@@ -187,6 +197,7 @@ export const TopBar = memo(function TopBar({
                   className={`${styles.segmentBtn} ${
                     compareRoundPoint === 'post' ? styles.segmentBtnActive : ''
                   }`}
+                  aria-pressed={compareRoundPoint === 'post'}
                   disabled={!selectedRound.postReviewSha}
                   onClick={() => onChangeCompareRoundPoint('post')}
                 >
@@ -197,6 +208,7 @@ export const TopBar = memo(function TopBar({
                   className={`${styles.segmentBtn} ${
                     compareRoundPoint === 'pre' ? styles.segmentBtnActive : ''
                   }`}
+                  aria-pressed={compareRoundPoint === 'pre'}
                   disabled={!selectedRound.preReviewSha}
                   onClick={() => onChangeCompareRoundPoint('pre')}
                 >
@@ -243,7 +255,12 @@ export const TopBar = memo(function TopBar({
           {theme === 'dark' ? '☀' : '☾'}
         </button>
 
-        <button type="button" className={`${controls.btn} ${controls.btnMd}`} onClick={onOpenPlan}>
+        <button
+          type="button"
+          className={`${controls.btn} ${controls.btnMd}`}
+          aria-expanded={planOpen}
+          onClick={onOpenPlan}
+        >
           Plan
         </button>
 

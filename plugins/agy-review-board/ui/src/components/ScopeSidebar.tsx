@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   getFileSelectionKey,
   type DiffFileSummary,
@@ -146,6 +146,20 @@ function collectFolderKeys(nodes: TreeNode[]): string[] {
   return keys;
 }
 
+function collectVisibleFileKeys(nodes: TreeNode[], collapsedFolders: Set<string>): string[] {
+  const keys: string[] = [];
+  for (const node of nodes) {
+    if (node.kind === 'folder') {
+      if (!collapsedFolders.has(node.key)) {
+        keys.push(...collectVisibleFileKeys(node.children, collapsedFolders));
+      }
+    } else {
+      keys.push(node.key);
+    }
+  }
+  return keys;
+}
+
 function shortSha(sha: string | null): string {
   return sha ? sha.slice(0, 7) : 'none';
 }
@@ -163,6 +177,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
 }: ScopeSidebarProps) {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [expandedBriefs, setExpandedBriefs] = useState<Set<string>>(() => new Set());
+  const fileBtnRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
 
   const commentStatsByFile = useMemo(() => {
     const map = new Map<string, { total: number; unresolved: number }>();
@@ -196,6 +211,36 @@ export const ScopeSidebar = memo(function ScopeSidebar({
 
   const tree = useMemo(() => buildDirectoryTree(visibleFiles), [visibleFiles]);
   const allFolderKeys = useMemo(() => collectFolderKeys(tree), [tree]);
+  const visibleFileKeys = useMemo(
+    () => collectVisibleFileKeys(tree, collapsedFolders),
+    [collapsedFolders, tree],
+  );
+
+  const handleFileRowKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLButtonElement>, fileKey: string) => {
+      if (visibleFileKeys.length === 0) return;
+      const idx = visibleFileKeys.indexOf(fileKey);
+      if (idx === -1) return;
+
+      let nextIdx = -1;
+      if (e.key === 'ArrowDown') {
+        nextIdx = Math.min(idx + 1, visibleFileKeys.length - 1);
+      } else if (e.key === 'ArrowUp') {
+        nextIdx = Math.max(idx - 1, 0);
+      } else if (e.key === 'Home') {
+        nextIdx = 0;
+      } else if (e.key === 'End') {
+        nextIdx = visibleFileKeys.length - 1;
+      } else {
+        return;
+      }
+
+      e.preventDefault();
+      const nextKey = visibleFileKeys[nextIdx];
+      fileBtnRefs.current.get(nextKey)?.focus();
+    },
+    [visibleFileKeys],
+  );
 
   const viewedCount = useMemo(
     () =>
@@ -260,67 +305,71 @@ export const ScopeSidebar = memo(function ScopeSidebar({
       if (file.workerName) titleParts.push(`worktree: ${file.workerName}`);
 
       return (
-        // biome-ignore lint/a11y/useSemanticElements: row contains nested checkbox input which cannot be nested inside <button>
         <div
           key={`file:${node.key}`}
-          role="button"
-          tabIndex={0}
           className={`${styles.fileRow} ${isSelected ? styles.fileRowSelected : ''} ${
             isViewed ? styles.fileRowViewed : ''
           }`}
           style={{ paddingLeft }}
-          title={titleParts.join(' ')}
-          onClick={() => onSelectFile(node.key)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onSelectFile(node.key);
-            }
-          }}
         >
           <input
             type="checkbox"
             className={styles.viewedCheckbox}
             checked={isViewed}
             aria-label={`Mark ${file.path} as viewed`}
-            onClick={(e) => e.stopPropagation()}
             onChange={(e) => onToggleViewed(file, e.target.checked)}
           />
-          <span className={`${styles.statusBadge} ${styles[statusBadgeKey(file.status)]}`}>
-            {file.status}
-          </span>
-          <span className={styles.fileName}>{node.name}</span>
-          <span className={styles.fileIndicators}>
-            {file.worktreePath ? (
-              <span className={styles.worktreeTag} title="Live share worktree file">
-                wt
-              </span>
-            ) : null}
-            {commentStats && commentStats.total > 0 ? (
-              <span
-                className={`${styles.commentBadge} ${
-                  commentStats.unresolved === 0 ? styles.commentBadgeResolved : ''
-                }`}
-                title={`${commentStats.unresolved} unresolved / ${commentStats.total} total comments`}
-              >
-                {commentStats.unresolved > 0 ? commentStats.unresolved : commentStats.total}
-              </span>
-            ) : null}
-            {isPreviewableRasterFile(file) ? (
-              <span>img</span>
-            ) : file.isBinary ? (
-              <span>bin</span>
-            ) : (
-              <>
-                {file.additions > 0 ? (
-                  <span className={styles.addCount}>+{file.additions}</span>
-                ) : null}
-                {file.deletions > 0 ? (
-                  <span className={styles.delCount}>-{file.deletions}</span>
-                ) : null}
-              </>
-            )}
-          </span>
+          <button
+            type="button"
+            ref={(el) => {
+              if (el) {
+                fileBtnRefs.current.set(node.key, el);
+              } else {
+                fileBtnRefs.current.delete(node.key);
+              }
+            }}
+            className={styles.fileSelectBtn}
+            title={titleParts.join(' ')}
+            aria-current={isSelected ? 'true' : undefined}
+            onClick={() => onSelectFile(node.key)}
+            onKeyDown={(e) => handleFileRowKeyDown(e, node.key)}
+          >
+            <span className={`${styles.statusBadge} ${styles[statusBadgeKey(file.status)]}`}>
+              {file.status}
+            </span>
+            <span className={styles.fileName}>{node.name}</span>
+            <span className={styles.fileIndicators}>
+              {file.worktreePath ? (
+                <span className={styles.worktreeTag} title="Live share worktree file">
+                  wt
+                </span>
+              ) : null}
+              {commentStats && commentStats.total > 0 ? (
+                <span
+                  className={`${styles.commentBadge} ${
+                    commentStats.unresolved === 0 ? styles.commentBadgeResolved : ''
+                  }`}
+                  title={`${commentStats.unresolved} unresolved / ${commentStats.total} total comments`}
+                >
+                  {commentStats.unresolved > 0 ? commentStats.unresolved : commentStats.total}
+                </span>
+              ) : null}
+              {isPreviewableRasterFile(file) ? (
+                <span>img</span>
+              ) : file.isBinary ? (
+                <span>bin</span>
+              ) : (
+                <>
+                  {file.additions > 0 ? (
+                    <span className={styles.addCount}>+{file.additions}</span>
+                  ) : null}
+                  {file.deletions > 0 ? (
+                    <span className={styles.delCount}>-{file.deletions}</span>
+                  ) : null}
+                </>
+              )}
+            </span>
+          </button>
         </div>
       );
     });
@@ -368,6 +417,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                       <button
                         type="button"
                         className={styles.scopeBtn}
+                        aria-pressed={active}
                         onClick={() => onSelectScope(active ? { kind: 'all' } : waveScope)}
                       >
                         <div style={{ minWidth: 0 }}>
@@ -425,6 +475,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                       <button
                         type="button"
                         className={styles.scopeBtn}
+                        aria-pressed={active}
                         onClick={() => onSelectScope(active ? { kind: 'all' } : workerScope)}
                       >
                         <div style={{ minWidth: 0 }}>
@@ -509,6 +560,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                     <button
                       type="button"
                       className={styles.scopeBtn}
+                      aria-pressed={active}
                       onClick={() => onSelectScope(active ? { kind: 'all' } : provScope)}
                     >
                       <div style={{ minWidth: 0 }}>
@@ -566,6 +618,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                       <button
                         type="button"
                         className={styles.scopeBtn}
+                        aria-pressed={isActive}
                         onClick={() =>
                           onSelectScope(
                             isActive
@@ -595,6 +648,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                           className={`${styles.miniBtn} ${
                             isActive && activePoint === 'post' ? styles.miniBtnActive : ''
                           }`}
+                          aria-pressed={isActive && activePoint === 'post'}
                           disabled={!round.postReviewSha}
                           onClick={() =>
                             onSelectScope({
@@ -611,6 +665,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                           className={`${styles.miniBtn} ${
                             isActive && activePoint === 'pre' ? styles.miniBtnActive : ''
                           }`}
+                          aria-pressed={isActive && activePoint === 'pre'}
                           disabled={!round.preReviewSha}
                           onClick={() =>
                             onSelectScope({
