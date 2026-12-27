@@ -115,6 +115,27 @@ export function CommentItem({
   const textareaClass = isThread ? threadStyles.textarea : workspaceStyles.composerTextarea;
   const errorClass = isThread ? threadStyles.errorText : workspaceStyles.errorText;
 
+  const editActionButtons = (
+    <>
+      <button
+        type="button"
+        className={`${controls.btn} ${controls.btnSm}`}
+        disabled={busy}
+        onClick={cancelEdit}
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
+        className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
+        disabled={busy || !editBody.trim()}
+        onClick={() => void handleSave()}
+      >
+        {busy ? 'Saving\u2026' : 'Save'}
+      </button>
+    </>
+  );
+
   return (
     <div className={containerClass}>
       <div className={metaRowClass}>
@@ -181,45 +202,11 @@ export function CommentItem({
             onKeyDown={handleEditKeyDown}
           />
           {isThread ? (
-            <div className={threadStyles.editActions}>
-              <button
-                type="button"
-                className={`${controls.btn} ${controls.btnSm}`}
-                disabled={busy}
-                onClick={cancelEdit}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
-                disabled={busy || !editBody.trim()}
-                onClick={() => void handleSave()}
-              >
-                {busy ? 'Saving\u2026' : 'Save'}
-              </button>
-            </div>
+            <div className={threadStyles.editActions}>{editActionButtons}</div>
           ) : (
             <div className={workspaceStyles.composerFooter}>
               <span className={workspaceStyles.composerHint}>Cmd/Ctrl+Enter to save</span>
-              <div className={workspaceStyles.composerActions}>
-                <button
-                  type="button"
-                  className={`${controls.btn} ${controls.btnSm}`}
-                  disabled={busy}
-                  onClick={cancelEdit}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
-                  disabled={busy || !editBody.trim()}
-                  onClick={() => void handleSave()}
-                >
-                  {busy ? 'Saving\u2026' : 'Save'}
-                </button>
-              </div>
+              <div className={workspaceStyles.composerActions}>{editActionButtons}</div>
             </div>
           )}
         </div>

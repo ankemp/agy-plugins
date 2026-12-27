@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, type ReactNode, useMemo, useState } from 'react';
 import {
   getFileSelectionKey,
   type DiffFileSummary,
@@ -150,6 +150,30 @@ function shortSha(sha: string | null): string {
   return sha ? sha.slice(0, 7) : 'none';
 }
 
+interface ScopeCardProps {
+  active: boolean;
+  onToggle: () => void;
+  titleRow: ReactNode;
+  subtitle?: ReactNode;
+  meta: ReactNode;
+  children?: ReactNode;
+}
+
+function ScopeCard({ active, onToggle, titleRow, subtitle, meta, children }: ScopeCardProps) {
+  return (
+    <div className={`${styles.scopeCard} ${active ? styles.scopeCardActive : ''}`}>
+      <button type="button" className={styles.scopeBtn} onClick={onToggle}>
+        <div style={{ minWidth: 0 }}>
+          <div className={styles.scopeTitleRow}>{titleRow}</div>
+          {subtitle ? <div className={styles.scopeSub}>{subtitle}</div> : null}
+        </div>
+        <span className={styles.scopeMeta}>{meta}</span>
+      </button>
+      {children}
+    </div>
+  );
+}
+
 export const ScopeSidebar = memo(function ScopeSidebar({
   pivot,
   snapshot,
@@ -223,6 +247,17 @@ export const ScopeSidebar = memo(function ScopeSidebar({
   };
 
   const activeRoundScope = selectedScope.kind === 'round' ? selectedScope : null;
+
+  const renderResetScopeButton = (label: string) =>
+    selectedScope.kind !== 'all' ? (
+      <button
+        type="button"
+        className={styles.linkBtn}
+        onClick={() => onSelectScope({ kind: 'all' })}
+      >
+        {label}
+      </button>
+    ) : null;
 
   function renderTreeNodes(nodes: TreeNode[], depth: number) {
     return nodes.map((node) => {
@@ -343,15 +378,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Waves</span>
-              {selectedScope.kind !== 'all' ? (
-                <button
-                  type="button"
-                  className={styles.linkBtn}
-                  onClick={() => onSelectScope({ kind: 'all' })}
-                >
-                  Show all
-                </button>
-              ) : null}
+              {renderResetScopeButton('Show all')}
             </div>
             {waveGroups.length === 0 ? (
               <div className={styles.emptyState}>No waves recorded yet.</div>
@@ -361,27 +388,19 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                   const waveScope: ScopeSelection = { kind: 'wave', waveId: group.id };
                   const active = isSameScope(selectedScope, waveScope);
                   return (
-                    <div
+                    <ScopeCard
                       key={group.id}
-                      className={`${styles.scopeCard} ${active ? styles.scopeCardActive : ''}`}
-                    >
-                      <button
-                        type="button"
-                        className={styles.scopeBtn}
-                        onClick={() => onSelectScope(active ? { kind: 'all' } : waveScope)}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div className={styles.scopeTitleRow}>
-                            <span className={styles.scopeTitle}>{group.title}</span>
-                          </div>
-                          <div className={styles.scopeSub}>
-                            <span className={styles.mono}>{group.id}</span>
-                            <span>{group.commits.length} commits</span>
-                          </div>
-                        </div>
-                        <span className={styles.scopeMeta}>{group.files.length} files</span>
-                      </button>
-                    </div>
+                      active={active}
+                      onToggle={() => onSelectScope(active ? { kind: 'all' } : waveScope)}
+                      titleRow={<span className={styles.scopeTitle}>{group.title}</span>}
+                      subtitle={
+                        <>
+                          <span className={styles.mono}>{group.id}</span>
+                          <span>{group.commits.length} commits</span>
+                        </>
+                      }
+                      meta={`${group.files.length} files`}
+                    />
                   );
                 })}
               </div>
@@ -393,15 +412,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Workers</span>
-              {selectedScope.kind !== 'all' ? (
-                <button
-                  type="button"
-                  className={styles.linkBtn}
-                  onClick={() => onSelectScope({ kind: 'all' })}
-                >
-                  Show all
-                </button>
-              ) : null}
+              {renderResetScopeButton('Show all')}
             </div>
             {workerGroups.length === 0 ? (
               <div className={styles.emptyState}>No workers or live worktrees found.</div>
@@ -418,32 +429,28 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                   const fileCount = worker.files.length;
 
                   return (
-                    <div
+                    <ScopeCard
                       key={worker.rosterName}
-                      className={`${styles.scopeCard} ${active ? styles.scopeCardActive : ''}`}
+                      active={active}
+                      onToggle={() => onSelectScope(active ? { kind: 'all' } : workerScope)}
+                      titleRow={
+                        <>
+                          <span className={`${styles.scopeTitle} ${styles.mono}`}>
+                            {worker.rosterName}
+                          </span>
+                          {worker.isLive ? (
+                            <span className={`${styles.pill} ${styles.pillLive}`}>live</span>
+                          ) : null}
+                        </>
+                      }
+                      subtitle={
+                        <>
+                          {worker.wave ? <span>{worker.wave}</span> : null}
+                          <span>{worker.commits.length} commits</span>
+                        </>
+                      }
+                      meta={`${fileCount} files`}
                     >
-                      <button
-                        type="button"
-                        className={styles.scopeBtn}
-                        onClick={() => onSelectScope(active ? { kind: 'all' } : workerScope)}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div className={styles.scopeTitleRow}>
-                            <span className={`${styles.scopeTitle} ${styles.mono}`}>
-                              {worker.rosterName}
-                            </span>
-                            {worker.isLive ? (
-                              <span className={`${styles.pill} ${styles.pillLive}`}>live</span>
-                            ) : null}
-                          </div>
-                          <div className={styles.scopeSub}>
-                            {worker.wave ? <span>{worker.wave}</span> : null}
-                            <span>{worker.commits.length} commits</span>
-                          </div>
-                        </div>
-                        <span className={styles.scopeMeta}>{fileCount} files</span>
-                      </button>
-
                       <div className={styles.workerActions}>
                         {brief ? (
                           <button
@@ -467,7 +474,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                       {brief && briefExpanded ? (
                         <pre className={styles.briefBox}>{brief.text}</pre>
                       ) : null}
-                    </div>
+                    </ScopeCard>
                   );
                 })}
               </div>
@@ -479,15 +486,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Provenance</span>
-              {selectedScope.kind !== 'all' ? (
-                <button
-                  type="button"
-                  className={styles.linkBtn}
-                  onClick={() => onSelectScope({ kind: 'all' })}
-                >
-                  Show all
-                </button>
-              ) : null}
+              {renderResetScopeButton('Show all')}
             </div>
             <div className={styles.scopeList}>
               {provenanceGroups.map((group) => {
@@ -502,28 +501,18 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                         ? styles.pillWarning
                         : '';
                 return (
-                  <div
+                  <ScopeCard
                     key={group.id}
-                    className={`${styles.scopeCard} ${active ? styles.scopeCardActive : ''}`}
-                  >
-                    <button
-                      type="button"
-                      className={styles.scopeBtn}
-                      onClick={() => onSelectScope(active ? { kind: 'all' } : provScope)}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div className={styles.scopeTitleRow}>
-                          <span className={`${styles.pill} ${badgeClass}`}>{group.label}</span>
-                        </div>
-                        {group.id !== 'uncommitted' ? (
-                          <div className={styles.scopeSub}>
-                            <span>{group.commitCount} commits</span>
-                          </div>
-                        ) : null}
-                      </div>
-                      <span className={styles.scopeMeta}>{group.files.length} files</span>
-                    </button>
-                  </div>
+                    active={active}
+                    onToggle={() => onSelectScope(active ? { kind: 'all' } : provScope)}
+                    titleRow={<span className={`${styles.pill} ${badgeClass}`}>{group.label}</span>}
+                    subtitle={
+                      group.id !== 'uncommitted' ? (
+                        <span>{group.commitCount} commits</span>
+                      ) : undefined
+                    }
+                    meta={`${group.files.length} files`}
+                  />
                 );
               })}
             </div>
@@ -534,15 +523,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Review Rounds</span>
-              {selectedScope.kind !== 'all' ? (
-                <button
-                  type="button"
-                  className={styles.linkBtn}
-                  onClick={() => onSelectScope({ kind: 'all' })}
-                >
-                  Clear
-                </button>
-              ) : null}
+              {renderResetScopeButton('Clear')}
             </div>
             {snapshot.rounds.length === 0 ? (
               <div className={styles.emptyState}>No review rounds recorded yet.</div>
@@ -559,36 +540,31 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                   const defaultPoint: RoundPoint = round.postReviewSha ? 'post' : 'pre';
 
                   return (
-                    <div
+                    <ScopeCard
                       key={round.roundId}
-                      className={`${styles.scopeCard} ${isActive ? styles.scopeCardActive : ''}`}
+                      active={isActive}
+                      onToggle={() =>
+                        onSelectScope(
+                          isActive
+                            ? { kind: 'all' }
+                            : { kind: 'round', roundId: round.roundId, point: defaultPoint },
+                        )
+                      }
+                      titleRow={
+                        <>
+                          <span className={`${styles.scopeTitle} ${styles.mono}`}>
+                            {round.roundId}
+                          </span>
+                          <span className={styles.pill}>{formatRoundStatus(round.status)}</span>
+                        </>
+                      }
+                      subtitle={
+                        <span className={styles.mono}>
+                          {shortSha(round.preReviewSha)}..{shortSha(round.postReviewSha)}
+                        </span>
+                      }
+                      meta={`${round.reportedShas.length} shas`}
                     >
-                      <button
-                        type="button"
-                        className={styles.scopeBtn}
-                        onClick={() =>
-                          onSelectScope(
-                            isActive
-                              ? { kind: 'all' }
-                              : { kind: 'round', roundId: round.roundId, point: defaultPoint },
-                          )
-                        }
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div className={styles.scopeTitleRow}>
-                            <span className={`${styles.scopeTitle} ${styles.mono}`}>
-                              {round.roundId}
-                            </span>
-                            <span className={styles.pill}>{formatRoundStatus(round.status)}</span>
-                          </div>
-                          <div className={styles.scopeSub}>
-                            <span className={styles.mono}>
-                              {shortSha(round.preReviewSha)}..{shortSha(round.postReviewSha)}
-                            </span>
-                          </div>
-                        </div>
-                        <span className={styles.scopeMeta}>{round.reportedShas.length} shas</span>
-                      </button>
                       <div className={styles.roundToggleRow}>
                         <button
                           type="button"
@@ -623,7 +599,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                           pre
                         </button>
                       </div>
-                    </div>
+                    </ScopeCard>
                   );
                 })}
               </div>
