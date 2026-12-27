@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
-import { isPathContained } from './paths.mjs';
+import { isPathContained, tryRealpath } from './paths.mjs';
 
 const execFile = promisify(execFileCb);
 const GIT_MAX_BUFFER = 10 * 1024 * 1024;
@@ -62,22 +62,6 @@ export function setGitConcurrency(limit) {
   maxGitConcurrency = normalizeGitConcurrency(limit);
   drainGitQueue();
   return maxGitConcurrency;
-}
-
-/**
- * Resolve realpath if target exists on disk; otherwise return null.
- * @param {string | null | undefined} targetPath
- * @returns {Promise<string | null>}
- */
-async function tryRealpath(targetPath) {
-  if (!targetPath || typeof targetPath !== 'string') {
-    return null;
-  }
-  try {
-    return await fs.realpath(targetPath);
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -402,7 +386,7 @@ function parseGitStatusPorcelainV2(stdout) {
  * @param {'clean' | 'dirty' | 'unpushed' | 'missing' | 'non-git' | 'error'} state
  * @param {Partial<Record<string, unknown>>} [overrides]
  */
-function buildStatus(resolvedPath, inContainment, state, overrides = {}) {
+export function buildStatus(resolvedPath, inContainment, state, overrides = {}) {
   return {
     path: resolvedPath,
     exists: true,

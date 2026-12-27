@@ -6,6 +6,8 @@ import { createTestSandbox, writeProjectJson } from './helpers.mjs';
 import {
   fileUriToPath,
   pathToFileUri,
+  tryRealpath,
+  resolveRealOrResolved,
   isPathContained,
   assertSafeContainedPath,
 } from '../src/core/paths.mjs';
@@ -172,6 +174,31 @@ test('listUserProjects skips corrupt JSON and dangling symlinks; listAllReferenc
     await assert.rejects(() => atomicUpdateProjectEnvironments(filePath, undefined, (e) => e), {
       code: 'MTIME_CONFLICT',
     });
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('tryRealpath and resolveRealOrResolved resolve symlinks and handle missing/invalid paths distinctly', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const targetDir = path.join(sb.rootDir, 'real-dir');
+    await fs.mkdir(targetDir, { recursive: true });
+    const linkDir = path.join(sb.rootDir, 'link-dir');
+    await fs.symlink(targetDir, linkDir);
+
+    const expectedReal = await fs.realpath(targetDir);
+    assert.equal(await tryRealpath(linkDir), expectedReal);
+    assert.equal(await resolveRealOrResolved(linkDir), expectedReal);
+
+    const missingPath = path.join(sb.rootDir, 'does-not-exist', '..', 'missing-leaf');
+    assert.equal(await tryRealpath(missingPath), null);
+    assert.equal(await resolveRealOrResolved(missingPath), path.resolve(missingPath));
+
+    assert.equal(await tryRealpath(''), null);
+    assert.equal(await tryRealpath(null), null);
+    assert.equal(await tryRealpath(undefined), null);
+    assert.equal(await tryRealpath(123), null);
   } finally {
     await sb.cleanup();
   }

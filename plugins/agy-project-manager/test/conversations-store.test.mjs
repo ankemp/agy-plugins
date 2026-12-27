@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getDefaultConfigPaths } from '../src/core/paths.mjs';
 import {
+  createEmptyProjectConversationSummary,
   parseAnnotationPbtxt,
   parseSqliteTimestampMs,
   computeConversationDiskBytes,
@@ -315,6 +316,22 @@ test('computeConversationDiskBytes works when antigravityDir itself is a symlink
   } finally {
     await sandbox.cleanup();
   }
+});
+
+test('createEmptyProjectConversationSummary returns fresh 7-field empty summary objects', () => {
+  const first = createEmptyProjectConversationSummary();
+  const second = createEmptyProjectConversationSummary();
+  assert.deepEqual(first, {
+    totalCount: 0,
+    activeCount: 0,
+    archivedCount: 0,
+    archivedBytes: 0,
+    lastUpdatedMs: null,
+    lastPromptedMs: null,
+    archivedConversations: [],
+  });
+  assert.notEqual(first, second);
+  assert.notEqual(first.archivedConversations, second.archivedConversations);
 });
 
 test('loadProjectConversations returns empty Map without opening SQLite or indexing disk when projectIds is empty', async (t) => {

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileUriToPath, assertSafeContainedPath } from './paths.mjs';
+import { fileUriToPath, assertSafeContainedPath, resolveRealOrResolved } from './paths.mjs';
+import { mapPool } from './async-utils.mjs';
 import {
   loadProjectsAndReferencedPaths,
   listUserProjects,
@@ -10,6 +11,7 @@ import {
 } from './projects-store.mjs';
 import {
   DEFAULT_GIT_CONCURRENCY,
+  buildStatus,
   createRepoPathIndex,
   isRepoPathIndex,
   inspectWorktree,
@@ -18,7 +20,10 @@ import {
   deleteLocalBranch,
 } from './git-worktree.mjs';
 import { scanCruft, IGNORED_WORKTREE_ENTRIES, BACKUP_FILE_RE } from './cruft-scanner.mjs';
-import { loadProjectConversations, mapPool } from './conversations-store.mjs';
+import {
+  createEmptyProjectConversationSummary,
+  loadProjectConversations,
+} from './conversations-store.mjs';
 import { purgeArchivedConversations } from './conversations-purge.mjs';
 
 export { purgeArchivedConversations };
@@ -33,15 +38,7 @@ function parseIsoMs(value) {
 
 function buildProjectConversationPayload(rawConv) {
   if (!rawConv) {
-    return {
-      totalCount: 0,
-      activeCount: 0,
-      archivedCount: 0,
-      archivedBytes: 0,
-      lastUpdatedMs: null,
-      lastPromptedMs: null,
-      archivedConversations: [],
-    };
+    return createEmptyProjectConversationSummary();
   }
   return {
     totalCount: rawConv.totalCount,
@@ -56,14 +53,6 @@ function buildProjectConversationPayload(rawConv) {
   };
 }
 
-async function resolveRealOrResolved(targetPath) {
-  try {
-    return await fs.realpath(targetPath);
-  } catch {
-    return path.resolve(targetPath);
-  }
-}
-
 function collectGitReposFromProject(project) {
   return (project.projectResources || []).filter((r) => r.type === 'git');
 }
@@ -73,24 +62,11 @@ function collectAllGitRepos(projects) {
 }
 
 function buildInvalidUriStatus(folderUri) {
-  return {
-    path: folderUri,
+  return buildStatus(folderUri, false, 'error', {
     exists: false,
-    inContainment: false,
-    state: 'error',
-    branch: null,
-    isDetached: false,
-    isProtectedBranch: false,
-    modifiedCount: 0,
-    untrackedCount: 0,
-    aheadCount: 0,
-    behindCount: 0,
-    hasUpstream: false,
-    parentRepoPath: null,
-    defaultBranch: null,
     error: `Invalid or non-file folderUri: ${folderUri}`,
     folderUri,
-  };
+  });
 }
 
 function memberRequiresForce(wt) {
