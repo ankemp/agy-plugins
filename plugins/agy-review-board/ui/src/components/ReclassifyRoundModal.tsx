@@ -160,6 +160,27 @@ export function ReclassifyRoundModal({
       }
     });
 
+  const renderCommitRow = (commit: CommitInfo) => {
+    const meta = commitsBySha.get(commit.sha) ?? commit;
+    return (
+      <label key={commit.sha} className={modalStyles.commentItem}>
+        <input
+          type="checkbox"
+          className={modalStyles.checkbox}
+          checked={keptShas.has(commit.sha)}
+          onChange={() => toggleSha(commit.sha)}
+        />
+        <div className={modalStyles.itemContent}>
+          <div className={modalStyles.itemMeta}>
+            <code>{meta.shortSha}</code>
+            {meta.author ? <span>{meta.author}</span> : null}
+          </div>
+          <div className={modalStyles.itemBody}>{meta.subject}</div>
+        </div>
+      </label>
+    );
+  };
+
   return (
     <ModalDialog
       open={open}
@@ -237,23 +258,7 @@ export function ReclassifyRoundModal({
             </div>
           ) : (
             <div className={modalStyles.commentList}>
-              {openRoundCandidates.map((commit) => (
-                <label key={commit.sha} className={modalStyles.commentItem}>
-                  <input
-                    type="checkbox"
-                    className={modalStyles.checkbox}
-                    checked={keptShas.has(commit.sha)}
-                    onChange={() => toggleSha(commit.sha)}
-                  />
-                  <div className={modalStyles.itemContent}>
-                    <div className={modalStyles.itemMeta}>
-                      <code>{commit.shortSha}</code>
-                      <span>{commit.author}</span>
-                    </div>
-                    <div className={modalStyles.itemBody}>{commit.subject}</div>
-                  </div>
-                </label>
-              ))}
+              {openRoundCandidates.map(renderCommitRow)}
             </div>
           )}
         </>
@@ -286,26 +291,7 @@ export function ReclassifyRoundModal({
             </div>
           ) : (
             <div className={modalStyles.commentList}>
-              {completedRoundCommits.map((commit) => {
-                const meta = commitsBySha.get(commit.sha) ?? commit;
-                return (
-                  <label key={commit.sha} className={modalStyles.commentItem}>
-                    <input
-                      type="checkbox"
-                      className={modalStyles.checkbox}
-                      checked={keptShas.has(commit.sha)}
-                      onChange={() => toggleSha(commit.sha)}
-                    />
-                    <div className={modalStyles.itemContent}>
-                      <div className={modalStyles.itemMeta}>
-                        <code>{meta.shortSha}</code>
-                        {meta.author ? <span>{meta.author}</span> : null}
-                      </div>
-                      <div className={modalStyles.itemBody}>{meta.subject}</div>
-                    </div>
-                  </label>
-                );
-              })}
+              {completedRoundCommits.map(renderCommitRow)}
             </div>
           )}
 
