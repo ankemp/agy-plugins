@@ -20,9 +20,10 @@ import {
   inspectWorktree,
   setGitConcurrency,
 } from '../src/core/git-worktree.mjs';
-import { getFullState } from '../src/core/operations.mjs';
+import { getFullState, getCruftDetails } from '../src/core/operations.mjs';
 import { createMcpServer, OPEN_MANAGER_MAX_PAYLOAD_BYTES } from '../src/server/server.mjs';
 import { extractHydratedState, createInitialHydrationController } from '../src/ui/hydration.mjs';
+import { getCruftCounts, createCruftLoaderController } from '../src/ui/cruft-loader.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -184,7 +185,7 @@ test('getFullState reads each project JSON file at most once per call and preser
   }
 });
 
-test('list_projects computes identical cruftCount without spawning git or calling inspectWorktree on unreferenced worktrees', async () => {
+test('list_projects, open_project_manager, and app_get_state skip git on unreferenced worktrees while app_get_cruft_details inspects only cruft', async () => {
   const sb = await createTestSandbox();
   try {
     const htmlPath = path.join(sb.rootDir, 'app.html');
@@ -290,33 +291,85 @@ test('list_projects computes identical cruftCount without spawning git or callin
       const listGitLog = await fs.readFile(gitLogPath, 'utf8');
 
       await fs.writeFile(gitLogPath, '', 'utf8');
-      const fullRes = await conn.client.callTool({ name: 'app_get_state', arguments: {} });
-      const fullGitLog = await fs.readFile(gitLogPath, 'utf8');
+      const openRes = await conn.client.callTool({ name: 'open_project_manager', arguments: {} });
+      const openGitLog = await fs.readFile(gitLogPath, 'utf8');
+
+      await fs.writeFile(gitLogPath, '', 'utf8');
+      const stateRes = await conn.client.callTool({ name: 'app_get_state', arguments: {} });
+      const stateGitLog = await fs.readFile(gitLogPath, 'utf8');
+
+      await fs.writeFile(gitLogPath, '', 'utf8');
+      const cruftDetailsRes = await conn.client.callTool({
+        name: 'app_get_cruft_details',
+        arguments: {},
+      });
+      const cruftGitLog = await fs.readFile(gitLogPath, 'utf8');
+
+      const expectedCounts = {
+        unreferencedWorktrees: 2,
+        backupFiles: 1,
+        emptyDirs: 3,
+        total: 6,
+      };
 
       assert.equal(listRes.isError ?? false, false);
+      assert.equal(openRes.isError ?? false, false);
+      assert.equal(stateRes.isError ?? false, false);
+      assert.equal(cruftDetailsRes.isError ?? false, false);
+
       assert.equal(listRes.structuredContent.cruftCount, 6);
       assert.equal(listRes.structuredContent.summary.cruftCount, 6);
-      assert.deepEqual(listRes.structuredContent.summary, fullRes.structuredContent.summary);
+      assert.deepEqual(listRes.structuredContent.summary, openRes.structuredContent.summary);
+      assert.deepEqual(listRes.structuredContent.summary, stateRes.structuredContent.summary);
 
-      // list_projects must not spawn git for unreferenced worktree directories
+      assert.deepEqual(openRes.structuredContent.initialState.cruft.counts, expectedCounts);
+      assert.equal(openRes.structuredContent.initialState.cruft.detailsLoaded, false);
+      assert.deepEqual(openRes.structuredContent.initialState.cruft.unreferencedWorktrees, []);
+
+      assert.deepEqual(stateRes.structuredContent.cruft.counts, expectedCounts);
+      assert.equal(stateRes.structuredContent.cruft.detailsLoaded, false);
+      assert.deepEqual(stateRes.structuredContent.cruft.unreferencedWorktrees, []);
+
+      // list_projects, open_project_manager, and app_get_state must spawn ZERO git subprocesses for unreferenced worktrees
+      for (const [toolName, log] of [
+        ['list_projects', listGitLog],
+        ['open_project_manager', openGitLog],
+        ['app_get_state', stateGitLog],
+      ]) {
+        assert.equal(
+          log.includes('orphan-clean'),
+          false,
+          `${toolName} unexpectedly ran git on orphan-clean:\n${log}`,
+        );
+        assert.equal(
+          log.includes('orphan-dirty'),
+          false,
+          `${toolName} unexpectedly ran git on orphan-dirty:\n${log}`,
+        );
+      }
+
+      // app_get_cruft_details inspects ONLY unreferenced worktrees and does NOT re-inspect active environments
+      assert.equal(cruftDetailsRes.structuredContent.detailsLoaded, true);
+      assert.deepEqual(cruftDetailsRes.structuredContent.counts, expectedCounts);
+      assert.equal(cruftDetailsRes.structuredContent.unreferencedWorktrees.length, 2);
+      assert.equal(cruftDetailsRes.structuredContent.backupFiles.length, 1);
+      assert.equal(cruftDetailsRes.structuredContent.emptyDirs.length, 3);
+      assert.equal(cruftGitLog.includes('orphan-clean'), true);
+      assert.equal(cruftGitLog.includes('orphan-dirty'), true);
       assert.equal(
-        listGitLog.includes('orphan-clean'),
+        cruftGitLog.includes('active-wt'),
         false,
-        `list_projects unexpectedly ran git on orphan-clean:\n${listGitLog}`,
-      );
-      assert.equal(
-        listGitLog.includes('orphan-dirty'),
-        false,
-        `list_projects unexpectedly ran git on orphan-dirty:\n${listGitLog}`,
+        `app_get_cruft_details unexpectedly inspected active worktree:\n${cruftGitLog}`,
       );
 
-      // app_get_state DOES inspect unreferenced worktrees
-      assert.equal(fullGitLog.includes('orphan-clean'), true);
-      assert.equal(fullGitLog.includes('orphan-dirty'), true);
-      assert.ok(
-        listGitLog.trim().split('\n').filter(Boolean).length <
-          fullGitLog.trim().split('\n').filter(Boolean).length,
-      );
+      // Direct getCruftDetails helper parity
+      const directDetails = await getCruftDetails({
+        projectsDir: sb.projectsDir,
+        worktreesDir: sb.worktreesDir,
+      });
+      assert.equal(directDetails.detailsLoaded, true);
+      assert.deepEqual(directDetails.counts, expectedCounts);
+      assert.equal(directDetails.unreferencedWorktrees.length, 2);
     } finally {
       process.env.PATH = origPath;
       await conn.close();
@@ -902,4 +955,135 @@ test('getFullState and direct scanCruft scale fs.realpath linearly O(R + W) inst
   // includeCruftDetails: false (list_projects) must not index repos for skipped cruft scans
   assert.equal(small.listProjectsRepoCalls, 0);
   assert.equal(large.listProjectsRepoCalls, 0);
+});
+
+test('cruft loader computes counts with fallback, caches details, ignores stale responses, and surfaces retryable errors', async () => {
+  // 1. getCruftCounts prefers cruft.counts and falls back to array lengths
+  assert.deepEqual(
+    getCruftCounts({
+      unreferencedWorktrees: [],
+      backupFiles: [],
+      emptyDirs: [],
+      counts: { unreferencedWorktrees: 2, backupFiles: 1, emptyDirs: 3, total: 6 },
+      detailsLoaded: false,
+    }),
+    { unreferencedWorktrees: 2, backupFiles: 1, emptyDirs: 3, total: 6 },
+  );
+  assert.deepEqual(
+    getCruftCounts({
+      unreferencedWorktrees: [{ path: '/a' }],
+      backupFiles: [{ path: '/b' }, { path: '/c' }],
+      emptyDirs: [],
+    }),
+    { unreferencedWorktrees: 1, backupFiles: 2, emptyDirs: 0, total: 3 },
+  );
+
+  // 2. Skips tool call when total is 0 or detailsLoaded is already true
+  let toolCalls = 0;
+  let currentData = {
+    cruft: {
+      unreferencedWorktrees: [],
+      backupFiles: [],
+      emptyDirs: [],
+      counts: { unreferencedWorktrees: 0, backupFiles: 0, emptyDirs: 0, total: 0 },
+      detailsLoaded: false,
+    },
+    summary: { cruftCount: 0 },
+  };
+  const zeroLoader = createCruftLoaderController({
+    callTool: async () => {
+      toolCalls += 1;
+      return {};
+    },
+    getData: () => currentData,
+    onCruftLoaded: (next) => {
+      currentData.cruft = next;
+    },
+    onStateChange: () => {},
+  });
+  assert.equal(await zeroLoader.load(), false);
+  assert.equal(toolCalls, 0);
+
+  // 3. Stale in-flight response is ignored if invalidate() runs before it resolves
+  let resolveFirst;
+  const firstPromise = new Promise((resolve) => {
+    resolveFirst = resolve;
+  });
+  let callIndex = 0;
+  currentData = {
+    cruft: {
+      unreferencedWorktrees: [],
+      backupFiles: [],
+      emptyDirs: [],
+      counts: { unreferencedWorktrees: 1, backupFiles: 0, emptyDirs: 0, total: 1 },
+      detailsLoaded: false,
+    },
+    summary: { cruftCount: 1 },
+  };
+  const loadedSnapshots = [];
+  const loader = createCruftLoaderController({
+    callTool: async () => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return firstPromise;
+      }
+      if (callIndex === 2) {
+        return {
+          structuredContent: {
+            unreferencedWorktrees: [{ path: '/fresh' }],
+            backupFiles: [],
+            emptyDirs: [],
+            counts: { unreferencedWorktrees: 1, backupFiles: 0, emptyDirs: 0, total: 1 },
+            detailsLoaded: true,
+          },
+        };
+      }
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Simulated cruft scan failure' }],
+      };
+    },
+    getData: () => currentData,
+    onCruftLoaded: (next) => {
+      currentData.cruft = next;
+      loadedSnapshots.push(next);
+    },
+    onStateChange: () => {},
+  });
+
+  const inflightFirst = loader.load();
+  assert.equal(loader.isLoading(), true);
+
+  // Simulate newer refresh completing before first cruft request finishes
+  loader.invalidate();
+  assert.equal(loader.isLoading(), false);
+
+  const secondOk = await loader.load({ force: true });
+  assert.equal(secondOk, true);
+  assert.equal(currentData.cruft.detailsLoaded, true);
+  assert.equal(currentData.cruft.unreferencedWorktrees[0].path, '/fresh');
+
+  // Now resolve the stale first request — must NOT overwrite /fresh
+  resolveFirst({
+    structuredContent: {
+      unreferencedWorktrees: [{ path: '/stale' }],
+      backupFiles: [],
+      emptyDirs: [],
+      counts: { unreferencedWorktrees: 1, backupFiles: 0, emptyDirs: 0, total: 1 },
+      detailsLoaded: true,
+    },
+  });
+  assert.equal(await inflightFirst, false);
+  assert.equal(currentData.cruft.unreferencedWorktrees[0].path, '/fresh');
+  assert.equal(loadedSnapshots.length, 1);
+
+  // Subsequent non-forced load is cached and does not invoke callTool
+  assert.equal(await loader.load(), false);
+  assert.equal(callIndex, 2);
+
+  // Forced load after error exposes inline error without clearing loaded data
+  const errOk = await loader.load({ force: true });
+  assert.equal(errOk, false);
+  assert.equal(loader.isLoading(), false);
+  assert.equal(loader.getError(), 'Simulated cruft scan failure');
 });

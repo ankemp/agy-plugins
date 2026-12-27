@@ -12,6 +12,7 @@ import {
   countArchivedOlderThan,
 } from './project-view-utils.mjs';
 import { createInitialHydrationController } from './hydration.mjs';
+import { getCruftCounts, createCruftLoaderController } from './cruft-loader.mjs';
 
 const app = new App({ name: 'AGY Project Manager', version: manifest.version }, {});
 
@@ -40,14 +41,41 @@ const state = {
 let toastTimer = null;
 let toastSeq = 0;
 
+const cruftLoader = createCruftLoaderController({
+  callTool: (req) => app.callServerTool(req),
+  getData: () => state.data,
+  onCruftLoaded(nextCruft) {
+    if (!state.data) return;
+    state.data.cruft = nextCruft;
+    if (state.data.summary) {
+      state.data.summary.cruftCount = nextCruft.counts.total;
+    }
+    syncCruftSelections(nextCruft);
+  },
+  onStateChange() {
+    renderHeaderControls();
+    renderContent();
+  },
+});
+
 const initialHydration = createInitialHydrationController({
   onHydrate(initialState) {
+    cruftLoader.invalidate();
     state.data = initialState;
     state.error = null;
     state.loading = false;
     state.refreshing = false;
-    syncCruftSelections(state.data?.cruft);
+    if (state.data?.cruft?.detailsLoaded || getCruftCounts(state.data?.cruft).total === 0) {
+      syncCruftSelections(state.data?.cruft);
+    }
     render();
+    if (
+      state.cruftOpen &&
+      !state.data?.cruft?.detailsLoaded &&
+      getCruftCounts(state.data?.cruft).total > 0
+    ) {
+      cruftLoader.load({ force: true });
+    }
   },
   onFallbackFetch() {
     fetchState();
@@ -251,8 +279,15 @@ async function fetchState({ silent = false, preserveError = false } = {}) {
     if (!res?.structuredContent || typeof res.structuredContent !== 'object') {
       throw new Error('Invalid empty state response from server');
     }
+    cruftLoader.invalidate();
     state.data = res.structuredContent;
-    syncCruftSelections(state.data?.cruft);
+    const cruftCounts = getCruftCounts(state.data?.cruft);
+    if (state.data?.cruft?.detailsLoaded || cruftCounts.total === 0) {
+      syncCruftSelections(state.data?.cruft);
+    }
+    if (state.cruftOpen && !state.data?.cruft?.detailsLoaded && cruftCounts.total > 0) {
+      await cruftLoader.load({ force: true });
+    }
   } catch (err) {
     if (!preserveError || !state.error) {
       state.error = err?.message || 'Failed to fetch AGY project state';
@@ -1026,6 +1061,15 @@ function renderUnreferencedWorktreeRow(wt) {
   ]);
 }
 
+function openCruftDrawer() {
+  state.cruftOpen = true;
+  renderContent();
+  const counts = getCruftCounts(state.data?.cruft);
+  if (!state.data?.cruft?.detailsLoaded && counts.total > 0) {
+    cruftLoader.load();
+  }
+}
+
 function renderCruftSection(cruft, needle) {
   const unref = (cruft?.unreferencedWorktrees || []).filter((w) =>
     matchesQuery(needle, w.repoDirName, w.envDirName, w.branch, w.path),
@@ -1033,15 +1077,15 @@ function renderCruftSection(cruft, needle) {
   const backups = (cruft?.backupFiles || []).filter((b) => matchesQuery(needle, b.name, b.path));
   const emptyDirs = (cruft?.emptyDirs || []).filter((d) => matchesQuery(needle, d.name, d.path));
 
-  const totalCount =
-    (cruft?.unreferencedWorktrees?.length || 0) +
-    (cruft?.backupFiles?.length || 0) +
-    (cruft?.emptyDirs?.length || 0);
+  const counts = getCruftCounts(cruft);
+  const totalCount = counts.total;
 
   const selectedCount = state.selectedBackups.size + state.selectedEmptyDirs.size;
   const selectableCount = (cruft?.backupFiles?.length || 0) + (cruft?.emptyDirs?.length || 0);
   const busy = state.busyKey === 'cleanup-cruft';
   const anyBusy = Boolean(state.busyKey);
+  const cruftLoading = cruftLoader.isLoading();
+  const cruftError = cruftLoader.getError();
 
   return el('section', { id: 'cruft-section', className: 'cruft-section' }, [
     el(
@@ -1051,8 +1095,12 @@ function renderCruftSection(cruft, needle) {
         className: 'cruft-header',
         'aria-expanded': String(state.cruftOpen),
         onClick: () => {
-          state.cruftOpen = !state.cruftOpen;
-          renderContent();
+          if (state.cruftOpen) {
+            state.cruftOpen = false;
+            renderContent();
+          } else {
+            openCruftDrawer();
+          }
         },
       },
       [
@@ -1066,177 +1114,207 @@ function renderCruftSection(cruft, needle) {
           el('span', { className: 'count-pill', textContent: String(totalCount) }),
         ]),
         el('div', { className: 'project-badges' }, [
-          cruft?.unreferencedWorktrees?.length
+          counts.unreferencedWorktrees > 0
             ? el('span', {
                 className: 'badge badge-info',
-                textContent: `${cruft.unreferencedWorktrees.length} unreferenced`,
+                textContent: `${counts.unreferencedWorktrees} unreferenced`,
               })
             : null,
-          cruft?.backupFiles?.length
+          counts.backupFiles > 0
             ? el('span', {
                 className: 'badge badge-info',
-                textContent: `${cruft.backupFiles.length} backups`,
+                textContent: `${counts.backupFiles} backups`,
               })
             : null,
-          cruft?.emptyDirs?.length
+          counts.emptyDirs > 0
             ? el('span', {
                 className: 'badge badge-info',
-                textContent: `${cruft.emptyDirs.length} empty dirs`,
+                textContent: `${counts.emptyDirs} empty dirs`,
               })
             : null,
         ]),
       ],
     ),
     state.cruftOpen
-      ? el('div', { className: 'cruft-body' }, [
-          totalCount === 0
-            ? el('div', {
-                className: 'hint-text',
-                textContent: 'No orphaned worktrees, backup files, or empty directories found.',
-              })
-            : null,
+      ? el(
+          'div',
+          { className: 'cruft-body' },
+          cruftLoading
+            ? [
+                el('div', { className: 'hint-text', role: 'status', 'aria-live': 'polite' }, [
+                  'Loading cruft details...',
+                ]),
+              ]
+            : cruftError
+              ? [
+                  el('div', { className: 'banner banner-danger', role: 'alert' }, [
+                    el('div', { className: 'banner-head' }, [
+                      el('span', {
+                        className: 'banner-title',
+                        textContent: 'Failed to load cruft details',
+                      }),
+                      el('button', {
+                        type: 'button',
+                        className: 'btn btn-secondary btn-xs',
+                        disabled: cruftLoading || anyBusy,
+                        textContent: 'Retry',
+                        onClick: () => cruftLoader.load({ force: true }),
+                      }),
+                    ]),
+                    el('div', { className: 'banner-body', textContent: cruftError }),
+                  ]),
+                ]
+              : [
+                  totalCount === 0
+                    ? el('div', {
+                        className: 'hint-text',
+                        textContent:
+                          'No orphaned worktrees, backup files, or empty directories found.',
+                      })
+                    : null,
 
-          unref.length > 0
-            ? el('div', { className: 'cruft-group' }, [
-                el('div', { className: 'cruft-group-header' }, [
-                  el('h2', {
-                    className: 'cruft-group-title',
-                    textContent: `Unreferenced Disk Worktrees (${unref.length})`,
-                  }),
-                ]),
-                el(
-                  'div',
-                  { className: 'cruft-list' },
-                  unref.map((wt) => renderUnreferencedWorktreeRow(wt)),
-                ),
-              ])
-            : null,
+                  unref.length > 0
+                    ? el('div', { className: 'cruft-group' }, [
+                        el('div', { className: 'cruft-group-header' }, [
+                          el('h2', {
+                            className: 'cruft-group-title',
+                            textContent: `Unreferenced Disk Worktrees (${unref.length})`,
+                          }),
+                        ]),
+                        el(
+                          'div',
+                          { className: 'cruft-list' },
+                          unref.map((wt) => renderUnreferencedWorktreeRow(wt)),
+                        ),
+                      ])
+                    : null,
 
-          selectableCount > 0
-            ? el('div', { className: 'cruft-toolbar' }, [
-                el('div', { className: 'env-actions' }, [
-                  el('button', {
-                    type: 'button',
-                    className: 'btn btn-ghost btn-xs',
-                    disabled: anyBusy,
-                    textContent: 'Select All',
-                    onClick: () => {
-                      for (const b of backups) state.selectedBackups.add(b.path);
-                      for (const d of emptyDirs) state.selectedEmptyDirs.add(d.path);
-                      renderContent();
-                    },
-                  }),
-                  el('button', {
-                    type: 'button',
-                    className: 'btn btn-ghost btn-xs',
-                    disabled: anyBusy || selectedCount === 0,
-                    textContent: 'Clear Selection',
-                    onClick: () => {
-                      state.selectedBackups.clear();
-                      state.selectedEmptyDirs.clear();
-                      renderContent();
-                    },
-                  }),
-                ]),
-                el('div', { className: 'env-actions' }, [
-                  el('button', {
-                    type: 'button',
-                    className: 'btn btn-secondary btn-xs',
-                    disabled: anyBusy || selectedCount === 0,
-                    textContent: busy ? 'Cleaning...' : `Clean Selected (${selectedCount})`,
-                    onClick: () =>
-                      handleCleanupCruft(
-                        Array.from(state.selectedBackups),
-                        Array.from(state.selectedEmptyDirs),
-                      ),
-                  }),
-                  el('button', {
-                    type: 'button',
-                    className: 'btn btn-danger btn-xs',
-                    disabled: anyBusy,
-                    textContent: busy ? 'Cleaning...' : `Clean All (${selectableCount})`,
-                    onClick: () =>
-                      handleCleanupCruft(
-                        (cruft?.backupFiles || []).map((b) => b.path),
-                        (cruft?.emptyDirs || []).map((d) => d.path),
-                      ),
-                  }),
-                ]),
-              ])
-            : null,
-
-          backups.length > 0
-            ? el('div', { className: 'cruft-group' }, [
-                el('div', { className: 'cruft-group-header' }, [
-                  el('h2', {
-                    className: 'cruft-group-title',
-                    textContent: `Project JSON Backups (${backups.length})`,
-                  }),
-                ]),
-                el(
-                  'div',
-                  { className: 'cruft-list' },
-                  backups.map((b) =>
-                    el('div', { className: 'cruft-row' }, [
-                      el('div', { className: 'cruft-check-row' }, [
-                        el('label', { className: 'checkbox-label' }, [
-                          el('input', {
-                            type: 'checkbox',
-                            checked: state.selectedBackups.has(b.path),
+                  selectableCount > 0
+                    ? el('div', { className: 'cruft-toolbar' }, [
+                        el('div', { className: 'env-actions' }, [
+                          el('button', {
+                            type: 'button',
+                            className: 'btn btn-ghost btn-xs',
                             disabled: anyBusy,
-                            onChange: (e) => {
-                              if (e.target.checked) state.selectedBackups.add(b.path);
-                              else state.selectedBackups.delete(b.path);
+                            textContent: 'Select All',
+                            onClick: () => {
+                              for (const b of backups) state.selectedBackups.add(b.path);
+                              for (const d of emptyDirs) state.selectedEmptyDirs.add(d.path);
                               renderContent();
                             },
                           }),
-                          el('span', { className: 'mono', textContent: b.name }),
-                        ]),
-                        el('span', {
-                          className: 'hint-text stat-num',
-                          textContent: formatBytes(b.sizeBytes),
-                        }),
-                      ]),
-                    ]),
-                  ),
-                ),
-              ])
-            : null,
-
-          emptyDirs.length > 0
-            ? el('div', { className: 'cruft-group' }, [
-                el('div', { className: 'cruft-group-header' }, [
-                  el('h2', {
-                    className: 'cruft-group-title',
-                    textContent: `Empty Worktree Directories (${emptyDirs.length})`,
-                  }),
-                ]),
-                el(
-                  'div',
-                  { className: 'cruft-list' },
-                  emptyDirs.map((d) =>
-                    el('div', { className: 'cruft-row' }, [
-                      el('div', { className: 'cruft-check-row' }, [
-                        el('label', { className: 'checkbox-label' }, [
-                          el('input', {
-                            type: 'checkbox',
-                            checked: state.selectedEmptyDirs.has(d.path),
-                            disabled: anyBusy,
-                            onChange: (e) => {
-                              if (e.target.checked) state.selectedEmptyDirs.add(d.path);
-                              else state.selectedEmptyDirs.delete(d.path);
+                          el('button', {
+                            type: 'button',
+                            className: 'btn btn-ghost btn-xs',
+                            disabled: anyBusy || selectedCount === 0,
+                            textContent: 'Clear Selection',
+                            onClick: () => {
+                              state.selectedBackups.clear();
+                              state.selectedEmptyDirs.clear();
                               renderContent();
                             },
                           }),
-                          el('span', { className: 'mono', textContent: d.name }),
                         ]),
-                      ]),
-                    ]),
-                  ),
-                ),
-              ])
-            : null,
-        ])
+                        el('div', { className: 'env-actions' }, [
+                          el('button', {
+                            type: 'button',
+                            className: 'btn btn-secondary btn-xs',
+                            disabled: anyBusy || selectedCount === 0,
+                            textContent: busy ? 'Cleaning...' : `Clean Selected (${selectedCount})`,
+                            onClick: () =>
+                              handleCleanupCruft(
+                                Array.from(state.selectedBackups),
+                                Array.from(state.selectedEmptyDirs),
+                              ),
+                          }),
+                          el('button', {
+                            type: 'button',
+                            className: 'btn btn-danger btn-xs',
+                            disabled: anyBusy,
+                            textContent: busy ? 'Cleaning...' : `Clean All (${selectableCount})`,
+                            onClick: () =>
+                              handleCleanupCruft(
+                                (cruft?.backupFiles || []).map((b) => b.path),
+                                (cruft?.emptyDirs || []).map((d) => d.path),
+                              ),
+                          }),
+                        ]),
+                      ])
+                    : null,
+
+                  backups.length > 0
+                    ? el('div', { className: 'cruft-group' }, [
+                        el('div', { className: 'cruft-group-header' }, [
+                          el('h2', {
+                            className: 'cruft-group-title',
+                            textContent: `Project JSON Backups (${backups.length})`,
+                          }),
+                        ]),
+                        el(
+                          'div',
+                          { className: 'cruft-list' },
+                          backups.map((b) =>
+                            el('div', { className: 'cruft-row' }, [
+                              el('div', { className: 'cruft-check-row' }, [
+                                el('label', { className: 'checkbox-label' }, [
+                                  el('input', {
+                                    type: 'checkbox',
+                                    checked: state.selectedBackups.has(b.path),
+                                    disabled: anyBusy,
+                                    onChange: (e) => {
+                                      if (e.target.checked) state.selectedBackups.add(b.path);
+                                      else state.selectedBackups.delete(b.path);
+                                      renderContent();
+                                    },
+                                  }),
+                                  el('span', { className: 'mono', textContent: b.name }),
+                                ]),
+                                el('span', {
+                                  className: 'hint-text stat-num',
+                                  textContent: formatBytes(b.sizeBytes),
+                                }),
+                              ]),
+                            ]),
+                          ),
+                        ),
+                      ])
+                    : null,
+
+                  emptyDirs.length > 0
+                    ? el('div', { className: 'cruft-group' }, [
+                        el('div', { className: 'cruft-group-header' }, [
+                          el('h2', {
+                            className: 'cruft-group-title',
+                            textContent: `Empty Worktree Directories (${emptyDirs.length})`,
+                          }),
+                        ]),
+                        el(
+                          'div',
+                          { className: 'cruft-list' },
+                          emptyDirs.map((d) =>
+                            el('div', { className: 'cruft-row' }, [
+                              el('div', { className: 'cruft-check-row' }, [
+                                el('label', { className: 'checkbox-label' }, [
+                                  el('input', {
+                                    type: 'checkbox',
+                                    checked: state.selectedEmptyDirs.has(d.path),
+                                    disabled: anyBusy,
+                                    onChange: (e) => {
+                                      if (e.target.checked) state.selectedEmptyDirs.add(d.path);
+                                      else state.selectedEmptyDirs.delete(d.path);
+                                      renderContent();
+                                    },
+                                  }),
+                                  el('span', { className: 'mono', textContent: d.name }),
+                                ]),
+                              ]),
+                            ]),
+                          ),
+                        ),
+                      ])
+                    : null,
+                ],
+        )
       : null,
   ]);
 }
@@ -1807,8 +1885,7 @@ function wireEvents() {
   });
 
   dom.cruftJumpBtn.addEventListener('click', () => {
-    state.cruftOpen = true;
-    renderContent();
+    openCruftDrawer();
     const target = document.getElementById('cruft-section');
     if (target) {
       const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
