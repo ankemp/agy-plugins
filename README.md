@@ -6,7 +6,7 @@ Monorepo for personal Antigravity plugins built with `pnpm` workspaces and light
 
 | Plugin | Version | Primitives |
 | :--- | :--- | :--- |
-| `agy-project-manager` | `0.2.1` | MCP server + single-file MCP App UI |
+| `agy-project-manager` | `0.3.0` | MCP server + single-file MCP App UI |
 | `agy-todo` | `1.0.0` | AUX_PANE sidecar + stdio MCP server + `/todo` skill |
 | `agy-review-board` | `0.4.0` | AUX_PANE launcher + React/Vite diff SPA + `Stop` hook |
 
