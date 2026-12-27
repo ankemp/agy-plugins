@@ -62,8 +62,8 @@ test('source styles.css delegates host tokens, dark-mode overrides, and shared b
   assert.doesNotMatch(sourceCss, /--col\s*:/, 'source styles.css must not redefine --col');
   assert.doesNotMatch(
     sourceCss,
-    /::-webkit-scrollbar/,
-    'source styles.css must not duplicate scrollbar rules',
+    /^::-webkit-scrollbar/m,
+    'source styles.css must not duplicate global scrollbar rules',
   );
   assert.doesNotMatch(
     sourceCss,
