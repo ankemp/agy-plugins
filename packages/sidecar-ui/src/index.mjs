@@ -8,7 +8,10 @@ export const CLIENT_ENTRY_PATH = path.join(SRC_DIR, 'client.mjs');
 
 export {
   computeThemeFromColor,
+  copyTextSafe,
   createSidecarClient,
+  createVisibilityPoller,
+  downloadBlobSafe,
   observeHostTheme,
   syncScheme,
 } from './client.mjs';

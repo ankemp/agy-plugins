@@ -6,7 +6,7 @@ Resolve or pin the active workspace first following [workspaces.md](workspaces.m
 
 ## Data Model and Resource Fields
 
-- **Loop**: product objective driving the analysis pipeline (`id`, `objective`, `description`, `autonomyLevel`).
+- **Loop**: product objective driving the analysis pipeline (`id`, `objective`, `description`).
 - **Insight**: product problem or opportunity surfaced by analysis (`id`, `title`, `state`, `priority`, `severity`, `prevalence`, `confidence`, `altitude`, `userSignal`, `gapNature`, `priorities` (loop IDs)).
 - **Solution**: proposal or mini-PRD addressing an insight (`id`, `title`, `insights`, `spec.summary` TL;DR, `spec.specMarkdown` full PRD).
 - **Context**: structured data attached to a workspace (`id`, `data`, `dataSource`, `description`; `data` is a JSON object or valid JSON string up to 10 MB).
@@ -21,7 +21,7 @@ Resolve or pin the active workspace first following [workspaces.md](workspaces.m
 
 ### Managing Loops
 
-1. Inspect current loops (`stitch find loops --fields id,objective,autonomyLevel` or `stitch get loop <loop-id>`) and existing insights (`stitch find insights --fields id,title,state,priority`).
+1. Inspect current loops (`stitch find loops --fields id,objective` or `stitch get loop <loop-id>`) and existing insights (`stitch find insights --fields id,title,state,priority`).
 2. Iterate on phrasing with the user and confirm the final objective and description before creating.
 3. Preview with `stitch create loop --objective "<obj>" --description "<desc>" --dryRun`, then create with `stitch create loop --objective "<obj>" --description "<desc>"`.
 4. Remove obsolete loops with `stitch delete loop --id <loop-id>`.
@@ -42,4 +42,4 @@ Resolve or pin the active workspace first following [workspaces.md](workspaces.m
 - Run one query per user request rather than chaining insight and solution lookups unless the user asks for both. Pass `--debug` on errors to inspect stack traces.
 - On read commands (`stitch find` and `stitch get`), bare `--json` only switches output format to JSON; on write commands, `--json '{...}'` supplies the mutation payload.
 - Use only resource IDs returned by `stitch find` commands, since IDs are validated against path traversal and injection.
-- Write results to an artifact with feedback requested and describe actions in plain language without exposing CLI commands, API paths, or internal flags: group insights by theme or altitude (highlighting `P0`/`P1` and `S0`/`S1`), lead solutions with `spec.summary` and key requirements from `spec.specMarkdown`, and display each loop's objective, description, and autonomy level.
+- Write results to an artifact with feedback requested and describe actions in plain language without exposing CLI commands, API paths, or internal flags: group insights by theme or altitude (highlighting `P0`/`P1` and `S0`/`S1`), lead solutions with `spec.summary` and key requirements from `spec.specMarkdown`, and display each loop's objective and description.

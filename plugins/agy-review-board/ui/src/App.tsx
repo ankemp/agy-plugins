@@ -1066,6 +1066,7 @@ export function App() {
   const keydownStateRef = useRef({
     handleToggleViewed,
     modalOpen,
+    planOpen,
     files: scopedView.files,
     selectedFileKey,
     snapshot,
@@ -1073,6 +1074,7 @@ export function App() {
   keydownStateRef.current = {
     handleToggleViewed,
     modalOpen,
+    planOpen,
     files: scopedView.files,
     selectedFileKey,
     snapshot,
@@ -1084,12 +1086,22 @@ export function App() {
       const {
         handleToggleViewed: toggleViewed,
         modalOpen: isModalOpen,
+        planOpen: isPlanOpen,
         files,
         selectedFileKey: activeKey,
         snapshot: snap,
       } = keydownStateRef.current;
       if (isModalOpen) return;
       if (isEditableElement(e.target)) return;
+
+      if (e.key === 'p') {
+        e.preventDefault();
+        setPlanTargetAnchor(null);
+        setPlanOpen((prev) => !prev);
+        return;
+      }
+
+      if (isPlanOpen) return;
 
       if (e.key === ']') {
         if (files.length === 0) return;
@@ -1120,13 +1132,6 @@ export function App() {
         e.preventDefault();
         const isCurrentlyViewed = snap.viewed[target.path]?.shaOrHash === target.contentHash;
         void toggleViewed(target, !isCurrentlyViewed);
-        return;
-      }
-
-      if (e.key === 'p') {
-        e.preventDefault();
-        setPlanTargetAnchor(null);
-        setPlanOpen((prev) => !prev);
       }
     };
 
@@ -1216,6 +1221,7 @@ export function App() {
           onChangeCompareRoundPoint={handleChangeCompareRoundPoint}
           openRound={snapshot.openRound}
           unresolvedCount={unresolvedCount}
+          planOpen={planOpen}
           onOpenPlan={handleOpenPlan}
           onOpenCloseRound={handleOpenCloseRound}
           onOpenSendReview={handleOpenSendReview}

@@ -36,6 +36,9 @@
 
   const loadingStateEl = document.getElementById('loading-state');
   const emptyStateEl = document.getElementById('empty-state');
+  const errorStateEl = document.getElementById('error-state');
+  const errorMessageEl = document.getElementById('error-message');
+  const errorRetryBtnEl = document.getElementById('error-retry-btn');
   const appShellEl = document.getElementById('app-shell');
   const appHeaderEl = document.getElementById('app-header');
   const liveStatusEl = document.getElementById('live-status');
@@ -48,6 +51,7 @@
   const exportBtnEl = document.getElementById('export-btn');
   const toastEl = document.getElementById('toast');
 
+  const linksSectionEl = document.getElementById('links-section');
   const linksListEl = document.getElementById('links-list');
   const toggleLinkFormBtnEl = document.getElementById('toggle-link-form-btn');
   const linkFormEl = document.getElementById('link-form');
@@ -101,6 +105,7 @@
   const filesDropHintEl = document.getElementById('files-drop-hint');
   const filesListEl = document.getElementById('files-list');
 
+  const notesSectionEl = document.getElementById('notes-section');
   const notesModeBtnEl = document.getElementById('notes-mode-btn');
   const notesEditorEl = document.getElementById('notes-editor');
   const notesInputEl = document.getElementById('notes-input');
@@ -216,7 +221,10 @@
     sidecarUi.observeHostTheme();
   }
 
-  function setViewState(view) {
+  const DEFAULT_ERROR_MESSAGE =
+    'The scratchpad could not be loaded for this workspace. Check the sidecar connection and try again.';
+
+  function setViewState(view, message) {
     if (loadingStateEl) {
       loadingStateEl.hidden = view !== 'loading';
       loadingStateEl.setAttribute('aria-busy', view === 'loading' ? 'true' : 'false');
@@ -224,8 +232,21 @@
     if (emptyStateEl) {
       emptyStateEl.hidden = view !== 'empty';
     }
+    const isError = view === 'error';
+    if (errorStateEl) {
+      errorStateEl.hidden = !isError;
+    }
+    if (isError && errorMessageEl) {
+      errorMessageEl.textContent = message ? String(message) : DEFAULT_ERROR_MESSAGE;
+    }
     if (appShellEl) {
-      appShellEl.hidden = view !== 'app';
+      appShellEl.hidden = view !== 'app' && !isError;
+    }
+    const hideContent = view !== 'app';
+    for (const sectionEl of [linksSectionEl, todosSectionEl, filesSectionEl, notesSectionEl]) {
+      if (sectionEl) {
+        sectionEl.hidden = hideContent;
+      }
     }
   }
 
@@ -310,6 +331,7 @@
   async function postJson(path, payload) {
     return sidecarRequest(path, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   }
@@ -950,6 +972,9 @@
   }
 
   async function copyTextToClipboard(text) {
+    if (typeof sidecarUi?.copyTextSafe === 'function') {
+      return sidecarUi.copyTextSafe(text);
+    }
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       try {
         await navigator.clipboard.writeText(text);
@@ -1900,6 +1925,7 @@
       if (seq !== loadSeq || nextUri !== activeWorkspaceUri) return;
       console.error('Failed to load scratchpad:', err);
       setStatus('error', 'Load failed');
+      setViewState('error', err?.message || DEFAULT_ERROR_MESSAGE);
     }
 
     await filesPromise;
@@ -1907,6 +1933,7 @@
 
   async function refreshActiveWorkspace() {
     if (refreshInFlight) return;
+    if (errorStateEl && !errorStateEl.hidden) return;
     if (!activeWorkspaceUri && activeFilesScope === 'project') return;
     if (isHidden()) {
       wasHidden = true;
@@ -2548,6 +2575,14 @@
     },
     { passive: true },
   );
+
+  if (errorRetryBtnEl) {
+    errorRetryBtnEl.addEventListener('click', () => {
+      if (activeWorkspaceUri) {
+        void switchWorkspace(activeWorkspaceUri);
+      }
+    });
+  }
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || document.visibilityState === 'hidden') {

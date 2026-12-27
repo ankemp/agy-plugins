@@ -146,6 +146,27 @@ export function renderProjectManagerMarkup(): string {
             </div>
           </div>
           <p class="pm-status-note" data-pm-status-note role="status" aria-live="polite" hidden></p>
+
+          <div class="pm-cruft">
+            <button
+              type="button"
+              class="pm-cruft-toggle"
+              data-pm-cruft-toggle
+              aria-expanded="false"
+              aria-controls="pm-cruft-panel"
+            >
+              <span>Orphans &amp; disk cruft (3)</span>
+              <span class="pm-cruft-chevron" aria-hidden="true">&#9662;</span>
+            </button>
+            <div class="pm-cruft-panel" id="pm-cruft-panel" data-pm-cruft-panel hidden>
+              <ul class="pm-cruft-list">
+                <li>1 unreferenced worktree: <code class="mono">wt-abandoned</code></li>
+                <li>1 backup file: <code class="mono">projects.json.bak</code></li>
+                <li>1 empty directory: <code class="mono">stale-env/</code></li>
+              </ul>
+              <p class="pm-cruft-note">Loaded on demand via <code class="mono">app_get_cruft_details</code>.</p>
+            </div>
+          </div>
         </div>
 
         <div class="pm-purge">
@@ -185,15 +206,22 @@ export function mountProjectManagerDemo(panel: HTMLElement): () => void {
   const purgeCountEl = panel.querySelector<HTMLElement>('[data-pm-purge-count]');
   const purgeSizeEl = panel.querySelector<HTMLElement>('[data-pm-purge-size]');
   const purgeLabelEl = panel.querySelector<HTMLElement>('[data-pm-purge-label]');
+  const cruftToggleBtn = panel.querySelector<HTMLButtonElement>('[data-pm-cruft-toggle]');
+  const cruftPanelEl = panel.querySelector<HTMLElement>('[data-pm-cruft-panel]');
 
   const cleanups: Array<() => void> = [];
   let selectedWorktree: WorktreeItem | undefined;
+  let lastTriggerBtn: HTMLButtonElement | null = null;
 
-  const hideGuard = (): void => {
+  const hideGuard = (restoreFocus = false): void => {
     selectedWorktree = undefined;
     if (guardEl) {
       guardEl.hidden = true;
     }
+    if (restoreFocus && lastTriggerBtn && lastTriggerBtn.isConnected) {
+      lastTriggerBtn.focus();
+    }
+    lastTriggerBtn = null;
   };
 
   for (const btn of filterButtons) {
@@ -238,6 +266,7 @@ export function mountProjectManagerDemo(panel: HTMLElement): () => void {
         return;
       }
       selectedWorktree = item;
+      lastTriggerBtn = deleteBtn;
       if (guardTitleEl) {
         guardTitleEl.textContent = `${item.actionLabel} ${item.branch}?`;
       }
@@ -254,6 +283,7 @@ export function mountProjectManagerDemo(panel: HTMLElement): () => void {
       if (statusNoteEl) {
         statusNoteEl.hidden = true;
       }
+      guardCancelBtn?.focus();
     };
     listEl.addEventListener('click', onListClick);
     cleanups.push(() => listEl.removeEventListener('click', onListClick));
@@ -261,7 +291,7 @@ export function mountProjectManagerDemo(panel: HTMLElement): () => void {
 
   if (guardCancelBtn) {
     const onCancel = (): void => {
-      hideGuard();
+      hideGuard(true);
     };
     guardCancelBtn.addEventListener('click', onCancel);
     cleanups.push(() => guardCancelBtn.removeEventListener('click', onCancel));
@@ -278,6 +308,17 @@ export function mountProjectManagerDemo(panel: HTMLElement): () => void {
     };
     guardConfirmBtn.addEventListener('click', onConfirm);
     cleanups.push(() => guardConfirmBtn.removeEventListener('click', onConfirm));
+  }
+
+  if (cruftToggleBtn && cruftPanelEl) {
+    const onCruftToggle = (): void => {
+      const expanded = cruftToggleBtn.getAttribute('aria-expanded') === 'true';
+      const next = !expanded;
+      cruftToggleBtn.setAttribute('aria-expanded', String(next));
+      cruftPanelEl.hidden = !next;
+    };
+    cruftToggleBtn.addEventListener('click', onCruftToggle);
+    cleanups.push(() => cruftToggleBtn.removeEventListener('click', onCruftToggle));
   }
 
   for (const btn of ageButtons) {

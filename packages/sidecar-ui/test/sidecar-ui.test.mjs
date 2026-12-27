@@ -7,7 +7,10 @@ import {
   CLIENT_ENTRY_PATH,
   TOKENS_CSS_PATH,
   computeThemeFromColor,
+  copyTextSafe,
   createSidecarClient,
+  createVisibilityPoller,
+  downloadBlobSafe,
   observeHostTheme,
   syncScheme,
 } from '../src/index.mjs';
@@ -108,8 +111,16 @@ function withMockBrowserEnv(
     globalThis.fetch = fetchImpl;
   }
 
+  const restore = () => {
+    globalThis.document = prev.document;
+    globalThis.window = prev.window;
+    globalThis.getComputedStyle = prev.getComputedStyle;
+    globalThis.MutationObserver = prev.MutationObserver;
+    globalThis.fetch = prev.fetch;
+  };
+
   try {
-    return fn({
+    const result = fn({
       document: documentMock,
       window: windowMock,
       observers,
@@ -122,12 +133,14 @@ function withMockBrowserEnv(
         }
       },
     });
-  } finally {
-    globalThis.document = prev.document;
-    globalThis.window = prev.window;
-    globalThis.getComputedStyle = prev.getComputedStyle;
-    globalThis.MutationObserver = prev.MutationObserver;
-    globalThis.fetch = prev.fetch;
+    if (result && typeof result.finally === 'function') {
+      return result.finally(restore);
+    }
+    restore();
+    return result;
+  } catch (err) {
+    restore();
+    throw err;
   }
 }
 
@@ -309,6 +322,68 @@ describe('@agy/sidecar-ui createSidecarClient', () => {
     );
   });
 
+  test('injects Content-Type: application/json for standalone JSON string bodies without overriding FormData or explicit headers', async () => {
+    const calls = [];
+    await withMockBrowserEnv(
+      {
+        search: '?token=tok-json',
+        fetchImpl: async (url, opts) => {
+          calls.push({ url, headers: opts.headers, body: opts.body });
+          return { ok: true, status: 200 };
+        },
+      },
+      async () => {
+        const client = createSidecarClient();
+
+        // JSON object string body gets Content-Type: application/json
+        await client.fetch('/api/notes', {
+          method: 'POST',
+          body: JSON.stringify({ notes: 'hello' }),
+        });
+        assert.equal(calls[0].headers.get('Content-Type'), 'application/json');
+        assert.equal(calls[0].headers.get('X-Sidecar-Token'), 'tok-json');
+
+        // JSON array string body gets Content-Type: application/json
+        await client.fetch('/api/batch', {
+          method: 'POST',
+          body: JSON.stringify([1, 2, 3]),
+        });
+        assert.equal(calls[1].headers.get('Content-Type'), 'application/json');
+
+        // Explicit Content-Type is preserved
+        await client.fetch('/api/custom', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/merge-patch+json' },
+          body: JSON.stringify({ ok: true }),
+        });
+        assert.equal(calls[2].headers.get('Content-Type'), 'application/merge-patch+json');
+
+        // FormData body must NOT have Content-Type forced
+        const formData = new FormData();
+        formData.append('name', 'plan.md');
+        await client.fetch('/api/upload', {
+          method: 'POST',
+          body: formData,
+        });
+        assert.equal(calls[3].headers.has('Content-Type'), false);
+
+        // Binary Uint8Array body must NOT have Content-Type forced
+        await client.fetch('/api/binary', {
+          method: 'POST',
+          body: new Uint8Array([1, 2, 3]),
+        });
+        assert.equal(calls[4].headers.has('Content-Type'), false);
+
+        // Plain non-JSON text body must NOT have Content-Type forced
+        await client.fetch('/api/text', {
+          method: 'POST',
+          body: 'plain text payload',
+        });
+        assert.equal(calls[5].headers.has('Content-Type'), false);
+      },
+    );
+  });
+
   test('openExternal delegates to window.sidecar.ui.openExternal, falls back to window.open, and guards missing window.open', () => {
     const hostCalls = [];
     withMockBrowserEnv(
@@ -348,6 +423,329 @@ describe('@agy/sidecar-ui createSidecarClient', () => {
       const client = createSidecarClient();
       assert.doesNotThrow(() => client.openExternal('https://example.com/no-open'));
     });
+  });
+});
+
+describe('@agy/sidecar-ui createVisibilityPoller', () => {
+  test('pauses at 0x0 or document.hidden and triggers one rAF-coalesced wake on resize restore', async () => {
+    const prev = {
+      document: globalThis.document,
+      window: globalThis.window,
+      requestAnimationFrame: globalThis.requestAnimationFrame,
+      cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    };
+
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const rafQueue = [];
+    let rafId = 0;
+
+    const docMock = {
+      hidden: false,
+      visibilityState: 'visible',
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn);
+      },
+      dispatch(type) {
+        for (const fn of [...(docListeners.get(type) || [])]) fn({ type });
+      },
+    };
+
+    const winMock = {
+      innerWidth: 0,
+      innerHeight: 0,
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        winListeners.get(type)?.delete(fn);
+      },
+      dispatch(type) {
+        for (const fn of [...(winListeners.get(type) || [])]) fn({ type });
+      },
+    };
+
+    globalThis.document = docMock;
+    globalThis.window = winMock;
+    globalThis.requestAnimationFrame = (cb) => {
+      const id = ++rafId;
+      rafQueue.push({ id, cb, cancelled: false });
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id) => {
+      const entry = rafQueue.find((item) => item.id === id);
+      if (entry) entry.cancelled = true;
+    };
+
+    let pollCount = 0;
+    let wakeCount = 0;
+
+    try {
+      const poller = createVisibilityPoller({
+        intervalMs: 25,
+        onPoll: () => {
+          pollCount += 1;
+        },
+        onWake: () => {
+          wakeCount += 1;
+        },
+      });
+
+      assert.equal(poller.isHidden(), true);
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(pollCount, 0, 'Expected zero polls while viewport is 0x0');
+      assert.equal(wakeCount, 0);
+
+      // Restoring non-zero dimensions with multiple rapid resize events coalesces to 1 rAF wake
+      winMock.innerWidth = 360;
+      winMock.innerHeight = 800;
+      winMock.dispatch('resize');
+      winMock.dispatch('resize');
+      winMock.dispatch('resize');
+      assert.equal(rafQueue.length, 1, 'Expected resize wakes to coalesce into a single rAF');
+      assert.equal(wakeCount, 0, 'Wake should wait for rAF');
+
+      rafQueue[0].cb();
+      assert.equal(wakeCount, 1);
+
+      // Additional resizes while already visible must not trigger extra wakes
+      winMock.innerWidth = 420;
+      winMock.dispatch('resize');
+      assert.equal(rafQueue.length, 1);
+
+      // Polling resumes while visible
+      await new Promise((r) => setTimeout(r, 65));
+      assert.ok(pollCount >= 1, 'Expected polling to resume while visible');
+
+      // Pauses again when document.hidden becomes true
+      const pollsBeforeHide = pollCount;
+      docMock.hidden = true;
+      docMock.visibilityState = 'hidden';
+      docMock.dispatch('visibilitychange');
+      await new Promise((r) => setTimeout(r, 65));
+      assert.equal(pollCount, pollsBeforeHide, 'Expected polling to pause when document.hidden');
+
+      // Dispose cleans up listeners and stops polling
+      poller.dispose();
+      assert.equal(docListeners.get('visibilitychange')?.size || 0, 0);
+      assert.equal(winListeners.get('resize')?.size || 0, 0);
+    } finally {
+      globalThis.document = prev.document;
+      globalThis.window = prev.window;
+      globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+      globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
+    }
+  });
+});
+
+describe('@agy/sidecar-ui copyTextSafe & downloadBlobSafe', () => {
+  test('copyTextSafe uses navigator.clipboard.writeText and falls back to offscreen textarea execCommand', async () => {
+    const prev = {
+      navigator: globalThis.navigator,
+      document: globalThis.document,
+    };
+
+    try {
+      // 1. Primary path: navigator.clipboard.writeText succeeds
+      const written = [];
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: async (text) => {
+              written.push(text);
+            },
+          },
+        },
+      });
+      assert.equal(await copyTextSafe('hello world'), true);
+      assert.deepEqual(written, ['hello world']);
+
+      // 2. Fallback path: clipboard rejects -> offscreen textarea + execCommand('copy') + restores focus
+      let execCommandArg = null;
+      let focusedPrev = false;
+      let createdTextarea = null;
+      const prevEl = {
+        isConnected: true,
+        focus() {
+          focusedPrev = true;
+        },
+      };
+      const bodyChildren = [];
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: async () => {
+              throw new Error('NotAllowedError');
+            },
+          },
+        },
+      });
+      globalThis.document = {
+        activeElement: prevEl,
+        body: {
+          children: bodyChildren,
+          appendChild(node) {
+            bodyChildren.push(node);
+            return node;
+          },
+        },
+        createElement(tag) {
+          const el = {
+            tagName: tag.toUpperCase(),
+            value: '',
+            attrs: {},
+            style: { cssText: '' },
+            selected: false,
+            setAttribute(k, v) {
+              this.attrs[k] = v;
+            },
+            focus() {},
+            select() {
+              this.selected = true;
+            },
+            setSelectionRange() {},
+            remove() {
+              const idx = bodyChildren.indexOf(this);
+              if (idx >= 0) bodyChildren.splice(idx, 1);
+            },
+          };
+          createdTextarea = el;
+          return el;
+        },
+        execCommand(cmd) {
+          execCommandArg = cmd;
+          return true;
+        },
+      };
+
+      assert.equal(await copyTextSafe('fallback text'), true);
+      assert.equal(execCommandArg, 'copy');
+      assert.equal(createdTextarea.value, 'fallback text');
+      assert.equal(createdTextarea.selected, true);
+      assert.equal(bodyChildren.length, 0, 'Textarea must be removed after copy');
+      assert.equal(focusedPrev, true, 'Previous focus must be restored');
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: prev.navigator,
+      });
+      globalThis.document = prev.document;
+    }
+  });
+
+  test('downloadBlobSafe opens popup synchronously before async factory, falls back to anchor, and revokes on pagehide', async () => {
+    const prev = {
+      window: globalThis.window,
+      document: globalThis.document,
+      createObjectURL: URL.createObjectURL,
+      revokeObjectURL: URL.revokeObjectURL,
+    };
+
+    const createdUrls = [];
+    const revokedUrls = [];
+    const winListeners = new Map();
+    const openCalls = [];
+    const popupClicks = [];
+    const docClicks = [];
+
+    URL.createObjectURL = (blob) => {
+      const url = `blob:mock-${createdUrls.length + 1}`;
+      createdUrls.push({ url, size: blob.size });
+      return url;
+    };
+    URL.revokeObjectURL = (url) => {
+      revokedUrls.push(url);
+    };
+
+    const makeMockDoc = (clicksArr) => ({
+      body: {
+        children: [],
+        appendChild(el) {
+          this.children.push(el);
+          return el;
+        },
+      },
+      createElement(tag) {
+        return {
+          tagName: tag.toUpperCase(),
+          href: '',
+          download: '',
+          click() {
+            clicksArr.push({ href: this.href, download: this.download });
+          },
+          remove() {},
+        };
+      },
+    });
+
+    const popupListeners = new Map();
+    let openShouldSucceed = true;
+    globalThis.window = {
+      open(url, target) {
+        openCalls.push({ url, target });
+        if (!openShouldSucceed) return null;
+        return {
+          document: makeMockDoc(popupClicks),
+          addEventListener(type, fn) {
+            if (!popupListeners.has(type)) popupListeners.set(type, new Set());
+            popupListeners.get(type).add(fn);
+          },
+          close() {},
+        };
+      },
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type).add(fn);
+      },
+    };
+    globalThis.document = makeMockDoc(docClicks);
+
+    try {
+      // 1. Synchronous window.open happens before async blob factory resolves
+      let resolveBlob;
+      const pending = downloadBlobSafe(
+        () =>
+          new Promise((resolve) => {
+            resolveBlob = resolve;
+          }),
+        'notes.md',
+      );
+      assert.deepEqual(openCalls, [{ url: '', target: '_blank' }]);
+      assert.equal(popupClicks.length, 0);
+
+      resolveBlob(new Blob(['# Hello'], { type: 'text/markdown' }));
+      const popupResult = await pending;
+      assert.equal(popupResult.method, 'popup');
+      assert.equal(popupResult.ok, true);
+      assert.deepEqual(popupClicks, [{ href: 'blob:mock-1', download: 'notes.md' }]);
+
+      // Revocation happens on pagehide
+      assert.equal(revokedUrls.length, 0);
+      for (const fn of [...(winListeners.get('pagehide') || [])]) fn();
+      assert.deepEqual(revokedUrls, ['blob:mock-1']);
+
+      // 2. Anchor fallback when popup is blocked
+      openShouldSucceed = false;
+      const anchorResult = downloadBlobSafe(
+        new Blob(['# Fallback'], { type: 'text/markdown' }),
+        'fallback.md',
+      );
+      assert.equal(anchorResult.method, 'anchor');
+      assert.equal(anchorResult.ok, true);
+      assert.deepEqual(docClicks, [{ href: 'blob:mock-2', download: 'fallback.md' }]);
+    } finally {
+      globalThis.window = prev.window;
+      globalThis.document = prev.document;
+      URL.createObjectURL = prev.createObjectURL;
+      URL.revokeObjectURL = prev.revokeObjectURL;
+    }
   });
 });
 
