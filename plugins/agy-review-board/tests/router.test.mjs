@@ -3629,8 +3629,6 @@ describe('review router and standalone server', () => {
       const revInit = await revReader.next();
       assert.equal(revInit.event, 'snapshot');
       assert.equal(revInit.data.worktrees.length, 1);
-      assert.equal(revInit.data.latestSeq, 1);
-      assert.deepEqual(revInit.data.deltaEntries, []);
 
       const sumCtrl = new AbortController();
       const sumResp = await fetch(`${srvUrl}/api/launcher/stream`, {
@@ -3664,8 +3662,6 @@ describe('review router and standalone server', () => {
       const revViewed = await revReader.next();
       assert.equal(revViewed.event, 'snapshot');
       assert.ok(revViewed.data.viewed['plan-file.txt']);
-      assert.deepEqual(revViewed.data.deltaEntries, []);
-      assert.equal(revViewed.data.latestSeq, 1);
       const sumViewed = await sumReader.next();
       assert.equal(sumViewed.event, 'summary');
       assert.equal(
@@ -4309,7 +4305,7 @@ describe('review router and standalone server', () => {
     }
   });
 
-  test('30. POST /api/review/snapshot omits deltaEntries while preserving latestSeq and swarm', async () => {
+  test('30. POST /api/review/snapshot returns swarm state and ignores unknown request properties', async () => {
     const tmpRepo = makeTempDir('agy-router-nodelta-repo-');
     const tmpAppData = makeTempDir('agy-router-nodelta-appdata-');
     const tmpData = makeTempDir('agy-router-nodelta-data-');
@@ -4399,15 +4395,13 @@ describe('review router and standalone server', () => {
     try {
       const snapHandler = router.postRoutes.get('/api/review/snapshot');
 
-      // No active repo preserves schema with deltaEntries: [] and real latestSeq
+      // No active repo preserves schema and swarm snapshot
       const resNoRepo = await snapHandler({
         conversationId: noRepoConvId,
       });
       assert.equal(resNoRepo.status, 200);
       const bodyNoRepo = JSON.parse(resNoRepo.body.toString('utf8'));
       assert.equal(bodyNoRepo.activeRepo, null);
-      assert.deepEqual(bodyNoRepo.deltaEntries, []);
-      assert.equal(bodyNoRepo.latestSeq, 3);
       assert.equal(bodyNoRepo.swarm.active, true);
 
       await router.postRoutes.get('/api/context')({
@@ -4415,36 +4409,34 @@ describe('review router and standalone server', () => {
         workspaceUris: [`file://${realTmpRepo}`],
       });
 
-      // Active repo without sinceSeq
-      const resNoSince = await snapHandler({
+      // Active repo returns normalized swarm state
+      const resActive = await snapHandler({
         conversationId: activeConvId,
         repoRoot: realTmpRepo,
       });
-      assert.equal(resNoSince.status, 200);
-      const bodyNoSince = JSON.parse(resNoSince.body.toString('utf8'));
-      assert.deepEqual(bodyNoSince.deltaEntries, []);
-      assert.equal(bodyNoSince.latestSeq, 3);
-      assert.equal(bodyNoSince.swarm.active, true);
-      assert.equal(bodyNoSince.swarm.goal.title, 'No-Delta Plan');
-      assert.equal(bodyNoSince.swarm.members['api-worker']?.phase, 'DONE');
-      assert.equal(bodyNoSince.swarm.briefs['api-worker']?.text, '@api-worker Build the API.');
+      assert.equal(resActive.status, 200);
+      const bodyActive = JSON.parse(resActive.body.toString('utf8'));
+      assert.equal(bodyActive.swarm.active, true);
+      assert.equal(bodyActive.swarm.goal.title, 'No-Delta Plan');
+      assert.equal(bodyActive.swarm.members['api-worker']?.phase, 'DONE');
+      assert.equal(bodyActive.swarm.briefs['api-worker']?.text, '@api-worker Build the API.');
 
-      // Active repo with optional sinceSeq still accepted
-      const resWithSince = await snapHandler({
+      // Active repo with unknown extra JSON properties is accepted with identical ETag
+      const resWithExtra = await snapHandler({
         conversationId: activeConvId,
         repoRoot: realTmpRepo,
-        sinceSeq: 1,
+        unknownExtraField: 1,
       });
-      assert.equal(resWithSince.status, 200);
-      const bodyWithSince = JSON.parse(resWithSince.body.toString('utf8'));
-      assert.deepEqual(bodyWithSince.deltaEntries, []);
-      assert.equal(bodyWithSince.latestSeq, 3);
+      assert.equal(resWithExtra.status, 200);
+      const bodyWithExtra = JSON.parse(resWithExtra.body.toString('utf8'));
+      assert.equal(bodyWithExtra.etag, bodyActive.etag);
+      assert.equal(bodyWithExtra.swarm.active, true);
     } finally {
       router.close();
     }
   });
 
-  test('31. POST /api/review/stream emits empty deltaEntries on initial and updated SSE snapshot events', {
+  test('31. POST /api/review/stream emits initial and updated SSE snapshot events on swarm updates', {
     timeout: 15_000,
   }, async () => {
     const tmpRepo = makeTempDir('agy-router-nodelta-sse-repo-');
@@ -4526,8 +4518,6 @@ describe('review router and standalone server', () => {
 
       const initEvt = await reader.next();
       assert.equal(initEvt.event, 'snapshot');
-      assert.deepEqual(initEvt.data.deltaEntries, []);
-      assert.equal(initEvt.data.latestSeq, 2);
       assert.equal(initEvt.data.swarm.active, true);
 
       // Append a new board.jsonl entry and verify the updated SSE snapshot event
@@ -4540,8 +4530,7 @@ describe('review router and standalone server', () => {
 
       const nextEvt = await reader.next();
       assert.equal(nextEvt.event, 'snapshot');
-      assert.deepEqual(nextEvt.data.deltaEntries, []);
-      assert.equal(nextEvt.data.latestSeq, 3);
+      assert.notEqual(nextEvt.data.etag, initEvt.data.etag);
       assert.equal(nextEvt.data.swarm.active, true);
 
       ctrl.abort();

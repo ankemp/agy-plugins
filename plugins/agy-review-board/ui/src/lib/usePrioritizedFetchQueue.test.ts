@@ -88,8 +88,6 @@ function makeSnapshot(
     commits: [],
     worktrees,
     swarm: null,
-    latestSeq: 1,
-    deltaEntries: [],
     comments: [],
     viewed: {},
     rounds: [],

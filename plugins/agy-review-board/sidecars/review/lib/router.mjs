@@ -29,8 +29,6 @@ const INACTIVE_SWARM_STATE = {
   snapshot: null,
   summary: null,
   provenance: { baseSha: null, landed: [] },
-  deltaEntries: [],
-  latestSeq: 0,
 };
 
 const PREVIEWABLE_IMAGE_EXTENSIONS = new Set([
@@ -750,9 +748,9 @@ export function createReviewRouter({
     return { repos, activeRepo: repos[0] ?? null };
   }
 
-  function readSwarmSafe(conversationId, opts) {
+  function readSwarmSafe(conversationId) {
     if (!conversationId) return INACTIVE_SWARM_STATE;
-    return swarm.readSwarmState(conversationId, opts);
+    return swarm.readSwarmState(conversationId);
   }
 
   function resolveOpenReviewRound(conversationId, repoRoot, branch, branchState) {
@@ -1125,7 +1123,7 @@ export function createReviewRouter({
   async function buildLauncherSummary(data, { signal, useGitCache = false } = {}) {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const { repos, activeRepo } = await resolveReposAndActive(conversationId, data.repoRoot);
-    const swarmState = readSwarmSafe(conversationId, { includeEntries: false });
+    const swarmState = readSwarmSafe(conversationId);
 
     if (!activeRepo) {
       const openEntry = conversationId ? state.getOpenRoundForConversation(conversationId) : null;
@@ -1319,8 +1317,6 @@ export function createReviewRouter({
         openRound,
         viewed: branchState.viewed,
         artifacts,
-        latestSeq: swarmState.latestSeq,
-        deltaEntries: swarmState.deltaEntries,
       },
     };
   }
@@ -1487,7 +1483,7 @@ export function createReviewRouter({
     const { conversationId, compareRoundId, compareRoundPoint } = parseReviewSnapshotParams(data);
 
     const { repos, activeRepo } = await resolveReposAndActive(conversationId, data.repoRoot);
-    const swarmState = readSwarmSafe(conversationId, { includeEntries: false });
+    const swarmState = readSwarmSafe(conversationId);
     const artifacts = conversationId
       ? swarm.listPlanArtifacts(conversationId)
       : { implementationPlan: false, designSpec: false, walkthrough: false };
@@ -1542,8 +1538,6 @@ export function createReviewRouter({
               openRound: null,
               viewed: {},
               artifacts,
-              latestSeq: swarmState.latestSeq,
-              deltaEntries: swarmState.deltaEntries,
             },
       };
     }
@@ -2432,10 +2426,6 @@ export function createReviewRouter({
 
       const lastEtag =
         typeof body.lastEtag === 'string' && body.lastEtag.length > 0 ? body.lastEtag : null;
-      let currentSinceSeq =
-        typeof body.sinceSeq === 'number' && Number.isFinite(body.sinceSeq)
-          ? body.sinceSeq
-          : undefined;
 
       let streamReady = false;
       let dirtyWhileHydrating = false;
@@ -2563,7 +2553,6 @@ export function createReviewRouter({
           ...body,
           conversationId,
           repoRoot: validatedRepoRoot ?? body.repoRoot,
-          ...(currentSinceSeq !== undefined ? { sinceSeq: currentSinceSeq } : {}),
         };
         delete reqBody.etag;
 
@@ -2611,9 +2600,6 @@ export function createReviewRouter({
                 return;
               }
               lastSentEtag = result.etag;
-              if (typeof result.payload?.latestSeq === 'number') {
-                currentSinceSeq = result.payload.latestSeq;
-              }
             }
           })
           .catch((err) => {
@@ -2677,7 +2663,6 @@ export function createReviewRouter({
           ...body,
           conversationId,
           repoRoot: validatedRepoRoot ?? body.repoRoot,
-          ...(currentSinceSeq !== undefined ? { sinceSeq: currentSinceSeq } : {}),
         };
         delete initBody.etag;
         initialResult = await buildData(initBody, { signal: initCtrl.signal, useGitCache: true });
@@ -2726,9 +2711,6 @@ export function createReviewRouter({
         return;
       }
       lastSentEtag = initialResult.etag;
-      if (typeof initialResult.payload?.latestSeq === 'number') {
-        currentSinceSeq = initialResult.payload.latestSeq;
-      }
 
       streamReady = true;
       if (dirtyWhileHydrating) {
