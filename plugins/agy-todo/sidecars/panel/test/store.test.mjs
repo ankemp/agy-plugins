@@ -1122,8 +1122,8 @@ test('14. Repeat writes skip index.json rewrites and mutateProject releases proj
   const uri2 = pathToFileURL(ws2).href;
 
   const store = createStore({ dataDir });
-  const info1 = store.resolveProject(uri1);
-  const info2 = store.resolveProject(uri2);
+  const info1 = await store.resolveProjectAsync(uri1);
+  const info2 = await store.resolveProjectAsync(uri2);
   const indexFile = join(dataDir, 'index.json');
   const indexLock = `${indexFile}.lock`;
   const proj2File = join(dataDir, 'projects', `${info2.projectKey}.json`);
