@@ -19,10 +19,10 @@ export function matchesQuery(needle, ...values) {
   return values.some((v) => typeof v === 'string' && v.toLowerCase().includes(needle));
 }
 
+const nameCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+
 function compareNames(a, b) {
-  return String(a?.name ?? '').localeCompare(String(b?.name ?? ''), undefined, {
-    sensitivity: 'base',
-  });
+  return nameCollator.compare(String(a?.name ?? ''), String(b?.name ?? ''));
 }
 
 function numericOrNull(value) {
