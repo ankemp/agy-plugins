@@ -11,6 +11,7 @@ import manifest from '../../plugin.json' with { type: 'json' };
 import { getDefaultConfigPaths } from '../core/paths.mjs';
 import {
   getFullState,
+  getCruftDetails,
   deleteEnvironment,
   forceDeleteBranch,
   pruneOrphans,
@@ -279,7 +280,7 @@ export function createMcpServer(options = {}) {
       _meta: OPEN_MANAGER_META,
     },
     async (args) => {
-      const state = await getFullState(config);
+      const state = await getFullState(config, { includeCruftDetails: false });
       const projectFilter = args?.projectFilter ?? null;
       const text = formatSummaryText(state.summary);
       const baseStructuredContent = {
@@ -352,8 +353,28 @@ export function createMcpServer(options = {}) {
       _meta: APP_ONLY_META,
     },
     async () => {
-      const state = await getFullState(config);
+      const state = await getFullState(config, { includeCruftDetails: false });
       return toolResult(formatSummaryText(state.summary), state);
+    },
+  );
+
+  server.registerTool(
+    'app_get_cruft_details',
+    {
+      title: 'Get Cruft Details',
+      description:
+        'Inspect unreferenced worktrees, backup files, and empty directories on demand for the MCP App UI.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      const cruft = await getCruftDetails(config);
+      const { unreferencedWorktrees, backupFiles, emptyDirs, total } = cruft.counts;
+      const text =
+        `Cruft details: ${total} item(s) ` +
+        `(${unreferencedWorktrees} unreferenced worktrees, ${backupFiles} backups, ${emptyDirs} empty dirs).`;
+      return toolResult(text, cruft);
     },
   );
 

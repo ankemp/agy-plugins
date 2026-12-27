@@ -249,8 +249,6 @@ describe('swarm.mjs', () => {
         snapshot: null,
         summary: null,
         provenance: { baseSha: null, landed: [] },
-        deltaEntries: [],
-        latestSeq: 0,
       });
     });
 
@@ -322,8 +320,6 @@ describe('swarm.mjs', () => {
 
       assert.equal(state.active, true);
       assert.notEqual(state.signature, 'none');
-      assert.equal(state.latestSeq, 3);
-      assert.equal(state.deltaEntries.length, 3);
 
       assert.deepEqual(state.summary, {
         active: true,
@@ -354,14 +350,6 @@ describe('swarm.mjs', () => {
 
       assert.equal(state.provenance.baseSha, 'abc1234');
       assert.equal(state.provenance.landed.length, 2);
-
-      // Verify sinceSeq delta filtering
-      const delta = watcher.readSwarmState(convUuid, { sinceSeq: 2 });
-      assert.deepEqual(
-        delta.deltaEntries.map((e) => e.seq),
-        [3],
-      );
-      assert.equal(delta.latestSeq, 3);
 
       // Verify zero files written inside .system_generated/swarm/
       assert.deepEqual(listDirRecursive(swarmDir), beforeFiles);
@@ -432,9 +420,6 @@ describe('swarm.mjs', () => {
       assert.equal(first.snapshot, second.snapshot);
       assert.equal(first.summary, second.summary);
       assert.equal(first.provenance, second.provenance);
-      // Torn trailing NDJSON line silently skipped
-      assert.equal(first.latestSeq, 1);
-      assert.equal(first.deltaEntries.length, 1);
 
       // Simulate concurrent torn/truncated write to members.json
       const membersPath = path.join(swarmDir, 'members.json');
@@ -530,7 +515,6 @@ describe('swarm.mjs', () => {
       const watcher = createSwarmWatcher({ appDataDir });
 
       const s1 = watcher.readSwarmState(convUuid);
-      assert.equal(s1.latestSeq, 1);
       assert.equal(s1.snapshot.briefs['api-worker'].text, '@api-worker start — phase → 🚀');
 
       // (a) Append valid final JSON line WITHOUT trailing newline (including multi-byte UTF-8).
@@ -542,8 +526,6 @@ describe('swarm.mjs', () => {
       });
       fs.appendFileSync(boardPath, line2, 'utf8');
       const s2 = watcher.readSwarmState(convUuid);
-      assert.equal(s2.latestSeq, 2);
-      assert.equal(s2.deltaEntries.length, 2);
       assert.deepEqual(
         s2.provenance.landed.map((l) => ({ sha: l.sha, task: l.task, wave: l.wave })),
         [{ sha: 'aaaa111', task: 'api-worker', wave: 'wave-1' }],
@@ -555,12 +537,10 @@ describe('swarm.mjs', () => {
       const line3Part2 = 'complete → 🎉"}\n';
       fs.appendFileSync(boardPath, line3Part1, 'utf8');
       const s3Torn = watcher.readSwarmState(convUuid);
-      assert.equal(s3Torn.latestSeq, 2);
       assert.equal(s3Torn.provenance.landed.length, 1);
 
       fs.appendFileSync(boardPath, line3Part2, 'utf8');
       const s3Done = watcher.readSwarmState(convUuid);
-      assert.equal(s3Done.latestSeq, 3);
       assert.deepEqual(
         s3Done.provenance.landed.map((l) => ({ sha: l.sha, task: l.task, wave: l.wave })),
         [
@@ -582,7 +562,6 @@ describe('swarm.mjs', () => {
       const laterPlan = new Date(Date.now() + 5000);
       fs.utimesSync(planPath, laterPlan, laterPlan);
       const sWave = watcher.readSwarmState(convUuid);
-      assert.equal(sWave.latestSeq, 3);
       assert.deepEqual(
         sWave.provenance.landed.map((l) => l.wave),
         ['wave-9', 'wave-9'],
@@ -600,7 +579,6 @@ describe('swarm.mjs', () => {
       const laterTrunc = new Date(Date.now() + 10000);
       fs.utimesSync(boardPath, laterTrunc, laterTrunc);
       const sTrunc = watcher.readSwarmState(convUuid);
-      assert.equal(sTrunc.latestSeq, 10);
       assert.deepEqual(
         sTrunc.provenance.landed.map((l) => l.sha),
         ['cccc333'],
@@ -619,43 +597,10 @@ describe('swarm.mjs', () => {
       const laterRewrite = new Date(Date.now() + 15000);
       fs.utimesSync(boardPath, laterRewrite, laterRewrite);
       const sRewrite = watcher.readSwarmState(convUuid);
-      assert.equal(sRewrite.latestSeq, 11);
       assert.deepEqual(
         sRewrite.provenance.landed.map((l) => l.sha),
         ['dddd444'],
       );
-    });
-
-    it('omits deltaEntries when includeEntries is false while preserving summary, provenance, and latestSeq', () => {
-      setupSwarm(appDataDir, convUuid, {
-        'swarm.json': {
-          version: 1,
-          backend: 'local',
-          swarm_id: 's-no-entries',
-          created_at: '2026-12-23T17:00:00Z',
-        },
-        'plan.json': {
-          goal: { title: 'No Entries', line: 'l' },
-          tasks: { w1: 't1' },
-          threads: [{ id: 'wave-1', title: 'Wave 1', goal: 'g1', tasks: ['w1'] }],
-        },
-        'members.json': {
-          title: 'Lean Swarm',
-          members: { w1: { role: 'worker', phase: 'RUNNING' } },
-        },
-        'board.jsonl':
-          JSON.stringify({ seq: 5, agent: 'w1', time: 't5', text: 'landed: w1=1234567' }) + '\n',
-      });
-
-      const watcher = createSwarmWatcher({ appDataDir });
-      const lean = watcher.readSwarmState(convUuid, { includeEntries: false });
-      assert.equal(lean.active, true);
-      assert.notEqual(lean.signature, 'none');
-      assert.deepEqual(lean.deltaEntries, []);
-      assert.equal(lean.latestSeq, 5);
-      assert.equal(lean.summary.title, 'Lean Swarm');
-      assert.equal(lean.provenance.landed.length, 1);
-      assert.equal(lean.provenance.landed[0].sha, '1234567');
     });
 
     it('caches listPlanArtifacts by brain directory stat and invalidates on file create/delete', () => {

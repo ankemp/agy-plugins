@@ -1,6 +1,7 @@
 import { useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { ReviewComment } from '../api/types';
 import { getErrorMessage } from '../lib/format';
+import commentStyles from './commentPrimitives.module.css';
 import threadStyles from './CommentThread.module.css';
 import controls from './controls.module.css';
 import workspaceStyles from './DiffWorkspace.module.css';
@@ -96,23 +97,18 @@ export function CommentItem({
 
   const containerClass =
     variant === 'thread'
-      ? `${threadStyles.commentItem} ${comment.resolved ? threadStyles.commentItemResolved : ''}`
+      ? `${threadStyles.commentItem} ${comment.resolved ? commentStyles.commentResolved : ''}`
       : variant === 'orphan'
         ? workspaceStyles.orphanedCard
         : `${workspaceStyles.simpleCommentCard} ${
-            comment.resolved ? workspaceStyles.simpleCommentCardResolved : ''
+            comment.resolved ? commentStyles.commentResolved : ''
           }`;
 
-  const metaRowClass = isThread ? threadStyles.commentMetaRow : workspaceStyles.simpleCommentMeta;
-  const metaLeftClass = isThread ? threadStyles.commentMetaLeft : workspaceStyles.metaLeft;
   const actionsClass = isThread ? threadStyles.commentActions : workspaceStyles.panelActions;
-  const actionBtnClass = isThread ? threadStyles.actionBtn : workspaceStyles.actionBtn;
-  const actionBtnDangerClass = isThread
-    ? threadStyles.actionBtnDanger
-    : workspaceStyles.actionBtnDanger;
-  const bodyClass = isThread ? threadStyles.commentBody : workspaceStyles.commentBody;
   const editBoxClass = isThread ? threadStyles.editBox : workspaceStyles.composerCard;
-  const textareaClass = isThread ? threadStyles.textarea : workspaceStyles.composerTextarea;
+  const textareaClass = isThread
+    ? commentStyles.textarea
+    : `${commentStyles.textarea} ${commentStyles.textareaComposer}`;
   const errorClass = isThread ? threadStyles.errorText : workspaceStyles.errorText;
 
   const editActionButtons = (
@@ -138,27 +134,32 @@ export function CommentItem({
 
   return (
     <div className={containerClass}>
-      <div className={metaRowClass}>
-        <div className={metaLeftClass}>{meta}</div>
+      <div className={commentStyles.commentMetaRow}>
+        <div className={commentStyles.commentMetaLeft}>{meta}</div>
 
         {!editing ? (
           <div className={actionsClass}>
             <button
               type="button"
-              className={actionBtnClass}
+              className={commentStyles.actionBtn}
               disabled={busy}
               onClick={() => void handleResolveToggle()}
             >
               {comment.resolved ? 'Reopen' : 'Resolve'}
             </button>
-            <button type="button" className={actionBtnClass} disabled={busy} onClick={startEdit}>
+            <button
+              type="button"
+              className={commentStyles.actionBtn}
+              disabled={busy}
+              onClick={startEdit}
+            >
               Edit
             </button>
             {confirmDelete ? (
               <>
                 <button
                   type="button"
-                  className={`${actionBtnClass} ${actionBtnDangerClass}`}
+                  className={`${commentStyles.actionBtn} ${commentStyles.actionBtnDanger}`}
                   disabled={busy}
                   onClick={() => void handleDelete()}
                 >
@@ -166,7 +167,7 @@ export function CommentItem({
                 </button>
                 <button
                   type="button"
-                  className={actionBtnClass}
+                  className={commentStyles.actionBtn}
                   disabled={busy}
                   onClick={() => setConfirmDelete(false)}
                 >
@@ -176,7 +177,7 @@ export function CommentItem({
             ) : (
               <button
                 type="button"
-                className={`${actionBtnClass} ${actionBtnDangerClass}`}
+                className={`${commentStyles.actionBtn} ${commentStyles.actionBtnDanger}`}
                 disabled={busy}
                 onClick={() => setConfirmDelete(true)}
               >
@@ -211,7 +212,7 @@ export function CommentItem({
           )}
         </div>
       ) : (
-        <p className={bodyClass}>{comment.body}</p>
+        <p className={commentStyles.commentBody}>{comment.body}</p>
       )}
 
       {error ? (

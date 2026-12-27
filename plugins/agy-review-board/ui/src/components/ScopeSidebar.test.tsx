@@ -87,8 +87,6 @@ function makeSnapshot(files: DiffFileSummary[]): ReviewSnapshotDataResponse {
     commits: [makeCommit('2222222222222222222222222222222222222222')],
     worktrees: [],
     swarm: null,
-    latestSeq: 0,
-    deltaEntries: [],
     comments: [],
     viewed: {},
     rounds: [makeRound('round-1')],

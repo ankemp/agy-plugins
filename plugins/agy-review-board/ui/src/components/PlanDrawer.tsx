@@ -276,7 +276,7 @@ export function PlanDrawer({
             <div className={styles.errorBox} role="alert">
               <div className={styles.errorText}>{error}</div>
               {onRetry ? (
-                <button type="button" className={styles.retryBtn} onClick={onRetry}>
+                <button type="button" className={controls.btn} onClick={onRetry}>
                   Retry
                 </button>
               ) : null}

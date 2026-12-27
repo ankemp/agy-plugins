@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { assertSafeContainedPath } from './paths.mjs';
+import { mapPool } from './async-utils.mjs';
 import {
   buildConversationArtifactPaths,
   safeLstat,
@@ -9,7 +10,6 @@ import {
   computeConversationDiskBytes,
   measureConversationSetDiskBytes,
   isSafeConversationId,
-  mapPool,
 } from './conversations-store.mjs';
 
 const DAY_MS = 86_400_000;

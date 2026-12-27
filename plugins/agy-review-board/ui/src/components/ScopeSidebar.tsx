@@ -26,6 +26,7 @@ import {
   type ScopedViewResult,
 } from '../lib/scope';
 import styles from './ScopeSidebar.module.css';
+import statusBadges from './statusBadge.module.css';
 
 export interface ScopeSidebarProps {
   pivot: PivotMode;
@@ -377,7 +378,11 @@ export const ScopeSidebar = memo(function ScopeSidebar({
             onClick={() => onSelectFile(node.key)}
             onKeyDown={(e) => handleFileRowKeyDown(e, node.key)}
           >
-            <span className={`${styles.statusBadge} ${styles[statusBadgeKey(file.status)]}`}>
+            <span
+              className={`${statusBadges.statusBadge} ${statusBadges.statusBadgeSm} ${
+                statusBadges[statusBadgeKey(file.status)]
+              }`}
+            >
               {file.status}
             </span>
             <span className={styles.fileName}>{node.name}</span>
