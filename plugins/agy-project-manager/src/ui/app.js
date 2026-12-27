@@ -43,6 +43,66 @@ const state = {
 
 let toastTimer = null;
 let toastSeq = 0;
+let filterRenderFrameId = null;
+let lastSummaryKey = null;
+let activeInlineConfirmEl = null;
+let activeInlineConfirmTriggerEl = null;
+let cruftDom = createEmptyCruftDom();
+
+function createEmptyCruftDom() {
+  return {
+    sectionEl: null,
+    headerBtn: null,
+    chevronEl: null,
+    bodyEl: null,
+    selectAllBtn: null,
+    clearSelectionBtn: null,
+    cleanSelectedBtn: null,
+    backupCheckboxes: [],
+    emptyDirCheckboxes: [],
+  };
+}
+
+function cancelScheduledFilterRender() {
+  if (filterRenderFrameId !== null) {
+    cancelAnimationFrame(filterRenderFrameId);
+    filterRenderFrameId = null;
+  }
+}
+
+function scheduleFilterRender() {
+  if (filterRenderFrameId !== null) return;
+  filterRenderFrameId = requestAnimationFrame(() => {
+    filterRenderFrameId = null;
+    renderContent();
+  });
+}
+
+function unmountInlineConfirmEl() {
+  if (activeInlineConfirmEl) {
+    activeInlineConfirmEl.remove();
+    activeInlineConfirmEl = null;
+  }
+}
+
+function clearInlineConfirm({ restoreFocus = false } = {}) {
+  state.inlineConfirm = null;
+  unmountInlineConfirmEl();
+  const trigger = activeInlineConfirmTriggerEl;
+  activeInlineConfirmTriggerEl = null;
+  if (restoreFocus && trigger?.isConnected && typeof trigger.focus === 'function') {
+    trigger.focus();
+  }
+}
+
+function openInlineConfirm(confirmState, rowEl, triggerEl, buildConfirmEl) {
+  unmountInlineConfirmEl();
+  state.inlineConfirm = confirmState;
+  activeInlineConfirmTriggerEl = triggerEl instanceof HTMLElement ? triggerEl : null;
+  const panelEl = buildConfirmEl();
+  rowEl.appendChild(panelEl);
+  activeInlineConfirmEl = panelEl;
+}
 
 const cruftLoader = createCruftLoaderController({
   callTool: (req) => app.callServerTool(req),
@@ -445,28 +505,19 @@ function closeActiveOverlay() {
     return;
   }
   if (state.inlineConfirm) {
-    const fallbackFocusKey =
-      state.inlineConfirm.kind === 'env'
-        ? `env-action:${state.inlineConfirm.projectId}:${state.inlineConfirm.envId}`
-        : state.inlineConfirm.kind === 'unreferenced'
-          ? `unref-action:${state.inlineConfirm.worktreePath}`
-          : null;
-    state.inlineConfirm = null;
-    renderContent({ fallbackFocusKey });
+    clearInlineConfirm({ restoreFocus: true });
   }
 }
 
 function openModal(modalData, triggerEl = null) {
-  const trigger =
-    triggerEl instanceof HTMLElement
-      ? triggerEl
-      : document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
+  const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const fallbackFocusEl =
+    activeEl && activeInlineConfirmEl?.contains(activeEl) ? activeInlineConfirmTriggerEl : activeEl;
+  const trigger = triggerEl instanceof HTMLElement ? triggerEl : fallbackFocusEl;
   state.lastFocusEl = trigger;
   state.lastFocusKey = trigger?.getAttribute?.('data-focus-key') || null;
   state.lastFocusFallbackKeys = getModalFallbackFocusKeys(modalData);
-  state.inlineConfirm = null;
+  clearInlineConfirm({ restoreFocus: false });
   state.modal = modalData;
   renderModal();
   const cancelBtn = document.getElementById('modal-cancel-btn');
@@ -685,6 +736,31 @@ function renderEnvironmentRow(project, env) {
   const allUnlinkedOnly =
     env.worktrees.length > 0 && env.worktrees.every((w) => w.exists && !w.inContainment);
 
+  let rowEl;
+  const buildConfirmEl = () =>
+    renderInlineConfirm({
+      worktrees: env.worktrees,
+      deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
+      busy,
+      focusKeyPrefix: `inline-env:${project.id}:${env.id}`,
+      onToggleBranch: (checked) => {
+        if (state.inlineConfirm) state.inlineConfirm.deleteBranch = checked;
+      },
+      onCancel: () => {
+        clearInlineConfirm({ restoreFocus: true });
+      },
+      onConfirm: (e) =>
+        submitDeleteEnvironment({
+          projectId: project.id,
+          envId: env.id,
+          envName: env.name,
+          expectedMtimeMs: project.mtimeMs,
+          force: false,
+          deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
+          triggerEl: e?.currentTarget || null,
+        }),
+    });
+
   let actionBtn;
   if (env.state === 'missing') {
     actionBtn = el('button', {
@@ -719,19 +795,30 @@ function renderEnvironmentRow(project, env) {
             e.currentTarget,
           );
         } else {
-          state.inlineConfirm = {
-            kind: 'env',
-            projectId: project.id,
-            envId: env.id,
-            deleteBranch: false,
-          };
-          renderContent();
+          openInlineConfirm(
+            {
+              kind: 'env',
+              projectId: project.id,
+              envId: env.id,
+              deleteBranch: false,
+            },
+            rowEl,
+            e.currentTarget,
+            buildConfirmEl,
+          );
         }
       },
     });
   }
 
-  return el('div', { className: 'env-row' }, [
+  let confirmEl = null;
+  if (isConfirming) {
+    confirmEl = buildConfirmEl();
+    activeInlineConfirmEl = confirmEl;
+    activeInlineConfirmTriggerEl = actionBtn;
+  }
+
+  rowEl = el('div', { className: 'env-row' }, [
     el('div', { className: 'env-main' }, [
       el('div', { className: 'env-info' }, [
         el('div', { className: 'env-title-line' }, [
@@ -760,32 +847,9 @@ function renderEnvironmentRow(project, env) {
       { className: 'worktree-sublist' },
       env.worktrees.map((wt) => renderWorktreeDetails(wt)),
     ),
-    isConfirming
-      ? renderInlineConfirm({
-          worktrees: env.worktrees,
-          deleteBranch: state.inlineConfirm.deleteBranch,
-          busy,
-          focusKeyPrefix: `inline-env:${project.id}:${env.id}`,
-          onToggleBranch: (checked) => {
-            if (state.inlineConfirm) state.inlineConfirm.deleteBranch = checked;
-          },
-          onCancel: () => {
-            state.inlineConfirm = null;
-            renderContent({ fallbackFocusKey: actionFocusKey });
-          },
-          onConfirm: (e) =>
-            submitDeleteEnvironment({
-              projectId: project.id,
-              envId: env.id,
-              envName: env.name,
-              expectedMtimeMs: project.mtimeMs,
-              force: false,
-              deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
-              triggerEl: e?.currentTarget || null,
-            }),
-        })
-      : null,
+    confirmEl,
   ]);
+  return rowEl;
 }
 
 function renderProjectMetaBar(project) {
@@ -836,6 +900,18 @@ function renderProjectMetaBar(project) {
   ]);
 }
 
+function renderProjectCardBody(project, panelId) {
+  return project.environments.length > 0
+    ? el(
+        'div',
+        { id: panelId, className: 'env-list' },
+        project.environments.map((env) => renderEnvironmentRow(project, env)),
+      )
+    : el('div', { id: panelId, className: 'env-row' }, [
+        el('span', { className: 'hint-text', textContent: 'No active environments.' }),
+      ]);
+}
+
 function renderProjectCard(project) {
   const isCollapsed = state.collapsedProjects.has(project.id);
   const panelId = toDomId('project-panel', project.id);
@@ -845,57 +921,69 @@ function renderProjectCard(project) {
     (e) => e.state === 'missing' || e.state === 'partial-missing',
   ).length;
 
-  return el('article', { className: 'project-card' }, [
-    el(
-      'button',
-      {
-        type: 'button',
-        className: 'project-header',
-        'data-focus-key': `project:${project.id}`,
-        'aria-expanded': String(!isCollapsed),
-        'aria-controls': panelId,
-        onClick: () => {
-          if (state.collapsedProjects.has(project.id)) {
-            state.collapsedProjects.delete(project.id);
-          } else {
-            state.collapsedProjects.add(project.id);
+  const chevronEl = el('span', {
+    className: `chevron${isCollapsed ? '' : ' chevron-open'}`,
+    'aria-hidden': 'true',
+    textContent: '▶',
+  });
+  let bodyEl = isCollapsed ? null : renderProjectCardBody(project, panelId);
+  let cardEl;
+
+  const headerBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'project-header',
+      'data-focus-key': `project:${project.id}`,
+      'aria-expanded': String(!isCollapsed),
+      'aria-controls': panelId,
+      onClick: () => {
+        const nextCollapsed = !state.collapsedProjects.has(project.id);
+        if (nextCollapsed) {
+          state.collapsedProjects.add(project.id);
+        } else {
+          state.collapsedProjects.delete(project.id);
+        }
+        headerBtn.setAttribute('aria-expanded', String(!nextCollapsed));
+        chevronEl.classList.toggle('chevron-open', !nextCollapsed);
+        if (nextCollapsed) {
+          if (bodyEl) {
+            if (activeInlineConfirmEl && bodyEl.contains(activeInlineConfirmEl)) {
+              activeInlineConfirmEl = null;
+              activeInlineConfirmTriggerEl = null;
+            }
+            bodyEl.remove();
+            bodyEl = null;
           }
-          renderContent();
-        },
+        } else if (!bodyEl) {
+          bodyEl = renderProjectCardBody(project, panelId);
+          cardEl.appendChild(bodyEl);
+        }
       },
-      [
-        el('div', { className: 'project-header-left' }, [
-          el('span', {
-            className: `chevron${isCollapsed ? '' : ' chevron-open'}`,
-            'aria-hidden': 'true',
-            textContent: '▶',
-          }),
-          el('span', { className: 'project-name', textContent: project.name }),
-          el('span', {
-            className: 'count-pill',
-            textContent: String(project.environments.length),
-          }),
-        ]),
-        el('div', { className: 'project-badges' }, [
-          dirtyCount > 0 ? renderBadge('dirty', `${dirtyCount} dirty`) : null,
-          unpushedCount > 0 ? renderBadge('unpushed', `${unpushedCount} unpushed`) : null,
-          missingCount > 0 ? renderBadge('missing', `${missingCount} missing`) : null,
-        ]),
-      ],
-    ),
+    },
+    [
+      el('div', { className: 'project-header-left' }, [
+        chevronEl,
+        el('span', { className: 'project-name', textContent: project.name }),
+        el('span', {
+          className: 'count-pill',
+          textContent: String(project.environments.length),
+        }),
+      ]),
+      el('div', { className: 'project-badges' }, [
+        dirtyCount > 0 ? renderBadge('dirty', `${dirtyCount} dirty`) : null,
+        unpushedCount > 0 ? renderBadge('unpushed', `${unpushedCount} unpushed`) : null,
+        missingCount > 0 ? renderBadge('missing', `${missingCount} missing`) : null,
+      ]),
+    ],
+  );
+
+  cardEl = el('article', { className: 'project-card' }, [
+    headerBtn,
     renderProjectMetaBar(project),
-    !isCollapsed
-      ? project.environments.length > 0
-        ? el(
-            'div',
-            { id: panelId, className: 'env-list' },
-            project.environments.map((env) => renderEnvironmentRow(project, env)),
-          )
-        : el('div', { id: panelId, className: 'env-row' }, [
-            el('span', { className: 'hint-text', textContent: 'No active environments.' }),
-          ])
-      : null,
+    bodyEl,
   ]);
+  return cardEl;
 }
 
 function renderUnreferencedWorktreeRow(wt) {
@@ -907,7 +995,67 @@ function renderUnreferencedWorktreeRow(wt) {
   const metrics = worktreeMetricsSummary(wt);
   const actionFocusKey = `unref-action:${wt.path}`;
 
-  return el('div', { className: 'cruft-row' }, [
+  let rowEl;
+  const buildConfirmEl = () =>
+    renderInlineConfirm({
+      worktrees: [wt],
+      deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
+      busy,
+      focusKeyPrefix: `inline-unref:${wt.path}`,
+      onToggleBranch: (checked) => {
+        if (state.inlineConfirm) state.inlineConfirm.deleteBranch = checked;
+      },
+      onCancel: () => {
+        clearInlineConfirm({ restoreFocus: true });
+      },
+      onConfirm: (e) =>
+        submitDeleteUnreferencedWorktree({
+          worktree: wt,
+          force: false,
+          deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
+          triggerEl: e?.currentTarget || null,
+        }),
+    });
+
+  const actionBtn = el('button', {
+    type: 'button',
+    className: needsForce ? 'btn btn-danger btn-xs' : 'btn btn-secondary btn-xs',
+    disabled: anyBusy,
+    'data-focus-key': actionFocusKey,
+    textContent: busy ? 'Working...' : 'Delete',
+    onClick: (e) => {
+      if (needsForce) {
+        openModal(
+          {
+            kind: 'unreferenced',
+            worktree: wt,
+            deleteBranch: false,
+          },
+          e.currentTarget,
+        );
+      } else {
+        openInlineConfirm(
+          {
+            kind: 'unreferenced',
+            worktreePath: wt.path,
+            deleteBranch: false,
+          },
+          rowEl,
+          e.currentTarget,
+          buildConfirmEl,
+        );
+      }
+    },
+  });
+
+  let confirmEl = null;
+  if (isConfirming) {
+    confirmEl = buildConfirmEl();
+    activeInlineConfirmEl = confirmEl;
+    activeInlineConfirmTriggerEl = actionBtn;
+  }
+
+  rowEl = el('div', { className: 'cruft-row' }, [
     el('div', { className: 'env-main' }, [
       el('div', { className: 'env-info' }, [
         el('div', { className: 'env-title-line' }, [
@@ -925,325 +1073,353 @@ function renderUnreferencedWorktreeRow(wt) {
         wt.error ? el('div', { className: 'hint-text', textContent: wt.error }) : null,
         el('span', { className: 'path-text mono', title: wt.path, textContent: wt.path }),
       ]),
-      el('div', { className: 'env-actions' }, [
-        el('button', {
-          type: 'button',
-          className: needsForce ? 'btn btn-danger btn-xs' : 'btn btn-secondary btn-xs',
-          disabled: anyBusy,
-          'data-focus-key': actionFocusKey,
-          textContent: busy ? 'Working...' : 'Delete',
-          onClick: (e) => {
-            if (needsForce) {
-              openModal(
-                {
-                  kind: 'unreferenced',
-                  worktree: wt,
-                  deleteBranch: false,
-                },
-                e.currentTarget,
-              );
-            } else {
-              state.inlineConfirm = {
-                kind: 'unreferenced',
-                worktreePath: wt.path,
-                deleteBranch: false,
-              };
-              renderContent();
-            }
-          },
-        }),
-      ]),
+      el('div', { className: 'env-actions' }, [actionBtn]),
     ]),
-    isConfirming
-      ? renderInlineConfirm({
-          worktrees: [wt],
-          deleteBranch: state.inlineConfirm.deleteBranch,
-          busy,
-          focusKeyPrefix: `inline-unref:${wt.path}`,
-          onToggleBranch: (checked) => {
-            if (state.inlineConfirm) state.inlineConfirm.deleteBranch = checked;
-          },
-          onCancel: () => {
-            state.inlineConfirm = null;
-            renderContent({ fallbackFocusKey: actionFocusKey });
-          },
-          onConfirm: (e) =>
-            submitDeleteUnreferencedWorktree({
-              worktree: wt,
-              force: false,
-              deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
-              triggerEl: e?.currentTarget || null,
-            }),
-        })
-      : null,
+    confirmEl,
   ]);
+  return rowEl;
 }
 
-function openCruftDrawer() {
-  state.cruftOpen = true;
-  renderContent();
-  const counts = getCruftCounts(state.data?.cruft);
-  if (!state.data?.cruft?.detailsLoaded && counts.total > 0) {
-    cruftLoader.load();
+function syncCruftSelectionToolbar() {
+  const selectedCount = state.selectedBackups.size + state.selectedEmptyDirs.size;
+  const busy = state.busyKey === 'cleanup-cruft';
+  const anyBusy = Boolean(state.busyKey);
+
+  for (const { path, input } of cruftDom.backupCheckboxes) {
+    input.checked = state.selectedBackups.has(path);
+  }
+  for (const { path, input } of cruftDom.emptyDirCheckboxes) {
+    input.checked = state.selectedEmptyDirs.has(path);
+  }
+  if (cruftDom.clearSelectionBtn) {
+    cruftDom.clearSelectionBtn.disabled = anyBusy || selectedCount === 0;
+  }
+  if (cruftDom.cleanSelectedBtn) {
+    cruftDom.cleanSelectedBtn.disabled = anyBusy || selectedCount === 0;
+    cruftDom.cleanSelectedBtn.textContent = busy
+      ? 'Cleaning...'
+      : `Clean Selected (${selectedCount})`;
   }
 }
 
-function renderCruftSection(cruft, needle) {
+function renderCruftBody(cruft, needle) {
+  const counts = getCruftCounts(cruft);
+  const totalCount = counts.total;
+  const busy = state.busyKey === 'cleanup-cruft';
+  const anyBusy = Boolean(state.busyKey);
+  const cruftLoading = cruftLoader.isLoading();
+  const cruftError = cruftLoader.getError();
+
+  cruftDom.selectAllBtn = null;
+  cruftDom.clearSelectionBtn = null;
+  cruftDom.cleanSelectedBtn = null;
+  cruftDom.backupCheckboxes = [];
+  cruftDom.emptyDirCheckboxes = [];
+
+  if (cruftLoading) {
+    return el('div', { id: 'cruft-panel', className: 'cruft-body' }, [
+      el('div', { className: 'hint-text', role: 'status', 'aria-live': 'polite' }, [
+        'Loading cruft details...',
+      ]),
+    ]);
+  }
+
+  if (cruftError) {
+    return el('div', { id: 'cruft-panel', className: 'cruft-body' }, [
+      el('div', { className: 'banner banner-danger', role: 'alert' }, [
+        el('div', { className: 'banner-head' }, [
+          el('span', {
+            className: 'banner-title',
+            textContent: 'Failed to load cruft details',
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs',
+            disabled: cruftLoading || anyBusy,
+            'data-focus-key': 'cruft:retry',
+            textContent: 'Retry',
+            onClick: () => cruftLoader.load({ force: true }),
+          }),
+        ]),
+        el('div', { className: 'banner-body', textContent: cruftError }),
+      ]),
+    ]);
+  }
+
   const unref = (cruft?.unreferencedWorktrees || []).filter((w) =>
     matchesQuery(needle, w.repoDirName, w.envDirName, w.branch, w.path),
   );
   const backups = (cruft?.backupFiles || []).filter((b) => matchesQuery(needle, b.name, b.path));
   const emptyDirs = (cruft?.emptyDirs || []).filter((d) => matchesQuery(needle, d.name, d.path));
 
+  const selectedCount = state.selectedBackups.size + state.selectedEmptyDirs.size;
+  const selectableCount = (cruft?.backupFiles?.length || 0) + (cruft?.emptyDirs?.length || 0);
+
+  let toolbarEl = null;
+  if (selectableCount > 0) {
+    cruftDom.selectAllBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-ghost btn-xs',
+      disabled: anyBusy,
+      'data-focus-key': 'cruft:select-all',
+      textContent: 'Select All',
+      onClick: () => {
+        for (const b of backups) state.selectedBackups.add(b.path);
+        for (const d of emptyDirs) state.selectedEmptyDirs.add(d.path);
+        syncCruftSelectionToolbar();
+      },
+    });
+    cruftDom.clearSelectionBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-ghost btn-xs',
+      disabled: anyBusy || selectedCount === 0,
+      'data-focus-key': 'cruft:clear-selection',
+      textContent: 'Clear Selection',
+      onClick: () => {
+        state.selectedBackups.clear();
+        state.selectedEmptyDirs.clear();
+        syncCruftSelectionToolbar();
+        if (
+          cruftDom.clearSelectionBtn?.disabled &&
+          document.activeElement === cruftDom.clearSelectionBtn
+        ) {
+          focusIfAvailable(cruftDom.selectAllBtn);
+        }
+      },
+    });
+    cruftDom.cleanSelectedBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-secondary btn-xs',
+      disabled: anyBusy || selectedCount === 0,
+      'data-focus-key': 'cruft:clean-selected',
+      textContent: busy ? 'Cleaning...' : `Clean Selected (${selectedCount})`,
+      onClick: () =>
+        handleCleanupCruft(Array.from(state.selectedBackups), Array.from(state.selectedEmptyDirs)),
+    });
+
+    toolbarEl = el('div', { className: 'cruft-toolbar' }, [
+      el('div', { className: 'env-actions' }, [cruftDom.selectAllBtn, cruftDom.clearSelectionBtn]),
+      el('div', { className: 'env-actions' }, [
+        cruftDom.cleanSelectedBtn,
+        el('button', {
+          type: 'button',
+          className: 'btn btn-danger btn-xs',
+          disabled: anyBusy,
+          'data-focus-key': 'cruft:clean-all',
+          textContent: busy ? 'Cleaning...' : `Clean All (${selectableCount})`,
+          onClick: () =>
+            handleCleanupCruft(
+              (cruft?.backupFiles || []).map((b) => b.path),
+              (cruft?.emptyDirs || []).map((d) => d.path),
+            ),
+        }),
+      ]),
+    ]);
+  }
+
+  return el('div', { id: 'cruft-panel', className: 'cruft-body' }, [
+    totalCount === 0
+      ? el('div', {
+          className: 'hint-text',
+          textContent: 'No orphaned worktrees, backup files, or empty directories found.',
+        })
+      : null,
+
+    unref.length > 0
+      ? el('div', { className: 'cruft-group' }, [
+          el('div', { className: 'cruft-group-header' }, [
+            el('h2', {
+              className: 'cruft-group-title',
+              textContent: `Unreferenced Disk Worktrees (${unref.length})`,
+            }),
+          ]),
+          el(
+            'div',
+            { className: 'cruft-list' },
+            unref.map((wt) => renderUnreferencedWorktreeRow(wt)),
+          ),
+        ])
+      : null,
+
+    toolbarEl,
+
+    backups.length > 0
+      ? el('div', { className: 'cruft-group' }, [
+          el('div', { className: 'cruft-group-header' }, [
+            el('h2', {
+              className: 'cruft-group-title',
+              textContent: `Project JSON Backups (${backups.length})`,
+            }),
+          ]),
+          el(
+            'div',
+            { className: 'cruft-list' },
+            backups.map((b) => {
+              const checkbox = el('input', {
+                type: 'checkbox',
+                checked: state.selectedBackups.has(b.path),
+                disabled: anyBusy,
+                'data-focus-key': `cruft-backup:${b.path}`,
+                onChange: (e) => {
+                  if (e.target.checked) state.selectedBackups.add(b.path);
+                  else state.selectedBackups.delete(b.path);
+                  syncCruftSelectionToolbar();
+                },
+              });
+              cruftDom.backupCheckboxes.push({ path: b.path, input: checkbox });
+              return el('div', { className: 'cruft-row' }, [
+                el('div', { className: 'cruft-check-row' }, [
+                  el('label', { className: 'checkbox-label' }, [
+                    checkbox,
+                    el('span', { className: 'mono', textContent: b.name }),
+                  ]),
+                  el('span', {
+                    className: 'hint-text stat-num',
+                    textContent: formatBytes(b.sizeBytes),
+                  }),
+                ]),
+              ]);
+            }),
+          ),
+        ])
+      : null,
+
+    emptyDirs.length > 0
+      ? el('div', { className: 'cruft-group' }, [
+          el('div', { className: 'cruft-group-header' }, [
+            el('h2', {
+              className: 'cruft-group-title',
+              textContent: `Empty Worktree Directories (${emptyDirs.length})`,
+            }),
+          ]),
+          el(
+            'div',
+            { className: 'cruft-list' },
+            emptyDirs.map((d) => {
+              const checkbox = el('input', {
+                type: 'checkbox',
+                checked: state.selectedEmptyDirs.has(d.path),
+                disabled: anyBusy,
+                'data-focus-key': `cruft-empty-dir:${d.path}`,
+                onChange: (e) => {
+                  if (e.target.checked) state.selectedEmptyDirs.add(d.path);
+                  else state.selectedEmptyDirs.delete(d.path);
+                  syncCruftSelectionToolbar();
+                },
+              });
+              cruftDom.emptyDirCheckboxes.push({ path: d.path, input: checkbox });
+              return el('div', { className: 'cruft-row' }, [
+                el('div', { className: 'cruft-check-row' }, [
+                  el('label', { className: 'checkbox-label' }, [
+                    checkbox,
+                    el('span', { className: 'mono', textContent: d.name }),
+                  ]),
+                ]),
+              ]);
+            }),
+          ),
+        ])
+      : null,
+  ]);
+}
+
+function setCruftOpen(nextOpen) {
+  state.cruftOpen = Boolean(nextOpen);
+  if (!cruftDom.sectionEl?.isConnected) return;
+  cruftDom.headerBtn.setAttribute('aria-expanded', String(state.cruftOpen));
+  cruftDom.chevronEl.classList.toggle('chevron-open', state.cruftOpen);
+  if (state.cruftOpen) {
+    if (!cruftDom.bodyEl) {
+      cruftDom.bodyEl = renderCruftBody(state.data?.cruft, state.filterText.trim().toLowerCase());
+      cruftDom.sectionEl.appendChild(cruftDom.bodyEl);
+    }
+  } else if (cruftDom.bodyEl) {
+    if (activeInlineConfirmEl && cruftDom.bodyEl.contains(activeInlineConfirmEl)) {
+      activeInlineConfirmEl = null;
+      activeInlineConfirmTriggerEl = null;
+    }
+    cruftDom.bodyEl.remove();
+    cruftDom.bodyEl = null;
+    cruftDom.selectAllBtn = null;
+    cruftDom.clearSelectionBtn = null;
+    cruftDom.cleanSelectedBtn = null;
+    cruftDom.backupCheckboxes = [];
+    cruftDom.emptyDirCheckboxes = [];
+  }
+}
+
+function openCruftDrawer() {
+  const counts = getCruftCounts(state.data?.cruft);
+  const needsLoad =
+    !state.data?.cruft?.detailsLoaded && counts.total > 0 && !cruftLoader.isLoading();
+  if (needsLoad) {
+    state.cruftOpen = true;
+    cruftLoader.load();
+    return;
+  }
+  setCruftOpen(true);
+}
+
+function renderCruftSection(cruft, needle) {
   const counts = getCruftCounts(cruft);
   const totalCount = counts.total;
 
-  const selectedCount = state.selectedBackups.size + state.selectedEmptyDirs.size;
-  const selectableCount = (cruft?.backupFiles?.length || 0) + (cruft?.emptyDirs?.length || 0);
-  const busy = state.busyKey === 'cleanup-cruft';
-  const anyBusy = Boolean(state.busyKey);
-  const cruftLoading = cruftLoader.isLoading();
-  const cruftError = cruftLoader.getError();
-
-  return el('section', { id: 'cruft-section', className: 'cruft-section' }, [
-    el(
-      'button',
-      {
-        type: 'button',
-        className: 'cruft-header',
-        'data-focus-key': 'cruft:header',
-        'aria-expanded': String(state.cruftOpen),
-        'aria-controls': 'cruft-panel',
-        onClick: () => {
-          if (state.cruftOpen) {
-            state.cruftOpen = false;
-            renderContent();
-          } else {
-            openCruftDrawer();
-          }
-        },
+  cruftDom = createEmptyCruftDom();
+  cruftDom.chevronEl = el('span', {
+    className: `chevron${state.cruftOpen ? ' chevron-open' : ''}`,
+    'aria-hidden': 'true',
+    textContent: '▶',
+  });
+  cruftDom.headerBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'cruft-header',
+      'data-focus-key': 'cruft:header',
+      'aria-expanded': String(state.cruftOpen),
+      'aria-controls': 'cruft-panel',
+      onClick: () => {
+        if (state.cruftOpen) {
+          setCruftOpen(false);
+        } else {
+          openCruftDrawer();
+        }
       },
-      [
-        el('div', { className: 'cruft-header-left' }, [
-          el('span', {
-            className: `chevron${state.cruftOpen ? ' chevron-open' : ''}`,
-            'aria-hidden': 'true',
-            textContent: '▶',
-          }),
-          el('span', { className: 'project-name', textContent: 'Orphans & Disk Cruft' }),
-          el('span', { className: 'count-pill', textContent: String(totalCount) }),
-        ]),
-        el('div', { className: 'project-badges' }, [
-          counts.unreferencedWorktrees > 0
-            ? el('span', {
-                className: 'badge badge-info',
-                textContent: `${counts.unreferencedWorktrees} unreferenced`,
-              })
-            : null,
-          counts.backupFiles > 0
-            ? el('span', {
-                className: 'badge badge-info',
-                textContent: `${counts.backupFiles} backups`,
-              })
-            : null,
-          counts.emptyDirs > 0
-            ? el('span', {
-                className: 'badge badge-info',
-                textContent: `${counts.emptyDirs} empty dirs`,
-              })
-            : null,
-        ]),
-      ],
-    ),
-    state.cruftOpen
-      ? el(
-          'div',
-          { id: 'cruft-panel', className: 'cruft-body' },
-          cruftLoading
-            ? [
-                el('div', { className: 'hint-text', role: 'status', 'aria-live': 'polite' }, [
-                  'Loading cruft details...',
-                ]),
-              ]
-            : cruftError
-              ? [
-                  el('div', { className: 'banner banner-danger', role: 'alert' }, [
-                    el('div', { className: 'banner-head' }, [
-                      el('span', {
-                        className: 'banner-title',
-                        textContent: 'Failed to load cruft details',
-                      }),
-                      el('button', {
-                        type: 'button',
-                        className: 'btn btn-secondary btn-xs',
-                        disabled: cruftLoading || anyBusy,
-                        'data-focus-key': 'cruft:retry',
-                        textContent: 'Retry',
-                        onClick: () => cruftLoader.load({ force: true }),
-                      }),
-                    ]),
-                    el('div', { className: 'banner-body', textContent: cruftError }),
-                  ]),
-                ]
-              : [
-                  totalCount === 0
-                    ? el('div', {
-                        className: 'hint-text',
-                        textContent:
-                          'No orphaned worktrees, backup files, or empty directories found.',
-                      })
-                    : null,
-
-                  unref.length > 0
-                    ? el('div', { className: 'cruft-group' }, [
-                        el('div', { className: 'cruft-group-header' }, [
-                          el('h2', {
-                            className: 'cruft-group-title',
-                            textContent: `Unreferenced Disk Worktrees (${unref.length})`,
-                          }),
-                        ]),
-                        el(
-                          'div',
-                          { className: 'cruft-list' },
-                          unref.map((wt) => renderUnreferencedWorktreeRow(wt)),
-                        ),
-                      ])
-                    : null,
-
-                  selectableCount > 0
-                    ? el('div', { className: 'cruft-toolbar' }, [
-                        el('div', { className: 'env-actions' }, [
-                          el('button', {
-                            type: 'button',
-                            className: 'btn btn-ghost btn-xs',
-                            disabled: anyBusy,
-                            'data-focus-key': 'cruft:select-all',
-                            textContent: 'Select All',
-                            onClick: () => {
-                              for (const b of backups) state.selectedBackups.add(b.path);
-                              for (const d of emptyDirs) state.selectedEmptyDirs.add(d.path);
-                              renderContent();
-                            },
-                          }),
-                          el('button', {
-                            type: 'button',
-                            className: 'btn btn-ghost btn-xs',
-                            disabled: anyBusy || selectedCount === 0,
-                            'data-focus-key': 'cruft:clear-selection',
-                            textContent: 'Clear Selection',
-                            onClick: () => {
-                              state.selectedBackups.clear();
-                              state.selectedEmptyDirs.clear();
-                              renderContent({ fallbackFocusKey: 'cruft:select-all' });
-                            },
-                          }),
-                        ]),
-                        el('div', { className: 'env-actions' }, [
-                          el('button', {
-                            type: 'button',
-                            className: 'btn btn-secondary btn-xs',
-                            disabled: anyBusy || selectedCount === 0,
-                            'data-focus-key': 'cruft:clean-selected',
-                            textContent: busy ? 'Cleaning...' : `Clean Selected (${selectedCount})`,
-                            onClick: () =>
-                              handleCleanupCruft(
-                                Array.from(state.selectedBackups),
-                                Array.from(state.selectedEmptyDirs),
-                              ),
-                          }),
-                          el('button', {
-                            type: 'button',
-                            className: 'btn btn-danger btn-xs',
-                            disabled: anyBusy,
-                            'data-focus-key': 'cruft:clean-all',
-                            textContent: busy ? 'Cleaning...' : `Clean All (${selectableCount})`,
-                            onClick: () =>
-                              handleCleanupCruft(
-                                (cruft?.backupFiles || []).map((b) => b.path),
-                                (cruft?.emptyDirs || []).map((d) => d.path),
-                              ),
-                          }),
-                        ]),
-                      ])
-                    : null,
-
-                  backups.length > 0
-                    ? el('div', { className: 'cruft-group' }, [
-                        el('div', { className: 'cruft-group-header' }, [
-                          el('h2', {
-                            className: 'cruft-group-title',
-                            textContent: `Project JSON Backups (${backups.length})`,
-                          }),
-                        ]),
-                        el(
-                          'div',
-                          { className: 'cruft-list' },
-                          backups.map((b) =>
-                            el('div', { className: 'cruft-row' }, [
-                              el('div', { className: 'cruft-check-row' }, [
-                                el('label', { className: 'checkbox-label' }, [
-                                  el('input', {
-                                    type: 'checkbox',
-                                    checked: state.selectedBackups.has(b.path),
-                                    disabled: anyBusy,
-                                    'data-focus-key': `cruft-backup:${b.path}`,
-                                    onChange: (e) => {
-                                      if (e.target.checked) state.selectedBackups.add(b.path);
-                                      else state.selectedBackups.delete(b.path);
-                                      renderContent();
-                                    },
-                                  }),
-                                  el('span', { className: 'mono', textContent: b.name }),
-                                ]),
-                                el('span', {
-                                  className: 'hint-text stat-num',
-                                  textContent: formatBytes(b.sizeBytes),
-                                }),
-                              ]),
-                            ]),
-                          ),
-                        ),
-                      ])
-                    : null,
-
-                  emptyDirs.length > 0
-                    ? el('div', { className: 'cruft-group' }, [
-                        el('div', { className: 'cruft-group-header' }, [
-                          el('h2', {
-                            className: 'cruft-group-title',
-                            textContent: `Empty Worktree Directories (${emptyDirs.length})`,
-                          }),
-                        ]),
-                        el(
-                          'div',
-                          { className: 'cruft-list' },
-                          emptyDirs.map((d) =>
-                            el('div', { className: 'cruft-row' }, [
-                              el('div', { className: 'cruft-check-row' }, [
-                                el('label', { className: 'checkbox-label' }, [
-                                  el('input', {
-                                    type: 'checkbox',
-                                    checked: state.selectedEmptyDirs.has(d.path),
-                                    disabled: anyBusy,
-                                    'data-focus-key': `cruft-empty-dir:${d.path}`,
-                                    onChange: (e) => {
-                                      if (e.target.checked) state.selectedEmptyDirs.add(d.path);
-                                      else state.selectedEmptyDirs.delete(d.path);
-                                      renderContent();
-                                    },
-                                  }),
-                                  el('span', { className: 'mono', textContent: d.name }),
-                                ]),
-                              ]),
-                            ]),
-                          ),
-                        ),
-                      ])
-                    : null,
-                ],
-        )
-      : null,
+    },
+    [
+      el('div', { className: 'cruft-header-left' }, [
+        cruftDom.chevronEl,
+        el('span', { className: 'project-name', textContent: 'Orphans & Disk Cruft' }),
+        el('span', { className: 'count-pill', textContent: String(totalCount) }),
+      ]),
+      el('div', { className: 'project-badges' }, [
+        counts.unreferencedWorktrees > 0
+          ? el('span', {
+              className: 'badge badge-info',
+              textContent: `${counts.unreferencedWorktrees} unreferenced`,
+            })
+          : null,
+        counts.backupFiles > 0
+          ? el('span', {
+              className: 'badge badge-info',
+              textContent: `${counts.backupFiles} backups`,
+            })
+          : null,
+        counts.emptyDirs > 0
+          ? el('span', {
+              className: 'badge badge-info',
+              textContent: `${counts.emptyDirs} empty dirs`,
+            })
+          : null,
+      ]),
+    ],
+  );
+  cruftDom.bodyEl = state.cruftOpen ? renderCruftBody(cruft, needle) : null;
+  cruftDom.sectionEl = el('section', { id: 'cruft-section', className: 'cruft-section' }, [
+    cruftDom.headerBtn,
+    cruftDom.bodyEl,
   ]);
+  return cruftDom.sectionEl;
 }
 
 function renderHeaderControls() {
@@ -1266,43 +1442,52 @@ function renderHeaderControls() {
     dom.sortSelect.value = state.sortBy;
   }
 
-  const pills = [];
-  if (summary) {
-    pills.push(
-      el('span', {
-        className: 'badge badge-info',
-        textContent: `${summary.projectCount} projects`,
-      }),
-    );
-    pills.push(
-      el('span', {
-        className: 'badge badge-info',
-        textContent: `${summary.environmentCount} envs`,
-      }),
-    );
-    if (summary.dirtyCount > 0) {
-      pills.push(
-        el('span', { className: 'badge badge-dirty', textContent: `${summary.dirtyCount} dirty` }),
-      );
-    }
-    if (summary.unpushedCount > 0) {
+  const summaryKey = summary
+    ? `${summary.projectCount ?? ''}|${summary.environmentCount ?? ''}|${summary.dirtyCount ?? 0}|${summary.unpushedCount ?? 0}|${summary.missingCount ?? 0}`
+    : '__none__';
+  if (summaryKey !== lastSummaryKey) {
+    lastSummaryKey = summaryKey;
+    const pills = [];
+    if (summary) {
       pills.push(
         el('span', {
-          className: 'badge badge-unpushed',
-          textContent: `${summary.unpushedCount} unpushed`,
+          className: 'badge badge-info',
+          textContent: `${summary.projectCount} projects`,
         }),
       );
-    }
-    if (summary.missingCount > 0) {
       pills.push(
         el('span', {
-          className: 'badge badge-missing',
-          textContent: `${summary.missingCount} missing`,
+          className: 'badge badge-info',
+          textContent: `${summary.environmentCount} envs`,
         }),
       );
+      if (summary.dirtyCount > 0) {
+        pills.push(
+          el('span', {
+            className: 'badge badge-dirty',
+            textContent: `${summary.dirtyCount} dirty`,
+          }),
+        );
+      }
+      if (summary.unpushedCount > 0) {
+        pills.push(
+          el('span', {
+            className: 'badge badge-unpushed',
+            textContent: `${summary.unpushedCount} unpushed`,
+          }),
+        );
+      }
+      if (summary.missingCount > 0) {
+        pills.push(
+          el('span', {
+            className: 'badge badge-missing',
+            textContent: `${summary.missingCount} missing`,
+          }),
+        );
+      }
     }
+    dom.summaryPills.replaceChildren(...pills);
   }
-  dom.summaryPills.replaceChildren(...pills);
 }
 
 function renderBanners() {
@@ -1421,6 +1606,7 @@ function renderToast() {
 }
 
 function renderContent({ fallbackFocusKey = null } = {}) {
+  cancelScheduledFilterRender();
   const shouldRestoreFocus = !state.modal && dom.contentRegion.contains(document.activeElement);
   const activeFocusKey = shouldRestoreFocus
     ? document.activeElement?.getAttribute?.('data-focus-key') || null
@@ -1442,6 +1628,10 @@ function renderContent({ fallbackFocusKey = null } = {}) {
     }
     focusIfAvailable(dom.refreshBtn);
   };
+
+  activeInlineConfirmEl = null;
+  activeInlineConfirmTriggerEl = null;
+  cruftDom = createEmptyCruftDom();
 
   if (state.loading && !state.data) {
     dom.contentRegion.replaceChildren(
@@ -1846,6 +2036,7 @@ function renderModal() {
 }
 
 function render() {
+  cancelScheduledFilterRender();
   renderHeaderControls();
   renderBanners();
   renderToast();
@@ -1860,7 +2051,7 @@ function wireEvents() {
 
   dom.cruftJumpBtn.addEventListener('click', () => {
     openCruftDrawer();
-    const target = document.getElementById('cruft-section');
+    const target = cruftDom.sectionEl || document.getElementById('cruft-section');
     if (target) {
       const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
@@ -1870,11 +2061,12 @@ function wireEvents() {
   dom.filterInput.addEventListener('input', (e) => {
     state.userEditedFilter = true;
     state.filterText = e.target.value;
-    renderHeaderControls();
-    renderContent();
+    dom.filterClearBtn.classList.toggle('hidden', state.filterText.length === 0);
+    scheduleFilterRender();
   });
 
   dom.filterClearBtn.addEventListener('click', () => {
+    cancelScheduledFilterRender();
     state.userEditedFilter = true;
     state.filterText = '';
     renderHeaderControls();
