@@ -120,8 +120,6 @@ function makeSnapshot(
     commits: overrides.commits ?? [],
     worktrees: overrides.worktrees ?? [],
     swarm: overrides.swarm ?? null,
-    latestSeq: overrides.latestSeq ?? 0,
-    deltaEntries: overrides.deltaEntries ?? [],
     comments: overrides.comments ?? [],
     viewed: overrides.viewed ?? {},
     rounds: overrides.rounds ?? [],
