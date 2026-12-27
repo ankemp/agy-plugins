@@ -181,11 +181,11 @@ export const TopBar = memo(function TopBar({
             </select>
             {selectedRound ? (
               // biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div
-              <div className={styles.segmented} role="group" aria-label="Round comparison point">
+              <div className={controls.segmented} role="group" aria-label="Round comparison point">
                 <button
                   type="button"
-                  className={`${styles.segmentBtn} ${
-                    compareRoundPoint === 'post' ? styles.segmentBtnActive : ''
+                  className={`${controls.segmentBtn} ${
+                    compareRoundPoint === 'post' ? controls.segmentBtnActive : ''
                   }`}
                   disabled={!selectedRound.postReviewSha}
                   onClick={() => onChangeCompareRoundPoint('post')}
@@ -194,8 +194,8 @@ export const TopBar = memo(function TopBar({
                 </button>
                 <button
                   type="button"
-                  className={`${styles.segmentBtn} ${
-                    compareRoundPoint === 'pre' ? styles.segmentBtnActive : ''
+                  className={`${controls.segmentBtn} ${
+                    compareRoundPoint === 'pre' ? controls.segmentBtnActive : ''
                   }`}
                   disabled={!selectedRound.preReviewSha}
                   onClick={() => onChangeCompareRoundPoint('pre')}
@@ -210,11 +210,11 @@ export const TopBar = memo(function TopBar({
 
       <div className={styles.group}>
         {/* biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div */}
-        <div className={styles.segmented} role="group" aria-label="Diff layout">
+        <div className={controls.segmented} role="group" aria-label="Diff layout">
           <button
             type="button"
-            className={`${styles.segmentBtn} ${
-              viewStyle === 'split' ? styles.segmentBtnActive : ''
+            className={`${controls.segmentBtn} ${
+              viewStyle === 'split' ? controls.segmentBtnActive : ''
             }`}
             aria-pressed={viewStyle === 'split'}
             onClick={() => onChangeViewStyle('split')}
@@ -223,8 +223,8 @@ export const TopBar = memo(function TopBar({
           </button>
           <button
             type="button"
-            className={`${styles.segmentBtn} ${
-              viewStyle === 'unified' ? styles.segmentBtnActive : ''
+            className={`${controls.segmentBtn} ${
+              viewStyle === 'unified' ? controls.segmentBtnActive : ''
             }`}
             aria-pressed={viewStyle === 'unified'}
             onClick={() => onChangeViewStyle('unified')}

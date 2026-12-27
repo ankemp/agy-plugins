@@ -45,6 +45,7 @@
 
 .metaMono {
   font-family: var(--ui-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--ui-fg-2);
 }
 
@@ -83,17 +84,20 @@
 .deltaIncreased {
   font-family: var(--ui-mono);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--ui-danger);
 }
 
 .deltaDecreased {
   font-family: var(--ui-mono);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--ui-success);
 }
 
 .deltaNeutral {
   font-family: var(--ui-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--ui-fg-muted);
 }
 
@@ -161,6 +165,7 @@
   align-items: center;
   gap: var(--space-2);
   font-family: var(--ui-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--ui-fg-muted);
 }
 
@@ -283,6 +288,7 @@
   min-width: 36px;
   text-align: right;
   font-family: var(--ui-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--ui-fg-2);
 }
 
