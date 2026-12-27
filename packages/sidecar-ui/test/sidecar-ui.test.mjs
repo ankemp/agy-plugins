@@ -276,13 +276,27 @@ describe('@agy/sidecar-ui createSidecarClient', () => {
       async () => {
         const client = createSidecarClient();
         assert.equal(client.conversationId, 'conv-42');
-        await client.fetch('/api/context', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-        });
-        assert.equal(calls.length, 1);
+        await Promise.all([
+          client.fetch('/api/context', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+          }),
+          client.fetch('/api/context', {
+            method: 'POST',
+            body: JSON.stringify({ ok: true }),
+          }),
+          client.fetch('/api/context', {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: 'hello',
+          }),
+        ]);
+        assert.equal(calls.length, 3);
         assert.equal(calls[0].headers.get('X-Sidecar-Token'), 'tok-secret');
         assert.equal(calls[0].headers.get('Content-Type'), 'application/json');
+        assert.equal(calls[1].headers.get('X-Sidecar-Token'), 'tok-secret');
+        assert.equal(calls[1].headers.get('Content-Type'), 'application/json');
+        assert.equal(calls[2].headers.get('Content-Type'), 'text/plain');
       },
     );
 

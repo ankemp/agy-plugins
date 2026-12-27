@@ -5517,4 +5517,147 @@ describe('standalone preload token isolation and API CSRF hardening', () => {
       await new Promise((resolve) => mockServer.close(() => resolve()));
     }
   });
+
+  test('rejects non-loopback Host header (DNS rebinding) on POST /api/* and GET /preload.js with 403', async () => {
+    const sendWithHost = (reqPath, method, hostHeader, extraHeaders = {}) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            path: reqPath,
+            method,
+            headers: {
+              Host: hostHeader,
+              ...extraHeaders,
+            },
+          },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+              body += chunk;
+            });
+            res.on('end', () => resolve({ status: res.statusCode, body }));
+          },
+        );
+        req.on('error', reject);
+        if (method === 'POST') {
+          req.end(JSON.stringify({ workspaceUris: [] }));
+        } else {
+          req.end();
+        }
+      });
+
+    const rebindApi = await sendWithHost('/api/context', 'POST', `attacker.invalid:${port}`, {
+      'X-Sidecar-Token': UI_TOKEN,
+      'Content-Type': 'application/json',
+    });
+    assert.equal(rebindApi.status, 403);
+
+    const wrongPortApi = await sendWithHost('/api/context', 'POST', `127.0.0.1:${port + 1}`, {
+      'X-Sidecar-Token': UI_TOKEN,
+      'Content-Type': 'application/json',
+    });
+    assert.equal(wrongPortApi.status, 403);
+
+    const rebindPreload = await sendWithHost('/preload.js', 'GET', `attacker.invalid:${port}`);
+    assert.equal(rebindPreload.status, 403);
+    assert.doesNotMatch(rebindPreload.body, new RegExp(UI_TOKEN));
+
+    const validLocalhostApi = await sendWithHost('/api/context', 'POST', `localhost:${port}`, {
+      Origin: `http://localhost:${port}`,
+      'X-Sidecar-Token': UI_TOKEN,
+      'Content-Type': 'application/json',
+    });
+    assert.equal(validLocalhostApi.status, 200);
+  });
+
+  test('attachRouterHttpHandler resolves port from socket.localPort or explicit port when server.address() is null', async () => {
+    const router = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+
+    const mockServer = http.createServer();
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const livePort = mockServer.address().port;
+    // Simulate server.address() being unavailable at request time
+    mockServer.address = () => null;
+    mainModule.attachRouterHttpHandler(mockServer, {
+      router,
+      uiToken: UI_TOKEN,
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${livePort}/api/context`, {
+        method: 'POST',
+        headers: {
+          Origin: `http://127.0.0.1:${livePort}`,
+          'X-Sidecar-Token': UI_TOKEN,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ workspaceUris: [] }),
+      });
+      assert.equal(res.status, 200);
+    } finally {
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  test('fails closed when uiToken is missing or empty in attachRouterHttpHandler, createStandaloneServer, and host startup', async () => {
+    const dummyRouter = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+
+    for (const invalidToken of [undefined, '', null, 123]) {
+      const mockServer = http.createServer();
+      assert.throws(
+        () =>
+          mainModule.attachRouterHttpHandler(mockServer, {
+            router: dummyRouter,
+            uiToken: invalidToken,
+          }),
+        /non-empty uiToken/i,
+      );
+      await assert.rejects(
+        () => createStandaloneServer({ router: dummyRouter, uiToken: invalidToken, port: 0 }),
+        /non-empty uiToken/i,
+      );
+    }
+
+    const mainPath = path.resolve(process.cwd(), 'sidecars/review/main.mjs');
+    const childEnv = {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+      ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+      ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
+    };
+    delete childEnv.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+    const res = spawnSync(process.execPath, [mainPath], {
+      env: childEnv,
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(`${res.stdout}\n${res.stderr}`, /ANTIGRAVITY_SIDECAR_UI_TOKEN/);
+  });
 });

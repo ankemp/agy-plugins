@@ -4,10 +4,13 @@ import path from 'node:path';
 import {
   attachHttpRouter,
   createMockPreloadScript,
+  hasJsonContentType,
   hasSidecarEnv as hasHostSidecarEnv,
+  isAllowedLoopbackRequest,
   isDirectExecution,
   isTokenValid,
   readRequestBody,
+  resolveServerPort,
   sendGzippableResponse,
 } from '@agy/sidecar-server';
 
@@ -23,26 +26,9 @@ const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
 const __dirname = import.meta.dirname;
 
-function getSingleHeader(req, name) {
-  const raw = req.headers?.[name];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function isAllowedLoopbackOrigin(origin, port) {
-  if (!origin) return false;
-  try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== 'http:') return false;
-    const effectivePort = parsed.port || '80';
-    if (effectivePort !== String(port)) return false;
-    return (
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '[::1]'
-    );
-  } catch {
-    return false;
+function assertNonEmptyUiToken(uiToken, caller) {
+  if (typeof uiToken !== 'string' || uiToken.length === 0) {
+    throw new Error(`${caller} requires a non-empty uiToken`);
   }
 }
 
@@ -80,9 +66,7 @@ async function readJsonRequestBody(req, res, url, onReady) {
     }
   }
   if (body.length > 0) {
-    const contentType = getSingleHeader(req, 'content-type').toLowerCase();
-    const mediaType = contentType.split(';')[0].trim();
-    if (mediaType !== 'application/json') {
+    if (!hasJsonContentType(req)) {
       res.writeHead(415, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unsupported Media Type: expected application/json' }));
       return;
@@ -116,16 +100,18 @@ async function readJsonRequestBody(req, res, url, onReady) {
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
  *   },
- *   uiToken?: string,
+ *   uiToken: string,
+ *   port?: number,
  *   fallbackHandler?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void,
  * }} options
  */
-export function attachRouterHttpHandler(server, { router, uiToken = '', fallbackHandler }) {
+export function attachRouterHttpHandler(server, { router, uiToken, port = 0, fallbackHandler }) {
+  assertNonEmptyUiToken(uiToken, 'attachRouterHttpHandler');
   return attachHttpRouter(server, {
     fallbackHandler,
     onClose: () => router.close?.(),
     handler: (req, res, resolvedFallback) => {
-      const hostPort = server.address?.()?.port ?? 0;
+      const hostPort = resolveServerPort(server, req, port);
       const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
       const pathname = url.pathname;
       const method = (req.method || 'GET').toUpperCase();
@@ -140,12 +126,9 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
         return;
       }
 
-      // 2. Global non-GET CSRF (Origin / Sec-Fetch-Site) and token auth guard.
+      // 2. Global non-GET Host / Origin / Sec-Fetch-Site CSRF and token auth guard.
       if (method !== 'GET') {
-        const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
-        const origin = getSingleHeader(req, 'origin');
-        const hasAllowedOrigin = origin ? isAllowedLoopbackOrigin(origin, hostPort) : false;
-        if ((origin && !hasAllowedOrigin) || (!origin && secFetchSite === 'cross-site')) {
+        if (!isAllowedLoopbackRequest(req, hostPort)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Forbidden' }));
           return;
@@ -255,12 +238,13 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
  *   },
- *   uiToken?: string,
+ *   uiToken: string,
  *   port?: number,
  * }} options
  * @returns {Promise<import('node:http').Server>}
  */
-export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
+export async function createStandaloneServer({ router, uiToken, port = 0 }) {
+  assertNonEmptyUiToken(uiToken, 'createStandaloneServer');
   const mockPreloadJs = createMockPreloadScript({
     token: uiToken,
     includeUi: true,
@@ -271,17 +255,13 @@ export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
   attachRouterHttpHandler(server, {
     router,
     uiToken,
+    port,
     fallbackHandler: (req, res) => {
-      const hostPort = server.address()?.port ?? port;
+      const hostPort = resolveServerPort(server, req, port);
       const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
       const method = (req.method || 'GET').toUpperCase();
       if (method === 'GET' && url.pathname === '/preload.js') {
-        const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
-        const origin = getSingleHeader(req, 'origin');
-        if (
-          (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') ||
-          (origin && !isAllowedLoopbackOrigin(origin, hostPort))
-        ) {
+        if (!isAllowedLoopbackRequest(req, hostPort, { allowCrossSiteWithValidOrigin: false })) {
           res.writeHead(403, {
             'Content-Type': 'text/plain; charset=utf-8',
             'Cache-Control': 'no-store',
@@ -345,9 +325,14 @@ async function startMain() {
   const hasSidecarEnv = hasHostSidecarEnv(process.env);
 
   if (hasSidecarEnv) {
+    const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+    if (typeof uiToken !== 'string' || uiToken.length === 0) {
+      throw new Error(
+        'ANTIGRAVITY_SIDECAR_UI_TOKEN must be set to a non-empty string in host sidecar mode',
+      );
+    }
     const { SidecarApp } = await import('sidecar_sdk');
     const app = new SidecarApp();
-    const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
     let boundPort = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
 
@@ -368,6 +353,7 @@ async function startMain() {
     attachRouterHttpHandler(server, {
       router,
       uiToken,
+      port: Number.isInteger(boundPort) && boundPort > 0 ? boundPort : 0,
     });
     const actualPort = server?.address?.()?.port;
     if (typeof actualPort === 'number') {
