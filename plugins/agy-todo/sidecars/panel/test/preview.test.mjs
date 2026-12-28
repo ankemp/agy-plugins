@@ -134,13 +134,13 @@ test('assertBuiltBundle requires cm6-bundle.js, sidecar-ui.js, board-schema.js, 
     fs.mkdirSync(vendorDir, { recursive: true });
     fs.writeFileSync(path.join(vendorDir, 'cm6-bundle.js'), '// cm6');
 
-    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+    assert.throws(() => assertBuiltBundle(tmpDir), /pnpm --filter agy-todo build/i);
 
     fs.writeFileSync(path.join(vendorDir, 'sidecar-ui.js'), '// sidecar-ui');
-    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+    assert.throws(() => assertBuiltBundle(tmpDir), /pnpm --filter agy-todo build/i);
 
     fs.writeFileSync(path.join(vendorDir, 'board-schema.js'), '// board-schema');
-    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+    assert.throws(() => assertBuiltBundle(tmpDir), /pnpm --filter agy-todo build/i);
 
     fs.writeFileSync(path.join(tmpDir, 'board.js'), '// board');
     assert.doesNotThrow(() => assertBuiltBundle(tmpDir));

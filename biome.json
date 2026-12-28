@@ -16,7 +16,6 @@
       "**/*.css",
       "!**/dist",
       "!**/node_modules",
-      "!**/.nx",
       "!**/coverage"
     ]
   },

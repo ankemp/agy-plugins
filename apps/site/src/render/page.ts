@@ -407,7 +407,7 @@ export function renderPage(
             <div class="section-intro">
               <h2 id="heading-architecture">How the plugins are built</h2>
               <p>
-                All three plugins live in one Nx monorepo and follow the same packaging and storage rules.
+                All three plugins live in one pnpm monorepo and follow the same packaging and storage rules.
               </p>
             </div>
 

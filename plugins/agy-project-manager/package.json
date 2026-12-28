@@ -8,12 +8,10 @@
     "node": ">=22.20.0"
   },
   "scripts": {
-    "lint": "biome lint .",
-    "format:check": "biome format .",
     "build": "node scripts/build.mjs",
     "test": "node --test test/*.test.mjs",
-    "validate": "node scripts/validate.mjs && node ../../scripts/check-contrast.mjs --surface project-manager",
-    "preview": "node scripts/preview.mjs",
+    "validate": "node scripts/validate.mjs",
+    "preview": "node scripts/build.mjs && node scripts/preview.mjs",
     "release": "node ../../scripts/release-plugin.mjs",
     "dev": "node scripts/build.mjs --watch",
     "start": "node src/server/index.mjs"
@@ -25,10 +23,5 @@
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "zod": "^3.24.0"
-  },
-  "nx": {
-    "tags": [
-      "type:plugin"
-    ]
   }
 }

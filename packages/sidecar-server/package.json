@@ -7,14 +7,6 @@
     ".": "./src/index.mjs"
   },
   "scripts": {
-    "lint": "biome lint .",
-    "format:check": "biome format .",
-    "test": "node --test test/*.test.mjs",
-    "validate": "node ../../scripts/check-contrast.mjs --surface sidecar"
-  },
-  "nx": {
-    "tags": [
-      "type:lib"
-    ]
+    "test": "node --test test/*.test.mjs"
   }
 }

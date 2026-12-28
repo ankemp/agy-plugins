@@ -46,8 +46,8 @@ test('sidecar.json uses snake_case AUX_PANE schema and ESM package.json', () => 
       title: 'AGY Todo',
     },
   ]);
-  const panelPkg = JSON.parse(readFileSync(join(panelDir, 'package.json'), 'utf8'));
-  assert.equal(panelPkg.type, 'module');
+  const pluginPkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
+  assert.equal(pluginPkg.type, 'module');
   assert.equal(existsSync(join(pluginRoot, '.gitignore')), true);
 });
 

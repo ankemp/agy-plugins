@@ -598,7 +598,7 @@ export async function startPreview({
 } = {}) {
   if (!fs.existsSync(appHtmlPath)) {
     throw new Error(
-      'agy-project-manager is not built. Run "pnpm nx run agy-project-manager:build" first.',
+      'agy-project-manager is not built. Run "pnpm --filter agy-project-manager build" first.',
     );
   }
 
