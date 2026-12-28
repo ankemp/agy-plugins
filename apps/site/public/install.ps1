@@ -1,4 +1,4 @@
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Plugins = @(),
@@ -11,6 +11,7 @@ param(
 )
 
 & {
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string[]]$Plugins,
     [switch]$All,
@@ -179,13 +180,16 @@ if ($VerifyAttestation -and -not $DryRun -and -not $List -and -not $ghCmd) {
 Write-Host "Fetching catalog from $MarketplaceUrl..."
 $rawCatalog = Invoke-RestMethod -Uri $MarketplaceUrl -UseBasicParsing
 $catalogData = if ($rawCatalog -is [string]) { $rawCatalog | ConvertFrom-Json } else { $rawCatalog }
-if ($null -eq $catalogData -or -not $catalogData.PSObject.Properties['plugins'] -or @($catalogData.plugins).Count -eq 0) {
+if ($null -eq $catalogData -or -not $catalogData.PSObject.Properties['plugins'] -or $null -eq $catalogData.plugins -or @($catalogData.plugins).Count -eq 0) {
     throw 'marketplace.json must define a non-empty plugins array.'
 }
 
 $catalogPlugins = @()
 for ($i = 0; $i -lt @($catalogData.plugins).Count; $i++) {
     $entry = @($catalogData.plugins)[$i]
+    if ($null -eq $entry) {
+        throw "Invalid plugin entry at index $i."
+    }
     $name = if ($entry.PSObject.Properties['name'] -and $entry.name) { ([string]$entry.name).Trim() } else { '' }
     if ($name -notmatch '^[a-z0-9-]+$') {
         throw "Invalid plugin name at index ${i}: '$name'"
@@ -279,7 +283,10 @@ if ($All) {
 
     while ($true) {
         $rawSelection = Read-Host 'Select plugins (numbers like "1 2", "all", or "q" to quit) [all]'
-        $selection = if ($null -eq $rawSelection) { '' } else { $rawSelection.Trim() }
+        if ($null -eq $rawSelection) {
+            throw 'No selection received. Aborting.'
+        }
+        $selection = $rawSelection.Trim()
         $lower = $selection.ToLowerInvariant()
         if (-not $lower -or $lower -eq 'a' -or $lower -eq 'all') {
             $selectedPlugins = $catalogPlugins
@@ -299,7 +306,11 @@ if ($All) {
                 $invalid = $true
                 break
             }
-            $num = [int]$token
+            $num = 0
+            if (-not [int]::TryParse($token, [ref]$num)) {
+                $invalid = $true
+                break
+            }
             if ($num -lt 1 -or $num -gt $catalogPlugins.Count) {
                 $invalid = $true
                 break
@@ -390,4 +401,4 @@ Write-Host 'Done:'
 foreach ($item in $summary) {
     Write-Host "  - $item"
 }
-} $Plugins $All $List $DryRun $VerifyAttestation $MarketplaceUrl $Help
+} -Plugins $Plugins -All:$All -List:$List -DryRun:$DryRun -VerifyAttestation:$VerifyAttestation -MarketplaceUrl $MarketplaceUrl -Help:$Help

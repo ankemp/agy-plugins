@@ -130,6 +130,8 @@ async function createTestHarness({ tamperTodoSha = false } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-installer-test-'));
   const logFile = path.join(tmpDir, 'agy-calls.log');
   const stubAgy = path.join(tmpDir, 'stub-agy.sh');
+  const stubAgyPs1 = path.join(tmpDir, 'stub-agy.ps1');
+  const escapedLogFile = logFile.replaceAll("'", "''");
 
   fs.writeFileSync(
     stubAgy,
@@ -151,6 +153,27 @@ fi
 exit 1
 `,
     { mode: 0o755 },
+  );
+
+  fs.writeFileSync(
+    stubAgyPs1,
+    `param(
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ArgsList
+)
+if ($ArgsList.Count -ge 3 -and $ArgsList[0] -eq 'plugin' -and $ArgsList[1] -eq 'list' -and $ArgsList[2] -eq '--json') {
+    Write-Output '[{"name":"agy-todo","version":"1.0.0"}]'
+    exit 0
+}
+if ($ArgsList.Count -ge 3 -and $ArgsList[0] -eq 'plugin' -and $ArgsList[1] -eq 'install') {
+    $target = $ArgsList[2]
+    $hasManifest = if (Test-Path -LiteralPath (Join-Path $target 'plugin.json')) { 'yes' } else { 'no' }
+    Add-Content -LiteralPath '${escapedLogFile}' -Value ("install\`t$target\`t$hasManifest")
+    exit 0
+}
+exit 1
+`,
+    'ascii',
   );
 
   const todoZip = createStoredZip({
@@ -241,6 +264,17 @@ exit 1
       },
     });
 
+  const runPwsh = (psCommand, { extraEnv = {} } = {}) =>
+    runAsync('pwsh', ['-NoProfile', '-Command', psCommand], {
+      env: {
+        ...process.env,
+        AGY_MARKETPLACE_URL: `${baseUrl}/marketplace.json`,
+        AGY_BIN: stubAgyPs1,
+        AGY_ALLOW_INSECURE_HTTP: '1',
+        ...extraEnv,
+      },
+    });
+
   const readCalls = () => {
     if (!fs.existsSync(logFile)) {
       return [];
@@ -258,7 +292,7 @@ exit 1
     fs.rmSync(tmpDir, { recursive: true, force: true });
   };
 
-  return { run, runPiped, readCalls, cleanup };
+  return { baseUrl, run, runPiped, runPwsh, readCalls, cleanup };
 }
 
 test('install.sh passes bash -n syntax check and is pure ASCII', () => {
@@ -281,9 +315,20 @@ test('install.ps1 passes PowerShell 5.1 static hygiene checks (and pwsh AST pars
     'Expand-Archive',
     'Tls12',
     'ValueFromRemainingArguments',
+    '-Plugins $Plugins -All:$All -List:$List -DryRun:$DryRun -VerifyAttestation:$VerifyAttestation -MarketplaceUrl $MarketplaceUrl -Help:$Help',
+    '$null -eq $catalogData.plugins',
+    'if ($null -eq $rawSelection)',
+    "'No selection received. Aborting.'",
+    '[int]::TryParse(',
   ]) {
     assert.ok(source.includes(token), `install.ps1 missing required token: ${token}`);
   }
+  const positionalBindingCount =
+    source.split('[CmdletBinding(PositionalBinding = $false)]').length - 1;
+  assert.ok(
+    positionalBindingCount >= 2,
+    `install.ps1 must declare [CmdletBinding(PositionalBinding = $false)] on both outer and inner blocks (found ${positionalBindingCount})`,
+  );
   assert.ok(
     !/\bexit\s+0\b/i.test(source),
     'install.ps1 must use return instead of exit 0 so irm | iex does not close the shell',
@@ -362,5 +407,66 @@ test('install.sh aborts before extracting when SHA-256 checksum mismatches', asy
     assert.equal(harness.readCalls().length, 0);
   } finally {
     await harness.cleanup();
+  }
+});
+
+test('install.ps1 E2E via pwsh when installed', async (t) => {
+  if (spawnSync('pwsh', ['--version'], { encoding: 'utf8' }).error?.code === 'ENOENT') {
+    t.skip('pwsh not installed');
+    return;
+  }
+
+  const escapedInstallerPath = windowsInstallerPath.replaceAll("'", "''");
+  const harness = await createTestHarness();
+  try {
+    const helpRes = await harness.runPwsh(`& '${escapedInstallerPath}' -Help`);
+    assert.equal(helpRes.status, 0, helpRes.stderr || helpRes.stdout);
+    assert.match(helpRes.stdout, /install\.ps1/);
+    assert.match(helpRes.stdout, /-All/);
+
+    const listRes = await harness.runPwsh(`& '${escapedInstallerPath}' -List`);
+    assert.equal(listRes.status, 0, listRes.stderr || listRes.stdout);
+    assert.match(listRes.stdout, /agy-todo\s+v1\.1\.0\s+\[installed v1\.0\.0 -> update v1\.1\.0\]/);
+    assert.match(listRes.stdout, /agy-review-board\s+v0\.5\.0/);
+
+    const dryRunRes = await harness.runPwsh(`& '${escapedInstallerPath}' -DryRun agy-todo`);
+    assert.equal(dryRunRes.status, 0, dryRunRes.stderr || dryRunRes.stdout);
+    assert.match(dryRunRes.stdout, /\[dry-run\] Would download agy-todo/);
+    assert.equal(harness.readCalls().length, 0);
+
+    const scriptblockRes = await harness.runPwsh(
+      `& ([scriptblock]::Create((Get-Content -Raw '${escapedInstallerPath}'))) agy-todo`,
+    );
+    assert.equal(scriptblockRes.status, 0, scriptblockRes.stderr || scriptblockRes.stdout);
+    let calls = harness.readCalls();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'install');
+    assert.match(calls[0][1], /[\\/]unpacked[\\/]agy-todo$/);
+    assert.equal(calls[0][2], 'yes');
+
+    const multiRes = await harness.runPwsh(`& '${escapedInstallerPath}' agy-review-board agy-todo`);
+    assert.equal(multiRes.status, 0, multiRes.stderr || multiRes.stdout);
+    calls = harness.readCalls();
+    assert.equal(calls.length, 3);
+    assert.match(calls[1][1], /[\\/]unpacked[\\/]agy-review-board$/);
+    assert.equal(calls[1][2], 'yes');
+    assert.match(calls[2][1], /[\\/]unpacked[\\/]agy-todo$/);
+    assert.equal(calls[2][2], 'yes');
+
+    const allRes = await harness.runPwsh(`& '${escapedInstallerPath}' -All`);
+    assert.equal(allRes.status, 0, allRes.stderr || allRes.stdout);
+    assert.equal(harness.readCalls().length, 5);
+  } finally {
+    await harness.cleanup();
+  }
+
+  const tamperedHarness = await createTestHarness({ tamperTodoSha: true });
+  try {
+    const tamperedRes = await tamperedHarness.runPwsh(`& '${escapedInstallerPath}' agy-todo`);
+    assert.notEqual(tamperedRes.status, 0);
+    assert.match(tamperedRes.stderr + tamperedRes.stdout, /SHA-256 mismatch/);
+    assert.equal(tamperedHarness.readCalls().length, 0);
+  } finally {
+    await tamperedHarness.cleanup();
   }
 });
