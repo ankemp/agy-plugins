@@ -543,6 +543,19 @@ function buildMockHostHtml(initialTheme) {
             return;
           }
 
+          if (msg.type === 'tool-cancelled') {
+            const params = {};
+            if (typeof msg.reason === 'string' && msg.reason.length > 0) {
+              params.reason = msg.reason;
+            }
+            frame.contentWindow?.postMessage({
+              jsonrpc: '2.0',
+              method: 'ui/notifications/tool-cancelled',
+              params,
+            }, '*');
+            return;
+          }
+
           if (event.source !== frame.contentWindow || msg.jsonrpc !== '2.0') return;
 
           try {

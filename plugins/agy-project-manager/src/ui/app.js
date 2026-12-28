@@ -22,6 +22,7 @@ const state = {
   refreshing: false,
   busyKey: null,
   error: null,
+  cancelledNotice: null,
   data: null,
   filterText: '',
   userEditedFilter: false,
@@ -43,6 +44,7 @@ const state = {
 
 let toastTimer = null;
 let toastSeq = 0;
+let fetchSeq = 0;
 let filterRenderFrameId = null;
 let lastSummaryKey = null;
 let activeInlineConfirmEl = null;
@@ -126,6 +128,7 @@ const initialHydration = createInitialHydrationController({
     cruftLoader.invalidate();
     state.data = initialState;
     state.error = null;
+    state.cancelledNotice = null;
     state.loading = false;
     state.refreshing = false;
     if (state.data?.cruft?.detailsLoaded || getCruftCounts(state.data?.cruft).total === 0) {
@@ -437,6 +440,7 @@ function syncCruftSelections(cruft) {
 }
 
 async function fetchState({ silent = false, preserveError = false } = {}) {
+  const capturedFetchSeq = ++fetchSeq;
   initialHydration.markFetched();
   if (!state.data && !silent) {
     state.loading = true;
@@ -444,11 +448,16 @@ async function fetchState({ silent = false, preserveError = false } = {}) {
     state.refreshing = true;
   }
   if (!preserveError) state.error = null;
+  state.cancelledNotice = null;
   renderHeaderControls();
+  renderBanners();
   if (!state.data) renderContent();
 
   try {
     const res = await app.callServerTool({ name: 'app_get_state', arguments: {} });
+    if (capturedFetchSeq !== fetchSeq) {
+      return;
+    }
     if (res?.isError) {
       throw new Error(res?.content?.[0]?.text || 'Failed to load project state');
     }
@@ -465,13 +474,18 @@ async function fetchState({ silent = false, preserveError = false } = {}) {
       await cruftLoader.load({ force: true });
     }
   } catch (err) {
+    if (capturedFetchSeq !== fetchSeq) {
+      return;
+    }
     if (!preserveError || !state.error) {
       state.error = err?.message || 'Failed to fetch AGY project state';
     }
   } finally {
-    state.loading = false;
-    state.refreshing = false;
-    render();
+    if (capturedFetchSeq === fetchSeq) {
+      state.loading = false;
+      state.refreshing = false;
+      render();
+    }
   }
 }
 
@@ -1493,6 +1507,39 @@ function renderHeaderControls() {
 function renderBanners() {
   const banners = [];
 
+  if (state.cancelledNotice) {
+    banners.push(
+      el(
+        'div',
+        { className: 'banner banner-info', role: 'status', 'data-banner': 'tool-cancelled' },
+        [
+          el('div', { className: 'banner-head' }, [
+            el('span', { className: 'banner-title', textContent: 'Request Cancelled' }),
+            el('div', { className: 'banner-actions' }, [
+              el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-xs',
+                disabled: state.loading || state.refreshing || Boolean(state.busyKey),
+                textContent: 'Retry Refresh',
+                onClick: () => fetchState({ silent: true }),
+              }),
+              el('button', {
+                type: 'button',
+                className: 'btn btn-ghost btn-xs',
+                textContent: 'Dismiss',
+                onClick: () => {
+                  state.cancelledNotice = null;
+                  renderBanners();
+                },
+              }),
+            ]),
+          ]),
+          el('div', { className: 'banner-body', textContent: state.cancelledNotice }),
+        ],
+      ),
+    );
+  }
+
   if (state.error) {
     banners.push(
       el('div', { className: 'banner banner-danger', role: 'alert' }, [
@@ -1655,12 +1702,18 @@ function renderContent({ fallbackFocusKey = null } = {}) {
   }
 
   if (!state.data) {
+    const emptyTitle =
+      state.cancelledNotice && !state.error ? 'Request cancelled' : 'Unable to load projects';
+    const emptyHint =
+      state.cancelledNotice && !state.error
+        ? 'Click Retry Refresh above to load projects.'
+        : 'Check the error banner above and click Retry Refresh.';
     dom.contentRegion.replaceChildren(
       el('div', { className: 'empty-state' }, [
-        el('div', { className: 'empty-state-title', textContent: 'Unable to load projects' }),
+        el('div', { className: 'empty-state-title', textContent: emptyTitle }),
         el('p', {
           className: 'hint-text',
-          textContent: 'Check the error banner above and click Retry Refresh.',
+          textContent: emptyHint,
         }),
       ]),
     );
@@ -2178,6 +2231,18 @@ async function init() {
     if (!hydrated && filterChanged) {
       render();
     }
+  };
+
+  app.ontoolcancelled = (params) => {
+    fetchSeq += 1;
+    initialHydration.markFetched();
+    cruftLoader.invalidate();
+    state.loading = false;
+    state.refreshing = false;
+    state.busyKey = null;
+    const reason = typeof params?.reason === 'string' ? params.reason.trim() : '';
+    state.cancelledNotice = reason || 'The host cancelled the in-progress tool request.';
+    render();
   };
 
   app.onhostcontextchanged = (ctx) => {
