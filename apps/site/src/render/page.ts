@@ -5,6 +5,7 @@ import {
   getScreenshotDimensions,
   getScreenshotSrc,
 } from '../lib/catalog';
+import { buildInstallerCommand, getInstallerHref, getInstallerScriptUrl } from '../lib/installer';
 import type { Theme } from '../lib/theme';
 import { renderWorkbenchMarkup } from '../workbench/index';
 
@@ -137,14 +138,34 @@ function formatShortSha(sha256: string): string {
   return `${sha256.slice(0, 12)}...${sha256.slice(-8)}`;
 }
 
+function renderOsSwitcher(label: string): string {
+  return `
+    <div class="os-switcher" role="group" aria-label="${escapeHtml(label)}">
+      <button
+        type="button"
+        class="os-tab"
+        data-installer-platform="unix"
+        aria-pressed="true"
+      >macOS / Linux</button>
+      <button
+        type="button"
+        class="os-tab"
+        data-installer-platform="windows"
+        aria-pressed="false"
+      >Windows</button>
+    </div>
+  `;
+}
+
 function renderPluginSection(
   plugin: CatalogPlugin,
   baseUrl: string,
   initialTheme: Theme,
   index: number,
+  unixInstallerUrl: string,
 ): string {
   const copy = PLUGIN_COPY[plugin.name] ?? getFallbackCopy(plugin);
-  const installCmd = getInstallCommand(plugin);
+  const installCmd = getInstallCommand(plugin, unixInstallerUrl);
   const lightSrc = getScreenshotSrc(baseUrl, plugin.name, 'light');
   const darkSrc = getScreenshotSrc(baseUrl, plugin.name, 'dark');
   const activeSrc = initialTheme === 'dark' ? darkSrc : lightSrc;
@@ -215,18 +236,19 @@ function renderPluginSection(
 
               <div class="cli-block">
                 <div class="cli-head">
-                  <span class="cli-title">Install with the agy CLI</span>
+                  ${renderOsSwitcher(`Installer platform for ${plugin.displayName}`)}
                   <button
                     type="button"
                     class="btn-cli-copy"
+                    data-plugin-copy="${escapeHtml(plugin.name)}"
                     data-copy-text="${escapeHtml(installCmd)}"
-                    aria-label="Copy CLI install commands for ${escapeHtml(plugin.displayName)}"
+                    aria-label="Copy install command for ${escapeHtml(plugin.displayName)}"
                   >
                     ${ICON_COPY}
-                    <span data-copy-label>Copy commands</span>
+                    <span data-copy-label>Copy command</span>
                   </button>
                 </div>
-                <pre tabindex="0"><code>${escapeHtml(installCmd)}</code></pre>
+                <pre tabindex="0"><code data-plugin-command="${escapeHtml(plugin.name)}">${escapeHtml(installCmd)}</code></pre>
               </div>
             </div>
           </div>
@@ -260,6 +282,14 @@ function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): strin
     .map(
       (plugin) => `
         <tr>
+          <td class="col-select">
+            <input
+              type="checkbox"
+              class="plugin-checkbox"
+              data-plugin-select="${escapeHtml(plugin.name)}"
+              aria-label="Include ${escapeHtml(plugin.displayName)} in install command"
+            />
+          </td>
           <td>
             <div class="table-plugin-cell">
               <img
@@ -293,7 +323,7 @@ function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): strin
             </div>
           </td>
           <td>
-            <a class="inline-link" href="#install-${escapeHtml(plugin.name)}">CLI steps</a>
+            <a class="inline-link" href="#install-${escapeHtml(plugin.name)}">Details</a>
           </td>
         </tr>
       `,
@@ -307,8 +337,14 @@ export function renderPage(
   initialTheme: Theme = 'light',
 ): string {
   const orderedPlugins = getOrderedPlugins(catalog.plugins);
+  const unixInstallerUrl = catalog.installerUrls?.unix ?? getInstallerScriptUrl(baseUrl, 'unix');
+  const unixInstallerHref = getInstallerHref(baseUrl, 'unix');
+  const windowsInstallerHref = getInstallerHref(baseUrl, 'windows');
+  const interactiveCmd = buildInstallerCommand('unix', unixInstallerUrl, []);
   const pluginSectionsHtml = orderedPlugins
-    .map((plugin, index) => renderPluginSection(plugin, baseUrl, initialTheme, index))
+    .map((plugin, index) =>
+      renderPluginSection(plugin, baseUrl, initialTheme, index, unixInstallerUrl),
+    )
     .join('');
   const installRowsHtml = renderInstallTableRows(orderedPlugins);
 
@@ -379,19 +415,55 @@ export function renderPage(
             <div class="section-intro">
               <h2 id="heading-install">Install and verify</h2>
               <p>
-                You need the <code class="mono">agy</code> CLI and Node <code class="mono tabular-nums">&gt;=22.20.0</code>. Each release zip puts <code class="mono">plugin.json</code> at the archive root, so extract it into a dedicated directory before running <code class="mono">agy plugin install</code>.
+                You need the <code class="mono">agy</code> CLI and Node <code class="mono tabular-nums">&gt;=22.20.0</code>. Run the interactive installer to pick plugins, verify each SHA-256 checksum against <code class="mono">marketplace.json</code>, extract into a temporary folder, and install cleanly. Native scripts are available for both <a class="inline-link mono" href="${escapeHtml(unixInstallerHref)}" target="_blank" rel="noreferrer">install.sh</a> (macOS / Linux) and <a class="inline-link mono" href="${escapeHtml(windowsInstallerHref)}" target="_blank" rel="noreferrer">install.ps1</a> (Windows PowerShell).
               </p>
+            </div>
+
+            <div class="installer-panel">
+              <div class="cli-block">
+                <div class="cli-head">
+                  ${renderOsSwitcher('Installer platform')}
+                  <div class="cli-head-actions">
+                    <a
+                      class="cli-source-link mono"
+                      href="${escapeHtml(unixInstallerHref)}"
+                      target="_blank"
+                      rel="noreferrer"
+                      data-installer-source
+                    >install.sh</a>
+                    <button
+                      type="button"
+                      class="btn-cli-copy"
+                      data-installer-copy
+                      data-copy-text="${escapeHtml(interactiveCmd)}"
+                      aria-label="Copy installer command"
+                    >
+                      ${ICON_COPY}
+                      <span data-copy-label>Copy command</span>
+                    </button>
+                  </div>
+                </div>
+                <pre tabindex="0"><code data-installer-command>${escapeHtml(interactiveCmd)}</code></pre>
+              </div>
+              <div class="installer-toolbar">
+                <span class="installer-summary" data-installer-summary>Interactive picker (or check plugins below)</span>
+                <div class="installer-actions">
+                  <button type="button" class="btn-quiet" data-installer-select-all>Select all</button>
+                  <button type="button" class="btn-quiet" data-installer-clear disabled>Clear</button>
+                </div>
+              </div>
             </div>
 
             <div class="table-scroll" tabindex="0" role="region" aria-label="Plugin release table">
               <table class="release-table">
                 <thead>
                   <tr>
+                    <th scope="col" class="col-select"><span class="sr-only">Select</span></th>
                     <th scope="col">Plugin</th>
                     <th scope="col">Version</th>
                     <th scope="col">Release zip</th>
                     <th scope="col">SHA-256</th>
-                    <th scope="col">Install steps</th>
+                    <th scope="col">Details</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -399,6 +471,17 @@ export function renderPage(
                 </tbody>
               </table>
             </div>
+
+            <details class="manual-install">
+              <summary>Manual zip install without the script</summary>
+              <div class="manual-install-body">
+                <p>
+                  Download a release zip from the table above, verify its SHA-256 checksum (and optionally run <code class="mono">gh attestation verify &lt;archive&gt;.zip --repo ankemp/agy-plugins</code>), then extract it into a dedicated directory because <code class="mono">plugin.json</code> sits at the archive root.
+                </p>
+                <pre tabindex="0"><code>unzip -q &lt;archive&gt;.zip -d ./&lt;plugin-name&gt;
+agy plugin install ./&lt;plugin-name&gt;</code></pre>
+              </div>
+            </details>
           </div>
         </section>
 

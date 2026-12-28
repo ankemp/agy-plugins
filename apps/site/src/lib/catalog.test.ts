@@ -60,22 +60,13 @@ describe('catalog helpers', () => {
     expect(getInstallCommand(plugin)).toBe('echo custom-install');
   });
 
-  it('formats the 4-line flat-archive CLI install command when installCommand is omitted', () => {
+  it('formats the single-line hosted installer command when installCommand is omitted', () => {
     const cmd = getInstallCommand({
       name: 'agy-review-board',
-      zipUrl:
-        'https://github.com/ankemp/agy-plugins/releases/download/agy-review-board-v0.5.0/agy-review-board-v0.5.0.zip',
-      sha256: SAMPLE_SHA,
-      archiveName: 'agy-review-board-v0.5.0.zip',
     });
 
     expect(cmd).toBe(
-      [
-        'curl -fLO https://github.com/ankemp/agy-plugins/releases/download/agy-review-board-v0.5.0/agy-review-board-v0.5.0.zip',
-        `echo "${SAMPLE_SHA}  agy-review-board-v0.5.0.zip" | shasum -a 256 -c -`,
-        'unzip -q agy-review-board-v0.5.0.zip -d ./agy-review-board',
-        'agy plugin install ./agy-review-board',
-      ].join('\n'),
+      'curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- agy-review-board',
     );
   });
 

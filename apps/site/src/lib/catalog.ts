@@ -1,6 +1,7 @@
 import type { CatalogPlugin } from 'virtual:agy-catalog';
 import type { Theme } from './theme';
 
+export const DEFAULT_SITE_ORIGIN = 'https://ankemp.github.io';
 export const PLUGIN_ORDER = ['agy-review-board', 'agy-todo', 'agy-project-manager'] as const;
 
 export const SCREENSHOT_DIMENSIONS: Record<string, { width: number; height: number }> = {
@@ -22,20 +23,16 @@ export function getOrderedPlugins(plugins: readonly CatalogPlugin[]): CatalogPlu
 }
 
 export function getInstallCommand(
-  plugin: Pick<CatalogPlugin, 'name' | 'zipUrl' | 'sha256' | 'archiveName'> & {
+  plugin: Pick<CatalogPlugin, 'name'> & {
     installCommand?: string;
   },
+  installerUrl = `${DEFAULT_SITE_ORIGIN}/agy-plugins/install.sh`,
 ): string {
   if (typeof plugin.installCommand === 'string' && plugin.installCommand.trim()) {
     return plugin.installCommand;
   }
 
-  return [
-    `curl -fLO ${plugin.zipUrl}`,
-    `echo "${plugin.sha256}  ${plugin.archiveName}" | shasum -a 256 -c -`,
-    `unzip -q ${plugin.archiveName} -d ./${plugin.name}`,
-    `agy plugin install ./${plugin.name}`,
-  ].join('\n');
+  return `curl -fsSL ${installerUrl} | bash -s -- ${plugin.name}`;
 }
 
 export function getScreenshotSrc(baseUrl: string, pluginName: string, theme: Theme): string {

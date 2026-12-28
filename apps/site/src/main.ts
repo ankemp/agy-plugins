@@ -4,7 +4,9 @@ import './styles/sections.css';
 import './styles/workbench.css';
 
 import catalog from 'virtual:agy-catalog';
+import { getOrderedPlugins } from './lib/catalog';
 import { bindCopyButtons } from './lib/clipboard';
+import { initInstallerController } from './lib/installer';
 import { initThemeController, readStoredTheme } from './lib/theme';
 import { renderPage } from './render/page';
 import { initWorkbench } from './workbench/index';
@@ -18,6 +20,10 @@ if (root) {
   const themeController = initThemeController(document);
   const workbenchEl = root.querySelector<HTMLElement>('[data-wb]');
   const cleanupWorkbench = workbenchEl ? initWorkbench(workbenchEl) : () => {};
+  const cleanupInstaller = initInstallerController(root, {
+    baseUrl: import.meta.env.BASE_URL,
+    orderedPluginNames: getOrderedPlugins(catalog.plugins).map((plugin) => plugin.name),
+  });
   const cleanupCopy = bindCopyButtons(root);
 
   const header = root.querySelector<HTMLElement>('[data-site-header]');
@@ -36,6 +42,7 @@ if (root) {
     () => {
       window.removeEventListener('scroll', syncHeaderScroll);
       cleanupWorkbench();
+      cleanupInstaller();
       cleanupCopy();
       themeController.destroy();
     },
