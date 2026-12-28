@@ -253,7 +253,7 @@
   padding: 1px 6px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--ui-warning) 14%, transparent);
-  color: var(--ui-warning);
+  color: var(--ui-fg);
 }
 
 .project-name {
@@ -1124,7 +1124,7 @@
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--ui-fill);
-  color: var(--ui-fg-muted);
+  color: var(--ui-fg-2);
   font-size: var(--text-2xs);
   font-weight: 500;
 }
@@ -1444,7 +1444,7 @@
 
 .kanban-modal-delete-btn:not(:disabled):hover {
   background: color-mix(in srgb, var(--ui-error) 10%, transparent);
-  color: var(--ui-error);
+  color: color-mix(in srgb, var(--ui-error) 85%, var(--ui-fg));
 }
 
 .export-modal {

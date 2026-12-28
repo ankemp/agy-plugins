@@ -105,6 +105,95 @@ export function parseCssTokenBlocks(cssText) {
 }
 
 /**
+ * Parse standard CSS `property: value;` declarations from a rule body.
+ * @param {string} blockBody
+ * @returns {Record<string, string>}
+ */
+function parseStyleDeclarations(blockBody) {
+  const decls = {};
+  const re = /([a-zA-Z-]+)\s*:\s*([^;{}]+);/g;
+  for (const match of blockBody.matchAll(re)) {
+    const prop = match[1].trim().toLowerCase();
+    const value = match[2]
+      .trim()
+      .replace(/\s*!important\s*$/i, '')
+      .trim();
+    decls[prop] = value;
+  }
+  return decls;
+}
+
+/**
+ * Extract top-level CSS rule declarations keyed by normalized selector.
+ * Skips `@` at-rules (`@media`, `@keyframes`, etc.) and merges repeated selectors in source order.
+ *
+ * @param {string} cssText
+ * @returns {Map<string, Record<string, string>>}
+ */
+export function parseCssRules(cssText) {
+  const css = stripCssComments(cssText);
+  const rules = new Map();
+  let i = 0;
+  const len = css.length;
+
+  function readBracedBlock(startIndex) {
+    let depth = 0;
+    let j = startIndex;
+    for (; j < len; j++) {
+      if (css[j] === '{') depth++;
+      else if (css[j] === '}') {
+        depth--;
+        if (depth === 0) {
+          return { content: css.slice(startIndex + 1, j), end: j + 1 };
+        }
+      }
+    }
+    return { content: css.slice(startIndex + 1), end: len };
+  }
+
+  while (i < len) {
+    const braceIdx = css.indexOf('{', i);
+    if (braceIdx === -1) break;
+    const prelude = css.slice(i, braceIdx).trim();
+    const { content, end } = readBracedBlock(braceIdx);
+    i = end;
+
+    if (!prelude || prelude.startsWith('@')) continue;
+
+    const decls = parseStyleDeclarations(content);
+    for (const rawSelector of prelude.split(',')) {
+      const selector = rawSelector.trim().replace(/\s+/g, ' ');
+      if (!selector) continue;
+      const existing = rules.get(selector) ?? {};
+      rules.set(selector, { ...existing, ...decls });
+    }
+  }
+
+  return rules;
+}
+
+/**
+ * Resolve a required CSS property from a parsed stylesheet rule map.
+ * @param {Map<string, Record<string, string>>} rules
+ * @param {string} selector
+ * @param {string[]} props
+ * @param {string} sourceFile
+ * @returns {string}
+ */
+function requireRuleProp(rules, selector, props, sourceFile) {
+  const decls = rules.get(selector);
+  if (!decls) {
+    throw new Error(`Expected CSS rule "${selector}" not found in ${sourceFile}`);
+  }
+  for (const prop of props) {
+    if (decls[prop]) return decls[prop];
+  }
+  throw new Error(
+    `Expected property (${props.join(' or ')}) not found on "${selector}" in ${sourceFile}`,
+  );
+}
+
+/**
  * Split a comma-separated argument list at top-level parentheses.
  * @param {string} str
  * @returns {string[]}
@@ -312,7 +401,9 @@ export function contrastRatio(fg, bg) {
 // ---------------------------------------------------------------------------
 
 /**
- * Evaluate a list of token pairs against a resolved variable map.
+ * Evaluate a list of token or component pairs against a resolved variable map.
+ * Supports either a single `bg` expression or an ordered bottom-to-top `bgStack`
+ * of background layers composited sequentially over `baseBgToken`.
  *
  * @param {object} config
  * @param {string} config.surface
@@ -320,28 +411,37 @@ export function contrastRatio(fg, bg) {
  * @param {string} config.sourceFile
  * @param {Record<string, string>} config.vars
  * @param {string} config.baseBgToken
- * @param {Array<{ fg: string, bg: string, minRatio: number, label?: string }>} config.pairs
+ * @param {Array<{ fg: string, bg?: string, bgStack?: string[], minRatio: number, label?: string }>} config.pairs
  */
-function evaluatePairs({ surface, theme, sourceFile, vars, baseBgToken, pairs }) {
+export function evaluatePairs({ surface, theme, sourceFile, vars, baseBgToken, pairs }) {
   const baseBg = resolveColor(vars[baseBgToken], vars);
   if (baseBg.a < 1) {
     throw new Error(`Base background ${baseBgToken} in ${surface}/${theme} must be opaque`);
   }
 
-  return pairs.map(({ fg, bg, minRatio, label }) => {
-    const bgRaw = bg.startsWith('--') ? resolveColor(`var(${bg})`, vars) : resolveColor(bg, vars);
-    const bgOpaque = compositeOver(bgRaw, baseBg);
-    const fgRaw = fg.startsWith('--') ? resolveColor(`var(${fg})`, vars) : resolveColor(fg, vars);
+  const resolveExpr = (expr) =>
+    expr.startsWith('--') ? resolveColor(`var(${expr})`, vars) : resolveColor(expr, vars);
+
+  return pairs.map(({ fg, bg, bgStack, minRatio, label }) => {
+    const layers = bgStack && bgStack.length > 0 ? bgStack : [bg];
+    let bgOpaque = baseBg;
+    for (const layer of layers) {
+      const layerColor = resolveExpr(layer);
+      bgOpaque = compositeOver(layerColor, bgOpaque);
+    }
+    const fgRaw = resolveExpr(fg);
     const fgOpaque = compositeOver(fgRaw, bgOpaque);
     const ratio = contrastRatio(fgOpaque, bgOpaque);
+    const bgLabel = layers.join(' -> ');
 
     return {
       surface,
       theme,
       sourceFile,
       fg,
-      bg,
-      label: label ?? `${fg} on ${bg}`,
+      bg: bg ?? bgLabel,
+      bgStack: layers,
+      label: label ?? `${fg} on ${bgLabel}`,
       ratio,
       minRatio,
       pass: ratio >= minRatio,
@@ -349,9 +449,41 @@ function evaluatePairs({ surface, theme, sourceFile, vars, baseBgToken, pairs })
   });
 }
 
+/**
+ * Extract multi-layer component contrast pairs from a sidecar plugin stylesheet.
+ * @param {string} sourceFile
+ * @param {Array<{
+ *   label: string,
+ *   fgSelector: string,
+ *   bgSelectors: Array<string | { token: string }>,
+ *   minRatio: number,
+ * }>} specs
+ */
+function extractSidecarComponentPairs(sourceFile, specs) {
+  const cssText = fs.readFileSync(path.join(REPO_ROOT, sourceFile), 'utf8');
+  const rules = parseCssRules(cssText);
+
+  return specs.map(({ label, fgSelector, bgSelectors, minRatio }) => {
+    const fg = requireRuleProp(rules, fgSelector, ['color'], sourceFile);
+    const bgStack = bgSelectors.map((entry) =>
+      typeof entry === 'string'
+        ? requireRuleProp(rules, entry, ['background', 'background-color'], sourceFile)
+        : entry.token,
+    );
+    return {
+      fg,
+      bgStack,
+      minRatio,
+      label,
+    };
+  });
+}
+
 async function auditSidecarSurface() {
   const tokensRel = 'packages/sidecar-ui/src/tokens.css';
   const serverRel = 'packages/sidecar-server/src/index.mjs';
+  const todoStylesRel = 'plugins/agy-todo/sidecars/panel/public/styles.css';
+  const launcherStylesRel = 'plugins/agy-review-board/sidecars/review/launcher/launcher.css';
   const tokensCss = fs.readFileSync(path.join(REPO_ROOT, tokensRel), 'utf8');
   const blocks = parseCssTokenBlocks(tokensCss);
 
@@ -410,55 +542,136 @@ async function auditSidecarSurface() {
     { fg: '--ui-warning', bg: '--ui-card', minRatio: ACCENT_AA },
   ];
 
-  const results = [];
+  const todoComponentPairs = extractSidecarComponentPairs(todoStylesRel, [
+    {
+      label: '.live-text (over .app-header)',
+      fgSelector: '.live-text',
+      bgSelectors: ['.app-header', '.live-text'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.kanban-modal-delete-btn (over .kanban-modal)',
+      fgSelector: '.kanban-modal-delete-btn',
+      bgSelectors: ['.kanban-modal'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.kanban-modal-delete-btn:not(:disabled):hover (over .kanban-modal)',
+      fgSelector: '.kanban-modal-delete-btn:not(:disabled):hover',
+      bgSelectors: ['.kanban-modal', '.kanban-modal-delete-btn:not(:disabled):hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.kanban-lane-role (over .kanban-lane)',
+      fgSelector: '.kanban-lane-role',
+      bgSelectors: ['.kanban-lane', '.kanban-lane-role'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.kanban-jump-pill.is-active (over --ui-bg)',
+      fgSelector: '.kanban-jump-pill.is-active',
+      bgSelectors: [{ token: '--ui-bg' }, '.kanban-jump-pill.is-active'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.btn-secondary:not(:disabled):hover (over --ui-bg)',
+      fgSelector: '.btn-secondary',
+      bgSelectors: [{ token: '--ui-bg' }, '.btn-secondary:not(:disabled):hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.error-icon-wrap (over .error-card)',
+      fgSelector: '.error-icon-wrap',
+      bgSelectors: ['.error-card', '.error-icon-wrap'],
+      minRatio: ACCENT_AA,
+    },
+  ]);
 
-  // 1. Standalone light fallback (:root)
-  results.push(
-    ...evaluatePairs({
-      surface: 'sidecar',
+  const launcherComponentPairs = extractSidecarComponentPairs(launcherStylesRel, [
+    {
+      label: '.pill-primary (over .status-card)',
+      fgSelector: '.pill-primary',
+      bgSelectors: ['.status-card', '.pill-primary'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pill-warning (over .status-card)',
+      fgSelector: '.pill-warning',
+      bgSelectors: ['.status-card', '.pill-warning'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.branch-pill (over .status-card)',
+      fgSelector: '.branch-pill',
+      bgSelectors: ['.status-card', '.branch-pill'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '#error-banner .callout-error .callout-text (over --ui-bg)',
+      fgSelector: '.callout-text',
+      bgSelectors: [{ token: '--ui-bg' }, '.callout-error'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '#error-banner .callout-error .ghost-btn (over .callout-error)',
+      fgSelector: '.ghost-btn',
+      bgSelectors: [{ token: '--ui-bg' }, '.callout-error', '.ghost-btn'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const themeContexts = [
+    {
       theme: 'light (fallback)',
-      sourceFile: tokensRel,
+      baseSourceFile: tokensRel,
       vars: { ...blocks.root },
-      baseBgToken: '--ui-bg',
-      pairs: sidecarBasePairs,
-    }),
-  );
-
-  // 2. Standalone dark OS media fallback (@media prefers-color-scheme: dark)
-  results.push(
-    ...evaluatePairs({
-      surface: 'sidecar',
+    },
+    {
       theme: 'dark (media fallback)',
-      sourceFile: tokensRel,
+      baseSourceFile: tokensRel,
       vars: { ...blocks.root, ...blocks.darkMedia },
-      baseBgToken: '--ui-bg',
-      pairs: sidecarBasePairs,
-    }),
-  );
-
-  // 3. Host-injected light preset (DEFAULT_THEME_PRESETS.light + tokens.css :root)
-  results.push(
-    ...evaluatePairs({
-      surface: 'sidecar',
+    },
+    {
       theme: 'light (host preset)',
-      sourceFile: `${serverRel} + ${tokensRel}`,
+      baseSourceFile: `${serverRel} + ${tokensRel}`,
       vars: { ...blocks.root, ...DEFAULT_THEME_PRESETS.light },
-      baseBgToken: '--ui-bg',
-      pairs: sidecarBasePairs,
-    }),
-  );
-
-  // 4. Host-injected dark preset (DEFAULT_THEME_PRESETS.dark + tokens.css :root[data-theme="dark"])
-  results.push(
-    ...evaluatePairs({
-      surface: 'sidecar',
+    },
+    {
       theme: 'dark (host preset)',
-      sourceFile: `${serverRel} + ${tokensRel}`,
+      baseSourceFile: `${serverRel} + ${tokensRel}`,
       vars: { ...blocks.root, ...blocks.darkAttr, ...DEFAULT_THEME_PRESETS.dark },
-      baseBgToken: '--ui-bg',
-      pairs: sidecarBasePairs,
-    }),
-  );
+    },
+  ];
+
+  const results = [];
+  for (const { theme, baseSourceFile, vars } of themeContexts) {
+    results.push(
+      ...evaluatePairs({
+        surface: 'sidecar',
+        theme,
+        sourceFile: baseSourceFile,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: sidecarBasePairs,
+      }),
+      ...evaluatePairs({
+        surface: 'sidecar',
+        theme,
+        sourceFile: todoStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: todoComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'sidecar',
+        theme,
+        sourceFile: launcherStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: launcherComponentPairs,
+      }),
+    );
+  }
 
   return results;
 }
