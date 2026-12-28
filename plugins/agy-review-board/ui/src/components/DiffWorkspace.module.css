@@ -13,16 +13,9 @@
   padding: var(--space-4) var(--space-4) calc(var(--space-4) + var(--space-6));
 }
 
-/* Panels & Scope Banner */
+/* Panels */
 
 .panel {
-  border: 1px solid var(--ui-border);
-  border-radius: var(--r-lg);
-  background: var(--ui-surface);
-  box-shadow: var(--shadow-sm);
-}
-
-.scopeBanner {
   border: 1px solid var(--ui-border);
   border-radius: var(--r-lg);
   background: var(--ui-surface);
@@ -272,7 +265,7 @@
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
   background: var(--ui-surface-alt);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .fileHeaderExpanded {
@@ -284,7 +277,11 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  flex: 1 1 260px;
+  flex: 1 1 auto;
+}
+
+.fileHeaderLeft .pill {
+  flex-shrink: 0;
 }
 
 .expandBtn {
@@ -321,7 +318,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .statCounts {

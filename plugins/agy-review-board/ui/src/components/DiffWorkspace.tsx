@@ -1451,7 +1451,7 @@ export function DiffWorkspace({
 
       {/* Scope Banner (Wave / Worker / Provenance) */}
       {hasScopeBanner ? (
-        <section className={styles.scopeBanner} aria-label="Scope details">
+        <section className={styles.panel} aria-label="Scope details">
           <div
             className={`${styles.panelHeader} ${scopeExpanded ? styles.panelHeaderExpanded : ''}`}
           >
