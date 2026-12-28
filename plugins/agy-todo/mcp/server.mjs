@@ -625,13 +625,7 @@ export function createMcpServer({ dataDir, store, fileStore } = {}) {
       if (mode === 'replace') {
         return resolvedStore.saveNotes(args.workspaceUri, args.text);
       }
-      const pad = await resolvedStore.getScratchpad(args.workspaceUri);
-      const existing = pad.notes || '';
-      const nextNotes =
-        existing.length > 0 && args.text.length > 0
-          ? `${existing}\n\n${args.text}`
-          : existing || args.text;
-      return resolvedStore.saveNotes(args.workspaceUri, nextNotes);
+      return resolvedStore.appendNotes(args.workspaceUri, args.text);
     },
 
     async add_link(args) {

@@ -1,13 +1,22 @@
 import { copyText } from '../lib/clipboard';
 
 type TodoMode = 'preview' | 'source';
+type TodoLayout = 'list' | 'kanban';
+type TodoLane = 'todo' | 'in-progress' | 'done';
 type ShelfScope = 'project' | 'global';
 
 interface TodoTask {
   id: number;
   text: string;
   done: boolean;
+  lane: TodoLane;
 }
+
+const TODO_LANES: readonly { id: TodoLane; label: string }[] = [
+  { id: 'todo', label: 'Todo' },
+  { id: 'in-progress', label: 'In progress' },
+  { id: 'done', label: 'Done' },
+];
 
 interface ShelfFile {
   label: string;
@@ -21,9 +30,24 @@ const QUICK_LINKS = [
 ] as const;
 
 const INITIAL_TASKS: readonly TodoTask[] = [
-  { id: 0, text: 'Verify light and dark screenshot swap under /agy-plugins/', done: false },
-  { id: 1, text: 'Confirm the SHA-256 copy button announces status', done: false },
-  { id: 2, text: 'Store scratchpad notes outside target git repos', done: true },
+  {
+    id: 0,
+    text: 'Verify light and dark screenshot swap under /agy-plugins/',
+    done: false,
+    lane: 'in-progress',
+  },
+  {
+    id: 1,
+    text: 'Confirm the SHA-256 copy button announces status',
+    done: false,
+    lane: 'todo',
+  },
+  {
+    id: 2,
+    text: 'Store scratchpad notes outside target git repos',
+    done: true,
+    lane: 'done',
+  },
 ];
 
 const SHELF_FILES: Record<ShelfScope, readonly ShelfFile[]> = {
@@ -47,7 +71,7 @@ function formatCounter(tasks: readonly TodoTask[]): string {
   return `${open} open · ${done} done`;
 }
 
-function buildMarkdownSource(tasks: readonly TodoTask[]): string {
+function buildMarkdownSource(tasks: readonly TodoTask[], layout: TodoLayout): string {
   const lines = [
     '# Sample project scratchpad',
     '',
@@ -55,9 +79,69 @@ function buildMarkdownSource(tasks: readonly TodoTask[]): string {
     ...QUICK_LINKS.map((link) => `- [${link.label}](${link.href})`),
     '',
     '## Tasks',
-    ...tasks.map((task) => `- [${task.done ? 'x' : ' '}] ${task.text}`),
   ];
+  if (layout === 'kanban') {
+    for (const lane of TODO_LANES) {
+      lines.push('', `### ${lane.label}`);
+      const laneTasks = tasks.filter((task) => task.lane === lane.id);
+      if (laneTasks.length === 0) {
+        lines.push('_Empty_');
+      } else {
+        for (const task of laneTasks) {
+          lines.push(`- [${task.done ? 'x' : ' '}] ${task.text}`);
+        }
+      }
+    }
+  } else {
+    for (const task of tasks) {
+      lines.push(`- [${task.done ? 'x' : ' '}] ${task.text}`);
+    }
+  }
   return lines.join('\n');
+}
+
+function getNextLane(lane: TodoLane): TodoLane {
+  if (lane === 'todo') {
+    return 'in-progress';
+  }
+  if (lane === 'in-progress') {
+    return 'done';
+  }
+  return 'todo';
+}
+
+function renderKanbanLanes(tasks: readonly TodoTask[]): string {
+  return TODO_LANES.map((lane) => {
+    const laneTasks = tasks.filter((task) => task.lane === lane.id);
+    const cardsHtml =
+      laneTasks.length === 0
+        ? '<p class="td-lane-empty">No cards</p>'
+        : laneTasks
+            .map((task) => {
+              const actionLabel = task.lane === 'done' ? 'Reopen' : 'Advance';
+              return `
+                <article class="td-card" data-td-card="${task.id}" data-lane="${task.lane}">
+                  <p class="td-card-text">${task.text}</p>
+                  <button
+                    type="button"
+                    class="td-card-move"
+                    data-td-advance="${task.id}"
+                    aria-label="${actionLabel} card: ${task.text}"
+                  >${actionLabel}</button>
+                </article>
+              `;
+            })
+            .join('');
+    return `
+      <div class="td-lane" data-td-lane="${lane.id}">
+        <div class="td-lane-head">
+          <span class="td-lane-title">${lane.label}</span>
+          <span class="wb-num td-lane-count">${laneTasks.length}</span>
+        </div>
+        <div class="td-lane-cards">${cardsHtml}</div>
+      </div>
+    `;
+  }).join('');
 }
 
 function renderShelfRows(files: readonly ShelfFile[]): string {
@@ -105,9 +189,15 @@ export function renderTodoMarkup(): string {
   return `
     <div class="td-demo">
       <div class="wb-toolbar td-toolbar">
-        <div class="wb-segmented" role="group" aria-label="Editor mode">
-          <button type="button" class="wb-seg-btn" data-td-mode="preview" aria-pressed="true">Live Preview</button>
-          <button type="button" class="wb-seg-btn" data-td-mode="source" aria-pressed="false">Source</button>
+        <div class="td-toolbar-groups">
+          <div class="wb-segmented" role="group" aria-label="Editor mode">
+            <button type="button" class="wb-seg-btn" data-td-mode="preview" aria-pressed="true">Live preview</button>
+            <button type="button" class="wb-seg-btn" data-td-mode="source" aria-pressed="false">Source</button>
+          </div>
+          <div class="wb-segmented" role="group" aria-label="Task view" data-td-layout-group>
+            <button type="button" class="wb-seg-btn" data-td-layout="list" aria-pressed="true">List</button>
+            <button type="button" class="wb-seg-btn" data-td-layout="kanban" aria-pressed="false">Kanban</button>
+          </div>
         </div>
         <span class="wb-num td-counter" data-td-counter>${formatCounter(INITIAL_TASKS)}</span>
       </div>
@@ -119,11 +209,14 @@ export function renderTodoMarkup(): string {
             <div class="td-links-strip" aria-label="Quick links">
               ${linksHtml}
             </div>
-            <ul class="td-task-list">
+            <ul class="td-task-list" data-td-list>
               ${tasksHtml}
             </ul>
+            <div class="td-kanban" data-td-kanban hidden>
+              ${renderKanbanLanes(INITIAL_TASKS)}
+            </div>
           </div>
-          <pre class="td-source-pane" data-td-view="source" data-td-source tabindex="0" hidden>${buildMarkdownSource(INITIAL_TASKS)}</pre>
+          <pre class="td-source-pane" data-td-view="source" data-td-source tabindex="0" hidden>${buildMarkdownSource(INITIAL_TASKS, 'list')}</pre>
         </div>
 
         <div class="td-shelf">
@@ -144,13 +237,18 @@ export function renderTodoMarkup(): string {
 
 export function mountTodoDemo(panel: HTMLElement): () => void {
   const tasks: TodoTask[] = INITIAL_TASKS.map((task) => ({ ...task }));
+  let currentLayout: TodoLayout = 'list';
 
   const modeButtons = Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-td-mode]'));
+  const layoutButtons = Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-td-layout]'));
   const scopeButtons = Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-td-scope]'));
   const taskInputs = Array.from(panel.querySelectorAll<HTMLInputElement>('[data-td-task]'));
 
   const previewView = panel.querySelector<HTMLElement>('[data-td-view="preview"]');
   const sourceView = panel.querySelector<HTMLElement>('[data-td-view="source"]');
+  const listView = panel.querySelector<HTMLElement>('[data-td-list]');
+  const kanbanView = panel.querySelector<HTMLElement>('[data-td-kanban]');
+  const layoutGroup = panel.querySelector<HTMLElement>('[data-td-layout-group]');
   const sourceEl = panel.querySelector<HTMLElement>('[data-td-source]');
   const counterEl = panel.querySelector<HTMLElement>('[data-td-counter]');
   const fileListEl = panel.querySelector<HTMLElement>('[data-td-file-list]');
@@ -163,7 +261,7 @@ export function mountTodoDemo(panel: HTMLElement): () => void {
       counterEl.textContent = formatCounter(tasks);
     }
     if (sourceEl) {
-      sourceEl.textContent = buildMarkdownSource(tasks);
+      sourceEl.textContent = buildMarkdownSource(tasks, currentLayout);
     }
     for (const input of taskInputs) {
       const id = Number(input.dataset.tdTask);
@@ -176,6 +274,9 @@ export function mountTodoDemo(panel: HTMLElement): () => void {
       if (row) {
         row.dataset.done = String(task.done);
       }
+    }
+    if (kanbanView) {
+      kanbanView.innerHTML = renderKanbanLanes(tasks);
     }
   };
 
@@ -194,6 +295,33 @@ export function mountTodoDemo(panel: HTMLElement): () => void {
       if (sourceView) {
         sourceView.hidden = mode !== 'source';
       }
+      if (layoutGroup) {
+        layoutGroup.hidden = mode !== 'preview';
+      }
+    };
+    btn.addEventListener('click', onClick);
+    cleanups.push(() => btn.removeEventListener('click', onClick));
+  }
+
+  for (const btn of layoutButtons) {
+    const onClick = (): void => {
+      const layout = btn.dataset.tdLayout as TodoLayout | undefined;
+      if (layout !== 'list' && layout !== 'kanban') {
+        return;
+      }
+      currentLayout = layout;
+      for (const other of layoutButtons) {
+        other.setAttribute('aria-pressed', String(other === btn));
+      }
+      if (listView) {
+        listView.hidden = layout !== 'list';
+      }
+      if (kanbanView) {
+        kanbanView.hidden = layout !== 'kanban';
+      }
+      if (sourceEl) {
+        sourceEl.textContent = buildMarkdownSource(tasks, currentLayout);
+      }
     };
     btn.addEventListener('click', onClick);
     cleanups.push(() => btn.removeEventListener('click', onClick));
@@ -207,10 +335,36 @@ export function mountTodoDemo(panel: HTMLElement): () => void {
         return;
       }
       task.done = input.checked;
+      task.lane = input.checked ? 'done' : task.lane === 'done' ? 'todo' : task.lane;
       syncTaskUi();
     };
     input.addEventListener('change', onChange);
     cleanups.push(() => input.removeEventListener('change', onChange));
+  }
+
+  if (kanbanView) {
+    const onKanbanClick = (event: Event): void => {
+      const rawTarget = event.target;
+      if (!(rawTarget instanceof Element)) {
+        return;
+      }
+      const moveBtn = rawTarget.closest<HTMLButtonElement>('[data-td-advance]');
+      if (!moveBtn || !kanbanView.contains(moveBtn)) {
+        return;
+      }
+      const id = Number(moveBtn.getAttribute('data-td-advance'));
+      const task = tasks.find((item) => item.id === id);
+      if (!task) {
+        return;
+      }
+      task.lane = getNextLane(task.lane);
+      task.done = task.lane === 'done';
+      syncTaskUi();
+      const movedBtn = kanbanView.querySelector<HTMLButtonElement>(`[data-td-advance="${id}"]`);
+      movedBtn?.focus();
+    };
+    kanbanView.addEventListener('click', onKanbanClick);
+    cleanups.push(() => kanbanView.removeEventListener('click', onKanbanClick));
   }
 
   for (const btn of scopeButtons) {

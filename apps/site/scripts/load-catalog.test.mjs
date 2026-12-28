@@ -53,17 +53,18 @@ test('normalizeBase ensures leading and trailing slashes', () => {
 test('buildInstallCommand formats the exact 4-line flat-archive CLI script', () => {
   const cmd = buildInstallCommand({
     name: 'agy-todo',
-    zipUrl: 'https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-todo-v1.0.0.zip',
+    zipUrl:
+      'https://github.com/ankemp/agy-plugins/releases/download/agy-todo-v1.1.0/agy-todo-v1.1.0.zip',
     sha256: VALID_SHA,
-    archiveName: 'agy-todo-v1.0.0.zip',
+    archiveName: 'agy-todo-v1.1.0.zip',
   });
 
   assert.equal(
     cmd,
     [
-      'curl -fLO https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-todo-v1.0.0.zip',
-      `echo "${VALID_SHA}  agy-todo-v1.0.0.zip" | shasum -a 256 -c -`,
-      'unzip -q agy-todo-v1.0.0.zip -d ./agy-todo',
+      'curl -fLO https://github.com/ankemp/agy-plugins/releases/download/agy-todo-v1.1.0/agy-todo-v1.1.0.zip',
+      `echo "${VALID_SHA}  agy-todo-v1.1.0.zip" | shasum -a 256 -c -`,
+      'unzip -q agy-todo-v1.1.0.zip -d ./agy-todo',
       'agy plugin install ./agy-todo',
     ].join('\n'),
   );

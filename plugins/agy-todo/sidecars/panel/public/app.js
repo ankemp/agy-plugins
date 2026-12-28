@@ -23,6 +23,7 @@
     typeof sidecarUi?.createSidecarClient === 'function' ? sidecarUi.createSidecarClient() : null;
 
   const MAX_FILE_BYTES = 10 * 1024 * 1024;
+  const UPLOAD_CONCURRENCY = 4;
   const POLL_ACTIVE_MS = 1500;
   const POLL_EMPTY_MS = 3000;
   const POLL_HIDDEN_MS = 60000;
@@ -36,6 +37,9 @@
 
   const loadingStateEl = document.getElementById('loading-state');
   const emptyStateEl = document.getElementById('empty-state');
+  const errorStateEl = document.getElementById('error-state');
+  const errorMessageEl = document.getElementById('error-message');
+  const errorRetryBtnEl = document.getElementById('error-retry-btn');
   const appShellEl = document.getElementById('app-shell');
   const appHeaderEl = document.getElementById('app-header');
   const liveStatusEl = document.getElementById('live-status');
@@ -48,6 +52,7 @@
   const exportBtnEl = document.getElementById('export-btn');
   const toastEl = document.getElementById('toast');
 
+  const linksSectionEl = document.getElementById('links-section');
   const linksListEl = document.getElementById('links-list');
   const toggleLinkFormBtnEl = document.getElementById('toggle-link-form-btn');
   const linkFormEl = document.getElementById('link-form');
@@ -101,6 +106,7 @@
   const filesDropHintEl = document.getElementById('files-drop-hint');
   const filesListEl = document.getElementById('files-list');
 
+  const notesSectionEl = document.getElementById('notes-section');
   const notesModeBtnEl = document.getElementById('notes-mode-btn');
   const notesEditorEl = document.getElementById('notes-editor');
   const notesInputEl = document.getElementById('notes-input');
@@ -216,7 +222,10 @@
     sidecarUi.observeHostTheme();
   }
 
-  function setViewState(view) {
+  const DEFAULT_ERROR_MESSAGE =
+    'The scratchpad could not be loaded for this workspace. Check the sidecar connection and try again.';
+
+  function setViewState(view, message) {
     if (loadingStateEl) {
       loadingStateEl.hidden = view !== 'loading';
       loadingStateEl.setAttribute('aria-busy', view === 'loading' ? 'true' : 'false');
@@ -224,8 +233,21 @@
     if (emptyStateEl) {
       emptyStateEl.hidden = view !== 'empty';
     }
+    const isError = view === 'error';
+    if (errorStateEl) {
+      errorStateEl.hidden = !isError;
+    }
+    if (isError && errorMessageEl) {
+      errorMessageEl.textContent = message ? String(message) : DEFAULT_ERROR_MESSAGE;
+    }
     if (appShellEl) {
-      appShellEl.hidden = view !== 'app';
+      appShellEl.hidden = view !== 'app' && !isError;
+    }
+    const hideContent = view !== 'app';
+    for (const sectionEl of [linksSectionEl, todosSectionEl, filesSectionEl, notesSectionEl]) {
+      if (sectionEl) {
+        sectionEl.hidden = hideContent;
+      }
     }
   }
 
@@ -310,6 +332,7 @@
   async function postJson(path, payload) {
     return sidecarRequest(path, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   }
@@ -950,6 +973,9 @@
   }
 
   async function copyTextToClipboard(text) {
+    if (typeof sidecarUi?.copyTextSafe === 'function') {
+      return sidecarUi.copyTextSafe(text);
+    }
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       try {
         await navigator.clipboard.writeText(text);
@@ -1706,33 +1732,63 @@
     }
 
     const errors = [];
-    let savedCount = 0;
-
+    const validFiles = [];
     for (const file of files) {
       if (file.size > MAX_FILE_BYTES) {
         errors.push(`"${file.name}" exceeds 10 MB limit`);
-        continue;
+      } else {
+        validFiles.push(file);
       }
+    }
 
+    let savedCount = 0;
+    let nextIdx = 0;
+
+    async function uploadWorker() {
+      while (nextIdx < validFiles.length) {
+        const file = validFiles[nextIdx];
+        nextIdx += 1;
+        try {
+          const buffer = await file.arrayBuffer();
+          const content = arrayBufferToBase64(buffer);
+          await postJson('/api/files/save', {
+            ...fileScopePayload(targetScope, targetUri),
+            filename: file.name,
+            content,
+            encoding: 'base64',
+            includeListing: false,
+          });
+          savedCount += 1;
+        } catch (err) {
+          errors.push(`"${file.name}": ${err.message || 'upload failed'}`);
+        }
+      }
+    }
+
+    const workerCount = Math.min(UPLOAD_CONCURRENCY, validFiles.length);
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
+    }
+
+    const isSameTarget = () =>
+      targetScope === activeFilesScope &&
+      (targetScope !== 'project' || targetUri === activeWorkspaceUri);
+
+    if (savedCount > 0 && isSameTarget()) {
+      const seq = ++filesLoadSeq;
+      const params = new URLSearchParams({ scope: targetScope });
+      if (targetScope === 'project' && targetUri) {
+        params.set('workspaceUri', targetUri);
+      }
       try {
-        const buffer = await file.arrayBuffer();
-        const content = arrayBufferToBase64(buffer);
-        const res = await postJson('/api/files/save', {
-          ...fileScopePayload(targetScope, targetUri),
-          filename: file.name,
-          content,
-          encoding: 'base64',
-        });
-        savedCount += 1;
-        if (
-          targetScope === activeFilesScope &&
-          (targetScope !== 'project' || targetUri === activeWorkspaceUri)
-        ) {
-          filesList = Array.isArray(res?.files) ? res.files : filesList;
+        const data = await sidecarRequest(`/api/files?${params.toString()}`);
+        if (seq === filesLoadSeq && isSameTarget()) {
+          filesList = Array.isArray(data?.files) ? data.files : filesList;
           renderFiles();
         }
       } catch (err) {
-        errors.push(`"${file.name}": ${err.message || 'upload failed'}`);
+        console.error('Failed to refresh files after upload:', err);
+        errors.push(err.message || 'Failed to refresh file list');
       }
     }
 
@@ -1900,6 +1956,7 @@
       if (seq !== loadSeq || nextUri !== activeWorkspaceUri) return;
       console.error('Failed to load scratchpad:', err);
       setStatus('error', 'Load failed');
+      setViewState('error', err?.message || DEFAULT_ERROR_MESSAGE);
     }
 
     await filesPromise;
@@ -1907,6 +1964,7 @@
 
   async function refreshActiveWorkspace() {
     if (refreshInFlight) return;
+    if (errorStateEl && !errorStateEl.hidden) return;
     if (!activeWorkspaceUri && activeFilesScope === 'project') return;
     if (isHidden()) {
       wasHidden = true;
@@ -1926,60 +1984,75 @@
         params.set('workspaceUri', targetUri);
       }
 
-      try {
-        const filesData = await sidecarRequest(`/api/files?${params.toString()}`);
-        anySucceeded = true;
-        if (
-          targetScope === activeFilesScope &&
-          startFilesLoadSeq === filesLoadSeq &&
-          (targetScope !== 'project' || targetUri === activeWorkspaceUri)
-        ) {
-          const nextFiles = Array.isArray(filesData?.files) ? filesData.files : [];
-          if (!editingFileName && !openMenuForFile && haveFilesListChanged(filesList, nextFiles)) {
-            filesList = nextFiles;
-            renderFiles();
-          }
-        }
-      } catch (err) {
-        anyFailed = true;
-        console.error('Failed to refresh files:', err);
-      }
-
-      if (targetUri && targetUri === activeWorkspaceUri && startLoadSeq === loadSeq) {
+      const filesRefresh = (async () => {
         try {
-          const nextScratchpad = await sidecarRequest(
-            `/api/scratchpad?workspaceUri=${encodeURIComponent(targetUri)}`,
-          );
+          const filesData = await sidecarRequest(`/api/files?${params.toString()}`);
           anySucceeded = true;
-          if (targetUri === activeWorkspaceUri && startLoadSeq === loadSeq && nextScratchpad) {
-            const nextSig = scratchpadRenderSignature(nextScratchpad);
-            scratchpad = nextScratchpad;
-            notesEditor.setDisabled(false);
-            if (nextSig !== lastRenderedScratchpadSig) {
-              renderHeader();
-              renderLinks();
-              if (!editingTodoId && !kanbanBoard?.isInteractionActive()) {
-                todosRenderDeferred = false;
-                renderTodos();
-              } else {
-                todosRenderDeferred = true;
-              }
-              lastRenderedScratchpadSig = nextSig;
-            }
+          if (
+            targetScope === activeFilesScope &&
+            startFilesLoadSeq === filesLoadSeq &&
+            (targetScope !== 'project' || targetUri === activeWorkspaceUri)
+          ) {
+            const nextFiles = Array.isArray(filesData?.files) ? filesData.files : [];
             if (
-              shouldApplyNotesRefresh({
-                isFocused: notesEditor.isFocused(),
-                hasPending: autosaver.hasPending(),
-              })
+              !editingFileName &&
+              !openMenuForFile &&
+              haveFilesListChanged(filesList, nextFiles)
             ) {
-              renderNotes();
+              filesList = nextFiles;
+              renderFiles();
             }
           }
         } catch (err) {
           anyFailed = true;
-          console.error('Failed to refresh scratchpad:', err);
+          console.error('Failed to refresh files:', err);
         }
-      }
+      })();
+
+      const scratchpadRefresh =
+        targetUri && targetUri === activeWorkspaceUri && startLoadSeq === loadSeq
+          ? (async () => {
+              try {
+                const nextScratchpad = await sidecarRequest(
+                  `/api/scratchpad?workspaceUri=${encodeURIComponent(targetUri)}`,
+                );
+                anySucceeded = true;
+                if (
+                  targetUri === activeWorkspaceUri &&
+                  startLoadSeq === loadSeq &&
+                  nextScratchpad
+                ) {
+                  const nextSig = scratchpadRenderSignature(nextScratchpad);
+                  scratchpad = nextScratchpad;
+                  notesEditor.setDisabled(false);
+                  if (nextSig !== lastRenderedScratchpadSig) {
+                    renderHeader();
+                    renderLinks();
+                    if (!editingTodoId && !kanbanBoard?.isInteractionActive()) {
+                      todosRenderDeferred = false;
+                      renderTodos();
+                    } else {
+                      todosRenderDeferred = true;
+                    }
+                    lastRenderedScratchpadSig = nextSig;
+                  }
+                  if (
+                    shouldApplyNotesRefresh({
+                      isFocused: notesEditor.isFocused(),
+                      hasPending: autosaver.hasPending(),
+                    })
+                  ) {
+                    renderNotes();
+                  }
+                }
+              } catch (err) {
+                anyFailed = true;
+                console.error('Failed to refresh scratchpad:', err);
+              }
+            })()
+          : Promise.resolve();
+
+      await Promise.all([filesRefresh, scratchpadRefresh]);
 
       if (!isHidden()) {
         if (!anyFailed && anySucceeded) {
@@ -2548,6 +2621,14 @@
     },
     { passive: true },
   );
+
+  if (errorRetryBtnEl) {
+    errorRetryBtnEl.addEventListener('click', () => {
+      if (activeWorkspaceUri) {
+        void switchWorkspace(activeWorkspaceUri);
+      }
+    });
+  }
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || document.visibilityState === 'hidden') {

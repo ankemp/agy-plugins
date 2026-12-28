@@ -217,8 +217,10 @@ export function createApiRoutes(
       method: 'GET',
       path: '/api/files',
       handler: async (d) => {
-        const listing = await fileStore.listFiles(d.scope, d.workspaceUri);
-        const settings = await fileStore.getSettings();
+        const [listing, settings] = await Promise.all([
+          fileStore.listFiles(d.scope, d.workspaceUri),
+          fileStore.getSettings(),
+        ]);
         return { ...listing, settings };
       },
     },
@@ -232,6 +234,7 @@ export function createApiRoutes(
           filename: d.filename,
           content: d.content,
           encoding: d.encoding,
+          includeListing: d.includeListing,
         }),
     },
     {

@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, promises as fsp } from 'node:fs';
+import { createReadStream, promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,27 +44,6 @@ export function sanitizeFileName(rawName) {
   return trimmed;
 }
 
-/**
- * Resolve a non-colliding filename inside `dirPath` by appending `-2`, `-3`, etc. before the extension.
- */
-export function resolveUniqueFileName(dirPath, desiredName) {
-  const clean = sanitizeFileName(desiredName);
-  if (!existsSync(join(dirPath, clean))) {
-    return clean;
-  }
-
-  const ext = extname(clean);
-  const stem = ext ? clean.slice(0, -ext.length) : clean;
-  let counter = 2;
-  while (true) {
-    const candidate = `${stem}-${counter}${ext}`;
-    if (!existsSync(join(dirPath, candidate))) {
-      return candidate;
-    }
-    counter += 1;
-  }
-}
-
 async function pathExistsAsync(targetPath) {
   try {
     await fsp.access(targetPath);
@@ -74,7 +53,10 @@ async function pathExistsAsync(targetPath) {
   }
 }
 
-async function resolveUniqueFileNameAsync(dirPath, desiredName) {
+/**
+ * Resolve a non-colliding filename inside `dirPath` by appending `-2`, `-3`, etc. before the extension.
+ */
+export async function resolveUniqueFileNameAsync(dirPath, desiredName) {
   const clean = sanitizeFileName(desiredName);
   if (!(await pathExistsAsync(join(dirPath, clean)))) {
     return clean;
@@ -478,6 +460,7 @@ export function createFileStore(options = {}) {
       encoding = 'utf8',
       overwrite = false,
       append = false,
+      includeListing = true,
     } = {}) {
       const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
@@ -493,6 +476,9 @@ export function createFileStore(options = {}) {
       }
       if (typeof append !== 'boolean') {
         throw new ValidationError('append must be a boolean');
+      }
+      if (typeof includeListing !== 'boolean') {
+        throw new ValidationError('includeListing must be a boolean');
       }
       if (overwrite && append) {
         throw new ValidationError('overwrite and append cannot both be true');
@@ -535,12 +521,15 @@ export function createFileStore(options = {}) {
         await writeBufferAtomicAsync(destPath, writeBuf);
         const st = await fsp.stat(destPath);
         const savedFile = buildFileEntry(targetName, destPath, st, scopeInfo.scope);
-        return {
+        const result = {
           scope: scopeInfo.scope,
-          files: await readFilesList(scopeInfo),
           savedFile,
           existedBefore,
         };
+        if (includeListing) {
+          result.files = await readFilesList(scopeInfo);
+        }
+        return result;
       });
     },
 

@@ -1,6 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileUriToPath, assertSafeContainedPath, resolveRealOrResolved } from './paths.mjs';
+import {
+  fileUriToPath,
+  assertSafeContainedPathAsync,
+  resolveRealOrResolved,
+  tryRealpath,
+} from './paths.mjs';
 import { mapPool } from './async-utils.mjs';
 import {
   loadProjectsAndReferencedPaths,
@@ -116,10 +121,17 @@ async function inspectEnvironmentMembers(
   worktreesDir,
   projectRepos,
   referencedSet = null,
+  worktreesRootRealpath = undefined,
 ) {
   const repoPathIndex = isRepoPathIndex(projectRepos) ? projectRepos : null;
   const rawProjectRepos = repoPathIndex ? [] : projectRepos;
   const worktrees = new Array(folderUris.length);
+  const resolvedWorktreesRoot =
+    worktreesRootRealpath !== undefined
+      ? worktreesRootRealpath
+      : worktreesDir && folderUris.length > 0
+        ? await tryRealpath(worktreesDir)
+        : null;
 
   await mapPool(folderUris, DEFAULT_GIT_CONCURRENCY, async (folderUri, idx) => {
     const fsPath = fileUriToPath(folderUri);
@@ -139,6 +151,7 @@ async function inspectEnvironmentMembers(
 
     const status = await inspectWorktree(fsPath, {
       worktreesDir,
+      worktreesRootRealpath: resolvedWorktreesRoot,
       projectRepos: rawProjectRepos,
       repoPathIndex,
     });
@@ -323,6 +336,8 @@ export async function getFullState(
     }
   }
 
+  const worktreesRootRealpath = worktreesDir ? await tryRealpath(worktreesDir) : null;
+
   const [conversationMap, inspectedProjects, cruftResult] = await Promise.all([
     loadProjectConversations(resolvedAntigravityDir, {
       projectIds: userProjectIds,
@@ -340,6 +355,8 @@ export async function getFullState(
               env.folderUris,
               worktreesDir,
               projectRepoIndex,
+              null,
+              worktreesRootRealpath,
             );
             const { state, requiresForce } = aggregateEnvironmentState(worktrees);
             return {
@@ -357,6 +374,7 @@ export async function getFullState(
     scanCruft({
       projectsDir,
       worktreesDir,
+      worktreesRootRealpath,
       referencedWorktreePaths,
       projectRepos: allProjectRepos,
       repoPathIndex: allRepoPathIndex,
@@ -510,7 +528,14 @@ export async function deleteEnvironment(config, params) {
   const { project, env } = resolved;
 
   const projectRepos = collectGitReposFromProject(project);
-  const worktrees = await inspectEnvironmentMembers(env.folderUris, worktreesDir, projectRepos);
+  const worktreesRootRealpath = worktreesDir ? await tryRealpath(worktreesDir) : null;
+  const worktrees = await inspectEnvironmentMembers(
+    env.folderUris,
+    worktreesDir,
+    projectRepos,
+    null,
+    worktreesRootRealpath,
+  );
 
   if (worktrees.some(memberRequiresForce) && !force) {
     return {
@@ -564,7 +589,9 @@ export async function deleteEnvironment(config, params) {
 
     let containedPath;
     try {
-      containedPath = assertSafeContainedPath(wt.path, worktreesDir);
+      containedPath = await assertSafeContainedPathAsync(wt.path, worktreesDir, {
+        rootRealpath: worktreesRootRealpath,
+      });
     } catch (err) {
       results.push({
         folderUri: wt.folderUri,
@@ -768,10 +795,13 @@ async function pruneMissingEnv(config, params) {
 async function pruneUnreferencedWorktree(config, params) {
   const { projectsDir, worktreesDir } = config;
   const { worktreePath, force = false, deleteBranch = false } = params;
+  const worktreesRootRealpath = worktreesDir ? await tryRealpath(worktreesDir) : null;
 
   let containedPath;
   try {
-    containedPath = assertSafeContainedPath(worktreePath, worktreesDir);
+    containedPath = await assertSafeContainedPathAsync(worktreePath, worktreesDir, {
+      rootRealpath: worktreesRootRealpath,
+    });
   } catch (err) {
     return {
       ok: false,
@@ -795,6 +825,7 @@ async function pruneUnreferencedWorktree(config, params) {
   const allProjectRepos = collectAllGitRepos(projects);
   const status = await inspectWorktree(containedPath, {
     worktreesDir,
+    worktreesRootRealpath,
     projectRepos: allProjectRepos,
   });
 
@@ -852,7 +883,9 @@ async function pruneUnreferencedWorktree(config, params) {
 
   // Fallback to contained rm -rf only when parent repo is missing or directory is non-git (force already verified).
   try {
-    const verifiedPath = assertSafeContainedPath(containedPath, worktreesDir);
+    const verifiedPath = await assertSafeContainedPathAsync(containedPath, worktreesDir, {
+      rootRealpath: worktreesRootRealpath,
+    });
     await fs.rm(verifiedPath, { recursive: true, force: true });
   } catch (err) {
     return {
@@ -907,9 +940,12 @@ export async function cleanupCruft(config, params = {}) {
   const deleted = [];
   const errors = [];
 
+  const projectsRootRealpath = backupPaths.length > 0 ? await tryRealpath(projectsDir) : null;
   for (const backupPath of backupPaths) {
     try {
-      const safePath = assertSafeContainedPath(backupPath, projectsDir);
+      const safePath = await assertSafeContainedPathAsync(backupPath, projectsDir, {
+        rootRealpath: projectsRootRealpath,
+      });
       if (!BACKUP_FILE_RE.test(path.basename(safePath))) {
         throw new Error(`Refusing to delete non-backup file: ${backupPath}`);
       }
@@ -924,10 +960,12 @@ export async function cleanupCruft(config, params = {}) {
     }
   }
 
-  const worktreesRootRealpath = await resolveRealOrResolved(worktreesDir);
+  const worktreesRootRealpath = emptyDirPaths.length > 0 ? await tryRealpath(worktreesDir) : null;
   for (const emptyDirPath of emptyDirPaths) {
     try {
-      const safePath = assertSafeContainedPath(emptyDirPath, worktreesDir);
+      const safePath = await assertSafeContainedPathAsync(emptyDirPath, worktreesDir, {
+        rootRealpath: worktreesRootRealpath,
+      });
       const relSegments = path.relative(worktreesRootRealpath, safePath).split(path.sep);
       const protectedSegment = relSegments.find((seg) => IGNORED_WORKTREE_ENTRIES.has(seg));
       if (protectedSegment) {

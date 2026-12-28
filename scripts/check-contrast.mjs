@@ -1,0 +1,688 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency WCAG 2.1 AA contrast gate for agy-plugins UI surfaces.
+ *
+ * Audits all three UI surface token systems independently (preserving strict
+ * surface separation per DESIGN.md):
+ *   1. sidecar         — AUX_PANE sidecars (@agy/sidecar-ui tokens + @agy/sidecar-server presets)
+ *   2. review-board    — Review Board SPA (plugins/agy-review-board/ui/src/styles/tokens.css)
+ *   3. project-manager — Project Manager MCP App (styles.css fallbacks + preview host vars)
+ *
+ * Usage:
+ *   node scripts/check-contrast.mjs
+ *   node scripts/check-contrast.mjs --surface sidecar
+ *   node scripts/check-contrast.mjs --surface sidecar --surface review-board
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
+
+const TEXT_AA = 4.5;
+const ACCENT_AA = 3.0;
+
+// ---------------------------------------------------------------------------
+// Color parsing, compositing, and WCAG 2.1 relative luminance
+// ---------------------------------------------------------------------------
+
+/**
+ * Strip CSS block comments.
+ * @param {string} css
+ */
+function stripCssComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+/**
+ * Extract `--custom-property: value;` declarations from a CSS block body.
+ * @param {string} blockBody
+ * @returns {Record<string, string>}
+ */
+function parseDeclarations(blockBody) {
+  const vars = {};
+  const re = /(--[a-zA-Z0-9_-]+)\s*:\s*([^;{}]+);/g;
+  for (const match of blockBody.matchAll(re)) {
+    vars[match[1].trim()] = match[2].trim();
+  }
+  return vars;
+}
+
+/**
+ * Extract custom property blocks from a CSS stylesheet by selector context.
+ * Supports `:root`, `:root[data-theme="dark"]`, and `@media (prefers-color-scheme: dark)`.
+ *
+ * @param {string} cssText
+ */
+export function parseCssTokenBlocks(cssText) {
+  const css = stripCssComments(cssText);
+  const blocks = {
+    root: {},
+    darkAttr: {},
+    darkMedia: {},
+  };
+
+  let i = 0;
+  const len = css.length;
+
+  function readBracedBlock(startIndex) {
+    let depth = 0;
+    let j = startIndex;
+    for (; j < len; j++) {
+      if (css[j] === '{') depth++;
+      else if (css[j] === '}') {
+        depth--;
+        if (depth === 0) {
+          return { content: css.slice(startIndex + 1, j), end: j + 1 };
+        }
+      }
+    }
+    return { content: css.slice(startIndex + 1), end: len };
+  }
+
+  while (i < len) {
+    const braceIdx = css.indexOf('{', i);
+    if (braceIdx === -1) break;
+    const prelude = css.slice(i, braceIdx).trim();
+    const { content, end } = readBracedBlock(braceIdx);
+    i = end;
+
+    if (/^@media\b/i.test(prelude) && /prefers-color-scheme\s*:\s*dark/i.test(prelude)) {
+      const innerBrace = content.indexOf('{');
+      if (innerBrace !== -1) {
+        const innerClose = content.lastIndexOf('}');
+        const innerBody = content.slice(innerBrace + 1, innerClose === -1 ? undefined : innerClose);
+        Object.assign(blocks.darkMedia, parseDeclarations(innerBody));
+      }
+    } else if (/^:root\[data-theme=["']dark["']\]$/.test(prelude)) {
+      Object.assign(blocks.darkAttr, parseDeclarations(content));
+    } else if (/^:root$/.test(prelude)) {
+      Object.assign(blocks.root, parseDeclarations(content));
+    }
+  }
+
+  return blocks;
+}
+
+/**
+ * Split a comma-separated argument list at top-level parentheses.
+ * @param {string} str
+ * @returns {string[]}
+ */
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (ch === ',' && depth === 0) {
+      parts.push(str.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(str.slice(start).trim());
+  return parts;
+}
+
+/**
+ * Parse a color expression (hex, rgb/rgba, transparent, var(), color-mix(in srgb, ...))
+ * into normalized RGBA `{ r, g, b, a }` with channels in [0, 255] and alpha in [0, 1].
+ *
+ * @param {string} rawExpr
+ * @param {Record<string, string>} vars
+ * @param {number} [depth=0]
+ * @returns {{ r: number, g: number, b: number, a: number }}
+ */
+export function resolveColor(rawExpr, vars, depth = 0) {
+  if (depth > 20) {
+    throw new Error(`Circular CSS variable reference while resolving "${rawExpr}"`);
+  }
+  const expr = rawExpr.trim();
+
+  if (expr === 'transparent') {
+    return { r: 0, g: 0, b: 0, a: 0 };
+  }
+
+  // var(--name) or var(--name, fallback)
+  if (expr.startsWith('var(') && expr.endsWith(')')) {
+    const inner = expr.slice(4, -1).trim();
+    const parts = splitTopLevelCommas(inner);
+    const varName = parts[0];
+    const fallback = parts.length > 1 ? parts.slice(1).join(', ').trim() : undefined;
+    const bound = vars[varName];
+    if (bound !== undefined && bound !== 'inherit') {
+      return resolveColor(bound, vars, depth + 1);
+    }
+    if (fallback !== undefined) {
+      return resolveColor(fallback, vars, depth + 1);
+    }
+    throw new Error(`Unresolved CSS variable "${varName}"`);
+  }
+
+  // color-mix(in srgb, <color1> [<p1>%], <color2> [<p2>%])
+  if (expr.startsWith('color-mix(') && expr.endsWith(')')) {
+    const inner = expr.slice('color-mix('.length, -1).trim();
+    const args = splitTopLevelCommas(inner);
+    if (args.length !== 3 || !/^in\s+srgb$/i.test(args[0])) {
+      throw new Error(`Unsupported color-mix expression: "${expr}"`);
+    }
+    const parseMixArg = (arg) => {
+      const pctMatch = arg.match(/^(.*?)\s+(\d+(?:\.\d+)?)%$/);
+      if (pctMatch) {
+        return { color: resolveColor(pctMatch[1], vars, depth + 1), pct: Number(pctMatch[2]) };
+      }
+      const leadingPctMatch = arg.match(/^(\d+(?:\.\d+)?)%\s+(.*)$/);
+      if (leadingPctMatch) {
+        return {
+          color: resolveColor(leadingPctMatch[2], vars, depth + 1),
+          pct: Number(leadingPctMatch[1]),
+        };
+      }
+      return { color: resolveColor(arg, vars, depth + 1), pct: null };
+    };
+
+    const a1 = parseMixArg(args[1]);
+    const a2 = parseMixArg(args[2]);
+    let p1 = a1.pct;
+    let p2 = a2.pct;
+    if (p1 === null && p2 === null) {
+      p1 = 50;
+      p2 = 50;
+    } else if (p1 === null) {
+      p1 = 100 - p2;
+    } else if (p2 === null) {
+      p2 = 100 - p1;
+    }
+
+    const sum = p1 + p2;
+    let alphaMultiplier = 1;
+    if (sum === 0) {
+      return { r: 0, g: 0, b: 0, a: 0 };
+    }
+    if (sum < 100) {
+      alphaMultiplier = sum / 100;
+    }
+    const w1 = p1 / sum;
+    const w2 = p2 / sum;
+
+    // CSS Color 5 premultiplied sRGB interpolation
+    const outAlpha = (a1.color.a * w1 + a2.color.a * w2) * alphaMultiplier;
+    if (outAlpha === 0) {
+      return { r: 0, g: 0, b: 0, a: 0 };
+    }
+    const premulNorm = a1.color.a * w1 + a2.color.a * w2;
+    return {
+      r: (a1.color.r * a1.color.a * w1 + a2.color.r * a2.color.a * w2) / premulNorm,
+      g: (a1.color.g * a1.color.a * w1 + a2.color.g * a2.color.a * w2) / premulNorm,
+      b: (a1.color.b * a1.color.a * w1 + a2.color.b * a2.color.a * w2) / premulNorm,
+      a: outAlpha,
+    };
+  }
+
+  // Hex: #rgb, #rrggbb, #rrggbbaa
+  if (expr.startsWith('#')) {
+    const hex = expr.slice(1);
+    if (hex.length === 3) {
+      return {
+        r: Number.parseInt(hex[0] + hex[0], 16),
+        g: Number.parseInt(hex[1] + hex[1], 16),
+        b: Number.parseInt(hex[2] + hex[2], 16),
+        a: 1,
+      };
+    }
+    if (hex.length === 6) {
+      return {
+        r: Number.parseInt(hex.slice(0, 2), 16),
+        g: Number.parseInt(hex.slice(2, 4), 16),
+        b: Number.parseInt(hex.slice(4, 6), 16),
+        a: 1,
+      };
+    }
+    if (hex.length === 8) {
+      return {
+        r: Number.parseInt(hex.slice(0, 2), 16),
+        g: Number.parseInt(hex.slice(2, 4), 16),
+        b: Number.parseInt(hex.slice(4, 6), 16),
+        a: Number.parseInt(hex.slice(6, 8), 16) / 255,
+      };
+    }
+  }
+
+  // rgb() / rgba()
+  const rgbMatch = expr.match(
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d*(?:\.\d+)?))?\s*\)$/i,
+  );
+  if (rgbMatch) {
+    return {
+      r: Number(rgbMatch[1]),
+      g: Number(rgbMatch[2]),
+      b: Number(rgbMatch[3]),
+      a: rgbMatch[4] !== undefined ? Number(rgbMatch[4]) : 1,
+    };
+  }
+
+  throw new Error(`Unsupported color format: "${expr}"`);
+}
+
+/**
+ * Alpha-composite `fg` over opaque `bg` (Porter-Duff source-over).
+ * @param {{ r: number, g: number, b: number, a: number }} fg
+ * @param {{ r: number, g: number, b: number, a: number }} bg
+ */
+export function compositeOver(fg, bg) {
+  if (fg.a >= 1) return { r: fg.r, g: fg.g, b: fg.b, a: 1 };
+  const a = fg.a;
+  return {
+    r: fg.r * a + bg.r * (1 - a),
+    g: fg.g * a + bg.g * (1 - a),
+    b: fg.b * a + bg.b * (1 - a),
+    a: 1,
+  };
+}
+
+/**
+ * WCAG 2.1 relative luminance for an opaque sRGB color.
+ * @param {{ r: number, g: number, b: number }} c
+ */
+export function relativeLuminance(c) {
+  const linear = (channel) => {
+    const s = channel / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+}
+
+/**
+ * WCAG 2.1 contrast ratio between two opaque sRGB colors.
+ * @param {{ r: number, g: number, b: number }} fg
+ * @param {{ r: number, g: number, b: number }} bg
+ */
+export function contrastRatio(fg, bg) {
+  const l1 = relativeLuminance(fg);
+  const l2 = relativeLuminance(bg);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+// ---------------------------------------------------------------------------
+// Surface audit definitions (strictly separated per DESIGN.md)
+// ---------------------------------------------------------------------------
+
+/**
+ * Evaluate a list of token pairs against a resolved variable map.
+ *
+ * @param {object} config
+ * @param {string} config.surface
+ * @param {string} config.theme
+ * @param {string} config.sourceFile
+ * @param {Record<string, string>} config.vars
+ * @param {string} config.baseBgToken
+ * @param {Array<{ fg: string, bg: string, minRatio: number, label?: string }>} config.pairs
+ */
+function evaluatePairs({ surface, theme, sourceFile, vars, baseBgToken, pairs }) {
+  const baseBg = resolveColor(vars[baseBgToken], vars);
+  if (baseBg.a < 1) {
+    throw new Error(`Base background ${baseBgToken} in ${surface}/${theme} must be opaque`);
+  }
+
+  return pairs.map(({ fg, bg, minRatio, label }) => {
+    const bgRaw = bg.startsWith('--') ? resolveColor(`var(${bg})`, vars) : resolveColor(bg, vars);
+    const bgOpaque = compositeOver(bgRaw, baseBg);
+    const fgRaw = fg.startsWith('--') ? resolveColor(`var(${fg})`, vars) : resolveColor(fg, vars);
+    const fgOpaque = compositeOver(fgRaw, bgOpaque);
+    const ratio = contrastRatio(fgOpaque, bgOpaque);
+
+    return {
+      surface,
+      theme,
+      sourceFile,
+      fg,
+      bg,
+      label: label ?? `${fg} on ${bg}`,
+      ratio,
+      minRatio,
+      pass: ratio >= minRatio,
+    };
+  });
+}
+
+async function auditSidecarSurface() {
+  const tokensRel = 'packages/sidecar-ui/src/tokens.css';
+  const serverRel = 'packages/sidecar-server/src/index.mjs';
+  const tokensCss = fs.readFileSync(path.join(REPO_ROOT, tokensRel), 'utf8');
+  const blocks = parseCssTokenBlocks(tokensCss);
+
+  const { DEFAULT_THEME_PRESETS } = await import(
+    pathToFileURL(path.join(REPO_ROOT, serverRel)).href
+  );
+
+  const sidecarBasePairs = [
+    // Body, secondary, muted, and faint text across core surfaces
+    { fg: '--ui-fg', bg: '--ui-bg', minRatio: TEXT_AA },
+    { fg: '--ui-fg', bg: '--ui-card', minRatio: TEXT_AA },
+    { fg: '--ui-fg', bg: '--ui-muted', minRatio: TEXT_AA },
+    { fg: '--ui-fg', bg: '--ui-secondary', minRatio: TEXT_AA },
+    { fg: '--ui-card-fg', bg: '--ui-card', minRatio: TEXT_AA },
+    { fg: '--ui-secondary-fg', bg: '--ui-secondary', minRatio: TEXT_AA },
+    { fg: '--ui-fg-2', bg: '--ui-bg', minRatio: TEXT_AA },
+    { fg: '--ui-fg-2', bg: '--ui-card', minRatio: TEXT_AA },
+    { fg: '--ui-fg-2', bg: '--ui-muted', minRatio: TEXT_AA },
+    { fg: '--ui-fg-2', bg: '--ui-secondary', minRatio: TEXT_AA },
+    { fg: '--ui-fg-muted', bg: '--ui-bg', minRatio: TEXT_AA },
+    { fg: '--ui-fg-muted', bg: '--ui-card', minRatio: TEXT_AA },
+    { fg: '--ui-fg-muted', bg: '--ui-muted', minRatio: TEXT_AA },
+    { fg: '--ui-fg-muted', bg: '--ui-secondary', minRatio: TEXT_AA },
+    { fg: '--ui-fg-faint', bg: '--ui-bg', minRatio: TEXT_AA },
+    { fg: '--ui-fg-faint', bg: '--ui-card', minRatio: TEXT_AA },
+    { fg: '--ui-fg-faint', bg: '--ui-muted', minRatio: TEXT_AA },
+    { fg: '--ui-fg-faint', bg: '--ui-secondary', minRatio: TEXT_AA },
+    // Derived interactive surfaces (color-mix compositing)
+    { fg: '--ui-accent-fg', bg: '--ui-accent', minRatio: TEXT_AA },
+    { fg: '--ui-fg', bg: '--ui-hover', minRatio: TEXT_AA },
+    { fg: '--ui-fg', bg: '--ui-press', minRatio: TEXT_AA },
+    { fg: '--ui-fg', bg: '--ui-fill', minRatio: TEXT_AA },
+    { fg: '--ui-fg', bg: '--ui-field', minRatio: TEXT_AA },
+    // Primary button (default, hover, and active color-mix states)
+    { fg: '--ui-primary-fg', bg: '--ui-primary', minRatio: TEXT_AA },
+    {
+      fg: '--ui-primary-fg',
+      bg: 'color-mix(in srgb, var(--ui-primary) 90%, #000 10%)',
+      minRatio: TEXT_AA,
+      label: '--ui-primary-fg on primary hover (90% mix)',
+    },
+    {
+      fg: '--ui-primary-fg',
+      bg: 'color-mix(in srgb, var(--ui-primary) 82%, #000 18%)',
+      minRatio: TEXT_AA,
+      label: '--ui-primary-fg on primary active (82% mix)',
+    },
+    // Non-text accents and status hues (>= 3.0:1)
+    { fg: '--ui-primary', bg: '--ui-bg', minRatio: ACCENT_AA },
+    { fg: '--ui-primary', bg: '--ui-card', minRatio: ACCENT_AA },
+    { fg: '--ui-error', bg: '--ui-bg', minRatio: ACCENT_AA },
+    { fg: '--ui-error', bg: '--ui-card', minRatio: ACCENT_AA },
+    { fg: '--ui-success', bg: '--ui-bg', minRatio: ACCENT_AA },
+    { fg: '--ui-success', bg: '--ui-card', minRatio: ACCENT_AA },
+    { fg: '--ui-warning', bg: '--ui-bg', minRatio: ACCENT_AA },
+    { fg: '--ui-warning', bg: '--ui-card', minRatio: ACCENT_AA },
+  ];
+
+  const results = [];
+
+  // 1. Standalone light fallback (:root)
+  results.push(
+    ...evaluatePairs({
+      surface: 'sidecar',
+      theme: 'light (fallback)',
+      sourceFile: tokensRel,
+      vars: { ...blocks.root },
+      baseBgToken: '--ui-bg',
+      pairs: sidecarBasePairs,
+    }),
+  );
+
+  // 2. Standalone dark OS media fallback (@media prefers-color-scheme: dark)
+  results.push(
+    ...evaluatePairs({
+      surface: 'sidecar',
+      theme: 'dark (media fallback)',
+      sourceFile: tokensRel,
+      vars: { ...blocks.root, ...blocks.darkMedia },
+      baseBgToken: '--ui-bg',
+      pairs: sidecarBasePairs,
+    }),
+  );
+
+  // 3. Host-injected light preset (DEFAULT_THEME_PRESETS.light + tokens.css :root)
+  results.push(
+    ...evaluatePairs({
+      surface: 'sidecar',
+      theme: 'light (host preset)',
+      sourceFile: `${serverRel} + ${tokensRel}`,
+      vars: { ...blocks.root, ...DEFAULT_THEME_PRESETS.light },
+      baseBgToken: '--ui-bg',
+      pairs: sidecarBasePairs,
+    }),
+  );
+
+  // 4. Host-injected dark preset (DEFAULT_THEME_PRESETS.dark + tokens.css :root[data-theme="dark"])
+  results.push(
+    ...evaluatePairs({
+      surface: 'sidecar',
+      theme: 'dark (host preset)',
+      sourceFile: `${serverRel} + ${tokensRel}`,
+      vars: { ...blocks.root, ...blocks.darkAttr, ...DEFAULT_THEME_PRESETS.dark },
+      baseBgToken: '--ui-bg',
+      pairs: sidecarBasePairs,
+    }),
+  );
+
+  return results;
+}
+
+function auditReviewBoardSurface() {
+  const tokensRel = 'plugins/agy-review-board/ui/src/styles/tokens.css';
+  const tokensCss = fs.readFileSync(path.join(REPO_ROOT, tokensRel), 'utf8');
+  const blocks = parseCssTokenBlocks(tokensCss);
+
+  const surfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt', '--ui-surface-elevated'];
+  const textTokens = ['--ui-fg', '--ui-fg-2', '--ui-fg-muted', '--ui-fg-faint'];
+  const accentTokens = [
+    '--ui-primary',
+    '--ui-success',
+    '--ui-danger',
+    '--ui-warning',
+    '--ui-purple',
+  ];
+
+  const pairs = [];
+  for (const fg of textTokens) {
+    for (const bg of surfaces) {
+      pairs.push({ fg, bg, minRatio: TEXT_AA });
+    }
+  }
+  // Primary CTA default and hover
+  pairs.push({ fg: '--ui-primary-fg', bg: '--ui-primary', minRatio: TEXT_AA });
+  pairs.push({ fg: '--ui-primary-fg', bg: '--ui-primary-hover', minRatio: TEXT_AA });
+  // Interactive overlays (rgba compositing)
+  pairs.push({ fg: '--ui-fg', bg: '--ui-hover', minRatio: TEXT_AA });
+  pairs.push({ fg: '--ui-fg', bg: '--ui-press', minRatio: TEXT_AA });
+  pairs.push({ fg: '--ui-fg', bg: '--ui-fill', minRatio: TEXT_AA });
+  // Status & semantic accents over primary surfaces and soft tinted badges
+  for (const accent of accentTokens) {
+    pairs.push({ fg: accent, bg: '--ui-bg', minRatio: ACCENT_AA });
+    pairs.push({ fg: accent, bg: '--ui-surface', minRatio: ACCENT_AA });
+    pairs.push({ fg: accent, bg: `${accent}-soft`, minRatio: ACCENT_AA });
+  }
+
+  return [
+    ...evaluatePairs({
+      surface: 'review-board',
+      theme: 'light',
+      sourceFile: tokensRel,
+      vars: { ...blocks.root },
+      baseBgToken: '--ui-bg',
+      pairs,
+    }),
+    ...evaluatePairs({
+      surface: 'review-board',
+      theme: 'dark',
+      sourceFile: tokensRel,
+      vars: { ...blocks.root, ...blocks.darkAttr },
+      baseBgToken: '--ui-bg',
+      pairs,
+    }),
+  ];
+}
+
+async function auditProjectManagerSurface() {
+  const stylesRel = 'plugins/agy-project-manager/src/ui/styles.css';
+  const fixturesRel = 'plugins/agy-project-manager/scripts/preview.fixtures.mjs';
+  const stylesCss = fs.readFileSync(path.join(REPO_ROOT, stylesRel), 'utf8');
+  const blocks = parseCssTokenBlocks(stylesCss);
+
+  const { HOST_THEME_VARS } = await import(pathToFileURL(path.join(REPO_ROOT, fixturesRel)).href);
+
+  const fallbackBgs = ['--pm-bg-primary', '--pm-bg-secondary', '--pm-bg-tertiary'];
+  const fallbackTexts = ['--pm-text-primary', '--pm-text-secondary', '--pm-text-tertiary'];
+  const fallbackPairs = [];
+  for (const fg of fallbackTexts) {
+    for (const bg of fallbackBgs) {
+      fallbackPairs.push({ fg, bg, minRatio: TEXT_AA });
+    }
+  }
+  // Semantic status text on status backgrounds and primary surface
+  for (const tone of ['danger', 'warning', 'success']) {
+    fallbackPairs.push({ fg: `--pm-text-${tone}`, bg: `--pm-bg-${tone}`, minRatio: TEXT_AA });
+    fallbackPairs.push({ fg: `--pm-text-${tone}`, bg: '--pm-bg-primary', minRatio: TEXT_AA });
+  }
+  fallbackPairs.push({ fg: '--pm-ring-primary', bg: '--pm-bg-primary', minRatio: ACCENT_AA });
+
+  const hostBgs = [
+    '--color-background-primary',
+    '--color-background-secondary',
+    '--color-background-tertiary',
+  ];
+  const hostTexts = ['--color-text-primary', '--color-text-secondary', '--color-text-tertiary'];
+  const hostPairs = [];
+  for (const fg of hostTexts) {
+    for (const bg of hostBgs) {
+      hostPairs.push({ fg, bg, minRatio: TEXT_AA });
+    }
+  }
+  hostPairs.push({
+    fg: '--color-text-inverse',
+    bg: '--color-background-inverse',
+    minRatio: TEXT_AA,
+  });
+  for (const tone of ['info', 'danger', 'success', 'warning']) {
+    hostPairs.push({
+      fg: `--color-text-${tone}`,
+      bg: `--color-background-${tone}`,
+      minRatio: TEXT_AA,
+    });
+    hostPairs.push({
+      fg: `--color-text-${tone}`,
+      bg: '--color-background-primary',
+      minRatio: TEXT_AA,
+    });
+  }
+  hostPairs.push({
+    fg: '--color-ring-primary',
+    bg: '--color-background-primary',
+    minRatio: ACCENT_AA,
+  });
+
+  return [
+    ...evaluatePairs({
+      surface: 'project-manager',
+      theme: 'light (fallback)',
+      sourceFile: stylesRel,
+      vars: { ...blocks.root },
+      baseBgToken: '--pm-bg-primary',
+      pairs: fallbackPairs,
+    }),
+    ...evaluatePairs({
+      surface: 'project-manager',
+      theme: 'dark (fallback)',
+      sourceFile: stylesRel,
+      vars: { ...blocks.root, ...blocks.darkAttr },
+      baseBgToken: '--pm-bg-primary',
+      pairs: fallbackPairs,
+    }),
+    ...evaluatePairs({
+      surface: 'project-manager',
+      theme: 'light (host preset)',
+      sourceFile: fixturesRel,
+      vars: { ...HOST_THEME_VARS.light },
+      baseBgToken: '--color-background-primary',
+      pairs: hostPairs,
+    }),
+    ...evaluatePairs({
+      surface: 'project-manager',
+      theme: 'dark (host preset)',
+      sourceFile: fixturesRel,
+      vars: { ...HOST_THEME_VARS.dark },
+      baseBgToken: '--color-background-primary',
+      pairs: hostPairs,
+    }),
+  ];
+}
+
+export async function runContrastAudit(
+  selectedSurfaces = ['sidecar', 'review-board', 'project-manager'],
+) {
+  const results = [];
+  const requested = new Set(selectedSurfaces);
+
+  if (requested.has('sidecar')) {
+    results.push(...(await auditSidecarSurface()));
+  }
+  if (requested.has('review-board')) {
+    results.push(...auditReviewBoardSurface());
+  }
+  if (requested.has('project-manager')) {
+    results.push(...(await auditProjectManagerSurface()));
+  }
+
+  return results;
+}
+
+function parseCliArgs(argv) {
+  const surfaces = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--surface') {
+      const next = argv[++i];
+      if (!next) {
+        throw new Error(
+          'Missing value for --surface (expected sidecar, review-board, or project-manager)',
+        );
+      }
+      surfaces.push(next);
+    } else if (arg.startsWith('--surface=')) {
+      surfaces.push(arg.slice('--surface='.length));
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  const valid = new Set(['sidecar', 'review-board', 'project-manager']);
+  for (const s of surfaces) {
+    if (!valid.has(s)) {
+      throw new Error(
+        `Unknown surface "${s}". Expected one of: sidecar, review-board, project-manager`,
+      );
+    }
+  }
+  return surfaces.length > 0 ? surfaces : ['sidecar', 'review-board', 'project-manager'];
+}
+
+async function main() {
+  const surfaces = parseCliArgs(process.argv.slice(2));
+  const results = await runContrastAudit(surfaces);
+  const failures = results.filter((r) => !r.pass);
+
+  if (failures.length > 0) {
+    console.error(
+      `WCAG 2.1 AA contrast check FAILED: ${failures.length} of ${results.length} pairs below threshold:\n`,
+    );
+    for (const f of failures) {
+      console.error(
+        `  [${f.surface} | ${f.theme}] ${f.label}: ${f.ratio.toFixed(2)}:1 < ${f.minRatio.toFixed(1)}:1 (${f.sourceFile})`,
+      );
+    }
+    process.exitCode = 1;
+    return;
+  }
+
+  console.log(
+    `WCAG 2.1 AA contrast check PASSED: ${results.length}/${results.length} pairs across [${surfaces.join(', ')}]`,
+  );
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  await main();
+}

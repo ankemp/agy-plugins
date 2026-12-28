@@ -1,11 +1,9 @@
-import { existsSync, promises as fsp, statSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
-  resolveGitRepoRoot,
   resolveGitRepoRootAsync,
   sha256Prefix,
-  tryRealpath,
   withFileLock,
   workspaceUriToPath,
   writeJsonAtomicAsync,
@@ -29,10 +27,6 @@ export class NotFoundError extends Error {
     this.name = 'NotFoundError';
     this.code = 'NOT_FOUND';
   }
-}
-
-function safeRealpath(targetPath) {
-  return tryRealpath(targetPath, resolve(targetPath));
 }
 
 function isLocalHostname(host) {
@@ -123,29 +117,6 @@ function parseWorkspaceInput(workspaceInput) {
     }
     throw new ValidationError('Unsupported workspace URI scheme');
   }
-}
-
-/**
- * Resolve a workspace URI or filesystem path to a canonical repository key.
- * Linked Git worktrees resolve to the shared main repository root.
- */
-export function resolveProject(workspaceInput) {
-  const fsPath = parseWorkspaceInput(workspaceInput);
-
-  let dir = safeRealpath(fsPath);
-  try {
-    if (existsSync(dir) && statSync(dir).isFile()) {
-      dir = dirname(dir);
-    }
-  } catch {
-    // Keep resolved path if stat fails.
-  }
-
-  const canonicalPath = resolveGitRepoRoot(dir) || dir;
-  const projectKey = sha256Prefix(canonicalPath, 16);
-  const displayName = basename(canonicalPath) || canonicalPath;
-
-  return { projectKey, canonicalPath, displayName };
 }
 
 const pendingProjectResolutions = new Map();
@@ -895,7 +866,6 @@ export function createStore(options = {}) {
 
   return {
     dataDir,
-    resolveProject,
     resolveProjectAsync,
 
     async getScratchpad(workspaceUri) {
@@ -909,6 +879,17 @@ export function createStore(options = {}) {
       }
       return mutateProject(workspaceUri, (pad) => {
         pad.notes = notes;
+      });
+    },
+
+    async appendNotes(workspaceUri, text) {
+      if (typeof text !== 'string') {
+        throw new ValidationError('text must be a string');
+      }
+      return mutateProject(workspaceUri, (pad) => {
+        const existing = pad.notes || '';
+        pad.notes =
+          existing.length > 0 && text.length > 0 ? `${existing}\n\n${text}` : existing || text;
       });
     },
 
