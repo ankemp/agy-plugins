@@ -1112,3 +1112,52 @@ test('18. hardened board invariants: 1-lane setDoneLane, 2-lane deleteLane promo
   );
   assert.equal(loaded.board.lanes.length, 3);
 });
+
+test('appendNotes preserves separator semantics, validates input, and serializes concurrent appends without lost updates', async (t) => {
+  const root = makeTempDir('agy-todo-append-notes-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const wsDir = join(root, 'repo');
+  mkdirSync(wsDir, { recursive: true });
+  const uri = pathToFileURL(wsDir).href;
+
+  const store = createStore({ dataDir });
+
+  // Non-string text rejected
+  await assert.rejects(
+    () => store.appendNotes(uri, 123),
+    (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+  );
+
+  // Empty initial + empty text stays empty
+  const emptyPad = await store.appendNotes(uri, '');
+  assert.equal(emptyPad.notes, '');
+
+  // Empty initial + non-empty sets notes without leading separator
+  const firstPad = await store.appendNotes(uri, 'First line');
+  assert.equal(firstPad.notes, 'First line');
+
+  // Existing + empty text preserves existing without trailing separator
+  const unchangedPad = await store.appendNotes(uri, '');
+  assert.equal(unchangedPad.notes, 'First line');
+
+  // Existing + non-empty joins with \n\n
+  const secondPad = await store.appendNotes(uri, 'Second line');
+  assert.equal(secondPad.notes, 'First line\n\nSecond line');
+
+  // Concurrent appends across two store instances preserve both strings
+  const storeA = createStore({ dataDir });
+  const storeB = createStore({ dataDir });
+  await Promise.all([
+    storeA.appendNotes(uri, 'Concurrent A'),
+    storeB.appendNotes(uri, 'Concurrent B'),
+  ]);
+
+  const finalPad = await store.getScratchpad(uri);
+  const parts = finalPad.notes.split('\n\n');
+  assert.equal(parts.length, 4);
+  assert.equal(parts[0], 'First line');
+  assert.equal(parts[1], 'Second line');
+  assert.equal(parts.includes('Concurrent A'), true);
+  assert.equal(parts.includes('Concurrent B'), true);
+});

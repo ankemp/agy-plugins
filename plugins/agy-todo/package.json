@@ -12,7 +12,7 @@
     "format:check": "biome format .",
     "build": "node scripts/build.mjs",
     "test": "node --test sidecars/panel/test/*.test.mjs",
-    "validate": "node scripts/validate.mjs",
+    "validate": "node scripts/validate.mjs && node ../../scripts/check-contrast.mjs --surface sidecar",
     "release": "node ../../scripts/release-plugin.mjs",
     "dev": "node scripts/build.mjs --watch",
     "preview": "node scripts/preview.mjs"

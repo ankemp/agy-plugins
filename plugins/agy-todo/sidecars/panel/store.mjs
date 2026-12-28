@@ -862,6 +862,17 @@ export function createStore(options = {}) {
       });
     },
 
+    async appendNotes(workspaceUri, text) {
+      if (typeof text !== 'string') {
+        throw new ValidationError('text must be a string');
+      }
+      return mutateProject(workspaceUri, (pad) => {
+        const existing = pad.notes || '';
+        pad.notes =
+          existing.length > 0 && text.length > 0 ? `${existing}\n\n${text}` : existing || text;
+      });
+    },
+
     async addTodo(workspaceUri, text, opts) {
       const cleanText = requireNonEmptyString(text, 'Todo text');
       let cleanDescription = '';

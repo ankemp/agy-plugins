@@ -366,21 +366,18 @@
   background: color-mix(in srgb, var(--ui-primary) 82%, #000 18%);
 }
 
-.btn-ghost,
-.ghost-btn {
+.btn-ghost {
   border-color: transparent;
   background: transparent;
   color: var(--ui-fg-muted);
 }
 
-.btn-ghost:not(:disabled):hover,
-.ghost-btn:not(:disabled):hover {
+.btn-ghost:not(:disabled):hover {
   color: var(--ui-fg);
   background: var(--ui-hover);
 }
 
-.btn-ghost:not(:disabled):active,
-.ghost-btn:not(:disabled):active {
+.btn-ghost:not(:disabled):active {
   background: var(--ui-press);
 }
 

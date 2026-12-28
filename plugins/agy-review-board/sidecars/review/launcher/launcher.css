@@ -505,11 +505,3 @@ html.launcher-unfocused .live-dot::after {
   font-size: var(--text-xs);
   color: var(--ui-fg-muted);
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .animate-shimmer-text {
-    -webkit-mask-image: none;
-    mask-image: none;
-    color: var(--ui-fg-muted);
-  }
-}

@@ -134,7 +134,7 @@ test('styles.css supports data-theme="dark" and scopes OS dark fallback to :root
     'Expected @media (prefers-color-scheme: dark) scoped to :root:not([data-theme="light"])',
   );
   assert.match(css, /--ui-success:\s*#63984f/, 'Expected light --ui-success hue');
-  assert.match(css, /--ui-warning:\s*#bca136/, 'Expected light --ui-warning hue');
+  assert.match(css, /--ui-warning:\s*#9a7b0a/, 'Expected light --ui-warning hue');
   assert.match(css, /--ui-success:\s*#7aae66/, 'Expected dark --ui-success hue');
   assert.match(css, /--ui-warning:\s*#cab43e/, 'Expected dark --ui-warning hue');
 });
