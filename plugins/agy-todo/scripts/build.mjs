@@ -38,6 +38,15 @@ export async function build() {
       minify: true,
       banner: '/* Built CodeMirror 6 + Lezer Markdown bundle for AGY Todo. */',
     }),
+    bundleBrowserEntry({
+      entryPoint: path.join(pluginRoot, 'sidecars/panel/board-schema.mjs'),
+      outfile: path.join(outDir, 'sidecars/panel/public/vendor/board-schema.js'),
+      format: 'iife',
+      globalName: 'AGYTodoBoardSchema',
+      target: ['es2020'],
+      minify: true,
+      banner: '/* Built shared board schema bundle for AGY Todo. */',
+    }),
   ]);
 
   // Copy static assets (excluding any legacy vendor directory)

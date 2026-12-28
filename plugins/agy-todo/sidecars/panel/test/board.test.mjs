@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import * as boardSchema from '../board-schema.mjs';
 
 const publicDir = join(import.meta.dirname, '..', 'public');
 const boardPath = join(publicDir, 'board.js');
@@ -12,7 +13,7 @@ const loadHelpers = vm.runInThisContext(
   `(function (window, globalThis) {\n${readFileSync(helpersPath, 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
   { filename: 'public/helpers.js' },
 );
-const helpersTarget = {};
+const helpersTarget = { AGYTodoBoardSchema: boardSchema };
 const helpers = loadHelpers(helpersTarget, helpersTarget);
 
 const loadBoard = vm.runInThisContext(

@@ -57,6 +57,7 @@ export function assertBuiltBundle(publicDir = BUILT_PUBLIC_DIR) {
   const requiredAssets = [
     path.join(publicDir, 'vendor', 'cm6-bundle.js'),
     path.join(publicDir, 'vendor', 'sidecar-ui.js'),
+    path.join(publicDir, 'vendor', 'board-schema.js'),
     path.join(publicDir, 'board.js'),
   ];
   for (const assetPath of requiredAssets) {
