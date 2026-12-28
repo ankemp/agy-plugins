@@ -202,7 +202,7 @@
   line-height: 1.45;
   color: var(--ui-fg-2);
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   max-height: 220px;
   overflow-y: auto;
 }

@@ -63,7 +63,8 @@ Run checks through `pnpm nx` so builds and caches stay consistent:
   NX_NO_CLOUD=true pnpm nx run-many -t lint,format:check --output-style=stream && pnpm exec biome check scripts
   NX_NO_CLOUD=true AGY_SKIP_CLI_VALIDATE=1 pnpm nx affected -t typecheck,build,test,validate --base=origin/main
   ```
-  Switch `affected` to `run-many` whenever editing root configs (`nx.json`, `biome.json`, `tsconfig.base.json`, `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`).
+  CI runs `pnpm nx run-many -t typecheck,build,test,validate --output-style=stream` on `main` pushes and `pnpm nx affected` on pull requests. Switch `affected` to `run-many` locally whenever editing root configs (`nx.json`, `biome.json`, `tsconfig.base.json`, `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`).
+  CI runs the `verify` job on both `ubuntu-latest` and `macos-latest` (with lint, format, and `@agy/site` checks scoped to Linux).
 
 ---
 

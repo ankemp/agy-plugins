@@ -323,46 +323,87 @@ export function createMutationHandlers({
   formatBytes,
   parsePurgeAmount,
 }) {
-  async function handlePruneMissingEnv(project, env) {
-    const key = `prune-env:${project.id}:${env.id}`;
-    state.busyKey = key;
+  async function handleMtimeConflict({ clearInlineConfirm = false } = {}) {
+    if (clearInlineConfirm) {
+      state.inlineConfirm = null;
+    }
+    state.error = 'Project JSON was modified externally. Refreshed latest state — please retry.';
+    await fetchState({ silent: true, preserveError: true });
+  }
+
+  async function runMutation(
+    {
+      busyKey,
+      fallbackError,
+      manageModal = false,
+      focusModalCancelOnOpen = false,
+      refreshOnError = false,
+    },
+    task,
+  ) {
+    const hadModal = manageModal && Boolean(state.modal);
+    let keepModalOpen = false;
+    state.busyKey = busyKey;
     state.error = null;
     render();
 
     try {
-      const res = await callServerTool({
-        name: 'app_prune_orphans',
-        arguments: {
-          mode: 'missing-env',
-          projectId: project.id,
-          envId: env.id,
-          expectedMtimeMs: project.mtimeMs,
+      await task({
+        keepModalOpen: () => {
+          keepModalOpen = true;
         },
       });
-      const sc = res?.structuredContent || {};
-      if (sc.error === 'MTIME_CONFLICT') {
-        state.error =
-          'Project JSON was modified externally. Refreshed latest state — please retry.';
-        await fetchState({ silent: true, preserveError: true });
-        return;
-      }
-      if (res?.isError || !sc.ok) {
-        state.error = sc.error || res?.content?.[0]?.text || 'Failed to prune missing environment';
-        return;
-      }
-      addBranchErrors(sc.branchDeleteErrors);
-      state.data = reconcilePruneMissingEnv(state.data, {
-        projectId: project.id,
-        envId: env.id,
-        newMtimeMs: sc.newMtimeMs,
-      });
-      showToast(`Pruned missing environment '${env.name}'.`);
     } catch (err) {
-      state.error = err?.message || 'Failed to prune missing environment';
+      state.error = err?.message || fallbackError;
+      if (refreshOnError) {
+        await fetchState({ silent: true, preserveError: true });
+      }
     } finally {
       state.busyKey = null;
       render();
+      if (hadModal && !keepModalOpen) {
+        closeModal();
+      } else if (focusModalCancelOnOpen && state.modal) {
+        focusModalCancel();
+      }
     }
+  }
+
+  async function handlePruneMissingEnv(project, env) {
+    await runMutation(
+      {
+        busyKey: `prune-env:${project.id}:${env.id}`,
+        fallbackError: 'Failed to prune missing environment',
+      },
+      async () => {
+        const res = await callServerTool({
+          name: 'app_prune_orphans',
+          arguments: {
+            mode: 'missing-env',
+            projectId: project.id,
+            envId: env.id,
+            expectedMtimeMs: project.mtimeMs,
+          },
+        });
+        const sc = res?.structuredContent || {};
+        if (sc.error === 'MTIME_CONFLICT') {
+          await handleMtimeConflict();
+          return;
+        }
+        if (res?.isError || !sc.ok) {
+          state.error =
+            sc.error || res?.content?.[0]?.text || 'Failed to prune missing environment';
+          return;
+        }
+        addBranchErrors(sc.branchDeleteErrors);
+        state.data = reconcilePruneMissingEnv(state.data, {
+          projectId: project.id,
+          envId: env.id,
+          newMtimeMs: sc.newMtimeMs,
+        });
+        showToast(`Pruned missing environment '${env.name}'.`);
+      },
+    );
   }
 
   async function submitDeleteEnvironment({
@@ -374,74 +415,84 @@ export function createMutationHandlers({
     deleteBranch,
     triggerEl = null,
   }) {
-    const key = `del-env:${projectId}:${envId}`;
-    const hadModal = Boolean(state.modal);
-    let shouldCloseModal = false;
-    state.busyKey = key;
-    state.error = null;
-    render();
-
-    try {
-      const res = await callServerTool({
-        name: 'app_delete_environment',
-        arguments: {
-          projectId,
-          envId,
-          expectedMtimeMs,
-          force: Boolean(force),
-          deleteBranch: Boolean(deleteBranch),
-        },
-      });
-      const sc = res?.structuredContent || {};
-
-      if (sc.error === 'MTIME_CONFLICT') {
-        shouldCloseModal = hadModal;
-        state.inlineConfirm = null;
-        state.error =
-          'Project JSON was modified externally. Refreshed latest state — please retry.';
-        await fetchState({ silent: true, preserveError: true });
-        return;
-      }
-
-      if (sc.requiresForce) {
-        const project = state.data?.projects?.find((p) => p.id === projectId);
-        const env = project?.environments?.find((e) => e.id === envId);
-        state.busyKey = null;
-        openModal(
-          {
-            kind: 'env',
+    await runMutation(
+      {
+        busyKey: `del-env:${projectId}:${envId}`,
+        fallbackError: `Failed to delete environment '${envName}'.`,
+        manageModal: true,
+        focusModalCancelOnOpen: true,
+      },
+      async ({ keepModalOpen }) => {
+        const res = await callServerTool({
+          name: 'app_delete_environment',
+          arguments: {
             projectId,
             envId,
-            projectName: project?.name || '',
-            envName: envName || env?.name || envId,
             expectedMtimeMs,
-            worktrees: sc.worktrees || env?.worktrees || [],
+            force: Boolean(force),
             deleteBranch: Boolean(deleteBranch),
           },
-          triggerEl,
-        );
-        return;
-      }
-
-      addBranchErrors(sc.branchDeleteErrors);
-
-      if (res?.isError || (!sc.ok && !sc.jsonUpdated)) {
-        shouldCloseModal = hadModal;
-        state.error =
-          sc.error || res?.content?.[0]?.text || `Failed to delete environment '${envName}'.`;
-        return;
-      }
-
-      shouldCloseModal = hadModal;
-      state.inlineConfirm = null;
-
-      if (sc.ok && sc.envRemoved) {
-        state.data = reconcileDeleteEnvironment(state.data, {
-          projectId,
-          envId,
-          newMtimeMs: sc.newMtimeMs,
         });
-        if (sc.branchDeleteErrors?.length) {
+        const sc = res?.structuredContent || {};
+
+        if (sc.error === 'MTIME_CONFLICT') {
+          await handleMtimeConflict({ clearInlineConfirm: true });
+          return;
+        }
+
+        if (sc.requiresForce) {
+          const project = state.data?.projects?.find((p) => p.id === projectId);
+          const env = project?.environments?.find((e) => e.id === envId);
+          state.busyKey = null;
+          keepModalOpen();
+          openModal(
+            {
+              kind: 'env',
+              projectId,
+              envId,
+              projectName: project?.name || '',
+              envName: envName || env?.name || envId,
+              expectedMtimeMs,
+              worktrees: sc.worktrees || env?.worktrees || [],
+              deleteBranch: Boolean(deleteBranch),
+            },
+            triggerEl,
+          );
+          return;
+        }
+
+        addBranchErrors(sc.branchDeleteErrors);
+
+        if (res?.isError || (!sc.ok && !sc.jsonUpdated)) {
+          state.error =
+            sc.error || res?.content?.[0]?.text || `Failed to delete environment '${envName}'.`;
+          return;
+        }
+
+        state.inlineConfirm = null;
+
+        if (sc.ok && sc.envRemoved) {
+          state.data = reconcileDeleteEnvironment(state.data, {
+            projectId,
+            envId,
+            newMtimeMs: sc.newMtimeMs,
+          });
+          if (sc.branchDeleteErrors?.length) {
+            showToast(
+              `Removed environment '${envName}'; branch deletion needs attention.`,
+              'warning',
+            );
+          } else {
+            showToast(`Deleted environment '${envName}'.`);
+          }
+          return;
+        }
+
+        if (!sc.ok && sc.error) {
+          state.error = `Partial failure: ${sc.error}`;
+        } else if (!sc.ok) {
+          state.error = `Partial failure deleting environment '${envName}'.`;
+        } else if (sc.branchDeleteErrors?.length) {
           showToast(
             `Removed environment '${envName}'; branch deletion needs attention.`,
             'warning',
@@ -449,31 +500,9 @@ export function createMutationHandlers({
         } else {
           showToast(`Deleted environment '${envName}'.`);
         }
-        return;
-      }
-
-      if (!sc.ok && sc.error) {
-        state.error = `Partial failure: ${sc.error}`;
-      } else if (!sc.ok) {
-        state.error = `Partial failure deleting environment '${envName}'.`;
-      } else if (sc.branchDeleteErrors?.length) {
-        showToast(`Removed environment '${envName}'; branch deletion needs attention.`, 'warning');
-      } else {
-        showToast(`Deleted environment '${envName}'.`);
-      }
-      await fetchState({ silent: true, preserveError: true });
-    } catch (err) {
-      shouldCloseModal = hadModal;
-      state.error = err?.message || `Failed to delete environment '${envName}'.`;
-    } finally {
-      state.busyKey = null;
-      render();
-      if (shouldCloseModal) {
-        closeModal();
-      } else if (state.modal) {
-        focusModalCancel();
-      }
-    }
+        await fetchState({ silent: true, preserveError: true });
+      },
+    );
   }
 
   async function submitDeleteUnreferencedWorktree({
@@ -482,112 +511,98 @@ export function createMutationHandlers({
     deleteBranch,
     triggerEl = null,
   }) {
-    const key = `del-orphan:${worktree.path}`;
-    const hadModal = Boolean(state.modal);
-    let shouldCloseModal = false;
-    state.busyKey = key;
-    state.error = null;
-    render();
-
-    try {
-      const res = await callServerTool({
-        name: 'app_prune_orphans',
-        arguments: {
-          mode: 'unreferenced-worktree',
-          worktreePath: worktree.path,
-          force: Boolean(force),
-          deleteBranch: Boolean(deleteBranch),
-        },
-      });
-      const sc = res?.structuredContent || {};
-
-      if (sc.requiresForce) {
-        state.busyKey = null;
-        openModal(
-          {
-            kind: 'unreferenced',
-            worktree: { ...worktree, ...(sc.status || {}) },
+    await runMutation(
+      {
+        busyKey: `del-orphan:${worktree.path}`,
+        fallbackError: 'Failed to remove unreferenced worktree',
+        manageModal: true,
+        focusModalCancelOnOpen: true,
+      },
+      async ({ keepModalOpen }) => {
+        const res = await callServerTool({
+          name: 'app_prune_orphans',
+          arguments: {
+            mode: 'unreferenced-worktree',
+            worktreePath: worktree.path,
+            force: Boolean(force),
             deleteBranch: Boolean(deleteBranch),
           },
-          triggerEl,
-        );
-        return;
-      }
+        });
+        const sc = res?.structuredContent || {};
 
-      addBranchErrors(sc.branchDeleteErrors);
+        if (sc.requiresForce) {
+          state.busyKey = null;
+          keepModalOpen();
+          openModal(
+            {
+              kind: 'unreferenced',
+              worktree: { ...worktree, ...(sc.status || {}) },
+              deleteBranch: Boolean(deleteBranch),
+            },
+            triggerEl,
+          );
+          return;
+        }
 
-      if (res?.isError || !sc.ok) {
-        shouldCloseModal = hadModal;
-        state.error =
-          sc.error || res?.content?.[0]?.text || 'Failed to remove unreferenced worktree';
-        return;
-      }
+        addBranchErrors(sc.branchDeleteErrors);
 
-      shouldCloseModal = hadModal;
-      state.inlineConfirm = null;
-      state.data = reconcileDeleteUnreferencedWorktree(state.data, {
-        worktreePath: worktree.path,
-      });
-      const label = `${worktree.repoDirName}/${worktree.envDirName}`;
-      if (sc.branchDeleteErrors?.length) {
-        showToast(`Removed worktree '${label}'; branch deletion needs attention.`, 'warning');
-      } else {
-        showToast(`Removed unreferenced worktree '${label}'.`);
-      }
-    } catch (err) {
-      shouldCloseModal = hadModal;
-      state.error = err?.message || 'Failed to remove unreferenced worktree';
-    } finally {
-      state.busyKey = null;
-      render();
-      if (shouldCloseModal) {
-        closeModal();
-      } else if (state.modal) {
-        focusModalCancel();
-      }
-    }
+        if (res?.isError || !sc.ok) {
+          state.error =
+            sc.error || res?.content?.[0]?.text || 'Failed to remove unreferenced worktree';
+          return;
+        }
+
+        state.inlineConfirm = null;
+        state.data = reconcileDeleteUnreferencedWorktree(state.data, {
+          worktreePath: worktree.path,
+        });
+        const label = `${worktree.repoDirName}/${worktree.envDirName}`;
+        if (sc.branchDeleteErrors?.length) {
+          showToast(`Removed worktree '${label}'; branch deletion needs attention.`, 'warning');
+        } else {
+          showToast(`Removed unreferenced worktree '${label}'.`);
+        }
+      },
+    );
   }
 
   async function handleCleanupCruft(backupPaths, emptyDirPaths) {
     if (backupPaths.length === 0 && emptyDirPaths.length === 0) return;
-    state.busyKey = 'cleanup-cruft';
-    state.error = null;
-    render();
+    await runMutation(
+      {
+        busyKey: 'cleanup-cruft',
+        fallbackError: 'Failed to clean cruft items',
+      },
+      async () => {
+        const res = await callServerTool({
+          name: 'app_cleanup_cruft',
+          arguments: {
+            backupPaths,
+            emptyDirPaths,
+          },
+        });
+        const sc = res?.structuredContent || {};
+        if (res?.isError) {
+          state.error = sc.error || res?.content?.[0]?.text || 'Failed to clean cruft items';
+          return;
+        }
 
-    try {
-      const res = await callServerTool({
-        name: 'app_cleanup_cruft',
-        arguments: {
-          backupPaths,
-          emptyDirPaths,
-        },
-      });
-      const sc = res?.structuredContent || {};
-      if (res?.isError) {
-        state.error = sc.error || res?.content?.[0]?.text || 'Failed to clean cruft items';
-        return;
-      }
+        const deleted = Array.isArray(sc.deleted) ? sc.deleted : [];
+        const deletedCount = deleted.length;
+        const errors = Array.isArray(sc.errors) ? sc.errors : [];
+        if (errors.length > 0) {
+          state.error = `Cleaned ${deletedCount} item(s), with ${errors.length} error(s): ${errors
+            .map((e) => e.message)
+            .join('; ')}`;
+          await fetchState({ silent: true, preserveError: true });
+          return;
+        }
 
-      const deleted = Array.isArray(sc.deleted) ? sc.deleted : [];
-      const deletedCount = deleted.length;
-      const errors = Array.isArray(sc.errors) ? sc.errors : [];
-      if (errors.length > 0) {
-        state.error = `Cleaned ${deletedCount} item(s), with ${errors.length} error(s): ${errors
-          .map((e) => e.message)
-          .join('; ')}`;
-        await fetchState({ silent: true, preserveError: true });
-        return;
-      }
-
-      state.data = reconcileCleanupCruft(state.data, { deleted });
-      syncCruftSelections(state.data?.cruft);
-      showToast(`Cleaned ${deletedCount} cruft item(s).`);
-    } catch (err) {
-      state.error = err?.message || 'Failed to clean cruft items';
-    } finally {
-      state.busyKey = null;
-      render();
-    }
+        state.data = reconcileCleanupCruft(state.data, { deleted });
+        syncCruftSelections(state.data?.cruft);
+        showToast(`Cleaned ${deletedCount} cruft item(s).`);
+      },
+    );
   }
 
   async function submitPurgeArchived(project, amount, unit) {
@@ -597,66 +612,55 @@ export function createMutationHandlers({
       return;
     }
 
-    const key = `purge:${project.id}`;
-    const hadModal = Boolean(state.modal);
-    let shouldCloseModal = false;
-    state.busyKey = key;
-    state.error = null;
-    render();
+    await runMutation(
+      {
+        busyKey: `purge:${project.id}`,
+        fallbackError: 'Failed to purge archived conversations',
+        manageModal: true,
+        refreshOnError: true,
+      },
+      async () => {
+        const res = await callServerTool({
+          name: 'app_purge_archived_chats',
+          arguments: {
+            projectId: project.id,
+            amount: parsedAmount,
+            unit,
+            dryRun: false,
+          },
+        });
+        const sc = res?.structuredContent || {};
+        const errorMsgs = Array.isArray(sc.errors)
+          ? sc.errors.map((e) => e?.message).filter(Boolean)
+          : [];
 
-    try {
-      const res = await callServerTool({
-        name: 'app_purge_archived_chats',
-        arguments: {
-          projectId: project.id,
-          amount: parsedAmount,
-          unit,
-          dryRun: false,
-        },
-      });
-      const sc = res?.structuredContent || {};
-      const errorMsgs = Array.isArray(sc.errors)
-        ? sc.errors.map((e) => e?.message).filter(Boolean)
-        : [];
+        if (res?.isError || !sc.ok || errorMsgs.length > 0) {
+          const deletedCount = sc.deletedCount ?? 0;
+          const freedBytes = sc.freedBytes ?? 0;
+          state.error =
+            errorMsgs.length > 0
+              ? deletedCount > 0
+                ? `Purged ${deletedCount} archived conversation(s) (${formatBytes(freedBytes)} freed), with ${errorMsgs.length} error(s): ${errorMsgs.join('; ')}`
+                : `Failed to purge archived conversations: ${errorMsgs.join('; ')}`
+              : sc.error || res?.content?.[0]?.text || 'Failed to purge archived conversations';
+          await fetchState({ silent: true, preserveError: true });
+          return;
+        }
 
-      shouldCloseModal = hadModal;
-
-      if (res?.isError || !sc.ok || errorMsgs.length > 0) {
         const deletedCount = sc.deletedCount ?? 0;
         const freedBytes = sc.freedBytes ?? 0;
-        state.error =
-          errorMsgs.length > 0
-            ? deletedCount > 0
-              ? `Purged ${deletedCount} archived conversation(s) (${formatBytes(freedBytes)} freed), with ${errorMsgs.length} error(s): ${errorMsgs.join('; ')}`
-              : `Failed to purge archived conversations: ${errorMsgs.join('; ')}`
-            : sc.error || res?.content?.[0]?.text || 'Failed to purge archived conversations';
-        await fetchState({ silent: true, preserveError: true });
-        return;
-      }
-
-      const deletedCount = sc.deletedCount ?? 0;
-      const freedBytes = sc.freedBytes ?? 0;
-      state.data = reconcilePurgeArchived(state.data, {
-        projectId: project.id,
-        cutoffMs: sc.cutoffMs,
-        deletedCount,
-        freedBytes,
-      });
-      showToast(
-        `Purged ${deletedCount} archived conversation(s) (${formatBytes(freedBytes)} freed).`,
-        'success',
-      );
-    } catch (err) {
-      shouldCloseModal = hadModal;
-      state.error = err?.message || 'Failed to purge archived conversations';
-      await fetchState({ silent: true, preserveError: true });
-    } finally {
-      state.busyKey = null;
-      render();
-      if (shouldCloseModal) {
-        closeModal();
-      }
-    }
+        state.data = reconcilePurgeArchived(state.data, {
+          projectId: project.id,
+          cutoffMs: sc.cutoffMs,
+          deletedCount,
+          freedBytes,
+        });
+        showToast(
+          `Purged ${deletedCount} archived conversation(s) (${formatBytes(freedBytes)} freed).`,
+          'success',
+        );
+      },
+    );
   }
 
   return {

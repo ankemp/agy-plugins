@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { normalizeRepoKey } from '../sidecars/review/lib/env.mjs';
 import { createStateStore, renderRoundMarkdown } from '../sidecars/review/lib/state.mjs';
+import { buildRoundMarkdownPreview } from '../sidecars/review/shared/round-markdown.mjs';
 
 function listFilesRecursive(dir) {
   if (!fs.existsSync(dir)) return [];
@@ -420,6 +421,126 @@ describe('state.mjs', () => {
     assert.match(md, /## File-Level Comments[\s\S]*src\/a\.js[\s\S]*Split this module\./);
     assert.match(md, /## Line Comments[\s\S]*src\/z\.js:20-22 \(additions\)/);
     assert.match(md, /````\n```js\nconst a = 1;\n```\n````/);
+  });
+
+  it('sorts multi-comment ties by canonical backend keys ignoring createdAt and matches preview body', () => {
+    const comments = [
+      {
+        id: 'gen-b',
+        filePath: '',
+        side: 'additions',
+        lineNumber: 0,
+        quote: '',
+        body: 'General B (earlier timestamp)',
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        id: 'gen-a',
+        filePath: '',
+        side: 'additions',
+        lineNumber: 0,
+        quote: '',
+        body: 'General A (later timestamp)',
+        createdAt: '2026-01-01T00:00:09Z',
+      },
+      {
+        id: 'file-b',
+        filePath: 'src/a.js',
+        side: 'additions',
+        lineNumber: 0,
+        quote: '',
+        body: 'File B (earlier timestamp)',
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+      {
+        id: 'file-a',
+        filePath: 'src/a.js',
+        side: 'additions',
+        lineNumber: 0,
+        quote: '',
+        body: 'File A (later timestamp)',
+        createdAt: '2026-01-01T00:00:08Z',
+      },
+      {
+        id: 'line-range',
+        filePath: 'src/b.js',
+        side: 'additions',
+        lineNumber: 10,
+        endLineNumber: 12,
+        quote: 'range()',
+        body: 'Line 10-12 additions (earliest timestamp)',
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        id: 'line-del',
+        filePath: 'src/b.js',
+        side: 'deletions',
+        lineNumber: 10,
+        quote: 'old()',
+        body: 'Line 10 deletions (early timestamp)',
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+      {
+        id: 'line-add-b',
+        filePath: 'src/b.js',
+        side: 'additions',
+        lineNumber: 10,
+        quote: 'newB()',
+        body: 'Line 10 additions B (mid timestamp)',
+        createdAt: '2026-01-01T00:00:03Z',
+      },
+      {
+        id: 'line-add-a',
+        filePath: 'src/b.js',
+        side: 'additions',
+        lineNumber: 10,
+        quote: 'newA()',
+        body: 'Line 10 additions A (latest timestamp)',
+        createdAt: '2026-01-01T00:00:09Z',
+      },
+    ];
+
+    const generalNote = 'Verify ordering parity.';
+    const roundMd = renderRoundMarkdown({
+      round: {
+        roundId: 'round-4',
+        index: 4,
+        createdAt: '2026-12-23T12:00:00.000Z',
+        mode: 'quick-fix',
+        preReviewSha: 'deadbeef',
+      },
+      repoRoot: targetRepo,
+      branch,
+      comments,
+      generalNote,
+    });
+    const previewMd = buildRoundMarkdownPreview({ comments, generalNote });
+
+    assert.equal(store.renderRoundMarkdown, renderRoundMarkdown);
+    assert.ok(roundMd.endsWith('\n'));
+    assert.ok(!previewMd.endsWith('\n'));
+
+    const bodyMarker = `- **Comments:** ${comments.length}`;
+    const roundBody = roundMd.slice(roundMd.indexOf(bodyMarker));
+    const previewBody = previewMd.slice(previewMd.indexOf(bodyMarker));
+    assert.equal(roundBody, `${previewBody}\n`);
+
+    const expectedOrder = [
+      '- General A (later timestamp)',
+      '- General B (earlier timestamp)',
+      '- File A (later timestamp)',
+      '- File B (earlier timestamp)',
+      'Line 10 additions A (latest timestamp)',
+      'Line 10 additions B (mid timestamp)',
+      'Line 10 deletions (early timestamp)',
+      'Line 10-12 additions (earliest timestamp)',
+    ];
+    let prevIdx = -1;
+    for (const marker of expectedOrder) {
+      const idx = previewMd.indexOf(marker);
+      assert.ok(idx > prevIdx, `Expected "${marker}" to appear after previous item`);
+      prevIdx = idx;
+    }
   });
 
   it('does not delete another repo open-rounds entry on round-1 collision in ingestPendingRoundResults or markRoundFailed', () => {

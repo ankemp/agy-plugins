@@ -1026,6 +1026,23 @@
         }
       });
 
+      function runModalAction(action) {
+        setModalBusy(true);
+        const currentState = modalState;
+        invokeAction(action)
+          .then(() => {
+            if (modalState === currentState) {
+              closeCardModal();
+            }
+          })
+          .catch((err) => {
+            if (modalState === currentState) {
+              setModalBusy(false);
+            }
+            notifyToast(extractErrorMessage(err));
+          });
+      }
+
       saveBtn.addEventListener('click', () => {
         if (saving || !onUpdateCard) {
           return;
@@ -1050,40 +1067,14 @@
         if (nextLaneId !== currentLaneId) {
           patch.laneId = nextLaneId;
         }
-        setModalBusy(true);
-        const currentState = modalState;
-        invokeAction(() => onUpdateCard(currentTodo.id, patch))
-          .then(() => {
-            if (modalState === currentState) {
-              closeCardModal();
-            }
-          })
-          .catch((err) => {
-            if (modalState === currentState) {
-              setModalBusy(false);
-            }
-            notifyToast(extractErrorMessage(err));
-          });
+        runModalAction(() => onUpdateCard(currentTodo.id, patch));
       });
 
       deleteBtn.addEventListener('click', () => {
         if (saving || !onDeleteCard) {
           return;
         }
-        setModalBusy(true);
-        const currentState = modalState;
-        invokeAction(() => onDeleteCard(currentTodo.id))
-          .then(() => {
-            if (modalState === currentState) {
-              closeCardModal();
-            }
-          })
-          .catch((err) => {
-            if (modalState === currentState) {
-              setModalBusy(false);
-            }
-            notifyToast(extractErrorMessage(err));
-          });
+        runModalAction(() => onDeleteCard(currentTodo.id));
       });
 
       if (typeof doc.addEventListener === 'function') {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import vm from 'node:vm';
+import * as boardSchema from '../board-schema.mjs';
 
 const panelDir = join(import.meta.dirname, '..');
 const publicDir = join(panelDir, 'public');
@@ -11,7 +12,7 @@ const loadHelpers = vm.runInThisContext(
   `(function (window, globalThis) {\n${readFileSync(join(publicDir, 'helpers.js'), 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
   { filename: 'public/helpers.js' },
 );
-const helpersTarget = {};
+const helpersTarget = { AGYTodoBoardSchema: boardSchema };
 const {
   DEFAULT_BOARD_LANES,
   getEffectiveBoard,
@@ -131,6 +132,49 @@ test('getEffectiveBoard sanitizes invalid mode, empty lanes, duplicates, and ext
   assert.equal(emptyLanes.lanes.length, 4);
 });
 
+test('getEffectiveBoard drops __proto__, constructor, and prototype lane IDs and falls back when none remain', () => {
+  const protoLane = JSON.parse('{"id":"__proto__","title":"Proto","role":"default"}');
+  const mixed = getEffectiveBoard({
+    board: {
+      mode: 'kanban',
+      lanes: [
+        protoLane,
+        { id: 'constructor', title: 'Ctor', role: 'active' },
+        { id: 'prototype', title: 'Prototype', role: 'done' },
+        { id: 'lane_safe', title: 'Safe', role: 'active' },
+      ],
+    },
+  });
+  assert.deepEqual(mixed, {
+    mode: 'kanban',
+    lanes: [{ id: 'lane_safe', title: 'Safe', role: 'default' }],
+  });
+
+  const allForbidden = getEffectiveBoard({
+    board: {
+      mode: 'kanban',
+      lanes: [
+        JSON.parse('{"id":"__proto__","title":"Proto","role":"default"}'),
+        { id: 'constructor', title: 'Ctor', role: 'active' },
+        { id: 'prototype', title: 'Prototype', role: 'done' },
+      ],
+    },
+  });
+  assert.deepEqual(allForbidden, {
+    mode: 'kanban',
+    lanes: [
+      { id: 'lane_todo', title: 'To Do', role: 'default' },
+      { id: 'lane_in_progress', title: 'In Progress', role: 'active' },
+      { id: 'lane_review', title: 'Review', role: 'active' },
+      { id: 'lane_done', title: 'Done', role: 'done' },
+    ],
+  });
+
+  assert.equal(boardSchema.sanitizeBoard(null), null);
+  assert.equal(boardSchema.sanitizeBoard(undefined), null);
+  assert.equal(boardSchema.sanitizeBoard([]), null);
+});
+
 test('resolveTodoLaneId handles exact, legacy, orphaned, and done-lane fallback cases', () => {
   const lanes = [
     { id: 'l_backlog', title: 'Backlog', role: 'active' },
@@ -214,7 +258,7 @@ test('groupTodosByLane safely handles __proto__ lane ID without mutating prototy
   const grouped = groupTodosByLane(todos, lanes);
 
   assert.equal(Object.getPrototypeOf(grouped), Object.prototype);
-  assert.equal(Object.prototype.hasOwnProperty.call(grouped, '__proto__'), true);
+  assert.equal(Object.hasOwn(grouped, '__proto__'), true);
   assert.deepEqual(
     grouped['__proto__'].map((t) => t.id),
     ['p1'],

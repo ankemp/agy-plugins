@@ -4,12 +4,25 @@
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(root);
   } else {
-    root.AGYTodoHelpers = factory();
+    root.AGYTodoHelpers = factory(root);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (root) {
   'use strict';
+
+  const boardSchema = root && root.AGYTodoBoardSchema;
+  if (!boardSchema) {
+    throw new Error('AGYTodoBoardSchema must be loaded before helpers.js');
+  }
+  const {
+    DEFAULT_BOARD_LANES,
+    findDefaultLane,
+    findDoneLane,
+    isPlainObject,
+    getEffectiveBoard,
+    resolveTodoLaneId,
+  } = boardSchema;
 
   const HTML_ESCAPE_MAP = {
     '&': '&amp;',
@@ -48,114 +61,6 @@
       }
     }
     return { open, done };
-  }
-
-  const DEFAULT_BOARD_LANES = Object.freeze([
-    Object.freeze({ id: 'lane_todo', title: 'To Do', role: 'default' }),
-    Object.freeze({ id: 'lane_in_progress', title: 'In Progress', role: 'active' }),
-    Object.freeze({ id: 'lane_review', title: 'Review', role: 'active' }),
-    Object.freeze({ id: 'lane_done', title: 'Done', role: 'done' }),
-  ]);
-
-  const VALID_LANE_ROLES = new Set(['default', 'active', 'done']);
-
-  function isPlainObject(value) {
-    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-  }
-
-  function cloneDefaultLanes() {
-    return DEFAULT_BOARD_LANES.map((lane) => ({
-      id: lane.id,
-      title: lane.title,
-      role: lane.role,
-    }));
-  }
-
-  function findDefaultLane(lanes) {
-    return (
-      lanes.find((lane) => lane.role === 'default') ||
-      lanes.find((lane) => lane.role !== 'done') ||
-      lanes[0]
-    );
-  }
-
-  function findDoneLane(lanes) {
-    return lanes.find((lane) => lane.role === 'done') || null;
-  }
-
-  /**
-   * Returns a sanitized, non-mutating board configuration for a scratchpad.
-   * Falls back to `mode: 'list'` and `DEFAULT_BOARD_LANES` when `board` is absent or invalid.
-   * @param {unknown} scratchpad
-   * @returns {{ mode: 'list' | 'kanban', lanes: Array<{ id: string, title: string, role: string }> }}
-   */
-  function getEffectiveBoard(scratchpad) {
-    const rawBoard =
-      isPlainObject(scratchpad) && isPlainObject(scratchpad.board) ? scratchpad.board : null;
-    if (!rawBoard) {
-      return { mode: 'list', lanes: cloneDefaultLanes() };
-    }
-    const mode = rawBoard.mode === 'kanban' ? 'kanban' : 'list';
-    let lanes = [];
-    if (Array.isArray(rawBoard.lanes)) {
-      const seenIds = new Set();
-      let seenDefault = false;
-      let seenDone = false;
-      for (const entry of rawBoard.lanes) {
-        if (!isPlainObject(entry)) {
-          continue;
-        }
-        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
-        const title = typeof entry.title === 'string' ? entry.title.trim() : '';
-        if (!id || !title || seenIds.has(id)) {
-          continue;
-        }
-        let role = VALID_LANE_ROLES.has(entry.role) ? entry.role : 'active';
-        if (role === 'default') {
-          if (seenDefault) {
-            role = 'active';
-          } else {
-            seenDefault = true;
-          }
-        } else if (role === 'done') {
-          if (seenDone) {
-            role = 'active';
-          } else {
-            seenDone = true;
-          }
-        }
-        seenIds.add(id);
-        lanes.push({ id, title, role });
-      }
-    }
-    if (lanes.length === 0) {
-      lanes = cloneDefaultLanes();
-    } else if (!lanes.some((lane) => lane.role === 'default')) {
-      const fallbackDefault = lanes.find((lane) => lane.role !== 'done') || lanes[0];
-      fallbackDefault.role = 'default';
-    }
-    return { mode, lanes };
-  }
-
-  /**
-   * Resolves a todo's effective lane ID: exact match on `todo.laneId`,
-   * else the `done` lane when `todo.done` is truthy, else the `default`/first lane.
-   * @param {{ laneId?: string, done?: boolean }} todo
-   * @param {Array<{ id: string, role?: string }>} lanes
-   * @returns {string}
-   */
-  function resolveTodoLaneId(todo, lanes) {
-    const laneList = Array.isArray(lanes) && lanes.length > 0 ? lanes : DEFAULT_BOARD_LANES;
-    if (todo && typeof todo.laneId === 'string' && laneList.some((l) => l.id === todo.laneId)) {
-      return todo.laneId;
-    }
-    if (todo && todo.done) {
-      const doneLane = findDoneLane(laneList);
-      if (doneLane) {
-        return doneLane.id;
-      }
-    }
-    return findDefaultLane(laneList).id;
   }
 
   /**
