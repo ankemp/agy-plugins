@@ -129,8 +129,8 @@
             </div>
           </div>
         </form>
-        <ul id="todos-list" class="todos-list"></ul>
-        <div id="todos-board-wrap" class="todos-board-wrap" hidden>
+        <ul id="todos-list" class="todos-list" role="tabpanel" aria-labelledby="todos-mode-list"></ul>
+        <div id="todos-board-wrap" class="todos-board-wrap" role="tabpanel" aria-labelledby="todos-mode-kanban" hidden>
           <div id="todos-lanes-drawer" class="kanban-lanes-drawer" hidden></div>
           <div id="todos-jump-pills" class="kanban-jump-pills"></div>
           <div id="todos-board" class="todos-board-track"></div>
@@ -201,7 +201,7 @@
 
         <div id="files-status" class="files-status" role="status" aria-live="polite" hidden></div>
         <div id="files-drop-hint" class="files-drop-hint" hidden>Drop files here to save</div>
-        <ul id="files-list" class="files-list"></ul>
+        <ul id="files-list" class="files-list" role="tabpanel" aria-labelledby="files-tab-project"></ul>
       </section>
 
       <section id="notes-section" class="notes-section" aria-label="Notes">

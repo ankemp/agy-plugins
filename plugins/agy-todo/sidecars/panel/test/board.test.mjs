@@ -1379,3 +1379,68 @@ test('destroy() with open composer does not trigger redundant board re-render an
   assert.equal(appendCalls, 0);
   assert.equal((h.win._listeners.get('dragend:bub') || []).length, 0);
 });
+
+test('openCardModal sets initial focus, traps Tab/Shift+Tab, and holds focus on modalEl while busy', async () => {
+  let resolveUpdate = null;
+  const h = createMockHarness({
+    onUpdateCard: () =>
+      new Promise((resolve) => {
+        resolveUpdate = resolve;
+      }),
+  });
+  const scratchpad = makeScratchpad();
+  h.controller.render(scratchpad);
+
+  const card = h.boardEl.querySelector('.kanban-card');
+  card.focus();
+  card.click();
+
+  const modalEl = h.doc.body.querySelector('.kanban-modal');
+  assert.ok(modalEl, 'Expected card modal to be mounted');
+  assert.equal(modalEl.getAttribute('tabindex'), '-1');
+
+  const titleInput = modalEl.querySelector('.kanban-modal-title-input');
+  assert.equal(h.doc.activeElement, titleInput, 'Expected titleInput to receive initial focus');
+
+  const focusables = helpers.getFocusableElements(modalEl);
+  assert.ok(focusables.length >= 2, 'Expected multiple focusable controls inside card modal');
+  const firstEl = focusables[0];
+  const lastEl = focusables[focusables.length - 1];
+
+  // Tab from last focusable wraps to first
+  lastEl.focus();
+  const forwardWrap = h.doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false });
+  assert.equal(forwardWrap.defaultPrevented, true);
+  assert.equal(forwardWrap.propagationStopped, true);
+  assert.equal(h.doc.activeElement, firstEl);
+
+  // Shift+Tab from first focusable wraps to last
+  firstEl.focus();
+  const backwardWrap = h.doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true });
+  assert.equal(backwardWrap.defaultPrevented, true);
+  assert.equal(backwardWrap.propagationStopped, true);
+  assert.equal(h.doc.activeElement, lastEl);
+
+  // Trigger Save so setModalBusy(true) disables all controls
+  const saveBtn = lastEl;
+  saveBtn.click();
+  assert.equal(titleInput.disabled, true);
+  assert.equal(saveBtn.disabled, true);
+  assert.deepEqual(helpers.getFocusableElements(modalEl), []);
+
+  // While busy, Tab and Shift+Tab must not escape and must hold focus on modalEl
+  const busyTab = h.doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false });
+  assert.equal(busyTab.defaultPrevented, true);
+  assert.equal(busyTab.propagationStopped, true);
+  assert.equal(h.doc.activeElement, modalEl);
+
+  const busyShiftTab = h.doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true });
+  assert.equal(busyShiftTab.defaultPrevented, true);
+  assert.equal(busyShiftTab.propagationStopped, true);
+  assert.equal(h.doc.activeElement, modalEl);
+
+  // Complete save and ensure modal closes cleanly
+  resolveUpdate();
+  await flushMicrotasks();
+  assert.equal(h.doc.body.querySelector('.kanban-modal'), null);
+});
