@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AgyCatalog } from 'virtual:agy-catalog';
 import { renderPage } from '../render/page';
 import {
+  bindPageHideCleanup,
   buildInstallerCommand,
   detectPlatform,
   getInstallerHref,
@@ -211,5 +212,104 @@ describe('installer helpers', () => {
     todoCheckbox.checked = true;
     todoCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
     expect(mainCmd.textContent).toBe('irm https://ankemp.github.io/agy-plugins/install.ps1 | iex');
+  });
+
+  it('honors explicit installerUrls on mount and across OS and checkbox switches', () => {
+    const root = document.createElement('div');
+    root.innerHTML = renderPage(sampleCatalog, '/agy-plugins/', 'light');
+
+    const cleanup = initInstallerController(root, {
+      baseUrl: '/agy-plugins/',
+      orderedPluginNames: ['agy-review-board', 'agy-todo', 'agy-project-manager'],
+      initialPlatform: 'unix',
+      installerUrls: {
+        unix: 'https://fork.example.test/custom/install.sh',
+        windows: 'https://fork.example.test/custom/install.ps1',
+      },
+    });
+
+    const mainCmd = requireEl<HTMLElement>(root, '[data-installer-command]');
+    const mainCopy = requireEl<HTMLButtonElement>(root, '[data-installer-copy]');
+    const todoCheckbox = requireEl<HTMLInputElement>(root, '[data-plugin-select="agy-todo"]');
+    const winBtn = requireEl<HTMLButtonElement>(
+      root,
+      '#install [data-installer-platform="windows"]',
+    );
+    const todoCmd = requireEl<HTMLElement>(root, '[data-plugin-command="agy-todo"]');
+    const todoCopy = requireEl<HTMLButtonElement>(root, '[data-plugin-copy="agy-todo"]');
+
+    expect(mainCmd.textContent).toBe(
+      'curl -fsSL https://fork.example.test/custom/install.sh | bash',
+    );
+    expect(mainCopy.getAttribute('data-copy-text')).toBe(mainCmd.textContent);
+    expect(todoCmd.textContent).toBe(
+      'curl -fsSL https://fork.example.test/custom/install.sh | bash -s -- agy-todo',
+    );
+    expect(todoCopy.getAttribute('data-copy-text')).toBe(todoCmd.textContent);
+
+    todoCheckbox.checked = true;
+    todoCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(mainCmd.textContent).toBe(
+      'curl -fsSL https://fork.example.test/custom/install.sh | bash -s -- agy-todo',
+    );
+
+    winBtn.click();
+    expect(mainCmd.textContent).toBe(
+      '& ([scriptblock]::Create((irm https://fork.example.test/custom/install.ps1))) agy-todo',
+    );
+    expect(mainCopy.getAttribute('data-copy-text')).toBe(mainCmd.textContent);
+    expect(todoCmd.textContent).toBe(
+      '& ([scriptblock]::Create((irm https://fork.example.test/custom/install.ps1))) agy-todo',
+    );
+    expect(todoCopy.getAttribute('data-copy-text')).toBe(todoCmd.textContent);
+
+    cleanup();
+  });
+
+  it('updates [data-plugin-copy] buttons without throwing when plugin name contains selector characters', () => {
+    const pluginName = 'bad"plugin';
+    const root = document.createElement('div');
+    const code = document.createElement('code');
+    code.setAttribute('data-plugin-command', pluginName);
+    const copyBtn = document.createElement('button');
+    copyBtn.setAttribute('data-plugin-copy', pluginName);
+    root.append(code, copyBtn);
+
+    const cleanup = initInstallerController(root, {
+      baseUrl: '/agy-plugins/',
+      orderedPluginNames: [pluginName],
+      initialPlatform: 'unix',
+    });
+
+    const expected = `curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- ${pluginName}`;
+    expect(code.textContent).toBe(expected);
+    expect(copyBtn.getAttribute('data-copy-text')).toBe(expected);
+
+    cleanup();
+  });
+
+  it('skips unload cleanup on bfcache pagehide (persisted: true) and runs once on persisted: false', () => {
+    const target = new EventTarget();
+    let callCount = 0;
+    const dispose = bindPageHideCleanup(target, () => {
+      callCount += 1;
+    });
+
+    const frozenEvent = new Event('pagehide');
+    Object.defineProperty(frozenEvent, 'persisted', { value: true });
+    target.dispatchEvent(frozenEvent);
+    expect(callCount).toBe(0);
+
+    const unloadEvent = new Event('pagehide');
+    Object.defineProperty(unloadEvent, 'persisted', { value: false });
+    target.dispatchEvent(unloadEvent);
+    expect(callCount).toBe(1);
+
+    const secondUnload = new Event('pagehide');
+    Object.defineProperty(secondUnload, 'persisted', { value: false });
+    target.dispatchEvent(secondUnload);
+    expect(callCount).toBe(1);
+
+    dispose();
   });
 });

@@ -1,10 +1,5 @@
 import type { AgyCatalog, CatalogPlugin } from 'virtual:agy-catalog';
-import {
-  getInstallCommand,
-  getOrderedPlugins,
-  getScreenshotDimensions,
-  getScreenshotSrc,
-} from '../lib/catalog';
+import { getOrderedPlugins, getScreenshotDimensions, getScreenshotSrc } from '../lib/catalog';
 import {
   type InstallerPlatform,
   buildInstallerCommand,
@@ -172,10 +167,7 @@ function renderPluginSection(
   installerUrl: string,
 ): string {
   const copy = PLUGIN_COPY[plugin.name] ?? getFallbackCopy(plugin);
-  const installCmd =
-    activePlatform === 'windows'
-      ? buildInstallerCommand('windows', installerUrl, [plugin.name])
-      : getInstallCommand(plugin, installerUrl);
+  const installCmd = buildInstallerCommand(activePlatform, installerUrl, [plugin.name]);
   const lightSrc = getScreenshotSrc(baseUrl, plugin.name, 'light');
   const darkSrc = getScreenshotSrc(baseUrl, plugin.name, 'dark');
   const activeSrc = initialTheme === 'dark' ? darkSrc : lightSrc;
@@ -468,7 +460,7 @@ export function renderPage(
               </div>
               <div class="installer-toolbar">
                 <span class="installer-summary" data-installer-summary>Interactive picker (or check plugins in the table below)</span>
-                <button type="button" class="installer-reset" data-installer-clear hidden>Reset to interactive</button>
+                <button type="button" class="inline-link installer-reset" data-installer-clear hidden>Reset to interactive</button>
               </div>
             </div>
 

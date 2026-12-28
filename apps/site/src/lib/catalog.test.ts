@@ -4,7 +4,6 @@ import {
   DEFAULT_SCREENSHOT_DIMENSIONS,
   PLUGIN_ORDER,
   SCREENSHOT_DIMENSIONS,
-  getInstallCommand,
   getOrderedPlugins,
   getScreenshotDimensions,
   getScreenshotSrc,
@@ -50,24 +49,6 @@ describe('catalog helpers', () => {
 
     // Does not mutate input array
     expect(shuffled[0]?.name).toBe('agy-project-manager');
-  });
-
-  it('returns precomputed installCommand when present', () => {
-    const plugin = makePlugin('agy-todo', {
-      installCommand: 'echo custom-install',
-    });
-
-    expect(getInstallCommand(plugin)).toBe('echo custom-install');
-  });
-
-  it('formats the single-line hosted installer command when installCommand is omitted', () => {
-    const cmd = getInstallCommand({
-      name: 'agy-review-board',
-    });
-
-    expect(cmd).toBe(
-      'curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- agy-review-board',
-    );
   });
 
   it('builds subpath-safe screenshot URLs preserving the configured base path', () => {

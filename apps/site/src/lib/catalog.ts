@@ -22,19 +22,6 @@ export function getOrderedPlugins(plugins: readonly CatalogPlugin[]): CatalogPlu
   });
 }
 
-export function getInstallCommand(
-  plugin: Pick<CatalogPlugin, 'name'> & {
-    installCommand?: string;
-  },
-  installerUrl = `${DEFAULT_SITE_ORIGIN}/agy-plugins/install.sh`,
-): string {
-  if (typeof plugin.installCommand === 'string' && plugin.installCommand.trim()) {
-    return plugin.installCommand;
-  }
-
-  return `curl -fsSL ${installerUrl} | bash -s -- ${plugin.name}`;
-}
-
 export function getScreenshotSrc(baseUrl: string, pluginName: string, theme: Theme): string {
   const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
   return `${normalizedBase}screenshots/${pluginName}-${theme}.webp`;

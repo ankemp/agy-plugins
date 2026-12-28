@@ -6,7 +6,7 @@ import './styles/workbench.css';
 import catalog from 'virtual:agy-catalog';
 import { getOrderedPlugins } from './lib/catalog';
 import { bindCopyButtons } from './lib/clipboard';
-import { detectPlatform, initInstallerController } from './lib/installer';
+import { bindPageHideCleanup, detectPlatform, initInstallerController } from './lib/installer';
 import { initThemeController, readStoredTheme } from './lib/theme';
 import { renderPage } from './render/page';
 import { initWorkbench } from './workbench/index';
@@ -25,6 +25,7 @@ if (root) {
     baseUrl: import.meta.env.BASE_URL,
     orderedPluginNames: getOrderedPlugins(catalog.plugins).map((plugin) => plugin.name),
     initialPlatform,
+    installerUrls: catalog.installerUrls,
   });
   const cleanupCopy = bindCopyButtons(root);
 
@@ -39,15 +40,11 @@ if (root) {
   syncHeaderScroll();
   window.addEventListener('scroll', syncHeaderScroll, { passive: true });
 
-  window.addEventListener(
-    'pagehide',
-    () => {
-      window.removeEventListener('scroll', syncHeaderScroll);
-      cleanupWorkbench();
-      cleanupInstaller();
-      cleanupCopy();
-      themeController.destroy();
-    },
-    { once: true },
-  );
+  bindPageHideCleanup(window, () => {
+    window.removeEventListener('scroll', syncHeaderScroll);
+    cleanupWorkbench();
+    cleanupInstaller();
+    cleanupCopy();
+    themeController.destroy();
+  });
 }

@@ -15,6 +15,7 @@ export interface InstallerControllerOptions {
   orderedPluginNames: readonly string[];
   origin?: string;
   initialPlatform?: InstallerPlatform;
+  installerUrls?: Partial<Record<InstallerPlatform, string>>;
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
@@ -110,7 +111,9 @@ export function initInstallerController(
   };
 
   const sync = (): void => {
-    const scriptUrl = getInstallerScriptUrl(baseUrl, activePlatform, origin);
+    const scriptUrl =
+      options.installerUrls?.[activePlatform] ??
+      getInstallerScriptUrl(baseUrl, activePlatform, origin);
     const scriptHref = getInstallerHref(baseUrl, activePlatform);
     const scriptName = getInstallerScriptName(activePlatform);
     const orderedSelected = getOrderedSelection();
@@ -173,9 +176,10 @@ export function initInstallerController(
       }
       const pluginCommand = buildInstallerCommand(activePlatform, scriptUrl, [pluginName]);
       codeEl.textContent = pluginCommand;
-      const copyBtn = root.querySelector<HTMLElement>(`[data-plugin-copy="${pluginName}"]`);
-      if (copyBtn) {
-        copyBtn.setAttribute('data-copy-text', pluginCommand);
+      for (const btn of root.querySelectorAll<HTMLElement>('[data-plugin-copy]')) {
+        if (btn.getAttribute('data-plugin-copy') === pluginName) {
+          btn.setAttribute('data-copy-text', pluginCommand);
+        }
       }
     }
   };
@@ -249,5 +253,21 @@ export function initInstallerController(
   return () => {
     eventTarget.removeEventListener('click', handleClick);
     eventTarget.removeEventListener('change', handleChange);
+  };
+}
+
+export function bindPageHideCleanup(target: EventTarget, onUnload: () => void): () => void {
+  const handlePageHide = (event: Event): void => {
+    if ((event as PageTransitionEvent).persisted === true) {
+      return;
+    }
+    target.removeEventListener('pagehide', handlePageHide);
+    onUnload();
+  };
+
+  target.addEventListener('pagehide', handlePageHide);
+
+  return () => {
+    target.removeEventListener('pagehide', handlePageHide);
   };
 }

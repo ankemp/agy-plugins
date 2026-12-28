@@ -7,7 +7,6 @@ import {
   DEFAULT_SITE_ORIGIN,
   buildInstallCommand,
   buildInstallerUrl,
-  buildWindowsInstallCommand,
   loadCatalog,
   normalizeBase,
 } from './load-catalog.mjs';
@@ -73,14 +72,10 @@ test('buildInstallerUrl and install command builders format single-line platform
     }),
     'curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- agy-todo',
   );
-  assert.equal(
-    buildWindowsInstallCommand('agy-todo', 'https://ankemp.github.io/agy-plugins/install.ps1'),
-    '& ([scriptblock]::Create((irm https://ankemp.github.io/agy-plugins/install.ps1))) agy-todo',
-  );
 });
 
 test('loadCatalog loads all three real plugins with data URI logos and install commands', () => {
-  const catalog = loadCatalog(repoRoot);
+  const catalog = loadCatalog(repoRoot, '/agy-plugins/', DEFAULT_SITE_ORIGIN);
 
   assert.equal(catalog.marketplaceName, 'ankemp-agy-plugins');
   assert.equal(catalog.owner, 'ankemp');
@@ -118,6 +113,21 @@ test('loadCatalog loads all three real plugins with data URI logos and install c
     assert.equal(
       plugin.installCommand,
       `curl -fsSL ${catalog.installerUrls.unix} | bash -s -- ${plugin.name}`,
+    );
+  }
+});
+
+test('loadCatalog honors explicit rawBase and rawOrigin overrides', () => {
+  const catalog = loadCatalog(repoRoot, '/custom/', 'https://fork.example.test/');
+
+  assert.deepEqual(catalog.installerUrls, {
+    unix: 'https://fork.example.test/custom/install.sh',
+    windows: 'https://fork.example.test/custom/install.ps1',
+  });
+  for (const plugin of catalog.plugins) {
+    assert.equal(
+      plugin.installCommand,
+      `curl -fsSL https://fork.example.test/custom/install.sh | bash -s -- ${plugin.name}`,
     );
   }
 });

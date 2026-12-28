@@ -51,17 +51,6 @@ export function buildInstallerUrl(platform, base = '/agy-plugins/', origin = DEF
 }
 
 /**
- * Builds the single-line Windows PowerShell installer command for a plugin.
- *
- * @param {string} name
- * @param {string} [installerUrl]
- * @returns {string}
- */
-export function buildWindowsInstallCommand(name, installerUrl = buildInstallerUrl('windows')) {
-  return `& ([scriptblock]::Create((irm ${installerUrl}))) ${name}`;
-}
-
-/**
  * Builds the single-line CLI install command for a plugin via the hosted installer.
  *
  * @param {{ name: string; installerUrl?: string }} plugin
@@ -112,10 +101,16 @@ function loadSvgDataUri(pluginDir, logoRelPath, pluginName) {
  * `plugin.json.version` may differ during the two-commit release window.
  *
  * @param {string} repoRoot
+ * @param {string} [rawBase]
+ * @param {string} [rawOrigin]
  */
-export function loadCatalog(repoRoot, rawBase = process.env.SITE_BASE ?? '/agy-plugins/') {
+export function loadCatalog(
+  repoRoot,
+  rawBase = process.env.SITE_BASE ?? '/agy-plugins/',
+  rawOrigin = process.env.SITE_ORIGIN ?? DEFAULT_SITE_ORIGIN,
+) {
   const base = normalizeBase(rawBase);
-  const origin = normalizeOrigin(process.env.SITE_ORIGIN ?? DEFAULT_SITE_ORIGIN);
+  const origin = normalizeOrigin(rawOrigin);
   const installerUrls = {
     unix: buildInstallerUrl('unix', base, origin),
     windows: buildInstallerUrl('windows', base, origin),
