@@ -460,6 +460,7 @@ export function createFileStore(options = {}) {
       encoding = 'utf8',
       overwrite = false,
       append = false,
+      includeListing = true,
     } = {}) {
       const scopeInfo = await resolveScope(scope, workspaceUri);
       const cleanName = sanitizeFileName(filename);
@@ -475,6 +476,9 @@ export function createFileStore(options = {}) {
       }
       if (typeof append !== 'boolean') {
         throw new ValidationError('append must be a boolean');
+      }
+      if (typeof includeListing !== 'boolean') {
+        throw new ValidationError('includeListing must be a boolean');
       }
       if (overwrite && append) {
         throw new ValidationError('overwrite and append cannot both be true');
@@ -517,12 +521,15 @@ export function createFileStore(options = {}) {
         await writeBufferAtomicAsync(destPath, writeBuf);
         const st = await fsp.stat(destPath);
         const savedFile = buildFileEntry(targetName, destPath, st, scopeInfo.scope);
-        return {
+        const result = {
           scope: scopeInfo.scope,
-          files: await readFilesList(scopeInfo),
           savedFile,
           existedBefore,
         };
+        if (includeListing) {
+          result.files = await readFilesList(scopeInfo);
+        }
+        return result;
       });
     },
 

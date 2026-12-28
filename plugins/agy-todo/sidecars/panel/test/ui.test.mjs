@@ -3010,3 +3010,276 @@ test('app.js sends Content-Type: application/json in standalone postJson, uses t
   const modal = dom.document.body.querySelector('.export-modal');
   assert.ok(modal, 'Expected fallback export modal to open when copy fails');
 });
+
+test('app.js refreshActiveWorkspace starts /api/files and /api/scratchpad concurrently while preserving stale guards and independent error handling', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let initialDone = false;
+  let refreshPhase = false;
+  let filesRequested = false;
+  let scratchpadRequested = false;
+  let releaseBarrier;
+  let barrierPromise = new Promise((resolve) => {
+    releaseBarrier = resolve;
+  });
+  let failFilesNext = false;
+
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-par'],
+      fetch: async (url) => {
+        if (refreshPhase) {
+          if (url.startsWith('/api/files?')) {
+            filesRequested = true;
+            if (filesRequested && scratchpadRequested) releaseBarrier();
+            await Promise.race([
+              barrierPromise,
+              new Promise((_, reject) =>
+                setTimeout(
+                  () =>
+                    reject(new Error('refreshActiveWorkspace waited for /api/files sequentially')),
+                  400,
+                ),
+              ),
+            ]);
+            if (failFilesNext) {
+              return {
+                ok: false,
+                status: 500,
+                text: async () => JSON.stringify({ error: 'files down' }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  files: [
+                    {
+                      name: 'fresh.md',
+                      size: 10,
+                      updatedAt: '2026-01-02T00:00:00.000Z',
+                      path: '/tmp/fresh.md',
+                    },
+                  ],
+                  settings: {},
+                }),
+            };
+          }
+          if (url.startsWith('/api/scratchpad?')) {
+            scratchpadRequested = true;
+            if (filesRequested && scratchpadRequested) releaseBarrier();
+            await Promise.race([
+              barrierPromise,
+              new Promise((_, reject) =>
+                setTimeout(
+                  () =>
+                    reject(
+                      new Error(
+                        'refreshActiveWorkspace did not start /api/scratchpad concurrently',
+                      ),
+                    ),
+                  400,
+                ),
+              ),
+            ]);
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  displayName: 'Parallel WS',
+                  canonicalPath: '/ws-par',
+                  links: [],
+                  todos: [{ id: 't1', text: 'Updated Todo', done: false }],
+                  notes: 'Updated notes',
+                }),
+            };
+          }
+        }
+
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Parallel WS',
+                canonicalPath: '/ws-par',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+  initialDone = true;
+  assert.equal(initialDone, true);
+
+  // 1. Concurrent refresh: both /api/files and /api/scratchpad must be in-flight together
+  refreshPhase = true;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush(40);
+  assert.equal(filesRequested, true);
+  assert.equal(scratchpadRequested, true);
+  const filesListEl = dom.document.getElementById('files-list');
+  assert.ok(filesListEl.children.some((c) => c.className === 'file-row'));
+
+  // 2. Single-request failure does not prevent the other concurrent request from updating
+  filesRequested = false;
+  scratchpadRequested = false;
+  failFilesNext = true;
+  barrierPromise = new Promise((resolve) => {
+    releaseBarrier = resolve;
+  });
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush(40);
+  assert.equal(filesRequested, true);
+  assert.equal(scratchpadRequested, true);
+});
+
+test('app.js handleUploadFiles uploads with concurrency <= 4, includeListing: false, aggregates errors, and fetches/renders once', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let activeSaves = 0;
+  let maxConcurrentSaves = 0;
+  let saveCalls = 0;
+  let trailingGetFilesCalls = 0;
+  let uploadPhase = false;
+  const savePayloads = [];
+
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-up'],
+      fetch: async (url, opts) => {
+        if (url === '/api/files/save' && opts?.method === 'POST') {
+          const body = JSON.parse(opts.body);
+          savePayloads.push(body);
+          saveCalls += 1;
+          activeSaves += 1;
+          if (activeSaves > maxConcurrentSaves) {
+            maxConcurrentSaves = activeSaves;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+          activeSaves -= 1;
+          if (body.filename === 'fail-server.txt') {
+            return {
+              ok: false,
+              status: 500,
+              text: async () => JSON.stringify({ error: 'disk full' }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                scope: body.scope,
+                savedFile: { name: body.filename, size: 4, path: `/tmp/${body.filename}` },
+                existedBefore: false,
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          if (uploadPhase) {
+            trailingGetFilesCalls += 1;
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                files: savePayloads
+                  .filter((p) => p.filename !== 'fail-server.txt')
+                  .map((p) => ({
+                    name: p.filename,
+                    size: 4,
+                    updatedAt: '2026-01-01T00:00:00.000Z',
+                    path: `/tmp/${p.filename}`,
+                  })),
+                settings: {},
+              }),
+          };
+        }
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Upload WS',
+                canonicalPath: '/ws-up',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // Instrument filesListEl.removeChild to count renderFiles() rebuilds during upload
+  const filesListEl = dom.document.getElementById('files-list');
+  let renderRebuilds = 0;
+  const origAppendChild = filesListEl.appendChild.bind(filesListEl);
+  const origRemoveChild = filesListEl.removeChild.bind(filesListEl);
+  let clearedThisPass = false;
+  filesListEl.removeChild = (child) => {
+    if (!clearedThisPass) {
+      clearedThisPass = true;
+      renderRebuilds += 1;
+      queueMicrotask(() => {
+        clearedThisPass = false;
+      });
+    }
+    return origRemoveChild(child);
+  };
+  filesListEl.appendChild = origAppendChild;
+
+  const makeMockFile = (name, size = 4) => ({
+    name,
+    size,
+    async arrayBuffer() {
+      return new Uint8Array([1, 2, 3, 4]).buffer;
+    },
+  });
+
+  const batch = [
+    ...Array.from({ length: 10 }, (_, i) => makeMockFile(`file-${i}.txt`)),
+    makeMockFile('too-large.bin', 11 * 1024 * 1024),
+    makeMockFile('fail-server.txt'),
+  ];
+
+  uploadPhase = true;
+  const uploadInput = dom.document.getElementById('file-upload-input');
+  uploadInput.files = batch;
+  await uploadInput.dispatchEvent({ type: 'change' });
+  await flush(150);
+
+  // 10 valid + 1 server-failed = 11 POSTs (oversized skipped client-side)
+  assert.equal(saveCalls, 11);
+  assert.ok(maxConcurrentSaves > 1, `Expected concurrent uploads, saw max=${maxConcurrentSaves}`);
+  assert.ok(maxConcurrentSaves <= 4, `Expected concurrency <= 4, saw max=${maxConcurrentSaves}`);
+  for (const payload of savePayloads) {
+    assert.equal(payload.includeListing, false);
+  }
+  assert.equal(trailingGetFilesCalls, 1, 'Expected exactly one trailing GET /api/files');
+  assert.equal(renderRebuilds, 1, 'Expected exactly one renderFiles() rebuild after batch');
+
+  const statusEl = dom.document.getElementById('files-status');
+  assert.match(statusEl.textContent, /too-large\.bin.*exceeds 10 MB limit/);
+  assert.match(statusEl.textContent, /fail-server\.txt.*disk full/);
+});

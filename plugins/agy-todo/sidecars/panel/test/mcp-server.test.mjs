@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { createMcpServer } from '../../../mcp/server.mjs';
+
 const SERVER_PATH = fileURLToPath(new URL('../../../mcp/server.mjs', import.meta.url));
 
 function makeTempDir(prefix = 'agy-todo-mcp-') {
@@ -1043,4 +1045,88 @@ test('kanban card and board MCP tools', async (t) => {
   assert.equal(deleteMissing.data.code, 'NOT_FOUND');
 
   client.assertAllStdoutLinesValidJson();
+});
+
+test('MCP append_notes in append mode calls store.appendNotes once and preserves concurrent appends', async (t) => {
+  const root = makeTempDir('agy-todo-mcp-append-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const projectDir = join(root, 'repo');
+  mkdirSync(projectDir, { recursive: true });
+  const workspaceUri = pathToFileURL(projectDir).href;
+
+  // 1. Verify append_notes delegates to store.appendNotes() without calling getScratchpad() or saveNotes()
+  const calls = [];
+  const spyServer = createMcpServer({
+    store: {
+      async getScratchpad() {
+        calls.push('getScratchpad');
+        return { notes: 'stale' };
+      },
+      async saveNotes() {
+        calls.push('saveNotes');
+        return { notes: 'replaced' };
+      },
+      async appendNotes(uri, text) {
+        calls.push(`appendNotes:${uri}:${text}`);
+        return { notes: text };
+      },
+    },
+  });
+
+  const spyResp = parseToolResult(
+    await spyServer.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'atomic note' },
+      },
+    }),
+  );
+  assert.equal(spyResp.isError, false);
+  assert.deepEqual(calls, [`appendNotes:${workspaceUri}:atomic note`]);
+
+  // 2. Verify two simultaneous MCP append_notes calls preserve both strings
+  const serverA = createMcpServer({ dataDir });
+  const serverB = createMcpServer({ dataDir });
+  const [r1, r2] = await Promise.all([
+    serverA.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'Alpha note' },
+      },
+    }),
+    serverB.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'Beta note' },
+      },
+    }),
+  ]);
+  assert.equal(parseToolResult(r1).isError, false);
+  assert.equal(parseToolResult(r2).isError, false);
+
+  const finalResp = parseToolResult(
+    await serverA.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'get_scratchpad',
+        arguments: { workspaceUri },
+      },
+    }),
+  );
+  const segments = finalResp.data.notes.split('\n\n');
+  assert.equal(segments.length, 2);
+  assert.equal(segments.includes('Alpha note'), true);
+  assert.equal(segments.includes('Beta note'), true);
 });
