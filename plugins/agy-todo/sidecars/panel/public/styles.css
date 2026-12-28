@@ -954,7 +954,7 @@ button {
 
 .todo-text {
   font-size: var(--text-sm);
-  word-break: break-word;
+  overflow-wrap: anywhere;
   cursor: text;
 }
 
@@ -1770,7 +1770,7 @@ button {
   font-size: var(--text-2xs);
   color: var(--ui-fg-muted);
   padding: 2px 0;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .files-status.is-error {
@@ -2093,7 +2093,6 @@ button {
   padding: 10px 12px;
   caret-color: var(--ui-fg);
   overflow-wrap: anywhere;
-  word-break: break-word;
 }
 
 .notes-editor.todo-inline-desc-editor {
