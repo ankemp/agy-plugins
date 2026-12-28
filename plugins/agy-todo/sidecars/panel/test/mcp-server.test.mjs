@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { createMcpServer } from '../../../mcp/server.mjs';
+
 const SERVER_PATH = fileURLToPath(new URL('../../../mcp/server.mjs', import.meta.url));
 
 function makeTempDir(prefix = 'agy-todo-mcp-') {
@@ -196,7 +198,7 @@ test('MCP server handles initialize, ping, tools/list, files, scratchpad, and er
   const pingResp = await client.request('ping');
   assert.deepEqual(pingResp.result, {});
 
-  // 2. tools/list returns all 9 tools with schemas
+  // 2. tools/list returns all 13 tools with schemas
   const listToolsResp = await client.request('tools/list');
   const toolNames = listToolsResp.result.tools.map((tool) => tool.name);
   assert.deepEqual(toolNames, [
@@ -207,6 +209,10 @@ test('MCP server handles initialize, ping, tools/list, files, scratchpad, and er
     'get_scratchpad',
     'add_todo',
     'toggle_todo',
+    'update_todo',
+    'move_todo',
+    'delete_todo',
+    'configure_board',
     'append_notes',
     'add_link',
   ]);
@@ -742,4 +748,385 @@ test('MCP server supports --data-dir CLI argument', async (t) => {
   assert.ok(saved.data.savedFile.path.startsWith(cliDataDir));
   assert.equal(existsSync(saved.data.savedFile.path), true);
   client.assertAllStdoutLinesValidJson();
+});
+
+test('kanban card and board MCP tools', async (t) => {
+  const root = makeTempDir('agy-todo-mcp-kanban-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const projectDir = join(root, 'kanban-repo');
+  mkdirSync(projectDir, { recursive: true });
+  const workspaceUri = pathToFileURL(projectDir).href;
+
+  const client = createMcpClient(t, { dataDir });
+
+  await client.request('initialize', {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: 'test-client', version: '1.0.0' },
+  });
+
+  // 1. add_todo with description and lane materializes board in 'list' mode (never auto-flips to 'kanban')
+  const added1 = parseToolResult(
+    await client.request('tools/call', {
+      name: 'add_todo',
+      arguments: {
+        workspaceUri,
+        text: 'Design schema',
+        description: 'Document additive v1 board keys',
+        lane: 'Review',
+      },
+    }),
+  );
+  assert.equal(added1.isError, false);
+  assert.equal(added1.data.board.mode, 'list');
+  assert.equal(added1.data.todos.length, 1);
+  const card1 = added1.data.todos[0];
+  assert.equal(card1.text, 'Design schema');
+  assert.equal(card1.description, 'Document additive v1 board keys');
+  assert.equal(card1.laneId, 'lane_review');
+  assert.equal(card1.done, false);
+
+  const added2 = parseToolResult(
+    await client.request('tools/call', {
+      name: 'add_todo',
+      arguments: {
+        workspaceUri,
+        text: 'Write tests',
+        lane: 'in progress',
+      },
+    }),
+  );
+  assert.equal(added2.isError, false);
+  const card2 = added2.data.todos.find((item) => item.text === 'Write tests');
+  assert.ok(card2);
+  assert.equal(card2.laneId, 'lane_in_progress');
+  assert.equal(card2.description, undefined);
+
+  // 2. update_todo updates text, description, and lane while omitting undefined keys preserves fields
+  const updatedDescOnly = parseToolResult(
+    await client.request('tools/call', {
+      name: 'update_todo',
+      arguments: {
+        workspaceUri,
+        id: card1.id,
+        description: 'Updated description text',
+      },
+    }),
+  );
+  assert.equal(updatedDescOnly.isError, false);
+  const card1AfterDesc = updatedDescOnly.data.todos.find((item) => item.id === card1.id);
+  assert.equal(card1AfterDesc.text, 'Design schema');
+  assert.equal(card1AfterDesc.description, 'Updated description text');
+  assert.equal(card1AfterDesc.laneId, 'lane_review');
+
+  const updatedAll = parseToolResult(
+    await client.request('tools/call', {
+      name: 'update_todo',
+      arguments: {
+        workspaceUri,
+        id: card1.id,
+        text: 'Finalize schema',
+        description: 'Ready for merge',
+        lane: 'In Progress',
+      },
+    }),
+  );
+  assert.equal(updatedAll.isError, false);
+  const card1AfterAll = updatedAll.data.todos.find((item) => item.id === card1.id);
+  assert.equal(card1AfterAll.text, 'Finalize schema');
+  assert.equal(card1AfterAll.description, 'Ready for merge');
+  assert.equal(card1AfterAll.laneId, 'lane_in_progress');
+
+  // 3. move_todo intra-lane reorder & cross-lane done sync
+  const reorderedInLane = parseToolResult(
+    await client.request('tools/call', {
+      name: 'move_todo',
+      arguments: {
+        workspaceUri,
+        id: card1.id,
+        lane: 'lane_in_progress',
+        index: 0,
+      },
+    }),
+  );
+  assert.equal(reorderedInLane.isError, false);
+  const inProgAfterReorder = reorderedInLane.data.todos
+    .filter((item) => item.laneId === 'lane_in_progress')
+    .sort((a, b) => a.order - b.order);
+  assert.deepEqual(
+    inProgAfterReorder.map((item) => item.id),
+    [card1.id, card2.id],
+  );
+
+  const movedToDone = parseToolResult(
+    await client.request('tools/call', {
+      name: 'move_todo',
+      arguments: {
+        workspaceUri,
+        id: card2.id,
+        lane: 'Done',
+      },
+    }),
+  );
+  assert.equal(movedToDone.isError, false);
+  const card2Done = movedToDone.data.todos.find((item) => item.id === card2.id);
+  assert.equal(card2Done.laneId, 'lane_done');
+  assert.equal(card2Done.done, true);
+  assert.equal(typeof card2Done.doneAt, 'string');
+
+  const movedOutOfDone = parseToolResult(
+    await client.request('tools/call', {
+      name: 'move_todo',
+      arguments: {
+        workspaceUri,
+        id: card2.id,
+        lane: 'Review',
+      },
+    }),
+  );
+  assert.equal(movedOutOfDone.isError, false);
+  const card2Reopened = movedOutOfDone.data.todos.find((item) => item.id === card2.id);
+  assert.equal(card2Reopened.laneId, 'lane_review');
+  assert.equal(card2Reopened.done, false);
+  assert.equal(card2Reopened.doneAt, null);
+
+  // 4. configure_board: switch to kanban, add/rename/reorder/setDoneLane/delete (with migratedCount)
+  const switchedKanban = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: { workspaceUri, mode: 'kanban' },
+    }),
+  );
+  assert.equal(switchedKanban.isError, false);
+  assert.equal(switchedKanban.data.board.mode, 'kanban');
+  assert.equal(switchedKanban.data.migratedCount, undefined);
+
+  const addedLane = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: { workspaceUri, addLane: 'QA' },
+    }),
+  );
+  assert.equal(addedLane.isError, false);
+  const qaLane = addedLane.data.board.lanes.find((lane) => lane.title === 'QA');
+  assert.ok(qaLane);
+  assert.equal(addedLane.data.board.lanes.at(-1).id, 'lane_done');
+  assert.equal(addedLane.data.board.lanes.at(-2).id, qaLane.id);
+
+  const renamedLane = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: { workspaceUri, renameLane: { lane: 'QA', title: 'Verification' } },
+    }),
+  );
+  assert.equal(renamedLane.isError, false);
+  assert.equal(
+    renamedLane.data.board.lanes.find((lane) => lane.id === qaLane.id).title,
+    'Verification',
+  );
+
+  const reorderedLanes = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: {
+        workspaceUri,
+        reorderLanes: ['lane_todo', 'Verification', 'lane_in_progress', 'lane_review', 'lane_done'],
+      },
+    }),
+  );
+  assert.equal(reorderedLanes.isError, false);
+  assert.deepEqual(
+    reorderedLanes.data.board.lanes.map((lane) => lane.id),
+    ['lane_todo', qaLane.id, 'lane_in_progress', 'lane_review', 'lane_done'],
+  );
+
+  const changedDoneLane = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: { workspaceUri, setDoneLane: 'Review' },
+    }),
+  );
+  assert.equal(changedDoneLane.isError, false);
+  assert.equal(
+    changedDoneLane.data.board.lanes.find((lane) => lane.id === 'lane_review').role,
+    'done',
+  );
+  assert.equal(
+    changedDoneLane.data.board.lanes.find((lane) => lane.id === 'lane_done').role,
+    'active',
+  );
+  assert.equal(changedDoneLane.data.todos.find((item) => item.id === card2.id).done, true);
+
+  const clearedDoneLane = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: { workspaceUri, setDoneLane: null },
+    }),
+  );
+  assert.equal(clearedDoneLane.isError, false);
+  assert.equal(
+    clearedDoneLane.data.board.lanes.some((lane) => lane.role === 'done'),
+    false,
+  );
+  // Preserves existing done flag when clearing to 0 done lanes
+  assert.equal(clearedDoneLane.data.todos.find((item) => item.id === card2.id).done, true);
+
+  const deletedLane = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: { workspaceUri, deleteLane: 'In Progress' },
+    }),
+  );
+  assert.equal(deletedLane.isError, false);
+  assert.equal(deletedLane.data.migratedCount, 1);
+  assert.equal(
+    deletedLane.data.board.lanes.some((lane) => lane.id === 'lane_in_progress'),
+    false,
+  );
+  assert.equal(deletedLane.data.todos.find((item) => item.id === card1.id).laneId, 'lane_todo');
+
+  // Invalid combinations and deleting the final lane return isError + VALIDATION_ERROR
+  const conflictConfig = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: {
+        workspaceUri,
+        addLane: 'Extra',
+        lanes: [{ title: 'Only' }],
+      },
+    }),
+  );
+  assert.equal(conflictConfig.isError, true);
+  assert.equal(conflictConfig.data.code, 'VALIDATION_ERROR');
+
+  const singleLane = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: {
+        workspaceUri,
+        lanes: [{ id: 'lane_only', title: 'Only', role: 'default' }],
+      },
+    }),
+  );
+  assert.equal(singleLane.isError, false);
+  assert.equal(singleLane.data.migratedCount, 2);
+
+  const deleteLastLane = parseToolResult(
+    await client.request('tools/call', {
+      name: 'configure_board',
+      arguments: {
+        workspaceUri,
+        deleteLane: 'lane_only',
+      },
+    }),
+  );
+  assert.equal(deleteLastLane.isError, true);
+  assert.equal(deleteLastLane.data.code, 'VALIDATION_ERROR');
+
+  // 5. delete_todo removes a card and returns NOT_FOUND on missing ID
+  const deletedCard = parseToolResult(
+    await client.request('tools/call', {
+      name: 'delete_todo',
+      arguments: { workspaceUri, id: card1.id },
+    }),
+  );
+  assert.equal(deletedCard.isError, false);
+  assert.equal(deletedCard.data.todos.length, 1);
+  assert.equal(deletedCard.data.todos[0].id, card2.id);
+
+  const deleteMissing = parseToolResult(
+    await client.request('tools/call', {
+      name: 'delete_todo',
+      arguments: { workspaceUri, id: 'tod_missing' },
+    }),
+  );
+  assert.equal(deleteMissing.isError, true);
+  assert.equal(deleteMissing.data.code, 'NOT_FOUND');
+
+  client.assertAllStdoutLinesValidJson();
+});
+
+test('MCP append_notes in append mode calls store.appendNotes once and preserves concurrent appends', async (t) => {
+  const root = makeTempDir('agy-todo-mcp-append-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const projectDir = join(root, 'repo');
+  mkdirSync(projectDir, { recursive: true });
+  const workspaceUri = pathToFileURL(projectDir).href;
+
+  // 1. Verify append_notes delegates to store.appendNotes() without calling getScratchpad() or saveNotes()
+  const calls = [];
+  const spyServer = createMcpServer({
+    store: {
+      async getScratchpad() {
+        calls.push('getScratchpad');
+        return { notes: 'stale' };
+      },
+      async saveNotes() {
+        calls.push('saveNotes');
+        return { notes: 'replaced' };
+      },
+      async appendNotes(uri, text) {
+        calls.push(`appendNotes:${uri}:${text}`);
+        return { notes: text };
+      },
+    },
+  });
+
+  const spyResp = parseToolResult(
+    await spyServer.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'atomic note' },
+      },
+    }),
+  );
+  assert.equal(spyResp.isError, false);
+  assert.deepEqual(calls, [`appendNotes:${workspaceUri}:atomic note`]);
+
+  // 2. Verify two simultaneous MCP append_notes calls preserve both strings
+  const serverA = createMcpServer({ dataDir });
+  const serverB = createMcpServer({ dataDir });
+  const [r1, r2] = await Promise.all([
+    serverA.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'Alpha note' },
+      },
+    }),
+    serverB.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'Beta note' },
+      },
+    }),
+  ]);
+  assert.equal(parseToolResult(r1).isError, false);
+  assert.equal(parseToolResult(r2).isError, false);
+
+  const finalResp = parseToolResult(
+    await serverA.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'get_scratchpad',
+        arguments: { workspaceUri },
+      },
+    }),
+  );
+  const segments = finalResp.data.notes.split('\n\n');
+  assert.equal(segments.length, 2);
+  assert.equal(segments.includes('Alpha note'), true);
+  assert.equal(segments.includes('Beta note'), true);
 });

@@ -16,8 +16,7 @@ function fail(message) {
 
 function usage() {
   console.log(`Usage:
-  pnpm nx run <plugin>:release -- --version=<X.Y.Z|patch|minor|major> [--dry-run] [--no-push] [--allow-dirty]
-  pnpm nx affected -t release --base=<ref> --parallel=1 -- --version=patch [--dry-run]
+  pnpm --filter <plugin> release -- --version=<X.Y.Z|patch|minor|major> [--dry-run] [--no-push] [--allow-dirty]
   node scripts/release-plugin.mjs <plugin> --version=<X.Y.Z|patch|minor|major> [--dry-run] [--no-push] [--allow-dirty]`);
 }
 
@@ -150,7 +149,7 @@ function parseArgs(argv, knownPlugins) {
     }
   }
 
-  // When invoked via `nx run <plugin>:release`, CWD is plugins/<plugin>/.
+  // When invoked via `pnpm --filter <plugin> release`, CWD is plugins/<plugin>/.
   if (!plugin) {
     const cwdManifest = path.join(process.cwd(), 'plugin.json');
     if (fs.existsSync(cwdManifest)) {
@@ -165,20 +164,7 @@ function parseArgs(argv, knownPlugins) {
 }
 
 function collectVersionFiles(pluginDir) {
-  const files = [path.join(pluginDir, 'plugin.json'), path.join(pluginDir, 'package.json')];
-  const sidecarsDir = path.join(pluginDir, 'sidecars');
-  if (fs.existsSync(sidecarsDir)) {
-    for (const entry of fs.readdirSync(sidecarsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const nestedPkg = path.join(sidecarsDir, entry.name, 'package.json');
-      if (!fs.existsSync(nestedPkg)) continue;
-      const parsed = JSON.parse(fs.readFileSync(nestedPkg, 'utf8'));
-      if (typeof parsed.version === 'string') {
-        files.push(nestedPkg);
-      }
-    }
-  }
-  return files;
+  return [path.join(pluginDir, 'plugin.json'), path.join(pluginDir, 'package.json')];
 }
 
 function updateJsonVersion(filePath, nextVersion) {
@@ -268,7 +254,7 @@ for (const f of filesToUpdate) {
   console.log(`    - ${path.relative(repoRoot, f)}`);
 }
 console.log(
-  `  Verify:  pnpm nx run-many -p ${opts.plugin} -t typecheck,build,test,validate --output-style=stream`,
+  `  Verify:  pnpm --filter ${opts.plugin} --if-present run typecheck && build && test && validate; pnpm -w run validate:contrast`,
 );
 console.log(`  Package: node scripts/zip-plugins.mjs ${opts.plugin}`);
 console.log(`  Commit:  chore(release): bump ${opts.plugin} to ${nextVersion}`);
@@ -291,19 +277,12 @@ if (readmeHasRow) {
 const verifyEnv = { ...process.env };
 delete verifyEnv.AGY_SKIP_CLI_VALIDATE;
 
-runInherit(
-  'pnpm',
-  [
-    'nx',
-    'run-many',
-    '-p',
-    opts.plugin,
-    '-t',
-    'typecheck,build,test,validate',
-    '--output-style=stream',
-  ],
-  { env: verifyEnv },
-);
+for (const script of ['typecheck', 'build', 'test', 'validate']) {
+  runInherit('pnpm', ['--filter', opts.plugin, '--if-present', 'run', script], {
+    env: verifyEnv,
+  });
+}
+runInherit('pnpm', ['-w', 'run', 'validate:contrast'], { env: verifyEnv });
 
 // 3. Package zip and confirm manifest version.
 runInherit('node', ['scripts/zip-plugins.mjs', opts.plugin]);

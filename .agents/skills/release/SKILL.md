@@ -1,6 +1,6 @@
 ---
 name: release
-description: Cut individual or Nx-affected agy-plugins releases via the Nx release target, publish curated GitHub release notes, and validate marketplace.json.
+description: Cut individual or affected agy-plugins releases via pnpm release scripts, publish curated GitHub release notes, and validate marketplace.json.
 disable-model-invocation: true
 argument-hint: "[<plugin> <version> | affected]"
 ---
@@ -10,9 +10,9 @@ argument-hint: "[<plugin> <version> | affected]"
 Supports two modes:
 
 - **Single plugin**: `<plugin> <version>` (e.g. `agy-todo 1.0.1` or `agy-todo patch`; strip any leading `v` so `TAG=<plugin>-v<VERSION>`).
-- **Affected batch**: `affected` or no arguments — inspects every plugin with `nx show projects --affected` since that plugin's own last tag, proposes bumps for changed plugins, and releases confirmed plugins one by one.
+- **Affected batch**: `affected` or no arguments — inspects every plugin with `pnpm --filter "...[<PREV_TAG>]"` since that plugin's own last tag, proposes bumps for changed plugins, and releases confirmed plugins one by one.
 
-If a plugin name is omitted with a bare `<version>`, or `<version>` contains a placeholder (`1.x.0`), discover affected plugins first and confirm the exact `(plugin, version)` plan before running the `release` target.
+If a plugin name is omitted with a bare `<version>`, or `<version>` contains a placeholder (`1.x.0`), discover affected plugins first and confirm the exact `(plugin, version)` plan before running the `release` script.
 
 ## 1. Preflight & Affected Scope
 
@@ -23,36 +23,36 @@ If a plugin name is omitted with a bare `<version>`, or `<version>` contains a p
    git rev-list --left-right --count origin/main...HEAD
    ```
 3. **Notes backfill check**: if the requested tag (`<plugin>-v<VERSION>`, or an aggregate `v<VERSION>`) already exists on `origin` (`gh release view "$TAG"`), resolve `PREV_TAG` as the immediately preceding tag for that plugin (or repository root if none) and jump to Step 4.
-4. For each candidate plugin (the named plugin in single mode, or every plugin returned by `pnpm nx show projects --projects='plugins/*'`), resolve its base tag and check Nx affected status:
+4. For each candidate plugin (the named plugin in single mode, or every plugin directory under `plugins/*/` with a `plugin.json`), resolve its base tag and check affected status:
    ```bash
    PREV_TAG=$(git tag --list "${PLUGIN}-v*" --sort=-v:refname | head -n 1)
    PREV_TAG="${PREV_TAG:-$(git tag --list 'v*' --sort=-v:refname | head -n 1)}"
-   pnpm nx show projects --affected --base="${PREV_TAG}" --head=HEAD --projects="${PLUGIN}"
+   pnpm --filter "...[${PREV_TAG}]" list --depth -1 --parseable | grep -F "/plugins/${PLUGIN}" || true
    git log "${PREV_TAG}..HEAD" --oneline
    git diff --name-only "${PREV_TAG}..HEAD"
    ```
-   Nx automatically propagates changes from shared `packages/*` to consuming plugins and ignores `marketplace.json` and `.github/`. Because `nx.json` `sharedGlobals` (`pnpm-lock.yaml`, `pnpm-workspace.yaml`, `tsconfig.base.json`) and root `package.json` mark all plugins affected, inspect `git diff --name-only "${PREV_TAG}..HEAD"` to confirm real plugin or shared-package changes before proposing a bump.
-5. Present a concise release table (`plugin`, `PREV_TAG`, `current -> target`, `tag`, one-line rationale) and confirm with the user before executing any write. (In single-plugin mode where both `<plugin>` and an exact semver were supplied and the plugin is affected, confirm only if unaffected or if a bump keyword needs review; you can preview with `pnpm nx run "${PLUGIN}:release" -- --version="${VERSION}" --dry-run`.)
+   `pnpm --filter "...[${PREV_TAG}]"` propagates changes from shared `packages/*` `workspace:*` dependencies to consuming plugins while ignoring unrelated root files (`marketplace.json`, `.github/`). Inspect `git diff --name-only "${PREV_TAG}..HEAD"` to confirm real plugin or shared-package changes before proposing a bump.
+5. Present a concise release table (`plugin`, `PREV_TAG`, `current -> target`, `tag`, one-line rationale) and confirm with the user before executing any write. (In single-plugin mode where both `<plugin>` and an exact semver were supplied and the plugin is affected, confirm only if unaffected or if a bump keyword needs review; you can preview with `pnpm --filter "${PLUGIN}" release -- --version="${VERSION}" --dry-run`.)
 
 _Completion criterion_: `main` is clean and synced with `origin/main`, `gh` auth is verified, and every target `(plugin, current -> target, TAG, PREV_TAG)` is confirmed.
 
-## 2. Run the Nx `release` Target
+## 2. Run the Plugin `release` Script
 
-Execute the plugin's Nx `release` target:
+Execute the plugin's `release` script:
 
 ```bash
-pnpm nx run "${PLUGIN}:release" -- --version="${VERSION}"
+pnpm --filter "${PLUGIN}" release -- --version="${VERSION}"
 ```
 
 `scripts/release-plugin.mjs` handles the full local cut atomically:
-- Bumps `plugins/<plugin>/plugin.json`, `plugins/<plugin>/package.json`, any nested `sidecars/*/package.json`, and the plugin's row in `README.md` (runtime code imports `plugin.json` directly; `marketplace.json` stays untouched for CI).
-- Runs `pnpm nx run-many -p "${PLUGIN}" -t typecheck,build,test,validate --output-style=stream` with local `agy` CLI validation enabled (`AGY_SKIP_CLI_VALIDATE` unset).
+- Bumps `plugins/<plugin>/plugin.json`, `plugins/<plugin>/package.json`, and the plugin's row in `README.md` (runtime code imports `plugin.json` directly; `marketplace.json` stays untouched for CI).
+- Runs `pnpm --filter "${PLUGIN}" --if-present run typecheck|build|test|validate` and `pnpm run validate:contrast` with local `agy` CLI validation enabled (`AGY_SKIP_CLI_VALIDATE` unset).
 - Packages `dist/releases/${PLUGIN}-v${VERSION}.zip` via `scripts/zip-plugins.mjs` and verifies `dist/releases/manifest.json`.
 - Commits (`chore(release): bump ${PLUGIN} to ${VERSION}`), creates annotated tag `${PLUGIN}-v${VERSION}`, and pushes `origin main "${TAG}"`.
 
 When releasing multiple plugins in **affected batch** mode, complete Steps 2–5 sequentially for one plugin before starting the next so each release picks up the previous plugin's CI-merged `marketplace.json` commit on `main`.
 
-_Completion criterion_: `pnpm nx run "${PLUGIN}:release"` exits `0`, and `main` + `${TAG}` are pushed to `origin`.
+_Completion criterion_: `pnpm --filter "${PLUGIN}" release` exits `0`, and `main` + `${TAG}` are pushed to `origin`.
 
 ## 3. Wait for Release CI
 

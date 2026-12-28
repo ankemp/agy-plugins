@@ -18,7 +18,7 @@ export const HOST_THEME_VARS = Object.freeze({
     '--color-background-warning': '#fffbeb',
     '--color-text-primary': '#14171a',
     '--color-text-secondary': '#53606e',
-    '--color-text-tertiary': '#637180',
+    '--color-text-tertiary': '#5c6a78',
     '--color-text-inverse': '#ffffff',
     '--color-text-disabled': '#6c7785',
     '--color-text-info': '#1d4ed8',

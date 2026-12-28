@@ -37,7 +37,7 @@ export const DEFAULT_THEME_PRESETS = {
     '--muted': '#eff0f1',
     '--muted-foreground': '#5d676f',
     '--foreground': '#1d1f21',
-    '--placeholder': '#9da5ab',
+    '--placeholder': '#5f6971',
     '--code-foreground': '#1d1f21',
     '--border': 'rgba(0, 0, 0, 0.08)',
     '--card-border': 'rgba(0, 0, 0, 0.1)',
@@ -47,6 +47,9 @@ export const DEFAULT_THEME_PRESETS = {
     '--accent-foreground': '#1d1f21',
     '--error': '#cb3d3d',
     '--ring': 'rgba(0, 122, 204, 0.7)',
+    '--font-family':
+      "'Google Sans Flex', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    '--editor-font-family': "'Google Sans Code', ui-monospace, SFMono-Regular, Menlo, monospace",
   },
   dark: {
     '--background': '#141517',
@@ -57,7 +60,7 @@ export const DEFAULT_THEME_PRESETS = {
     '--muted': '#202328',
     '--muted-foreground': '#9199a1',
     '--foreground': '#eceef0',
-    '--placeholder': '#636b73',
+    '--placeholder': '#8b949d',
     '--code-foreground': '#eceef0',
     '--border': 'rgba(255, 255, 255, 0.08)',
     '--card-border': 'rgba(255, 255, 255, 0.1)',
@@ -67,6 +70,9 @@ export const DEFAULT_THEME_PRESETS = {
     '--accent-foreground': '#eceef0',
     '--error': '#e06c75',
     '--ring': 'rgba(74, 163, 240, 0.7)',
+    '--font-family':
+      "'Google Sans Flex', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    '--editor-font-family': "'Google Sans Code', ui-monospace, SFMono-Regular, Menlo, monospace",
   },
 };
 

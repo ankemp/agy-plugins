@@ -31,6 +31,7 @@
         <span class="skel" style="width: 20%; height: 12px;"></span>
         <span class="skel" style="width: 100%; height: 96px;"></span>
       </div>
+      <p class="loading-caption">Connecting…</p>
     </section>
 
     <section id="empty-state" class="empty-state" aria-label="No workspace open" hidden>
@@ -49,7 +50,10 @@
     <div id="app-shell" class="app-shell" hidden>
       <header id="app-header" class="app-header">
         <div class="project-identity">
-          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+          <span id="live-status" class="live" role="status" aria-live="polite">
+            <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+            <span id="live-status-text" class="live-text" hidden>Reconnecting…</span>
+          </span>
           <h1 id="project-name" class="project-name">Project</h1>
           <span id="workspace-select-wrap" class="select" hidden>
             <select id="workspace-select" class="workspace-select" aria-label="Switch active workspace" hidden></select>
@@ -60,6 +64,23 @@
           <button id="export-btn" class="btn btn-secondary" type="button" title="Copy scratchpad as Markdown">Export .md</button>
         </div>
       </header>
+
+      <section id="error-state" class="error-state" role="alert" hidden>
+        <div class="error-card">
+          <div class="error-icon-wrap" aria-hidden="true">
+            <svg class="error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <line x1="12" y1="8" x2="12" y2="12.5"></line>
+              <circle cx="12" cy="16" r="0.75" fill="currentColor" stroke="none"></circle>
+            </svg>
+          </div>
+          <h2 class="error-title">Unable to load workspace</h2>
+          <p id="error-message" class="error-description">
+            The scratchpad could not be loaded for this workspace. Check the sidecar connection and try again.
+          </p>
+          <button id="error-retry-btn" class="btn btn-primary error-retry-btn" type="button">Retry</button>
+        </div>
+      </section>
 
       <section id="links-section" class="links-section" aria-label="Saved links">
         <div id="links-strip" class="links-strip">
@@ -82,17 +103,38 @@
       </section>
 
       <section id="todos-section" class="todos-section" aria-label="Todos">
-        <div class="section-header">
+        <div class="section-header todos-header">
           <div class="section-title-group">
             <h2 class="section-title">Todos</h2>
             <span id="todos-counts" class="todos-counts">0 open · 0 done</span>
+            <div id="todos-mode-tabs" class="segmented todos-mode-tabs" role="tablist" aria-label="Todo view mode">
+              <button id="todos-mode-list" class="todos-mode-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="todos-list" tabindex="0">List</button>
+              <button id="todos-mode-kanban" class="todos-mode-tab" type="button" role="tab" aria-selected="false" aria-controls="todos-board-wrap" tabindex="-1">Kanban</button>
+            </div>
           </div>
-          <button id="clear-done-btn" class="btn btn-ghost btn-xs" type="button" hidden>Clear done</button>
+          <div class="todos-header-actions">
+            <button id="lanes-toggle-btn" class="btn btn-ghost btn-xs" type="button" aria-expanded="false" aria-controls="todos-lanes-drawer" hidden>Lanes</button>
+            <button id="clear-done-btn" class="btn btn-ghost btn-xs" type="button" hidden>Clear done</button>
+          </div>
         </div>
         <form id="todo-add-form" class="todo-add-form">
-          <input id="todo-input" class="input todo-input" type="text" placeholder="+ Add todo…" aria-label="Add todo" autocomplete="off">
+          <div class="todo-add-row">
+            <input id="todo-input" class="input todo-input" type="text" placeholder="+ Add todo…" aria-label="Add todo" autocomplete="off">
+            <button id="todo-details-toggle" class="btn btn-ghost btn-xs todo-details-toggle" type="button" aria-expanded="false" aria-controls="todo-desc-wrap">+ Details</button>
+          </div>
+          <div id="todo-desc-wrap" class="todo-desc-wrap" hidden>
+            <textarea id="todo-desc-input" class="input todo-desc-input" rows="2" placeholder="Description (Markdown supported, optional)…" aria-label="Todo description"></textarea>
+            <div class="todo-desc-actions">
+              <button type="submit" id="todo-add-submit" class="btn btn-primary btn-xs">Add</button>
+            </div>
+          </div>
         </form>
         <ul id="todos-list" class="todos-list"></ul>
+        <div id="todos-board-wrap" class="todos-board-wrap" hidden>
+          <div id="todos-lanes-drawer" class="kanban-lanes-drawer" hidden></div>
+          <div id="todos-jump-pills" class="kanban-jump-pills"></div>
+          <div id="todos-board" class="todos-board-track"></div>
+        </div>
       </section>
 
       <section id="files-section" class="files-section" aria-label="Saved files">
@@ -177,8 +219,10 @@
 
   <script src="/vendor/sidecar-ui.js"></script>
   <script src="/vendor/cm6-bundle.js"></script>
+  <script src="/vendor/board-schema.js"></script>
   <script src="/helpers.js"></script>
   <script src="/notes-editor.js"></script>
+  <script src="/board.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

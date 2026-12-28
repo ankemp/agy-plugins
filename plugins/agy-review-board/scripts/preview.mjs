@@ -35,7 +35,7 @@ function assertBuiltBundle() {
     !fs.existsSync(path.join(LAUNCHER_DIR, 'index.html'))
   ) {
     throw new Error(
-      'agy-review-board is not built. Run "pnpm nx run agy-review-board:build" first.',
+      'agy-review-board is not built. Run "pnpm --filter agy-review-board build" first.',
     );
   }
 }

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { computeThemeFromColor } from '@agy/sidecar-ui';
 
 import vm from 'node:vm';
+import * as boardSchema from '../board-schema.mjs';
 
 const panelDir = join(import.meta.dirname, '..');
 const publicDir = join(panelDir, 'public');
@@ -28,7 +29,7 @@ const loadHelpers = vm.runInThisContext(
   `(function (window, globalThis) {\n${readFileSync(join(publicDir, 'helpers.js'), 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
   { filename: 'public/helpers.js' },
 );
-const helpersTarget = {};
+const helpersTarget = { AGYTodoBoardSchema: boardSchema };
 const {
   escapeHtml,
   partitionTodos,
@@ -171,6 +172,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/styles\.css"\s*\/?>/);
   assert.match(html, /<script\s+src="\/vendor\/sidecar-ui\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/vendor\/cm6-bundle\.js"><\/script>/);
+  assert.match(html, /<script\s+src="\/vendor\/board-schema\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/helpers\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/notes-editor\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/app\.js"><\/script>/);
@@ -179,6 +181,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   const preloadIdx = html.indexOf('<script src="/preload.js"></script>');
   const sidecarUiIdx = html.indexOf('<script src="/vendor/sidecar-ui.js"></script>');
   const cmIdx = html.indexOf('<script src="/vendor/cm6-bundle.js"></script>');
+  const boardSchemaIdx = html.indexOf('<script src="/vendor/board-schema.js"></script>');
   const helpersIdx = html.indexOf('<script src="/helpers.js"></script>');
   const notesEdIdx = html.indexOf('<script src="/notes-editor.js"></script>');
   const appIdx = html.indexOf('<script src="/app.js"></script>');
@@ -186,6 +189,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
     preloadIdx !== -1 &&
       sidecarUiIdx !== -1 &&
       cmIdx !== -1 &&
+      boardSchemaIdx !== -1 &&
       helpersIdx !== -1 &&
       notesEdIdx !== -1 &&
       appIdx !== -1,
@@ -193,7 +197,8 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   assert.ok(
     preloadIdx < sidecarUiIdx &&
       sidecarUiIdx < cmIdx &&
-      cmIdx < helpersIdx &&
+      cmIdx < boardSchemaIdx &&
+      boardSchemaIdx < helpersIdx &&
       helpersIdx < notesEdIdx &&
       notesEdIdx < appIdx,
     'Classic scripts must load in dependency order after preload.js and before app.js',
@@ -427,7 +432,21 @@ test('haveFilesListChanged detects additions, deletions, renames, and size or up
   );
 });
 
-test('public/app.js implements refreshActiveWorkspace and wires focus, visibilitychange, and 3000ms polling', () => {
+test('public/index.html includes loading caption and live status wrapper preserving #save-status', () => {
+  const html = readFileSync(join(publicDir, 'index.html'), 'utf8');
+
+  assert.match(
+    html,
+    /id="loading-state"[\s\S]*<p\s+class="loading-caption">Connecting…<\/p>[\s\S]*<\/section>/,
+  );
+  assert.match(
+    html,
+    /<span\b[^>]*id="live-status"[^>]*class="live"[^>]*role="status"[^>]*aria-live="polite"[^>]*>[\s\S]*<span\b[^>]*id="status-dot"[^>]*>[\s\S]*<span\b[^>]*id="live-status-text"[^>]*hidden[^>]*>Reconnecting…<\/span>[\s\S]*<\/span>/,
+  );
+  assert.match(html, /id="save-status"/);
+});
+
+test('public/app.js implements refreshActiveWorkspace and wires focus, visibilitychange, resize, 0x0 detection, and 3-tier dynamic polling', () => {
   const appJs = readFileSync(join(publicDir, 'app.js'), 'utf8');
 
   assert.match(appJs, /function\s+refreshActiveWorkspace\s*\(/);
@@ -438,7 +457,12 @@ test('public/app.js implements refreshActiveWorkspace and wires focus, visibilit
   assert.ok(appJs.includes('haveFilesListChanged'), 'Expected app.js to use haveFilesListChanged');
   assert.match(appJs, /window\.addEventListener\(\s*['"]focus['"]/);
   assert.match(appJs, /document\.addEventListener\(\s*['"]visibilitychange['"]/);
-  assert.match(appJs, /setInterval\([\s\S]*refreshActiveWorkspace[\s\S]*3000/);
+  assert.match(appJs, /window\.addEventListener\(\s*['"]resize['"]/);
+  assert.match(appJs, /innerWidth\s*===\s*0\s*\|\|\s*window\.innerHeight\s*===\s*0/);
+  assert.match(appJs, /1500/);
+  assert.match(appJs, /3000/);
+  assert.match(appJs, /60000/);
+  assert.doesNotMatch(appJs, /setInterval\([\s\S]*refreshActiveWorkspace[\s\S]*3000/);
 });
 
 test('computeThemeFromColor classifies rgb, rgba, and color(srgb) strings and rejects transparent or invalid values', () => {
@@ -553,6 +577,11 @@ test('public/index.html loads Hub fonts, starts on skeleton loader, and includes
 
   assert.match(html, /id="files-tab-project"[^>]*aria-controls="files-list"[^>]*tabindex="0"/);
   assert.match(html, /id="files-tab-global"[^>]*aria-controls="files-list"[^>]*tabindex="-1"/);
+  assert.match(
+    html,
+    /<div\b[^>]*id="todo-desc-wrap"[^>]*>[\s\S]*?<button\b[^>]*type="submit"[^>]*id="todo-add-submit"[^>]*>[\s\S]*?<\/div>/,
+    'Expected #todo-add-submit inside #todo-desc-wrap',
+  );
 });
 
 test('public/app.js wires @agy/sidecar-ui theme sync, diffed polling, native file preview, toast, view states, and keyboard a11y', () => {
@@ -604,12 +633,25 @@ function createMockDomSandbox({
   sidecar = {},
   withNotesEditor = true,
   wrapNotesEditor = null,
+  wrapBoard = null,
   clipboard = null,
+  innerWidth = 400,
+  innerHeight = 700,
+  hidden = false,
+  execCommand = null,
+  openImpl = null,
+  dateNow = null,
 } = {}) {
   const timers = new Set();
+  const scheduledTimeouts = [];
+  const rafQueue = [];
+  let nextRafId = 1;
   const intervals = new Set();
   const observers = [];
   const openCalls = [];
+  const createdBlobUrls = [];
+  const revokedBlobUrls = [];
+  let blobUrlSeq = 1;
   const storageMap = new Map();
   const localStorageMock = {
     getItem: (key) => (storageMap.has(key) ? storageMap.get(key) : null),
@@ -828,12 +870,17 @@ function createMockDomSandbox({
       const val = el.getAttribute(attrMatch[1]);
       return attrMatch[2] === undefined ? val !== null : val === attrMatch[2];
     }
+    if (/^[a-z][a-z0-9-]*$/i.test(selector)) {
+      return el.tagName === selector.toUpperCase();
+    }
     return false;
   }
 
   const doc = new MockEventTarget();
-  doc.visibilityState = 'visible';
+  doc.hidden = Boolean(hidden);
+  doc.visibilityState = hidden ? 'hidden' : 'visible';
   doc.activeElement = null;
+  doc.execCommand = typeof execCommand === 'function' ? execCommand : () => false;
   doc.documentElement = new MockElement('html', doc);
   doc.documentElement.parentNode = doc;
   doc.body = new MockElement('body', doc);
@@ -861,7 +908,20 @@ function createMockDomSandbox({
   register('empty-description', 'p', { class: 'empty-description' }, emptyState);
   const appShell = register('app-shell', 'div', { class: 'app-shell', hidden: true });
   const appHeader = register('app-header', 'header', { class: 'app-header' }, appShell);
-  register('status-dot', 'span', {}, appHeader);
+  const liveStatus = register(
+    'live-status',
+    'span',
+    { class: 'live', role: 'status', 'aria-live': 'polite' },
+    appHeader,
+  );
+  register('status-dot', 'span', { class: 'status-dot', 'aria-hidden': 'true' }, liveStatus);
+  const liveStatusText = register(
+    'live-status-text',
+    'span',
+    { class: 'live-text', hidden: true },
+    liveStatus,
+  );
+  liveStatusText.textContent = 'Reconnecting…';
   register('project-name', 'h1', {}, appHeader);
   const wsWrap = register(
     'workspace-select-wrap',
@@ -873,19 +933,71 @@ function createMockDomSandbox({
   register('save-status', 'span', {}, appHeader);
   register('export-btn', 'button', {}, appHeader);
 
-  register('links-list', 'div', {}, appShell);
-  register('toggle-link-form-btn', 'button', {}, appShell);
-  register('link-form', 'form', { hidden: true }, appShell);
-  register('link-label-input', 'input', {}, appShell);
-  register('link-url-input', 'input', {}, appShell);
-  register('link-cancel-btn', 'button', {}, appShell);
-  register('link-error', 'span', { hidden: true }, appShell);
+  const errorState = register(
+    'error-state',
+    'section',
+    { class: 'error-state', role: 'alert', hidden: true },
+    appShell,
+  );
+  register('error-message', 'p', { class: 'error-description' }, errorState);
+  register('error-retry-btn', 'button', { class: 'btn btn-primary error-retry-btn' }, errorState);
 
-  register('todos-counts', 'span', {}, appShell);
-  register('clear-done-btn', 'button', { hidden: true }, appShell);
-  register('todo-add-form', 'form', {}, appShell);
-  register('todo-input', 'input', {}, appShell);
-  register('todos-list', 'ul', {}, appShell);
+  const linksSection = register('links-section', 'section', { class: 'links-section' }, appShell);
+  register('links-list', 'div', {}, linksSection);
+  register('toggle-link-form-btn', 'button', {}, linksSection);
+  register('link-form', 'form', { hidden: true }, linksSection);
+  register('link-label-input', 'input', {}, linksSection);
+  register('link-url-input', 'input', {}, linksSection);
+  register('link-cancel-btn', 'button', {}, linksSection);
+  register('link-error', 'span', { hidden: true }, linksSection);
+
+  const todosSection = register('todos-section', 'section', { class: 'todos-section' }, appShell);
+  register('todos-counts', 'span', {}, todosSection);
+  const todosModeTabs = register(
+    'todos-mode-tabs',
+    'div',
+    { class: 'segmented todos-mode-tabs', role: 'tablist' },
+    todosSection,
+  );
+  register(
+    'todos-mode-list',
+    'button',
+    { class: 'todos-mode-tab is-active', role: 'tab', 'aria-selected': 'true', tabindex: '0' },
+    todosModeTabs,
+  );
+  register(
+    'todos-mode-kanban',
+    'button',
+    { class: 'todos-mode-tab', role: 'tab', 'aria-selected': 'false', tabindex: '-1' },
+    todosModeTabs,
+  );
+  register('lanes-toggle-btn', 'button', { hidden: true, 'aria-expanded': 'false' }, todosSection);
+  register('clear-done-btn', 'button', { hidden: true }, todosSection);
+  const todoAddForm = register('todo-add-form', 'form', {}, todosSection);
+  register('todo-input', 'input', {}, todoAddForm);
+  register(
+    'todo-details-toggle',
+    'button',
+    { 'aria-expanded': 'false', 'aria-controls': 'todo-desc-wrap' },
+    todoAddForm,
+  );
+  const todoDescWrap = register('todo-desc-wrap', 'div', { hidden: true }, todoAddForm);
+  register('todo-desc-input', 'textarea', {}, todoDescWrap);
+  register('todos-list', 'ul', {}, todosSection);
+  const todosBoardWrap = register(
+    'todos-board-wrap',
+    'div',
+    { class: 'todos-board-wrap', hidden: true },
+    todosSection,
+  );
+  register(
+    'todos-lanes-drawer',
+    'div',
+    { class: 'kanban-lanes-drawer', hidden: true },
+    todosBoardWrap,
+  );
+  register('todos-jump-pills', 'div', { class: 'kanban-jump-pills' }, todosBoardWrap);
+  register('todos-board', 'div', { class: 'todos-board-track' }, todosBoardWrap);
 
   const filesSection = register('files-section', 'section', {}, appShell);
   const tablist = register(
@@ -952,15 +1064,45 @@ function createMockDomSandbox({
   let currentBgColor = initialColor;
   const win = new MockEventTarget();
   win.scrollY = 0;
-  win.innerWidth = 400;
-  win.innerHeight = 700;
+  win.innerWidth = innerWidth;
+  win.innerHeight = innerHeight;
   win.location = { search };
   win.sidecar = sidecar;
   win.matchMedia = () => ({ matches: prefersDark });
   win.localStorage = localStorageMock;
   win.open = (...args) => {
     openCalls.push(args);
+    if (typeof openImpl === 'function') {
+      return openImpl(...args);
+    }
+    return undefined;
   };
+  win.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.push({ id, cb, cancelled: false });
+    return id;
+  };
+  win.cancelAnimationFrame = (id) => {
+    const entry = rafQueue.find((item) => item.id === id);
+    if (entry) entry.cancelled = true;
+  };
+
+  class MockURL extends URL {
+    static createObjectURL(blob) {
+      const url = `blob:mock/${blobUrlSeq++}`;
+      createdBlobUrls.push({ url, blob });
+      return url;
+    }
+    static revokeObjectURL(url) {
+      revokedBlobUrls.push(url);
+    }
+  }
+
+  class MockDate extends Date {
+    static now() {
+      return typeof dateNow === 'function' ? dateNow() : super.now();
+    }
+  }
 
   class MockMutationObserver {
     constructor(cb) {
@@ -978,25 +1120,33 @@ function createMockDomSandbox({
     window: win,
     document: doc,
     Element: MockElement,
-    URL,
+    URL: MockURL,
     URLSearchParams,
     Headers,
+    Date: MockDate,
     MutationObserver: MockMutationObserver,
     getComputedStyle: () => ({ color: currentBgColor }),
     queueMicrotask,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
     navigator: clipboard ? { clipboard } : {},
     localStorage: localStorageMock,
     Blob,
     console,
     setTimeout: (fn, ms) => {
+      const entry = { fn, ms, id: null, cancelled: false };
       const id = setTimeout(() => {
         timers.delete(id);
-        fn();
+        if (!entry.cancelled) fn();
       }, ms);
+      entry.id = id;
       timers.add(id);
+      scheduledTimeouts.push(entry);
       return id;
     },
     clearTimeout: (id) => {
+      const entry = scheduledTimeouts.find((item) => item.id === id);
+      if (entry) entry.cancelled = true;
       timers.delete(id);
       clearTimeout(id);
     },
@@ -1012,6 +1162,7 @@ function createMockDomSandbox({
   };
   win.window = win;
   sandbox.globalThis = sandbox;
+  win.AGYTodoBoardSchema = boardSchema;
   win.AGYTodoHelpers = loadHelpers(win, win);
 
   const context = vm.createContext(sandbox);
@@ -1025,6 +1176,12 @@ function createMockDomSandbox({
       wrapNotesEditor(win.AGYNotesEditor, { doc, win, context });
     }
   }
+  const boardJs = readFileSync(join(publicDir, 'board.js'), 'utf8');
+  vm.runInContext(boardJs, context, { filename: 'public/board.js' });
+  win.AGYTodoBoard = sandbox.AGYTodoBoard;
+  if (typeof wrapBoard === 'function') {
+    wrapBoard(win.AGYTodoBoard, { doc, win, context });
+  }
   const appJs = readFileSync(join(publicDir, 'app.js'), 'utf8');
   vm.runInContext(appJs, context, { filename: 'public/app.js' });
 
@@ -1033,6 +1190,15 @@ function createMockDomSandbox({
     document: doc,
     storage: localStorageMock,
     openCalls,
+    scheduledTimeouts,
+    createdBlobUrls,
+    revokedBlobUrls,
+    flushRaf() {
+      const pending = rafQueue.splice(0, rafQueue.length);
+      for (const entry of pending) {
+        if (!entry.cancelled) entry.cb();
+      }
+    },
     setBgColor(color) {
       currentBgColor = color;
       for (const obs of observers) obs.trigger();
@@ -1042,6 +1208,7 @@ function createMockDomSandbox({
       for (const id of intervals) clearInterval(id);
       timers.clear();
       intervals.clear();
+      rafQueue.length = 0;
     },
   };
 }
@@ -1425,4 +1592,1736 @@ test('app.js wires AGYNotesEditor for workspace switching, polling refresh guard
   await flushMicrotasks();
   assert.equal(fallbackDom.document.getElementById('notes-input').value, '# Workspace A remote');
   assert.equal(fallbackDom.document.getElementById('notes-mode-btn').hidden, true);
+});
+
+test('app.js integrates List progressive disclosure, Kanban mode switching, deferred poll flush, migration toast, and workspace reset', async (t) => {
+  const flush = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const defaultLanes = () => [
+    { id: 'lane_todo', title: 'To Do', role: 'default' },
+    { id: 'lane_in_progress', title: 'In Progress', role: 'active' },
+    { id: 'lane_done', title: 'Done', role: 'done' },
+  ];
+
+  const workspaces = {
+    'file:///ws-1': {
+      version: 1,
+      projectKey: 'ws-1',
+      displayName: 'WS One',
+      canonicalPath: '/ws-1',
+      links: [],
+      todos: [
+        { id: 't1', text: 'Plain task', done: false, createdAt: '2026-01-01T00:00:00.000Z' },
+        {
+          id: 't2',
+          text: 'Rich task',
+          description: '**Bold** [docs](https://example.com)',
+          done: false,
+          createdAt: '2026-01-02T00:00:00.000Z',
+        },
+      ],
+      notes: '',
+    },
+    'file:///ws-2': {
+      version: 1,
+      projectKey: 'ws-2',
+      displayName: 'WS Two',
+      canonicalPath: '/ws-2',
+      links: [],
+      todos: [
+        {
+          id: 't9',
+          text: 'Second workspace task',
+          done: false,
+          createdAt: '2026-01-03T00:00:00.000Z',
+          laneId: 'lane_todo',
+          order: 0,
+        },
+      ],
+      board: { mode: 'kanban', lanes: defaultLanes() },
+      notes: '',
+    },
+  };
+
+  const requests = [];
+  const editorEvents = [];
+  let workspaceChangeCb = null;
+
+  const dom = createMockDomSandbox({
+    search: '?token=tok-kanban',
+    wrapNotesEditor: (api) => {
+      const origCreate = api.createNotesEditor;
+      api.createNotesEditor = (opts) => {
+        const entry = {
+          ariaLabel: opts.ariaLabel,
+          storage: opts.storage,
+          initialValue: opts.initialValue,
+          fallbackValueAtCreate: opts.fallbackEl ? opts.fallbackEl.value : undefined,
+          setValueCalls: [],
+          destroyed: 0,
+        };
+        editorEvents.push(entry);
+        const ctrl = origCreate(opts);
+        const origSetValue = ctrl.setValue;
+        const origDestroy = ctrl.destroy;
+        return {
+          ...ctrl,
+          setValue(text, setOpts) {
+            entry.setValueCalls.push(text);
+            return origSetValue(text, setOpts);
+          },
+          destroy() {
+            entry.destroyed += 1;
+            return origDestroy();
+          },
+        };
+      };
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-1', 'file:///ws-2'],
+      onWorkspaceChange: (cb) => {
+        workspaceChangeCb = cb;
+      },
+      // Omit sidecar.fetch so sidecarClient.fetch uses window.fetch + X-Sidecar-Token fallback
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  dom.window.fetch = async (url, options = {}) => {
+    const headers = options.headers || {};
+    const tokenHeader =
+      headers instanceof Headers
+        ? headers.get('X-Sidecar-Token')
+        : headers['X-Sidecar-Token'] || headers['x-sidecar-token'];
+    const body = options.body ? JSON.parse(options.body) : null;
+    requests.push({ url, method: options.method || 'GET', tokenHeader, body });
+
+    const ok = (payload) => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(payload),
+    });
+
+    if (url.startsWith('/api/scratchpad?')) {
+      const uri = decodeURIComponent(url.split('workspaceUri=')[1] || '');
+      return ok(workspaces[uri]);
+    }
+    if (url.startsWith('/api/files?')) {
+      return ok({ files: [], settings: { defaultEditor: 'system', customEditorCommand: '' } });
+    }
+    if (url === '/api/todos/add') {
+      const ws = workspaces[body.workspaceUri];
+      const todo = {
+        id: `t-${ws.todos.length + 1}`,
+        text: body.text,
+        ...(body.description ? { description: body.description } : {}),
+        ...(body.laneId ? { laneId: body.laneId, order: ws.todos.length } : {}),
+        done: false,
+        createdAt: '2026-01-04T00:00:00.000Z',
+      };
+      ws.todos.push(todo);
+      return ok(ws);
+    }
+    if (url === '/api/todos/update') {
+      const ws = workspaces[body.workspaceUri];
+      const target = ws.todos.find((item) => item.id === body.id);
+      if (body.text !== undefined) target.text = body.text;
+      if (body.description !== undefined) {
+        if (body.description.trim()) target.description = body.description;
+        else delete target.description;
+      }
+      if (body.laneId !== undefined) target.laneId = body.laneId;
+      return ok(ws);
+    }
+    if (url === '/api/todos/move') {
+      const ws = workspaces[body.workspaceUri];
+      const target = ws.todos.find((item) => item.id === body.id);
+      target.laneId = body.laneId;
+      target.order = body.index ?? 0;
+      target.done = body.laneId === 'lane_done';
+      return ok(ws);
+    }
+    if (url === '/api/board/configure') {
+      const ws = workspaces[body.workspaceUri];
+      if (!ws.board) {
+        ws.board = { mode: 'list', lanes: defaultLanes() };
+      }
+      if (body.mode) ws.board.mode = body.mode;
+      if (body.deleteLane) {
+        ws.board.lanes = ws.board.lanes.filter((l) => l.id !== body.deleteLane);
+        const migratedCount = 2;
+        return ok({ ...ws, migratedCount });
+      }
+      return ok(ws);
+    }
+    return ok({});
+  };
+
+  await flush();
+
+  // 1. Default List mode renders untouched project cleanly
+  const todosSection = dom.document.getElementById('todos-section');
+  const todosList = dom.document.getElementById('todos-list');
+  const todoAddForm = dom.document.getElementById('todo-add-form');
+  const boardWrap = dom.document.getElementById('todos-board-wrap');
+  const lanesBtn = dom.document.getElementById('lanes-toggle-btn');
+  const listTab = dom.document.getElementById('todos-mode-list');
+  const kanbanTab = dom.document.getElementById('todos-mode-kanban');
+
+  assert.equal(todosSection.classList.contains('is-kanban'), false);
+  assert.equal(todosList.hidden, false);
+  assert.equal(todoAddForm.hidden, false);
+  assert.equal(boardWrap.hidden, true);
+  assert.equal(lanesBtn.hidden, true);
+  assert.equal(listTab.getAttribute('aria-selected'), 'true');
+  assert.equal(kanbanTab.getAttribute('aria-selected'), 'false');
+
+  // Progressive disclosure preview appears ONLY on todos with description
+  const previews = todosList.querySelectorAll('.todo-desc-preview');
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].textContent, 'Bold docs');
+
+  // + Details toggle reveals #todo-desc-input and submits description
+  const detailsToggle = dom.document.getElementById('todo-details-toggle');
+  const descWrap = dom.document.getElementById('todo-desc-wrap');
+  const descInput = dom.document.getElementById('todo-desc-input');
+  assert.equal(descWrap.hidden, true);
+  detailsToggle.click();
+  assert.equal(descWrap.hidden, false);
+  assert.equal(detailsToggle.getAttribute('aria-expanded'), 'true');
+  dom.document.getElementById('todo-input').value = 'With desc';
+  descInput.value = 'Line one details';
+  todoAddForm.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await flush();
+  const addReq = requests.find((r) => r.url === '/api/todos/add');
+  assert.deepEqual(addReq.body, {
+    workspaceUri: 'file:///ws-1',
+    text: 'With desc',
+    description: 'Line one details',
+  });
+  assert.equal(addReq.tokenHeader, 'tok-kanban');
+
+  // 2. Inline List editor initializes with storage: null + fallbackEl.value + setValue
+  const editBtns = todosList.querySelectorAll('.todo-edit-btn');
+  assert.ok(editBtns.length >= 2);
+  editBtns[1].click();
+  await flush();
+  const inlineEntry = editorEvents[editorEvents.length - 1];
+  assert.equal(inlineEntry.storage, null);
+  assert.equal(inlineEntry.fallbackValueAtCreate, '**Bold** [docs](https://example.com)');
+  assert.equal(inlineEntry.setValueCalls[0], '**Bold** [docs](https://example.com)');
+
+  // Deferred poll while inline List edit is open skips render and flushes on cancel
+  workspaces['file:///ws-1'].todos.push({
+    id: 't-remote',
+    text: 'Remote while editing',
+    done: false,
+    createdAt: '2026-01-05T00:00:00.000Z',
+  });
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(
+    todosList.querySelectorAll('.todo-item').some((el) => el.textContent.includes('Remote')),
+    false,
+  );
+  const inlineCancel = todosList.querySelector('.todo-inline-cancel');
+  assert.ok(inlineCancel);
+  inlineCancel.click();
+  await flush();
+  assert.ok(inlineEntry.destroyed >= 1);
+  assert.ok(
+    todosList
+      .querySelectorAll('.todo-text')
+      .some((el) => el.textContent === 'Remote while editing'),
+  );
+
+  // 3. Switching List -> Kanban cancels open inline editor and sends X-Sidecar-Token
+  todosList.querySelectorAll('.todo-edit-btn')[0].click();
+  await flush();
+  const entryBeforeKanban = editorEvents[editorEvents.length - 1];
+  kanbanTab.click();
+  await flush();
+
+  const cfgKanban = requests.find(
+    (r) => r.url === '/api/board/configure' && r.body.mode === 'kanban',
+  );
+  assert.ok(cfgKanban);
+  assert.equal(cfgKanban.tokenHeader, 'tok-kanban');
+  assert.ok(entryBeforeKanban.destroyed >= 1);
+  assert.equal(todosSection.classList.contains('is-kanban'), true);
+  assert.equal(todosList.hidden, true);
+  assert.equal(todoAddForm.hidden, true);
+  assert.equal(boardWrap.hidden, false);
+  assert.equal(lanesBtn.hidden, false);
+  assert.equal(kanbanTab.getAttribute('aria-selected'), 'true');
+  assert.equal(
+    dom.document.getElementById('todos-board').querySelectorAll('.kanban-lane').length,
+    3,
+  );
+
+  // 4. Remote poll while Kanban card modal is open defers render and flushes on close
+  const cardEditBtn = dom.document
+    .getElementById('todos-board')
+    .querySelector('[aria-label="Edit card"]');
+  assert.ok(cardEditBtn);
+  cardEditBtn.click();
+  await flush();
+  assert.ok(dom.document.body.querySelector('.kanban-modal-backdrop'));
+  workspaces['file:///ws-1'].todos[0].text = 'Updated remotely';
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.ok(
+    !dom.document
+      .getElementById('todos-board')
+      .querySelectorAll('.kanban-card-title')
+      .some((el) => el.textContent === 'Updated remotely'),
+  );
+  dom.document.dispatchEvent({
+    type: 'keydown',
+    key: 'Escape',
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  await flush();
+  assert.equal(dom.document.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.ok(
+    dom.document
+      .getElementById('todos-board')
+      .querySelectorAll('.kanban-card-title')
+      .some((el) => el.textContent === 'Updated remotely'),
+  );
+
+  // 5. Deleting a non-empty lane via drawer shows migratedCount toast
+  lanesBtn.click();
+  assert.equal(dom.document.getElementById('todos-lanes-drawer').hidden, false);
+  const deleteLaneBtn = dom.document
+    .getElementById('todos-lanes-drawer')
+    .querySelector('[aria-label="Delete lane To Do"]');
+  assert.ok(deleteLaneBtn);
+  deleteLaneBtn.click();
+  await flush();
+  assert.match(dom.document.getElementById('toast').textContent, /2/);
+
+  // 6. Switching workspace resets open Kanban modal/drawer cleanly
+  dom.document.getElementById('todos-board').querySelector('[aria-label="Edit card"]').click();
+  await flush();
+  assert.ok(dom.document.body.querySelector('.kanban-modal-backdrop'));
+  const wsSelect = dom.document.getElementById('workspace-select');
+  wsSelect.value = 'file:///ws-2';
+  wsSelect.dispatchEvent({ type: 'change' });
+  await flush();
+  assert.equal(dom.document.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(dom.document.getElementById('todos-lanes-drawer').hidden, true);
+  assert.equal(todosSection.classList.contains('is-kanban'), true);
+
+  // 7. Switching back to List restores List UI with zero task loss
+  listTab.click();
+  await flush();
+  assert.equal(todosSection.classList.contains('is-kanban'), false);
+  assert.equal(todosList.hidden, false);
+  assert.equal(todoAddForm.hidden, false);
+  assert.equal(boardWrap.hidden, true);
+  assert.equal(lanesBtn.hidden, true);
+  assert.ok(
+    todosList
+      .querySelectorAll('.todo-text')
+      .some((el) => el.textContent === 'Second workspace task'),
+  );
+
+  // 8. Clearing workspaces resets transient state without throwing
+  workspaces['file:///ws-2'].board.mode = 'kanban';
+  kanbanTab.click();
+  await flush();
+  dom.document.getElementById('todos-board').querySelector('[aria-label="Edit card"]').click();
+  await flush();
+  assert.ok(dom.document.body.querySelector('.kanban-modal-backdrop'));
+  workspaceChangeCb([]);
+  await flush();
+  assert.equal(dom.document.body.querySelector('.kanban-modal-backdrop'), null);
+  assert.equal(dom.document.getElementById('empty-state').hidden, false);
+});
+
+test('app.js enforces 0x0 hidden-pane detection, 3-tier dynamic polling, and rAF-coalesced wake', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let nowMs = 10000;
+  let scratchpadCalls = 0;
+  let scratchpadPayload = {
+    displayName: 'empty-ws',
+    canonicalPath: '/empty-ws',
+    links: [],
+    todos: [],
+    notes: '',
+  };
+
+  const dom = createMockDomSandbox({
+    innerWidth: 0,
+    innerHeight: 0,
+    hidden: false,
+    dateNow: () => nowMs,
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///empty-ws'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          scratchpadCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify(scratchpadPayload),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: {} }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // Hidden via 0x0 viewport even though document.hidden === false -> 60000ms cadence
+  const latestPollDelay = () => {
+    const active = dom.scheduledTimeouts.filter(
+      (item) => !item.cancelled && (item.ms === 1500 || item.ms === 3000 || item.ms === 60000),
+    );
+    return active.length > 0 ? active[active.length - 1].ms : null;
+  };
+  assert.equal(latestPollDelay(), 60000);
+
+  // Resize events coalesce via rAF; waking from 0x0 refreshes immediately and resets stale baseline
+  const callsBeforeWake = scratchpadCalls;
+  nowMs += 120000;
+  dom.window.innerWidth = 420;
+  dom.window.innerHeight = 800;
+  dom.window.dispatchEvent({ type: 'resize' });
+  dom.window.dispatchEvent({ type: 'resize' });
+  assert.equal(scratchpadCalls, callsBeforeWake, 'resize wake must wait for rAF');
+  dom.flushRaf();
+  await flush();
+  assert.equal(scratchpadCalls, callsBeforeWake + 1, 'rAF-coalesced resize wakes once');
+  assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
+  assert.equal(dom.document.getElementById('live-status-text').hidden, true);
+  // Empty scratchpad when visible polls at 3000ms
+  assert.equal(latestPollDelay(), 3000);
+
+  // Becoming active (has todo) switches cadence to 1500ms
+  scratchpadPayload = {
+    ...scratchpadPayload,
+    todos: [{ id: 't1', text: 'Active', done: false }],
+  };
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(latestPollDelay(), 1500);
+
+  // Transitioning document.hidden -> true switches back to 60000ms
+  dom.document.hidden = true;
+  dom.document.visibilityState = 'hidden';
+  dom.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(latestPollDelay(), 60000);
+
+  // Waking via visibilitychange resets lastOkAt and refreshes without flashing .stale
+  const callsBeforeVisWake = scratchpadCalls;
+  nowMs += 180000;
+  dom.document.hidden = false;
+  dom.document.visibilityState = 'visible';
+  dom.document.dispatchEvent({ type: 'visibilitychange' });
+  await flush();
+  assert.equal(scratchpadCalls, callsBeforeVisWake + 1);
+  assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
+  assert.equal(latestPollDelay(), 1500);
+});
+
+test('app.js shows .live.stale after 4x visible poll interval failures while keeping #save-status intact', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let nowMs = 50000;
+  let failPoll = false;
+
+  const dom = createMockDomSandbox({
+    dateNow: () => nowMs,
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-live'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          if (failPoll) {
+            return {
+              ok: false,
+              status: 503,
+              text: async () => JSON.stringify({ error: 'Offline' }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'ws-live',
+                canonicalPath: '/ws-live',
+                links: [],
+                todos: [{ id: 't1', text: 'Item', done: false }],
+                notes: '',
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: {} }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+  const liveStatus = dom.document.getElementById('live-status');
+  const liveText = dom.document.getElementById('live-status-text');
+  const saveStatus = dom.document.getElementById('save-status');
+
+  assert.equal(liveStatus.classList.contains('stale'), false);
+  assert.equal(liveText.hidden, true);
+  assert.equal(saveStatus.textContent, 'Saved');
+
+  // Single failure within 4 * 1500ms stays calm
+  failPoll = true;
+  nowMs += 4000;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(liveStatus.classList.contains('stale'), false);
+  assert.equal(saveStatus.textContent, 'Saved');
+
+  // Failure past 4 * 1500ms (6000ms) toggles .live.stale and reveals Reconnecting…
+  nowMs += 3000;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(liveStatus.classList.contains('stale'), true);
+  assert.equal(liveText.hidden, false);
+  assert.equal(liveText.textContent, 'Reconnecting…');
+  assert.equal(saveStatus.textContent, 'Saved');
+
+  // Recovery clears .live.stale
+  failPoll = false;
+  nowMs += 1500;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(liveStatus.classList.contains('stale'), false);
+  assert.equal(liveText.hidden, true);
+
+  // Hidden pane suspends .stale transitions
+  failPoll = true;
+  dom.document.hidden = true;
+  dom.document.visibilityState = 'hidden';
+  nowMs += 60000;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  assert.equal(liveStatus.classList.contains('stale'), false);
+});
+
+test('app.js falls back to hidden textarea execCommand copy and opens sandbox-safe Export modal when copy fails', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  const execCalls = [];
+  let copiedValue = null;
+
+  // 1. writeText rejects -> execCommand('copy') succeeds -> NO modal, NO window.open
+  {
+    const dom = createMockDomSandbox({
+      clipboard: {
+        writeText: async () => {
+          throw new Error('Permissions policy blocked clipboard');
+        },
+      },
+      execCommand: (cmd) => {
+        execCalls.push(cmd);
+        const ta = dom.document.activeElement;
+        copiedValue = ta && ta.tagName === 'TEXTAREA' ? ta.value : null;
+        return true;
+      },
+      sidecar: {
+        getWorkspaceUris: async () => ['file:///ws-export'],
+        fetch: async (url) => {
+          if (url.startsWith('/api/scratchpad?')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  displayName: 'Export Demo',
+                  canonicalPath: '/ws-export',
+                  links: [],
+                  todos: [{ id: 't1', text: 'Ship drift fix', done: false }],
+                  notes: 'Notes line',
+                }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: {} }),
+          };
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+    const exportBtn = dom.document.getElementById('export-btn');
+    exportBtn.click();
+    await flush();
+
+    assert.deepEqual(execCalls, ['copy']);
+    assert.match(copiedValue || '', /Ship drift fix/);
+    assert.equal(dom.openCalls.length, 0);
+    assert.equal(dom.document.body.querySelector('.export-modal'), null);
+    assert.equal(exportBtn.textContent, 'Copied!');
+  }
+
+  // 2. Both writeText and execCommand fail -> Export modal opens with Download .md popup handoff
+  {
+    const popupListeners = new Map();
+    const popupLinks = [];
+    let popupClicked = 0;
+    let returnPopup = true;
+    const fakePopup = {
+      document: {
+        body: {
+          appendChild: (el) => popupLinks.push(el),
+        },
+        createElement: () => ({
+          href: '',
+          download: '',
+          click() {
+            popupClicked += 1;
+          },
+          remove() {},
+        }),
+      },
+      location: { href: '' },
+      addEventListener: (type, fn) => {
+        popupListeners.set(type, fn);
+      },
+    };
+
+    const dom = createMockDomSandbox({
+      execCommand: () => false,
+      openImpl: () => (returnPopup ? fakePopup : null),
+      sidecar: {
+        getWorkspaceUris: async () => ['file:///ws-export-2'],
+        fetch: async (url) => {
+          if (url.startsWith('/api/scratchpad?')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  displayName: 'Sandbox Export',
+                  canonicalPath: '/ws-export-2',
+                  links: [],
+                  todos: [{ id: 't1', text: 'Verify export', done: false }],
+                  notes: 'Body notes',
+                }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: {} }),
+          };
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+    const exportBtn = dom.document.getElementById('export-btn');
+    exportBtn.focus();
+    exportBtn.click();
+    await flush();
+
+    const backdrop = dom.document.body.querySelector('.kanban-modal-backdrop');
+    const modal = dom.document.body.querySelector('.export-modal');
+    assert.ok(
+      backdrop && modal,
+      'Expected body-mounted .export-modal inside .kanban-modal-backdrop',
+    );
+    assert.equal(modal.getAttribute('role'), 'dialog');
+    assert.equal(modal.getAttribute('aria-modal'), 'true');
+    const textarea = modal.querySelector('textarea');
+    assert.ok(textarea && textarea.value.includes('Verify export'));
+
+    const downloadBtn = modal
+      .querySelectorAll('button')
+      .find((btn) => btn.textContent === 'Download .md');
+    assert.ok(downloadBtn, 'Expected Download .md button in export modal');
+
+    // Popup success: synchronous window.open('', '_blank'), DOM Blob download, revoke on pagehide
+    downloadBtn.click();
+    assert.deepEqual(dom.openCalls[0], ['', '_blank']);
+    assert.equal(popupClicked, 1);
+    assert.equal(dom.createdBlobUrls.length, 1);
+    assert.equal(popupLinks[0].download, 'Sandbox-Export-scratchpad.md');
+    assert.equal(popupLinks[0].href, dom.createdBlobUrls[0].url);
+    assert.equal(dom.document.getElementById('toast').textContent, 'Opened download in a new tab');
+    assert.equal(dom.revokedBlobUrls.length, 0);
+    assert.equal(typeof popupListeners.get('pagehide'), 'function');
+    popupListeners.get('pagehide')();
+    assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url]);
+
+    // Popup blocked -> falls back to document anchor download and revokes on window pagehide
+    returnPopup = false;
+    const origCreateElement = dom.document.createElement;
+    const anchorLinks = [];
+    let anchorClicked = 0;
+    dom.document.createElement = (tag) => {
+      const el = origCreateElement(tag);
+      if (tag === 'a') {
+        anchorLinks.push(el);
+        const origClick = el.click.bind(el);
+        el.click = () => {
+          anchorClicked += 1;
+          origClick();
+        };
+      }
+      return el;
+    };
+    try {
+      downloadBtn.click();
+    } finally {
+      dom.document.createElement = origCreateElement;
+    }
+    assert.equal(anchorLinks.length, 1);
+    assert.equal(anchorClicked, 1);
+    assert.equal(anchorLinks[0].download, 'Sandbox-Export-scratchpad.md');
+    assert.equal(anchorLinks[0].href, dom.createdBlobUrls[1].url);
+    assert.equal(anchorLinks[0].parentNode, null);
+    assert.equal(dom.document.getElementById('toast').textContent, 'Download started');
+    dom.window.dispatchEvent({ type: 'pagehide' });
+    assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url, dom.createdBlobUrls[1].url]);
+
+    // Both popup and anchor unavailable ({ method: 'none', ok: false }) -> shows copy-from-dialog toast
+    dom.document.createElement = undefined;
+    try {
+      downloadBtn.click();
+    } finally {
+      dom.document.createElement = origCreateElement;
+    }
+    assert.match(dom.document.getElementById('toast').textContent, /copy/i);
+
+    // Escape closes modal and restores focus to #export-btn
+    dom.document.dispatchEvent({
+      type: 'keydown',
+      key: 'Escape',
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    assert.equal(dom.document.body.querySelector('.export-modal'), null);
+    assert.equal(dom.document.activeElement, exportBtn);
+  }
+});
+
+test('app.js routes openExternalUrl through window.sidecar.ui.openExternal and stops propagation on roving tabs', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  const hostOpenCalls = [];
+  const createCalls = [];
+  const requests = [];
+
+  const dom = createMockDomSandbox({
+    wrapNotesEditor: (api) => {
+      api.createNotesEditor = (opts) => {
+        createCalls.push(opts);
+        return {
+          getValue: () => '',
+          setValue: () => {},
+          setDisabled: () => {},
+          isFocused: () => false,
+          destroy: () => {},
+        };
+      };
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-tabs'],
+      ui: {
+        openExternal: (url) => {
+          hostOpenCalls.push(url);
+        },
+      },
+      fetch: async (url, opts) => {
+        requests.push({ url, method: opts?.method || 'GET', body: opts?.body || null });
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Tabs WS',
+                canonicalPath: '/ws-tabs',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // openExternalUrl delegates to window.sidecar.ui.openExternal
+  assert.equal(createCalls.length, 1);
+  createCalls[0].openUrl('https://example.com/via-host');
+  assert.deepEqual(hostOpenCalls, ['https://example.com/via-host']);
+  assert.equal(dom.openCalls.length, 0);
+
+  // Clicking the already-active List tab sends zero /api/board/configure requests
+  dom.document.getElementById('todos-mode-list').click();
+  await flush();
+  assert.equal(
+    requests.filter((r) => r.url === '/api/board/configure').length,
+    0,
+    'clicking active List tab must not POST /api/board/configure',
+  );
+
+  // Roving tab keydown calls preventDefault() and stopPropagation() on both tablists
+  for (const [id, key] of [
+    ['todos-mode-tabs', 'ArrowRight'],
+    ['files-tablist', 'Home'],
+  ]) {
+    let prevented = false;
+    let stopped = false;
+    dom.document.getElementById(id).dispatchEvent({
+      type: 'keydown',
+      key,
+      preventDefault() {
+        prevented = true;
+      },
+      stopPropagation() {
+        stopped = true;
+      },
+    });
+    assert.equal(prevented, true, `${id} ${key} should call preventDefault`);
+    assert.equal(stopped, true, `${id} ${key} should call stopPropagation`);
+  }
+  await flush();
+});
+
+test('app.js List inline editor handles save error recovery, in-flight Escape guard, deletion, wrapper Escape, click-to-edit, desc row, and Mod+Enter add', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let updateGate = null;
+  let failNextUpdate = false;
+  let addedTodos = [];
+  let workspaceData = {
+    displayName: 'Inline WS',
+    canonicalPath: '/ws-inline',
+    links: [],
+    todos: [
+      { id: 't1', text: 'First task', description: '**Bold** detail', done: false },
+      { id: 't2', text: 'Done task', description: '', done: true },
+    ],
+    notes: '',
+  };
+  const inlineEditors = [];
+
+  const dom = createMockDomSandbox({
+    wrapNotesEditor: (api) => {
+      api.createNotesEditor = (opts) => {
+        const entry = {
+          value: opts.initialValue || '',
+          disabled: false,
+          destroyed: 0,
+          getValue() {
+            return this.value;
+          },
+          setValue(v) {
+            this.value = v;
+          },
+          setDisabled(d) {
+            this.disabled = Boolean(d);
+          },
+          isFocused: () => false,
+          destroy() {
+            this.destroyed += 1;
+          },
+        };
+        if (opts.storage === null) {
+          inlineEditors.push(entry);
+        }
+        return entry;
+      };
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-inline'],
+      fetch: async (url, opts) => {
+        const body = opts?.body ? JSON.parse(opts.body) : {};
+        if (url.startsWith('/api/scratchpad?')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(workspaceData) };
+        }
+        if (url === '/api/todos/add') {
+          addedTodos.push(body);
+          workspaceData.todos.push({
+            id: `t-add-${addedTodos.length}`,
+            text: body.text,
+            description: body.description || '',
+            done: false,
+          });
+          return { ok: true, status: 200, text: async () => JSON.stringify(workspaceData) };
+        }
+        if (url === '/api/todos/update') {
+          if (updateGate) {
+            await updateGate;
+          }
+          if (failNextUpdate) {
+            failNextUpdate = false;
+            return {
+              ok: false,
+              status: 500,
+              text: async () => JSON.stringify({ error: 'Save failed' }),
+            };
+          }
+          workspaceData.todos = workspaceData.todos.map((item) =>
+            item.id === body.id
+              ? { ...item, text: body.text, description: body.description ?? item.description }
+              : item,
+          );
+          return { ok: true, status: 200, text: async () => JSON.stringify(workspaceData) };
+        }
+        if (url === '/api/todos/delete') {
+          workspaceData.todos = workspaceData.todos.filter((item) => item.id !== body.id);
+          return { ok: true, status: 200, text: async () => JSON.stringify(workspaceData) };
+        }
+        if (url === '/api/todos/clear-done') {
+          workspaceData.todos = workspaceData.todos.filter((item) => !item.done);
+          return { ok: true, status: 200, text: async () => JSON.stringify(workspaceData) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  const todosList = dom.document.getElementById('todos-list');
+
+  // Desc preview row renders .todo-desc-row containing .todo-desc-indicator and stripped .todo-desc-preview
+  const descRow = todosList.querySelector('.todo-desc-row');
+  assert.ok(descRow, 'Expected .todo-desc-row for todo with description');
+  assert.ok(descRow.querySelector('.todo-desc-indicator'), 'Expected .todo-desc-indicator');
+  assert.equal(descRow.querySelector('.todo-desc-preview')?.textContent, 'Bold detail');
+
+  // Clicking .todo-text opens inline editing (when selection is empty)
+  dom.window.getSelection = () => ({ toString: () => '' });
+  const firstText = todosList.querySelector('.todo-text');
+  firstText.click();
+  await flush();
+  assert.ok(todosList.querySelector('.todo-inline-editor'), 'click on .todo-text opens editor');
+
+  // Escape on editorWrap cancels editing
+  todosList.querySelector('.todo-inline-editor').dispatchEvent({
+    type: 'keydown',
+    key: 'Escape',
+    preventDefault() {},
+  });
+  await flush();
+  assert.equal(todosList.querySelector('.todo-inline-editor'), null);
+
+  // Rejecting POST /api/todos/update keeps editor mounted and re-enabled; Escape ignored while in-flight
+  todosList.querySelector('.todo-text').click();
+  await flush();
+  const editInput = todosList.querySelector('.todo-edit-input');
+  editInput.value = 'Updated task';
+  let releaseUpdate;
+  updateGate = new Promise((resolve) => {
+    releaseUpdate = resolve;
+  });
+  failNextUpdate = true;
+  todosList.querySelector('.todo-inline-save').click();
+  await flush(5);
+  const inFlightEditor = inlineEditors[inlineEditors.length - 1];
+  assert.equal(inFlightEditor.disabled, true, 'editor should be disabled while save is in-flight');
+  todosList.querySelector('.todo-inline-editor').dispatchEvent({
+    type: 'keydown',
+    key: 'Escape',
+    preventDefault() {},
+  });
+  assert.ok(
+    todosList.querySelector('.todo-inline-editor'),
+    'Escape must be ignored while save is in-flight',
+  );
+  releaseUpdate();
+  updateGate = null;
+  await flush();
+  assert.ok(
+    todosList.querySelector('.todo-inline-editor'),
+    'failed update keeps inline editor open',
+  );
+  assert.equal(inFlightEditor.disabled, false, 'failed update re-enables editor');
+
+  // Cancel after failure flushes deferred remote poll
+  workspaceData.todos.push({ id: 't-remote', text: 'Remote after fail', done: false });
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+  todosList.querySelector('.todo-inline-cancel').click();
+  await flush();
+  assert.ok(
+    todosList.querySelectorAll('.todo-text').some((el) => el.textContent === 'Remote after fail'),
+  );
+
+  // Deleting the currently-edited todo clears editingTodoId & destroys inline editor
+  todosList.querySelector('.todo-text').click();
+  await flush();
+  const editorBeforeDelete = inlineEditors[inlineEditors.length - 1];
+  todosList.querySelector('.todo-delete-btn').click();
+  await flush();
+  assert.equal(todosList.querySelector('.todo-inline-editor'), null);
+  assert.ok(editorBeforeDelete.destroyed >= 1);
+
+  // Clear done on currently-edited done todo clears editingTodoId & destroys inline editor
+  const doneItemText = todosList
+    .querySelectorAll('.todo-text')
+    .find((el) => el.textContent === 'Done task');
+  assert.ok(doneItemText);
+  doneItemText.click();
+  await flush();
+  const editorBeforeClear = inlineEditors[inlineEditors.length - 1];
+  dom.document.getElementById('clear-done-btn').click();
+  await flush();
+  assert.equal(todosList.querySelector('.todo-inline-editor'), null);
+  assert.ok(editorBeforeClear.destroyed >= 1);
+
+  // Mod+Enter in #todo-desc-input submits #todo-add-form without requestSubmit()
+  dom.document.getElementById('todo-input').value = 'From mod enter';
+  dom.document.getElementById('todo-desc-input').value = 'Details via hotkey';
+  dom.document.getElementById('todo-desc-input').dispatchEvent({
+    type: 'keydown',
+    key: 'Enter',
+    metaKey: true,
+    preventDefault() {},
+  });
+  await flush();
+  assert.equal(addedTodos.length, 1);
+  assert.equal(addedTodos[0].text, 'From mod enter');
+  assert.equal(addedTodos[0].description, 'Details via hotkey');
+});
+
+test('app.js 0x0 resize transition without hidden rAF flush sets wasHidden synchronously and wakes cleanly', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let nowMs = 20000;
+  let scratchpadCalls = 0;
+
+  const dom = createMockDomSandbox({
+    innerWidth: 400,
+    innerHeight: 700,
+    hidden: false,
+    dateNow: () => nowMs,
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-hysteresis'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          scratchpadCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Hysteresis WS',
+                canonicalPath: '/ws-hysteresis',
+                links: [],
+                todos: [{ id: 't1', text: 'Task', done: false }],
+                notes: '',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+  const initialCalls = scratchpadCalls;
+
+  // Transition 400x700 -> 0x0 WITHOUT flushing rAF while hidden
+  dom.window.innerWidth = 0;
+  dom.window.innerHeight = 0;
+  dom.window.dispatchEvent({ type: 'resize' });
+
+  // Advance clock and reopen 400x700 -> resize + flushRaf wakes immediately and resets stale baseline
+  nowMs += 120000;
+  dom.window.innerWidth = 400;
+  dom.window.innerHeight = 700;
+  dom.window.dispatchEvent({ type: 'resize' });
+  dom.flushRaf();
+  await flush();
+
+  assert.equal(scratchpadCalls, initialCalls + 1, 'should wake refresh immediately on reopen');
+  assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
+});
+
+test('app.js closes export modal & desc wrap on workspace switch/clear and revokes fallback popup on pagehide', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let workspaceChangeCb = null;
+  const popupListeners = new Map();
+  const fakeFallbackPopup = {
+    document: null,
+    location: { href: '' },
+    addEventListener: (type, fn) => {
+      popupListeners.set(type, fn);
+    },
+  };
+
+  const dom = createMockDomSandbox({
+    execCommand: () => false,
+    openImpl: () => fakeFallbackPopup,
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-1', 'file:///ws-2'],
+      onWorkspaceChange: (cb) => {
+        workspaceChangeCb = cb;
+      },
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Export WS',
+                canonicalPath: '/ws-1',
+                links: [],
+                todos: [{ id: 't1', text: 'Item', done: false }],
+                notes: '',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // Open details wrap + export modal, verify location fallback binds pagehide revoke via downloadBlobSafe
+  dom.document.getElementById('todo-details-toggle').click();
+  assert.equal(dom.document.getElementById('todo-desc-wrap').hidden, false);
+  dom.document.getElementById('export-btn').click();
+  await flush();
+  const modal = dom.document.body.querySelector('.export-modal');
+  assert.ok(modal);
+  const downloadBtn = modal
+    .querySelectorAll('button')
+    .find((btn) => btn.textContent === 'Download .md');
+  downloadBtn.click();
+  assert.equal(fakeFallbackPopup.location.href, dom.createdBlobUrls[0].url);
+  assert.equal(dom.document.getElementById('toast').textContent, 'Opened download in a new tab');
+  assert.equal(typeof popupListeners.get('pagehide'), 'function');
+  assert.equal(dom.revokedBlobUrls.length, 0);
+  popupListeners.get('pagehide')();
+  dom.window.dispatchEvent({ type: 'pagehide' });
+  assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url]);
+
+  // switchWorkspace closes export modal and collapses #todo-desc-wrap
+  const wsSelect = dom.document.getElementById('workspace-select');
+  wsSelect.value = 'file:///ws-2';
+  wsSelect.dispatchEvent({ type: 'change' });
+  await flush();
+  assert.equal(dom.document.body.querySelector('.export-modal'), null);
+  assert.equal(dom.document.getElementById('todo-desc-wrap').hidden, true);
+
+  // enqueueWorkspaceUris([]) also closes export modal and collapses #todo-desc-wrap
+  dom.document.getElementById('todo-details-toggle').click();
+  dom.document.getElementById('export-btn').click();
+  await flush();
+  assert.ok(dom.document.body.querySelector('.export-modal'));
+  workspaceChangeCb([]);
+  await flush();
+  assert.equal(dom.document.body.querySelector('.export-modal'), null);
+  assert.equal(dom.document.getElementById('todo-desc-wrap').hidden, true);
+});
+
+test('app.js Nearby Bug #1: filesSectionEl ignores non-Files drags and highlights Files drags', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-drag'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Drag WS',
+                canonicalPath: '/ws-drag',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+  const filesSection = dom.document.getElementById('files-section');
+  const dropHint = dom.document.getElementById('files-drop-hint');
+
+  filesSection.dispatchEvent({
+    type: 'dragenter',
+    dataTransfer: { types: ['text/plain'] },
+    preventDefault() {},
+  });
+  assert.equal(filesSection.classList.contains('is-drag-over'), false);
+  assert.equal(dropHint.hidden, true);
+
+  filesSection.dispatchEvent({
+    type: 'dragenter',
+    dataTransfer: { types: ['Files'] },
+    preventDefault() {},
+  });
+  assert.equal(filesSection.classList.contains('is-drag-over'), true);
+  assert.equal(dropHint.hidden, false);
+
+  filesSection.dispatchEvent({
+    type: 'dragleave',
+    dataTransfer: { types: ['Files'] },
+    preventDefault() {},
+  });
+  assert.equal(filesSection.classList.contains('is-drag-over'), false);
+  assert.equal(dropHint.hidden, true);
+});
+
+test('app.js Nearby Bug #2: defers flushDeferredTodosRender to next macrotask on kanban interaction blur', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let capturedOpts = null;
+  let interactionActive = false;
+  let renderCount = 0;
+
+  const dom = createMockDomSandbox({
+    wrapBoard: (api) => {
+      api.createKanbanBoard = (opts) => {
+        capturedOpts = opts;
+        return {
+          render() {
+            renderCount += 1;
+          },
+          resetTransientState() {},
+          toggleLanesDrawer() {},
+          isLanesDrawerOpen: () => false,
+          isInteractionActive: () => interactionActive,
+        };
+      };
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-defer'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Defer WS',
+                canonicalPath: '/ws-defer',
+                links: [],
+                todos: [{ id: 't1', text: 'Card', done: false, laneId: 'todo', order: 0 }],
+                board: { mode: 'kanban', lanes: [{ id: 'todo', title: 'To Do', role: 'default' }] },
+                notes: '',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+  assert.ok(capturedOpts);
+
+  // Trigger a deferred poll while Kanban interaction is active
+  interactionActive = true;
+  const rendersBeforePoll = renderCount;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush();
+
+  // Blur interaction: must NOT synchronously call render() on the same tick
+  interactionActive = false;
+  capturedOpts.onInteractionChange(false);
+  assert.equal(
+    renderCount,
+    rendersBeforePoll,
+    'flushDeferredTodosRender must not run synchronously on blur',
+  );
+
+  // Flushes cleanly on next macrotask
+  await flush(20);
+  assert.ok(
+    renderCount >= rendersBeforePoll,
+    'deferred flush macrotask completes without throwing',
+  );
+});
+
+test('app.js switches to #error-state on workspace load failure and recovers on Retry click', async (t) => {
+  const flushMicrotasks = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let shouldFail = true;
+  let scratchpadRequests = 0;
+
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-fail'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          scratchpadRequests += 1;
+          if (shouldFail) {
+            return {
+              ok: false,
+              status: 500,
+              text: async () => JSON.stringify({ error: 'Database unavailable' }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'ws-fail',
+                canonicalPath: '/ws-fail',
+                links: [],
+                todos: [{ id: 't1', text: 'Recovered task', done: false }],
+                notes: 'Back online',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flushMicrotasks();
+
+  assert.equal(scratchpadRequests, 1);
+  assert.equal(dom.document.getElementById('error-state').hidden, false);
+  assert.equal(dom.document.getElementById('error-message').textContent, 'Database unavailable');
+  assert.equal(dom.document.getElementById('links-section').hidden, true);
+  assert.equal(dom.document.getElementById('todos-section').hidden, true);
+  assert.equal(dom.document.getElementById('save-status').textContent, 'Load failed');
+
+  shouldFail = false;
+  dom.document.getElementById('error-retry-btn').click();
+  await flushMicrotasks();
+
+  assert.equal(scratchpadRequests, 2);
+  assert.equal(dom.document.getElementById('error-state').hidden, true);
+  assert.equal(dom.document.getElementById('links-section').hidden, false);
+  assert.equal(dom.document.getElementById('todos-section').hidden, false);
+  assert.equal(dom.document.getElementById('save-status').textContent, 'Saved');
+  assert.equal(dom.document.getElementById('notes-input').value, 'Back online');
+});
+
+test('app.js sends Content-Type: application/json in standalone postJson, uses textarea copy fallback, and opens export modal on copy failure', async (t) => {
+  const flushMicrotasks = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  const fetchCalls = [];
+  let execCopyResult = true;
+  let execCopyCalls = 0;
+
+  const dom = createMockDomSandbox({
+    search: '?workspace=file%3A%2F%2F%2Fws-standalone&token=tok-123',
+    clipboard: {
+      writeText: async () => {
+        throw new Error('Clipboard blocked in sandbox');
+      },
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-standalone'],
+      // No sidecar.fetch -> standalone mode
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  dom.document.execCommand = (cmd) => {
+    if (cmd === 'copy') {
+      execCopyCalls += 1;
+      return execCopyResult;
+    }
+    return false;
+  };
+  dom.window.fetch = async (url, opts = {}) => {
+    fetchCalls.push({ url, method: opts.method || 'GET', headers: opts.headers });
+    if (url.startsWith('/api/scratchpad?')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            displayName: 'ws-standalone',
+            canonicalPath: '/ws-standalone',
+            links: [],
+            todos: [],
+            notes: 'Hello standalone',
+          }),
+      };
+    }
+    if (url === '/api/todos/add') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            displayName: 'ws-standalone',
+            canonicalPath: '/ws-standalone',
+            links: [],
+            todos: [{ id: 't1', text: 'Ship it', done: false }],
+            notes: 'Hello standalone',
+          }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ files: [], settings: {} }),
+    };
+  };
+
+  // Trigger initial load via retry after installing window.fetch
+  await flushMicrotasks();
+  dom.document.getElementById('error-retry-btn').click();
+  await flushMicrotasks();
+
+  // Standalone postJson sends Content-Type: application/json
+  const todoInput = dom.document.getElementById('todo-input');
+  todoInput.value = 'Ship it';
+  dom.document.getElementById('todo-add-form').dispatchEvent({ type: 'submit' });
+  await flushMicrotasks();
+
+  const postCall = fetchCalls.find((c) => c.url === '/api/todos/add');
+  assert.ok(postCall, 'Expected POST /api/todos/add');
+  assert.equal(postCall.headers.get('Content-Type'), 'application/json');
+  assert.equal(postCall.headers.get('X-Sidecar-Token'), 'tok-123');
+
+  // Export uses textarea execCommand fallback when clipboard.writeText rejects
+  dom.document.getElementById('export-btn').click();
+  await flushMicrotasks();
+  assert.equal(execCopyCalls, 1);
+  assert.equal(dom.document.getElementById('export-btn').textContent, 'Copied!');
+
+  // When both clipboard and execCommand fail, export opens the fallback export modal
+  execCopyResult = false;
+  dom.document.getElementById('export-btn').click();
+  await flushMicrotasks();
+  const modal = dom.document.body.querySelector('.export-modal');
+  assert.ok(modal, 'Expected fallback export modal to open when copy fails');
+});
+
+test('app.js refreshActiveWorkspace starts /api/files and /api/scratchpad concurrently while preserving stale guards and independent error handling', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let initialDone = false;
+  let refreshPhase = false;
+  let filesRequested = false;
+  let scratchpadRequested = false;
+  let releaseBarrier;
+  let barrierPromise = new Promise((resolve) => {
+    releaseBarrier = resolve;
+  });
+  let failFilesNext = false;
+
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-par'],
+      fetch: async (url) => {
+        if (refreshPhase) {
+          if (url.startsWith('/api/files?')) {
+            filesRequested = true;
+            if (filesRequested && scratchpadRequested) releaseBarrier();
+            await Promise.race([
+              barrierPromise,
+              new Promise((_, reject) =>
+                setTimeout(
+                  () =>
+                    reject(new Error('refreshActiveWorkspace waited for /api/files sequentially')),
+                  400,
+                ),
+              ),
+            ]);
+            if (failFilesNext) {
+              return {
+                ok: false,
+                status: 500,
+                text: async () => JSON.stringify({ error: 'files down' }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  files: [
+                    {
+                      name: 'fresh.md',
+                      size: 10,
+                      updatedAt: '2026-01-02T00:00:00.000Z',
+                      path: '/tmp/fresh.md',
+                    },
+                  ],
+                  settings: {},
+                }),
+            };
+          }
+          if (url.startsWith('/api/scratchpad?')) {
+            scratchpadRequested = true;
+            if (filesRequested && scratchpadRequested) releaseBarrier();
+            await Promise.race([
+              barrierPromise,
+              new Promise((_, reject) =>
+                setTimeout(
+                  () =>
+                    reject(
+                      new Error(
+                        'refreshActiveWorkspace did not start /api/scratchpad concurrently',
+                      ),
+                    ),
+                  400,
+                ),
+              ),
+            ]);
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  displayName: 'Parallel WS',
+                  canonicalPath: '/ws-par',
+                  links: [],
+                  todos: [{ id: 't1', text: 'Updated Todo', done: false }],
+                  notes: 'Updated notes',
+                }),
+            };
+          }
+        }
+
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Parallel WS',
+                canonicalPath: '/ws-par',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ files: [], settings: {} }),
+        };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+  initialDone = true;
+  assert.equal(initialDone, true);
+
+  // 1. Concurrent refresh: both /api/files and /api/scratchpad must be in-flight together
+  refreshPhase = true;
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush(40);
+  assert.equal(filesRequested, true);
+  assert.equal(scratchpadRequested, true);
+  const filesListEl = dom.document.getElementById('files-list');
+  assert.ok(filesListEl.children.some((c) => c.className === 'file-row'));
+
+  // 2. Single-request failure does not prevent the other concurrent request from updating
+  filesRequested = false;
+  scratchpadRequested = false;
+  failFilesNext = true;
+  barrierPromise = new Promise((resolve) => {
+    releaseBarrier = resolve;
+  });
+  dom.window.dispatchEvent({ type: 'focus' });
+  await flush(40);
+  assert.equal(filesRequested, true);
+  assert.equal(scratchpadRequested, true);
+});
+
+test('app.js handleUploadFiles uploads with concurrency <= 4, includeListing: false, aggregates errors, and fetches/renders once', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let activeSaves = 0;
+  let maxConcurrentSaves = 0;
+  let saveCalls = 0;
+  let trailingGetFilesCalls = 0;
+  let uploadPhase = false;
+  const savePayloads = [];
+
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-up'],
+      fetch: async (url, opts) => {
+        if (url === '/api/files/save' && opts?.method === 'POST') {
+          const body = JSON.parse(opts.body);
+          savePayloads.push(body);
+          saveCalls += 1;
+          activeSaves += 1;
+          if (activeSaves > maxConcurrentSaves) {
+            maxConcurrentSaves = activeSaves;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+          activeSaves -= 1;
+          if (body.filename === 'fail-server.txt') {
+            return {
+              ok: false,
+              status: 500,
+              text: async () => JSON.stringify({ error: 'disk full' }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                scope: body.scope,
+                savedFile: { name: body.filename, size: 4, path: `/tmp/${body.filename}` },
+                existedBefore: false,
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          if (uploadPhase) {
+            trailingGetFilesCalls += 1;
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                files: savePayloads
+                  .filter((p) => p.filename !== 'fail-server.txt')
+                  .map((p) => ({
+                    name: p.filename,
+                    size: 4,
+                    updatedAt: '2026-01-01T00:00:00.000Z',
+                    path: `/tmp/${p.filename}`,
+                  })),
+                settings: {},
+              }),
+          };
+        }
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Upload WS',
+                canonicalPath: '/ws-up',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // Instrument filesListEl.removeChild to count renderFiles() rebuilds during upload
+  const filesListEl = dom.document.getElementById('files-list');
+  let renderRebuilds = 0;
+  const origAppendChild = filesListEl.appendChild.bind(filesListEl);
+  const origRemoveChild = filesListEl.removeChild.bind(filesListEl);
+  let clearedThisPass = false;
+  filesListEl.removeChild = (child) => {
+    if (!clearedThisPass) {
+      clearedThisPass = true;
+      renderRebuilds += 1;
+      queueMicrotask(() => {
+        clearedThisPass = false;
+      });
+    }
+    return origRemoveChild(child);
+  };
+  filesListEl.appendChild = origAppendChild;
+
+  const makeMockFile = (name, size = 4) => ({
+    name,
+    size,
+    async arrayBuffer() {
+      return new Uint8Array([1, 2, 3, 4]).buffer;
+    },
+  });
+
+  const batch = [
+    ...Array.from({ length: 10 }, (_, i) => makeMockFile(`file-${i}.txt`)),
+    makeMockFile('too-large.bin', 11 * 1024 * 1024),
+    makeMockFile('fail-server.txt'),
+  ];
+
+  uploadPhase = true;
+  const uploadInput = dom.document.getElementById('file-upload-input');
+  uploadInput.files = batch;
+  await uploadInput.dispatchEvent({ type: 'change' });
+  await flush(150);
+
+  // 10 valid + 1 server-failed = 11 POSTs (oversized skipped client-side)
+  assert.equal(saveCalls, 11);
+  assert.ok(maxConcurrentSaves > 1, `Expected concurrent uploads, saw max=${maxConcurrentSaves}`);
+  assert.ok(maxConcurrentSaves <= 4, `Expected concurrency <= 4, saw max=${maxConcurrentSaves}`);
+  for (const payload of savePayloads) {
+    assert.equal(payload.includeListing, false);
+  }
+  assert.equal(trailingGetFilesCalls, 1, 'Expected exactly one trailing GET /api/files');
+  assert.equal(renderRebuilds, 1, 'Expected exactly one renderFiles() rebuild after batch');
+
+  const statusEl = dom.document.getElementById('files-status');
+  assert.match(statusEl.textContent, /too-large\.bin.*exceeds 10 MB limit/);
+  assert.match(statusEl.textContent, /fail-server\.txt.*disk full/);
 });
