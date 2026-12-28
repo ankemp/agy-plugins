@@ -280,6 +280,25 @@
       }
     }
 
+    function prepareDragOver(event) {
+      if (!activeDrag) {
+        return false;
+      }
+      if (event) {
+        if (typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        if (typeof event.stopPropagation === 'function') {
+          event.stopPropagation();
+        }
+        if (event.dataTransfer) {
+          event.dataTransfer.dropEffect = 'move';
+        }
+      }
+      updateAutoScroll(event);
+      return true;
+    }
+
     function clearDropIndicators() {
       if (dragOverLaneId && laneElsById.has(dragOverLaneId)) {
         laneElsById.get(dragOverLaneId).classList.remove('kanban-drop-target');
@@ -656,6 +675,23 @@
         }
       });
 
+      function runModalAction(action) {
+        setModalBusy(true);
+        const currentState = modalState;
+        invokeAction(action)
+          .then(() => {
+            if (modalState === currentState) {
+              closeCardModal();
+            }
+          })
+          .catch((err) => {
+            if (modalState === currentState) {
+              setModalBusy(false);
+            }
+            notifyToast(extractErrorMessage(err));
+          });
+      }
+
       saveBtn.addEventListener('click', () => {
         if (saving || !onUpdateCard) {
           return;
@@ -680,40 +716,14 @@
         if (nextLaneId !== currentLaneId) {
           patch.laneId = nextLaneId;
         }
-        setModalBusy(true);
-        const currentState = modalState;
-        invokeAction(() => onUpdateCard(currentTodo.id, patch))
-          .then(() => {
-            if (modalState === currentState) {
-              closeCardModal();
-            }
-          })
-          .catch((err) => {
-            if (modalState === currentState) {
-              setModalBusy(false);
-            }
-            notifyToast(extractErrorMessage(err));
-          });
+        runModalAction(() => onUpdateCard(currentTodo.id, patch));
       });
 
       deleteBtn.addEventListener('click', () => {
         if (saving || !onDeleteCard) {
           return;
         }
-        setModalBusy(true);
-        const currentState = modalState;
-        invokeAction(() => onDeleteCard(currentTodo.id))
-          .then(() => {
-            if (modalState === currentState) {
-              closeCardModal();
-            }
-          })
-          .catch((err) => {
-            if (modalState === currentState) {
-              setModalBusy(false);
-            }
-            notifyToast(extractErrorMessage(err));
-          });
+        runModalAction(() => onDeleteCard(currentTodo.id));
       });
 
       if (typeof doc.addEventListener === 'function') {
@@ -1097,21 +1107,9 @@
       });
 
       cardEl.addEventListener('dragover', (event) => {
-        if (!activeDrag) {
+        if (!prepareDragOver(event)) {
           return;
         }
-        if (event) {
-          if (typeof event.preventDefault === 'function') {
-            event.preventDefault();
-          }
-          if (typeof event.stopPropagation === 'function') {
-            event.stopPropagation();
-          }
-          if (event.dataTransfer) {
-            event.dataTransfer.dropEffect = 'move';
-          }
-        }
-        updateAutoScroll(event);
         const pos = resolveDropPosition(cardEl, event);
         setDropIndicator(lane.id, todo.id, pos);
       });
@@ -1268,21 +1266,9 @@
         }
 
         laneEl.addEventListener('dragover', (event) => {
-          if (!activeDrag) {
+          if (!prepareDragOver(event)) {
             return;
           }
-          if (event) {
-            if (typeof event.preventDefault === 'function') {
-              event.preventDefault();
-            }
-            if (typeof event.stopPropagation === 'function') {
-              event.stopPropagation();
-            }
-            if (event.dataTransfer) {
-              event.dataTransfer.dropEffect = 'move';
-            }
-          }
-          updateAutoScroll(event);
           setDropIndicator(lane.id, null, null);
         });
 

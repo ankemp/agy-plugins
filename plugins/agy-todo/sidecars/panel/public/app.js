@@ -1899,13 +1899,7 @@
     }
   }
 
-  async function switchWorkspace(nextUri) {
-    await autosaver.flush().catch((err) => {
-      console.error('Failed to flush notes before workspace switch:', err);
-    });
-
-    const seq = ++loadSeq;
-    activeWorkspaceUri = nextUri;
+  function resetWorkspaceState() {
     scratchpad = null;
     lastRenderedScratchpadSig = '';
     editingTodoId = null;
@@ -1929,6 +1923,16 @@
     closeLinkForm();
     closeAllFilePanels();
     showFilesStatus('');
+  }
+
+  async function switchWorkspace(nextUri) {
+    await autosaver.flush().catch((err) => {
+      console.error('Failed to flush notes before workspace switch:', err);
+    });
+
+    const seq = ++loadSeq;
+    activeWorkspaceUri = nextUri;
+    resetWorkspaceState();
     setViewState('app');
     renderHeader();
     renderWorkspaceSelector();
@@ -2081,29 +2085,7 @@
           loadSeq++;
           filesLoadSeq++;
           activeWorkspaceUri = null;
-          scratchpad = null;
-          lastRenderedScratchpadSig = '';
-          editingTodoId = null;
-          todosRenderDeferred = false;
-          if (deferredFlushTimer !== null) {
-            clearTimeout(deferredFlushTimer);
-            deferredFlushTimer = null;
-          }
-          closeExportModal();
-          closeTodoDetails();
-          destroyInlineTodoEditor();
-          kanbanBoard?.resetTransientState({ closeDrawer: true });
-          if (lanesToggleBtnEl) {
-            lanesToggleBtnEl.setAttribute('aria-expanded', 'false');
-          }
-          editingFileName = null;
-          openMenuForFile = null;
-          filesList = [];
-          notesEditor.setValue('', { resetHistory: true });
-          notesEditor.setDisabled(true);
-          closeLinkForm();
-          closeAllFilePanels();
-          showFilesStatus('');
+          resetWorkspaceState();
           setViewState('empty');
           return;
         }
@@ -2214,17 +2196,18 @@
     });
   }
 
-  if (todosModeTabsEl) {
-    todosModeTabsEl.addEventListener('keydown', (event) => {
-      const tabs = ['list', 'kanban'];
+  function bindRovingTablist(tablistEl, tabs, getActiveValue, onSelect) {
+    if (!tablistEl) return;
+    tablistEl.addEventListener('keydown', (event) => {
+      const targetIndex =
+        event.target != null ? tabs.findIndex((tab) => tab.el === event.target) : -1;
       const currentIndex =
-        event.target === todosModeKanbanEl
-          ? 1
-          : event.target === todosModeListEl
-            ? 0
-            : currentTodosMode === 'kanban'
-              ? 1
-              : 0;
+        targetIndex !== -1
+          ? targetIndex
+          : Math.max(
+              0,
+              tabs.findIndex((tab) => tab.value === getActiveValue()),
+            );
       let nextIndex = null;
       if (event.key === 'ArrowRight') {
         nextIndex = (currentIndex + 1) % tabs.length;
@@ -2238,10 +2221,22 @@
       if (nextIndex !== null) {
         event.preventDefault();
         event.stopPropagation();
-        void selectTodosMode(tabs[nextIndex], { moveFocus: true });
+        onSelect(tabs[nextIndex].value, { moveFocus: true });
       }
     });
   }
+
+  bindRovingTablist(
+    todosModeTabsEl,
+    [
+      { value: 'list', el: todosModeListEl },
+      { value: 'kanban', el: todosModeKanbanEl },
+    ],
+    () => currentTodosMode,
+    (mode, opts) => {
+      void selectTodosMode(mode, opts);
+    },
+  );
 
   if (lanesToggleBtnEl && kanbanBoard) {
     lanesToggleBtnEl.addEventListener('click', () => {
@@ -2342,34 +2337,17 @@
     selectFilesScope('global');
   });
 
-  if (filesTabListEl) {
-    filesTabListEl.addEventListener('keydown', (event) => {
-      const tabs = ['project', 'global'];
-      const currentIndex =
-        event.target === filesTabGlobalEl
-          ? 1
-          : event.target === filesTabProjectEl
-            ? 0
-            : activeFilesScope === 'global'
-              ? 1
-              : 0;
-      let nextIndex = null;
-      if (event.key === 'ArrowRight') {
-        nextIndex = (currentIndex + 1) % tabs.length;
-      } else if (event.key === 'ArrowLeft') {
-        nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
-      } else if (event.key === 'Home') {
-        nextIndex = 0;
-      } else if (event.key === 'End') {
-        nextIndex = tabs.length - 1;
-      }
-      if (nextIndex !== null) {
-        event.preventDefault();
-        event.stopPropagation();
-        selectFilesScope(tabs[nextIndex], { moveFocus: true });
-      }
-    });
-  }
+  bindRovingTablist(
+    filesTabListEl,
+    [
+      { value: 'project', el: filesTabProjectEl },
+      { value: 'global', el: filesTabGlobalEl },
+    ],
+    () => activeFilesScope,
+    (scope, opts) => {
+      selectFilesScope(scope, opts);
+    },
+  );
 
   fileNewBtnEl.addEventListener('click', () => {
     if (fileNewFormEl.hidden) {
