@@ -340,6 +340,7 @@
   overflow: hidden;
   background-color: var(--code-bg);
   border: 1px solid var(--code-border);
+  color-scheme: dark;
 }
 
 .cli-head {
@@ -394,7 +395,7 @@
   border-radius: 5px;
   background-color: transparent;
   color: var(--code-muted);
-  font-size: 0.8125rem;
+  font-size: var(--text-sm);
   font-weight: 500;
   white-space: nowrap;
   transition:
@@ -529,20 +530,28 @@
   color: var(--ink-muted);
 }
 
-.installer-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
+.installer-reset {
+  background-color: transparent;
+  border: 0;
+  padding: 0.15rem 0;
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  text-underline-offset: 3px;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    text-decoration-color var(--dur-fast) var(--ease-out);
 }
 
-.btn-quiet:disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
+.installer-reset:hover {
+  color: var(--accent-hover);
+  text-decoration-color: currentColor;
 }
 
-.btn-quiet:disabled:hover {
-  background-color: var(--surface);
-  border-color: var(--border);
+.installer-reset[hidden] {
+  display: none;
 }
 
 .table-scroll {
@@ -567,11 +576,9 @@
 }
 
 .manual-install {
-  margin-top: 1.35rem;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background-color: var(--surface);
-  padding: 0.85rem 1.05rem;
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
 }
 
 .manual-install summary {
@@ -581,6 +588,11 @@
   color: var(--ink);
   list-style-position: outside;
   margin-left: 1rem;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.manual-install summary:hover {
+  color: var(--accent);
 }
 
 .manual-install-body {
@@ -589,10 +601,11 @@
   color: var(--ink-muted);
   display: grid;
   gap: 0.75rem;
+  max-width: 65ch;
 }
 
 .manual-install-body code {
-  font-size: 0.8125rem;
+  font-size: var(--text-sm);
 }
 
 .manual-install-body pre {
@@ -601,6 +614,7 @@
   background-color: var(--code-bg);
   border: 1px solid var(--code-border);
   color: var(--code-ink);
+  color-scheme: dark;
   overflow-x: auto;
   line-height: 1.55;
 }
@@ -828,10 +842,6 @@
   .cli-head-actions {
     width: 100%;
     justify-content: space-between;
-  }
-
-  .installer-actions {
-    width: 100%;
   }
 
   .header-link span {

@@ -415,7 +415,7 @@ export function renderPage(
             <div class="section-intro">
               <h2 id="heading-install">Install and verify</h2>
               <p>
-                You need the <code class="mono">agy</code> CLI and Node <code class="mono tabular-nums">&gt;=22.20.0</code>. Run the interactive installer to pick plugins, verify each SHA-256 checksum against <code class="mono">marketplace.json</code>, extract into a temporary folder, and install cleanly. Native scripts are available for both <a class="inline-link mono" href="${escapeHtml(unixInstallerHref)}" target="_blank" rel="noreferrer">install.sh</a> (macOS / Linux) and <a class="inline-link mono" href="${escapeHtml(windowsInstallerHref)}" target="_blank" rel="noreferrer">install.ps1</a> (Windows PowerShell).
+                Requires the <code class="mono">agy</code> CLI and Node <code class="mono tabular-nums">&gt;=22.20.0</code>. Run one command to pick plugins interactively, verify SHA-256 checksums against <code class="mono">marketplace.json</code>, and install from a temporary directory.
               </p>
             </div>
 
@@ -425,12 +425,12 @@ export function renderPage(
                   ${renderOsSwitcher('Installer platform')}
                   <div class="cli-head-actions">
                     <a
-                      class="cli-source-link mono"
+                      class="cli-source-link"
                       href="${escapeHtml(unixInstallerHref)}"
                       target="_blank"
                       rel="noreferrer"
                       data-installer-source
-                    >install.sh</a>
+                    >View install.sh</a>
                     <button
                       type="button"
                       class="btn-cli-copy"
@@ -446,11 +446,8 @@ export function renderPage(
                 <pre tabindex="0"><code data-installer-command>${escapeHtml(interactiveCmd)}</code></pre>
               </div>
               <div class="installer-toolbar">
-                <span class="installer-summary" data-installer-summary>Interactive picker (or check plugins below)</span>
-                <div class="installer-actions">
-                  <button type="button" class="btn-quiet" data-installer-select-all>Select all</button>
-                  <button type="button" class="btn-quiet" data-installer-clear disabled>Clear</button>
-                </div>
+                <span class="installer-summary" data-installer-summary>Interactive picker (or check plugins in the table below)</span>
+                <button type="button" class="installer-reset" data-installer-clear hidden>Reset to interactive</button>
               </div>
             </div>
 
@@ -458,7 +455,14 @@ export function renderPage(
               <table class="release-table">
                 <thead>
                   <tr>
-                    <th scope="col" class="col-select"><span class="sr-only">Select</span></th>
+                    <th scope="col" class="col-select">
+                      <input
+                        type="checkbox"
+                        class="plugin-checkbox"
+                        data-installer-select-all
+                        aria-label="Select all plugins"
+                      />
+                    </th>
                     <th scope="col">Plugin</th>
                     <th scope="col">Version</th>
                     <th scope="col">Release zip</th>
@@ -476,7 +480,7 @@ export function renderPage(
               <summary>Manual zip install without the script</summary>
               <div class="manual-install-body">
                 <p>
-                  Download a release zip from the table above, verify its SHA-256 checksum (and optionally run <code class="mono">gh attestation verify &lt;archive&gt;.zip --repo ankemp/agy-plugins</code>), then extract it into a dedicated directory because <code class="mono">plugin.json</code> sits at the archive root.
+                  Inspect the installer scripts (<a class="inline-link mono" href="${escapeHtml(unixInstallerHref)}" target="_blank" rel="noreferrer">install.sh</a> for macOS and Linux, <a class="inline-link mono" href="${escapeHtml(windowsInstallerHref)}" target="_blank" rel="noreferrer">install.ps1</a> for Windows PowerShell), or download a release zip from the table above. Verify its SHA-256 checksum (and optionally run <code class="mono">gh attestation verify &lt;archive&gt;.zip --repo ankemp/agy-plugins</code>), then extract it into a dedicated directory because <code class="mono">plugin.json</code> sits at the archive root.
                 </p>
                 <pre tabindex="0"><code>unzip -q &lt;archive&gt;.zip -d ./&lt;plugin-name&gt;
 agy plugin install ./&lt;plugin-name&gt;</code></pre>

@@ -117,13 +117,13 @@ export function initInstallerController(
 
     for (const sourceLink of root.querySelectorAll<HTMLAnchorElement>('[data-installer-source]')) {
       sourceLink.setAttribute('href', scriptHref);
-      sourceLink.textContent = scriptName;
+      sourceLink.textContent = `View ${scriptName}`;
     }
 
     const summaryEl = root.querySelector<HTMLElement>('[data-installer-summary]');
     if (summaryEl) {
       if (orderedSelected.length === 0) {
-        summaryEl.textContent = 'Interactive picker (or check plugins below)';
+        summaryEl.textContent = 'Interactive picker (or check plugins in the table below)';
       } else {
         summaryEl.textContent = `Installing ${orderedSelected.length} selected: ${orderedSelected.join(', ')}`;
       }
@@ -131,14 +131,16 @@ export function initInstallerController(
 
     const clearBtn = root.querySelector<HTMLButtonElement>('[data-installer-clear]');
     if (clearBtn) {
-      clearBtn.disabled = orderedSelected.length === 0;
+      clearBtn.hidden = orderedSelected.length === 0;
     }
 
-    const selectAllBtn = root.querySelector<HTMLButtonElement>('[data-installer-select-all]');
-    if (selectAllBtn) {
-      selectAllBtn.disabled =
+    const selectAllInput = root.querySelector<HTMLInputElement>('[data-installer-select-all]');
+    if (selectAllInput) {
+      const allSelected =
         orderedPluginNames.length > 0 &&
         orderedPluginNames.every((name) => selectedPlugins.has(name));
+      selectAllInput.checked = allSelected;
+      selectAllInput.indeterminate = orderedSelected.length > 0 && !allSelected;
     }
 
     for (const checkbox of root.querySelectorAll<HTMLInputElement>('[data-plugin-select]')) {
@@ -178,15 +180,6 @@ export function initInstallerController(
       return;
     }
 
-    const selectAllBtn = rawTarget.closest<HTMLButtonElement>('[data-installer-select-all]');
-    if (selectAllBtn && (!(root instanceof Node) || root.contains(selectAllBtn))) {
-      for (const name of orderedPluginNames) {
-        selectedPlugins.add(name);
-      }
-      sync();
-      return;
-    }
-
     const clearBtn = rawTarget.closest<HTMLButtonElement>('[data-installer-clear]');
     if (clearBtn && (!(root instanceof Node) || root.contains(clearBtn))) {
       selectedPlugins.clear();
@@ -199,8 +192,24 @@ export function initInstallerController(
     if (!(rawTarget instanceof HTMLInputElement)) {
       return;
     }
+    if (root instanceof Node && !root.contains(rawTarget)) {
+      return;
+    }
+
+    if (rawTarget.matches('[data-installer-select-all]')) {
+      if (rawTarget.checked) {
+        for (const name of orderedPluginNames) {
+          selectedPlugins.add(name);
+        }
+      } else {
+        selectedPlugins.clear();
+      }
+      sync();
+      return;
+    }
+
     const pluginName = rawTarget.getAttribute('data-plugin-select');
-    if (!pluginName || (root instanceof Node && !root.contains(rawTarget))) {
+    if (!pluginName) {
       return;
     }
     if (rawTarget.checked) {

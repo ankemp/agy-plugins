@@ -68,6 +68,14 @@ const sampleCatalog: AgyCatalog = {
   ],
 };
 
+function requireEl<T extends Element>(root: ParentNode, selector: string): T {
+  const el = root.querySelector<T>(selector);
+  if (!el) {
+    throw new Error(`Expected element matching ${selector}`);
+  }
+  return el;
+}
+
 describe('installer helpers', () => {
   it('detects Windows vs Unix platforms from navigator metadata', () => {
     expect(detectPlatform({ platform: 'Win32', userAgent: 'Mozilla/5.0' })).toBe('windows');
@@ -107,7 +115,7 @@ describe('installer helpers', () => {
     );
   });
 
-  it('syncs OS switchers, plugin checkboxes, select-all/clear, and cleans up listeners', () => {
+  it('syncs OS switchers, plugin checkboxes, select-all/reset, and cleans up listeners', () => {
     const root = document.createElement('div');
     root.innerHTML = renderPage(sampleCatalog, '/agy-plugins/', 'light');
 
@@ -117,24 +125,27 @@ describe('installer helpers', () => {
       initialPlatform: 'unix',
     });
 
-    const mainCmd = root.querySelector<HTMLElement>('[data-installer-command]')!;
-    const mainCopy = root.querySelector<HTMLButtonElement>('[data-installer-copy]')!;
-    const sourceLink = root.querySelector<HTMLAnchorElement>('[data-installer-source]')!;
-    const summary = root.querySelector<HTMLElement>('[data-installer-summary]')!;
-    const selectAll = root.querySelector<HTMLButtonElement>('[data-installer-select-all]')!;
-    const clearBtn = root.querySelector<HTMLButtonElement>('[data-installer-clear]')!;
-    const todoCheckbox = root.querySelector<HTMLInputElement>('[data-plugin-select="agy-todo"]')!;
-    const winBtn = root.querySelector<HTMLButtonElement>(
+    const mainCmd = requireEl<HTMLElement>(root, '[data-installer-command]');
+    const mainCopy = requireEl<HTMLButtonElement>(root, '[data-installer-copy]');
+    const sourceLink = requireEl<HTMLAnchorElement>(root, '[data-installer-source]');
+    const summary = requireEl<HTMLElement>(root, '[data-installer-summary]');
+    const selectAll = requireEl<HTMLInputElement>(root, '[data-installer-select-all]');
+    const clearBtn = requireEl<HTMLButtonElement>(root, '[data-installer-clear]');
+    const todoCheckbox = requireEl<HTMLInputElement>(root, '[data-plugin-select="agy-todo"]');
+    const winBtn = requireEl<HTMLButtonElement>(
+      root,
       '#install [data-installer-platform="windows"]',
-    )!;
-    const todoCmd = root.querySelector<HTMLElement>('[data-plugin-command="agy-todo"]')!;
-    const todoCopy = root.querySelector<HTMLButtonElement>('[data-plugin-copy="agy-todo"]')!;
+    );
+    const todoCmd = requireEl<HTMLElement>(root, '[data-plugin-command="agy-todo"]');
+    const todoCopy = requireEl<HTMLButtonElement>(root, '[data-plugin-copy="agy-todo"]');
 
     expect(mainCmd.textContent).toBe(
       'curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash',
     );
-    expect(clearBtn.disabled).toBe(true);
-    expect(selectAll.disabled).toBe(false);
+    expect(sourceLink.textContent).toBe('View install.sh');
+    expect(clearBtn.hidden).toBe(true);
+    expect(selectAll.checked).toBe(false);
+    expect(selectAll.indeterminate).toBe(false);
 
     todoCheckbox.checked = true;
     todoCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
@@ -143,7 +154,9 @@ describe('installer helpers', () => {
     );
     expect(mainCopy.getAttribute('data-copy-text')).toBe(mainCmd.textContent);
     expect(summary.textContent).toBe('Installing 1 selected: agy-todo');
-    expect(clearBtn.disabled).toBe(false);
+    expect(clearBtn.hidden).toBe(false);
+    expect(selectAll.checked).toBe(false);
+    expect(selectAll.indeterminate).toBe(true);
 
     winBtn.click();
     expect(mainCmd.textContent).toBe(
@@ -151,7 +164,7 @@ describe('installer helpers', () => {
     );
     expect(mainCopy.getAttribute('data-copy-text')).toBe(mainCmd.textContent);
     expect(sourceLink.getAttribute('href')).toBe('/agy-plugins/install.ps1');
-    expect(sourceLink.textContent).toBe('install.ps1');
+    expect(sourceLink.textContent).toBe('View install.ps1');
     expect(todoCmd.textContent).toBe(
       '& ([scriptblock]::Create((irm https://ankemp.github.io/agy-plugins/install.ps1))) agy-todo',
     );
@@ -166,17 +179,20 @@ describe('installer helpers', () => {
       );
     }
 
-    selectAll.click();
+    selectAll.checked = true;
+    selectAll.dispatchEvent(new Event('change', { bubbles: true }));
     expect(mainCmd.textContent).toBe(
       '& ([scriptblock]::Create((irm https://ankemp.github.io/agy-plugins/install.ps1))) agy-review-board agy-todo agy-project-manager',
     );
-    expect(selectAll.disabled).toBe(true);
+    expect(selectAll.checked).toBe(true);
+    expect(selectAll.indeterminate).toBe(false);
 
     clearBtn.click();
     expect(mainCmd.textContent).toBe('irm https://ankemp.github.io/agy-plugins/install.ps1 | iex');
-    expect(summary.textContent).toBe('Interactive picker (or check plugins below)');
-    expect(clearBtn.disabled).toBe(true);
-    expect(selectAll.disabled).toBe(false);
+    expect(summary.textContent).toBe('Interactive picker (or check plugins in the table below)');
+    expect(clearBtn.hidden).toBe(true);
+    expect(selectAll.checked).toBe(false);
+    expect(selectAll.indeterminate).toBe(false);
 
     cleanup();
 

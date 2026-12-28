@@ -237,8 +237,16 @@ describe('renderPage', () => {
     expect(
       installSection.querySelector('[data-installer-copy]')?.getAttribute('data-copy-text'),
     ).toBe(mainCmd);
-    expect(installSection.querySelector('[data-installer-source]')?.getAttribute('href')).toBe(
-      '/agy-plugins/install.sh',
+    const sourceLink = installSection.querySelector('[data-installer-source]');
+    expect(sourceLink?.getAttribute('href')).toBe('/agy-plugins/install.sh');
+    expect(sourceLink?.textContent).toBe('View install.sh');
+
+    const selectAll = installSection.querySelector<HTMLInputElement>(
+      'thead input[type="checkbox"][data-installer-select-all]',
+    );
+    expect(selectAll).not.toBeNull();
+    expect(installSection.querySelector<HTMLButtonElement>('[data-installer-clear]')?.hidden).toBe(
+      true,
     );
 
     const tableScroll = installSection.querySelector('.table-scroll');
