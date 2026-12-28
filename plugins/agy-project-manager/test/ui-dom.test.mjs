@@ -328,6 +328,8 @@ function createFakeDomHarness(initialState) {
   let currentState = structuredClone(initialState);
   let createElementCount = 0;
   let nextRafId = 1;
+  let holdNextGetState = false;
+  let heldGetStateId = null;
   const rafQueue = new Map();
   const docListeners = new Map();
   const winListeners = new Map();
@@ -460,6 +462,11 @@ function createFakeDomHarness(initialState) {
           },
         });
       } else if (msg.method === 'tools/call' && msg.params?.name === 'app_get_state') {
+        if (holdNextGetState) {
+          holdNextGetState = false;
+          heldGetStateId = msg.id;
+          return;
+        }
         win.postMessage({
           jsonrpc: '2.0',
           id: msg.id,
@@ -507,6 +514,19 @@ function createFakeDomHarness(initialState) {
     },
     setState(next) {
       currentState = structuredClone(next);
+    },
+    holdNextGetState() {
+      holdNextGetState = true;
+    },
+    rejectHeldGetState(message = 'Cancelled') {
+      if (heldGetStateId === null) return;
+      const id = heldGetStateId;
+      heldGetStateId = null;
+      win.postMessage({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message },
+      });
     },
   };
 }
@@ -851,6 +871,71 @@ test('UI app patches DOM in place, preserves focus, caches summary pills, and co
     }
     assert.equal(summaryPills.replaceChildrenCount, pillsReplacesBefore + 1);
     assert.ok(summaryPills.textContent.includes('2 dirty'));
+
+    // 5. ui/notifications/tool-cancelled clears busy/refreshing state and renders a dismissible banner
+    const refreshBtn = harness.doc.getElementById('refresh-btn');
+    const bannersRegion = harness.doc.getElementById('banners-region');
+    harness.holdNextGetState();
+    refreshBtn.click();
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(refreshBtn.textContent, 'Refreshing...');
+
+    harness.win.postMessage({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-cancelled',
+      params: { reason: 'User cancelled the operation' },
+    });
+    harness.rejectHeldGetState('User cancelled the operation');
+    for (let i = 0; i < 20; i += 1) {
+      if (bannersRegion.querySelector('[data-banner="tool-cancelled"]')) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const cancelledBanner = bannersRegion.querySelector('[data-banner="tool-cancelled"]');
+    assert.ok(cancelledBanner, 'expected tool-cancelled banner to render');
+    assert.equal(cancelledBanner.classList.contains('banner-info'), true);
+    assert.equal(cancelledBanner.getAttribute('role'), 'status');
+    assert.ok(cancelledBanner.textContent.includes('User cancelled the operation'));
+    assert.equal(refreshBtn.disabled, false);
+    assert.equal(refreshBtn.textContent, 'Refresh');
+
+    const bannerButtons = cancelledBanner.querySelectorAll('button');
+    const retryBtn = bannerButtons.find((btn) => btn.textContent === 'Retry Refresh');
+    const dismissBtn = bannerButtons.find((btn) => btn.textContent === 'Dismiss');
+    assert.ok(retryBtn && !retryBtn.disabled, 'expected enabled Retry Refresh button');
+    assert.ok(dismissBtn, 'expected Dismiss button');
+
+    dismissBtn.click();
+    assert.equal(bannersRegion.querySelector('[data-banner="tool-cancelled"]'), null);
+
+    // Default cancellation message when reason is omitted, cleared by Retry Refresh
+    harness.win.postMessage({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-cancelled',
+      params: {},
+    });
+    for (let i = 0; i < 20; i += 1) {
+      if (bannersRegion.querySelector('[data-banner="tool-cancelled"]')) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const defaultBanner = bannersRegion.querySelector('[data-banner="tool-cancelled"]');
+    assert.ok(defaultBanner, 'expected default cancellation banner');
+    assert.ok(
+      defaultBanner.textContent.includes('The host cancelled the in-progress tool request.'),
+    );
+
+    const retryDefaultBtn = defaultBanner
+      .querySelectorAll('button')
+      .find((btn) => btn.textContent === 'Retry Refresh');
+    retryDefaultBtn.click();
+    for (let i = 0; i < 20; i += 1) {
+      if (!bannersRegion.querySelector('[data-banner="tool-cancelled"]') && !refreshBtn.disabled) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(bannersRegion.querySelector('[data-banner="tool-cancelled"]'), null);
+    assert.equal(refreshBtn.disabled, false);
   } finally {
     globalThis.window = prevGlobals.window;
     globalThis.document = prevGlobals.document;
