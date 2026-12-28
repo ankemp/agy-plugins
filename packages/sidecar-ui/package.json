@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.mjs",
     "./tokens.css": "./src/tokens.css",
+    "./base.css": "./src/base.css",
     "./client": "./src/client.mjs"
   },
   "scripts": {
