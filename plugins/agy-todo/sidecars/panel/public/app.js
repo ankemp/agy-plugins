@@ -1130,52 +1130,20 @@
     document.addEventListener('keydown', onKeyDown, true);
 
     downloadBtn.addEventListener('click', () => {
-      const popup = typeof window.open === 'function' ? window.open('', '_blank') : null;
-      if (!popup) {
-        showToast('Popup blocked — copy the Markdown from the dialog.');
+      if (typeof sidecarUi?.downloadBlobSafe !== 'function') {
+        showToast('Download unavailable — copy the Markdown from the dialog.');
         return;
       }
       const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-      const blobUrl = URL.createObjectURL(blob);
       const filename = `${safeBase}-scratchpad.md`;
-      let revoked = false;
-      const revoke = () => {
-        if (revoked) return;
-        revoked = true;
-        URL.revokeObjectURL(blobUrl);
-      };
-      let triggered = false;
-      try {
-        const popupDoc = popup.document;
-        if (popupDoc && typeof popupDoc.createElement === 'function' && popupDoc.body) {
-          const link = popupDoc.createElement('a');
-          link.href = blobUrl;
-          link.download = filename;
-          popupDoc.body.appendChild(link);
-          if (typeof link.click === 'function') {
-            link.click();
-          }
-          link.remove();
-          triggered = true;
-        }
-      } catch {
-        triggered = false;
-      }
-      if (triggered) {
-        if (typeof popup.addEventListener === 'function') {
-          popup.addEventListener('pagehide', revoke, { once: true });
-        }
+      const result = sidecarUi.downloadBlobSafe(blob, filename);
+      if (result?.ok && result.method === 'popup') {
+        showToast('Opened download in a new tab');
+      } else if (result?.ok && result.method === 'anchor') {
+        showToast('Download started');
       } else {
-        if (popup.location) {
-          try {
-            popup.location.href = blobUrl;
-          } catch {
-            // ignore inaccessible popup location
-          }
-        }
-        setTimeout(revoke, 60_000);
+        showToast('Download unavailable — copy the Markdown from the dialog.');
       }
-      showToast('Opened download in a new tab');
     });
 
     if (typeof textareaEl.focus === 'function') {

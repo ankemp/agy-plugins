@@ -2261,14 +2261,50 @@ test('app.js falls back to hidden textarea execCommand copy and opens sandbox-sa
     assert.equal(dom.createdBlobUrls.length, 1);
     assert.equal(popupLinks[0].download, 'Sandbox-Export-scratchpad.md');
     assert.equal(popupLinks[0].href, dom.createdBlobUrls[0].url);
+    assert.equal(dom.document.getElementById('toast').textContent, 'Opened download in a new tab');
     assert.equal(dom.revokedBlobUrls.length, 0);
     assert.equal(typeof popupListeners.get('pagehide'), 'function');
     popupListeners.get('pagehide')();
     assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url]);
 
-    // Popup blocked -> shows toast fallback
+    // Popup blocked -> falls back to document anchor download and revokes on window pagehide
     returnPopup = false;
-    downloadBtn.click();
+    const origCreateElement = dom.document.createElement;
+    const anchorLinks = [];
+    let anchorClicked = 0;
+    dom.document.createElement = (tag) => {
+      const el = origCreateElement(tag);
+      if (tag === 'a') {
+        anchorLinks.push(el);
+        const origClick = el.click.bind(el);
+        el.click = () => {
+          anchorClicked += 1;
+          origClick();
+        };
+      }
+      return el;
+    };
+    try {
+      downloadBtn.click();
+    } finally {
+      dom.document.createElement = origCreateElement;
+    }
+    assert.equal(anchorLinks.length, 1);
+    assert.equal(anchorClicked, 1);
+    assert.equal(anchorLinks[0].download, 'Sandbox-Export-scratchpad.md');
+    assert.equal(anchorLinks[0].href, dom.createdBlobUrls[1].url);
+    assert.equal(anchorLinks[0].parentNode, null);
+    assert.equal(dom.document.getElementById('toast').textContent, 'Download started');
+    dom.window.dispatchEvent({ type: 'pagehide' });
+    assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url, dom.createdBlobUrls[1].url]);
+
+    // Both popup and anchor unavailable ({ method: 'none', ok: false }) -> shows copy-from-dialog toast
+    dom.document.createElement = undefined;
+    try {
+      downloadBtn.click();
+    } finally {
+      dom.document.createElement = origCreateElement;
+    }
     assert.match(dom.document.getElementById('toast').textContent, /copy/i);
 
     // Escape closes modal and restores focus to #export-btn
@@ -2636,7 +2672,7 @@ test('app.js 0x0 resize transition without hidden rAF flush sets wasHidden synch
   assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
 });
 
-test('app.js closes export modal & desc wrap on workspace switch/clear and defers revoke in !triggered fallback', async (t) => {
+test('app.js closes export modal & desc wrap on workspace switch/clear and revokes fallback popup on pagehide', async (t) => {
   const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
   let workspaceChangeCb = null;
   const popupListeners = new Map();
@@ -2683,7 +2719,7 @@ test('app.js closes export modal & desc wrap on workspace switch/clear and defer
 
   await flush();
 
-  // Open details wrap + export modal, verify !triggered fallback does NOT bind pagehide revoke
+  // Open details wrap + export modal, verify location fallback binds pagehide revoke via downloadBlobSafe
   dom.document.getElementById('todo-details-toggle').click();
   assert.equal(dom.document.getElementById('todo-desc-wrap').hidden, false);
   dom.document.getElementById('export-btn').click();
@@ -2695,12 +2731,12 @@ test('app.js closes export modal & desc wrap on workspace switch/clear and defer
     .find((btn) => btn.textContent === 'Download .md');
   downloadBtn.click();
   assert.equal(fakeFallbackPopup.location.href, dom.createdBlobUrls[0].url);
-  assert.equal(
-    popupListeners.has('pagehide'),
-    false,
-    '!triggered fallback must not bind pagehide revoke on about:blank',
-  );
+  assert.equal(dom.document.getElementById('toast').textContent, 'Opened download in a new tab');
+  assert.equal(typeof popupListeners.get('pagehide'), 'function');
   assert.equal(dom.revokedBlobUrls.length, 0);
+  popupListeners.get('pagehide')();
+  dom.window.dispatchEvent({ type: 'pagehide' });
+  assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url]);
 
   // switchWorkspace closes export modal and collapses #todo-desc-wrap
   const wsSelect = dom.document.getElementById('workspace-select');
