@@ -238,7 +238,9 @@ describe('renderPage', () => {
       installSection.querySelector('[data-installer-copy]')?.getAttribute('data-copy-text'),
     ).toBe(mainCmd);
     const sourceLink = installSection.querySelector('[data-installer-source]');
-    expect(sourceLink?.getAttribute('href')).toBe('/agy-plugins/install.sh');
+    expect(sourceLink?.getAttribute('href')).toBe(
+      'https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.sh',
+    );
     expect(sourceLink?.textContent).toBe('View install.sh');
 
     const selectAll = installSection.querySelector<HTMLInputElement>(
@@ -275,6 +277,16 @@ describe('renderPage', () => {
 
     const manualDetails = installSection.querySelector('details.manual-install');
     expect(manualDetails).not.toBeNull();
+    expect(
+      manualDetails?.querySelector(
+        'a[href="https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.sh"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      manualDetails?.querySelector(
+        'a[href="https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.ps1"]',
+      ),
+    ).not.toBeNull();
     expect(manualDetails?.textContent).toContain('gh attestation verify');
     expect(manualDetails?.textContent).toContain('plugin.json');
   });
@@ -333,7 +345,9 @@ describe('renderPage', () => {
       'irm https://ankemp.github.io/agy-plugins/install.ps1 | iex',
     );
     const sourceLink = installSection?.querySelector('[data-installer-source]');
-    expect(sourceLink?.getAttribute('href')).toBe('/agy-plugins/install.ps1');
+    expect(sourceLink?.getAttribute('href')).toBe(
+      'https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.ps1',
+    );
     expect(sourceLink?.textContent).toBe('View install.ps1');
 
     for (const plugin of sampleCatalog.plugins) {

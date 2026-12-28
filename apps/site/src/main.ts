@@ -24,6 +24,7 @@ if (root) {
   const cleanupInstaller = initInstallerController(root, {
     baseUrl: import.meta.env.BASE_URL,
     orderedPluginNames: getOrderedPlugins(catalog.plugins).map((plugin) => plugin.name),
+    repositoryUrl: catalog.repositoryUrl,
     initialPlatform,
     installerUrls: catalog.installerUrls,
   });

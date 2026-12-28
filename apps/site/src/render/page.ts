@@ -3,9 +3,9 @@ import { getOrderedPlugins, getScreenshotDimensions, getScreenshotSrc } from '..
 import {
   type InstallerPlatform,
   buildInstallerCommand,
-  getInstallerHref,
   getInstallerScriptName,
   getInstallerScriptUrl,
+  getInstallerViewUrl,
 } from '../lib/installer';
 import type { Theme } from '../lib/theme';
 import { renderWorkbenchMarkup } from '../workbench/index';
@@ -342,10 +342,10 @@ export function renderPage(
   const orderedPlugins = getOrderedPlugins(catalog.plugins);
   const activeInstallerUrl =
     catalog.installerUrls?.[initialPlatform] ?? getInstallerScriptUrl(baseUrl, initialPlatform);
-  const activeInstallerHref = getInstallerHref(baseUrl, initialPlatform);
+  const activeInstallerViewUrl = getInstallerViewUrl(catalog.repositoryUrl, initialPlatform);
   const activeInstallerName = getInstallerScriptName(initialPlatform);
-  const unixInstallerHref = getInstallerHref(baseUrl, 'unix');
-  const windowsInstallerHref = getInstallerHref(baseUrl, 'windows');
+  const unixInstallerViewUrl = getInstallerViewUrl(catalog.repositoryUrl, 'unix');
+  const windowsInstallerViewUrl = getInstallerViewUrl(catalog.repositoryUrl, 'windows');
   const interactiveCmd = buildInstallerCommand(initialPlatform, activeInstallerUrl, []);
   const pluginSectionsHtml = orderedPlugins
     .map((plugin, index) =>
@@ -439,7 +439,7 @@ export function renderPage(
                   <div class="cli-head-actions">
                     <a
                       class="cli-source-link"
-                      href="${escapeHtml(activeInstallerHref)}"
+                      href="${escapeHtml(activeInstallerViewUrl)}"
                       target="_blank"
                       rel="noreferrer"
                       data-installer-source
@@ -493,7 +493,7 @@ export function renderPage(
               <summary>Manual zip install without the script</summary>
               <div class="manual-install-body">
                 <p>
-                  Inspect the installer scripts (<a class="inline-link mono" href="${escapeHtml(unixInstallerHref)}" target="_blank" rel="noreferrer">install.sh</a> for macOS and Linux, <a class="inline-link mono" href="${escapeHtml(windowsInstallerHref)}" target="_blank" rel="noreferrer">install.ps1</a> for Windows PowerShell), or download a release zip from the table above. Verify its SHA-256 checksum (and optionally run <code class="mono">gh attestation verify &lt;archive&gt;.zip --repo ankemp/agy-plugins</code>), then extract it into a dedicated directory because <code class="mono">plugin.json</code> sits at the archive root.
+                  Inspect the installer scripts (<a class="inline-link mono" href="${escapeHtml(unixInstallerViewUrl)}" target="_blank" rel="noreferrer">install.sh</a> for macOS and Linux, <a class="inline-link mono" href="${escapeHtml(windowsInstallerViewUrl)}" target="_blank" rel="noreferrer">install.ps1</a> for Windows PowerShell), or download a release zip from the table above. Verify its SHA-256 checksum (and optionally run <code class="mono">gh attestation verify &lt;archive&gt;.zip --repo ankemp/agy-plugins</code>), then extract it into a dedicated directory because <code class="mono">plugin.json</code> sits at the archive root.
                 </p>
                 <pre tabindex="0"><code>unzip -q &lt;archive&gt;.zip -d ./&lt;plugin-name&gt;
 agy plugin install ./&lt;plugin-name&gt;</code></pre>

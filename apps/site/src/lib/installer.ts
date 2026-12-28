@@ -1,4 +1,4 @@
-import { DEFAULT_SITE_ORIGIN } from './catalog';
+import { DEFAULT_REPOSITORY_URL, DEFAULT_SITE_ORIGIN } from './catalog';
 
 export type InstallerPlatform = 'unix' | 'windows';
 
@@ -14,6 +14,7 @@ export interface InstallerControllerOptions {
   baseUrl: string;
   orderedPluginNames: readonly string[];
   origin?: string;
+  repositoryUrl?: string;
   initialPlatform?: InstallerPlatform;
   installerUrls?: Partial<Record<InstallerPlatform, string>>;
 }
@@ -66,6 +67,11 @@ export function getInstallerScriptUrl(
   return `${normalizeOrigin(origin)}${getInstallerHref(baseUrl, platform)}`;
 }
 
+export function getInstallerViewUrl(repositoryUrl: string, platform: InstallerPlatform): string {
+  const normalizedRepo = (repositoryUrl.trim() || DEFAULT_REPOSITORY_URL).replace(/\/+$/, '');
+  return `${normalizedRepo}/blob/main/apps/site/public/${getInstallerScriptName(platform)}`;
+}
+
 export function buildInstallerCommand(
   platform: InstallerPlatform,
   scriptUrl: string,
@@ -114,7 +120,10 @@ export function initInstallerController(
     const scriptUrl =
       options.installerUrls?.[activePlatform] ??
       getInstallerScriptUrl(baseUrl, activePlatform, origin);
-    const scriptHref = getInstallerHref(baseUrl, activePlatform);
+    const scriptViewUrl = getInstallerViewUrl(
+      options.repositoryUrl ?? DEFAULT_REPOSITORY_URL,
+      activePlatform,
+    );
     const scriptName = getInstallerScriptName(activePlatform);
     const orderedSelected = getOrderedSelection();
 
@@ -135,7 +144,7 @@ export function initInstallerController(
     }
 
     for (const sourceLink of root.querySelectorAll<HTMLAnchorElement>('[data-installer-source]')) {
-      sourceLink.setAttribute('href', scriptHref);
+      sourceLink.setAttribute('href', scriptViewUrl);
       sourceLink.textContent = `View ${scriptName}`;
     }
 

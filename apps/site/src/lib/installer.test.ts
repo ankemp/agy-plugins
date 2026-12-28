@@ -7,6 +7,7 @@ import {
   detectPlatform,
   getInstallerHref,
   getInstallerScriptUrl,
+  getInstallerViewUrl,
   initInstallerController,
 } from './installer';
 
@@ -112,6 +113,13 @@ describe('installer helpers', () => {
     expect(getInstallerScriptUrl('/custom', 'windows', 'https://example.test/')).toBe(
       'https://example.test/custom/install.ps1',
     );
+
+    expect(getInstallerViewUrl('https://github.com/ankemp/agy-plugins/', 'unix')).toBe(
+      'https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.sh',
+    );
+    expect(getInstallerViewUrl('https://github.com/fork/agy-plugins', 'windows')).toBe(
+      'https://github.com/fork/agy-plugins/blob/main/apps/site/public/install.ps1',
+    );
   });
 
   it('formats interactive and explicit installer commands for Unix and Windows', () => {
@@ -171,12 +179,18 @@ describe('installer helpers', () => {
     expect(selectAll.checked).toBe(false);
     expect(selectAll.indeterminate).toBe(true);
 
+    expect(sourceLink.getAttribute('href')).toBe(
+      'https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.sh',
+    );
+
     winBtn.click();
     expect(mainCmd.textContent).toBe(
       '& ([scriptblock]::Create((irm https://ankemp.github.io/agy-plugins/install.ps1))) agy-todo',
     );
     expect(mainCopy.getAttribute('data-copy-text')).toBe(mainCmd.textContent);
-    expect(sourceLink.getAttribute('href')).toBe('/agy-plugins/install.ps1');
+    expect(sourceLink.getAttribute('href')).toBe(
+      'https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.ps1',
+    );
     expect(sourceLink.textContent).toBe('View install.ps1');
     expect(todoCmd.textContent).toBe(
       '& ([scriptblock]::Create((irm https://ankemp.github.io/agy-plugins/install.ps1))) agy-todo',
@@ -221,6 +235,7 @@ describe('installer helpers', () => {
     const cleanup = initInstallerController(root, {
       baseUrl: '/agy-plugins/',
       orderedPluginNames: ['agy-review-board', 'agy-todo', 'agy-project-manager'],
+      repositoryUrl: 'https://github.com/fork/agy-plugins',
       initialPlatform: 'unix',
       installerUrls: {
         unix: 'https://fork.example.test/custom/install.sh',
@@ -253,7 +268,15 @@ describe('installer helpers', () => {
       'curl -fsSL https://fork.example.test/custom/install.sh | bash -s -- agy-todo',
     );
 
+    const sourceLink = requireEl<HTMLAnchorElement>(root, '[data-installer-source]');
+    expect(sourceLink.getAttribute('href')).toBe(
+      'https://github.com/fork/agy-plugins/blob/main/apps/site/public/install.sh',
+    );
+
     winBtn.click();
+    expect(sourceLink.getAttribute('href')).toBe(
+      'https://github.com/fork/agy-plugins/blob/main/apps/site/public/install.ps1',
+    );
     expect(mainCmd.textContent).toBe(
       '& ([scriptblock]::Create((irm https://fork.example.test/custom/install.ps1))) agy-todo',
     );

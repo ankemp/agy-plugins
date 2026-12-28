@@ -2,6 +2,7 @@ import type { CatalogPlugin } from 'virtual:agy-catalog';
 import type { Theme } from './theme';
 
 export const DEFAULT_SITE_ORIGIN = 'https://ankemp.github.io';
+export const DEFAULT_REPOSITORY_URL = 'https://github.com/ankemp/agy-plugins';
 export const PLUGIN_ORDER = ['agy-review-board', 'agy-todo', 'agy-project-manager'] as const;
 
 export const SCREENSHOT_DIMENSIONS: Record<string, { width: number; height: number }> = {
