@@ -21,7 +21,7 @@ All code is Node ESM (`"type": "module"`, Node `>=22.20.0`). `pnpm` workspaces o
   - `agy-review-board` — `AUX_PANE` launcher + standalone full-width React/Vite diff SPA (`/review`) + `Stop` hook.
   - `agy-project-manager` — MCP server + single-file MCP App UI.
 
-**UI routing:** Before editing any UI surface, CSS token sheet, or theme sync code, read [`DESIGN.md`](DESIGN.md) to stay within that surface's contract. For `AUX_PANE` sidecar webviews (`agy-todo`, `agy-review-board` launcher), also read [`.agents/skills/agy-sidecar-ui/SKILL.md`](.agents/skills/agy-sidecar-ui/SKILL.md).
+**UI routing:** Before editing any UI surface, CSS token sheet, or theme sync code, read [`DESIGN.md`](DESIGN.md) to stay within that surface's contract. For `AUX_PANE` sidecar webviews (`agy-todo`, `agy-review-board` launcher), also read [`.agents/skills/agy-sidecar-ui/SKILL.md`](.agents/skills/agy-sidecar-ui/SKILL.md). For `@agy/site` (`apps/site/`) layout, markup, CSS, or copy changes, load and follow the `gemini-frontend-design` skill and verify the rendered page visually across desktop and mobile (`390×844`) viewports via `pnpm --filter @agy/site preview` (port `4322`).
 
 ---
 
@@ -74,6 +74,7 @@ Each plugin exposes an isolated preview server (`scripts/preview.mjs`) bound str
 - `pnpm --filter agy-todo preview` — port `4810` (`plugins/agy-todo/scripts/preview.mjs`)
 - `pnpm --filter agy-review-board preview` — port `4173` (`plugins/agy-review-board/scripts/preview.mjs`, serves launcher `/` and SPA `/review`)
 - `pnpm --filter agy-project-manager preview` — port `4820` (`plugins/agy-project-manager/scripts/preview.mjs`, serves mock MCP Apps host iframe)
+- `pnpm --filter @agy/site preview` — port `4322` (`http://127.0.0.1:4322/agy-plugins/`, built static preview of `dist/site/`)
 
 Open the exact URLs printed to stdout (including generated `workspace=`, `repo=`, and `token=` query params). See [`DESIGN.md`](DESIGN.md) for the viewport and theme-switching matrix.
 

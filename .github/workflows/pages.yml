@@ -6,6 +6,7 @@ on:
     paths:
       - 'apps/site/**'
       - 'marketplace.json'
+      - 'plugins/*/plugin.json'
       - 'plugins/*/assets/**'
       - '.github/workflows/pages.yml'
       - 'package.json'

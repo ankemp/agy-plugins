@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildInstallCommand, loadCatalog, normalizeBase } from './load-catalog.mjs';
+import {
+  DEFAULT_SITE_ORIGIN,
+  buildInstallCommand,
+  buildInstallerUrl,
+  loadCatalog,
+  normalizeBase,
+} from './load-catalog.mjs';
 
 const __dirname = import.meta.dirname;
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -50,28 +56,26 @@ test('normalizeBase ensures leading and trailing slashes', () => {
   assert.equal(normalizeBase('  /custom/path/  '), '/custom/path/');
 });
 
-test('buildInstallCommand formats the exact 4-line flat-archive CLI script', () => {
-  const cmd = buildInstallCommand({
-    name: 'agy-todo',
-    zipUrl:
-      'https://github.com/ankemp/agy-plugins/releases/download/agy-todo-v1.1.0/agy-todo-v1.1.0.zip',
-    sha256: VALID_SHA,
-    archiveName: 'agy-todo-v1.1.0.zip',
-  });
-
+test('buildInstallerUrl and install command builders format single-line platform commands', () => {
   assert.equal(
-    cmd,
-    [
-      'curl -fLO https://github.com/ankemp/agy-plugins/releases/download/agy-todo-v1.1.0/agy-todo-v1.1.0.zip',
-      `echo "${VALID_SHA}  agy-todo-v1.1.0.zip" | shasum -a 256 -c -`,
-      'unzip -q agy-todo-v1.1.0.zip -d ./agy-todo',
-      'agy plugin install ./agy-todo',
-    ].join('\n'),
+    buildInstallerUrl('unix', '/agy-plugins/'),
+    `${DEFAULT_SITE_ORIGIN}/agy-plugins/install.sh`,
+  );
+  assert.equal(
+    buildInstallerUrl('windows', 'custom', 'https://example.test/'),
+    'https://example.test/custom/install.ps1',
+  );
+  assert.equal(
+    buildInstallCommand({
+      name: 'agy-todo',
+      installerUrl: 'https://ankemp.github.io/agy-plugins/install.sh',
+    }),
+    'curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- agy-todo',
   );
 });
 
 test('loadCatalog loads all three real plugins with data URI logos and install commands', () => {
-  const catalog = loadCatalog(repoRoot);
+  const catalog = loadCatalog(repoRoot, '/agy-plugins/', DEFAULT_SITE_ORIGIN);
 
   assert.equal(catalog.marketplaceName, 'ankemp-agy-plugins');
   assert.equal(catalog.owner, 'ankemp');
@@ -81,6 +85,10 @@ test('loadCatalog loads all three real plugins with data URI logos and install c
     catalog.marketplaceRawUrl,
     'https://raw.githubusercontent.com/ankemp/agy-plugins/main/marketplace.json',
   );
+  assert.deepEqual(catalog.installerUrls, {
+    unix: `${DEFAULT_SITE_ORIGIN}/agy-plugins/install.sh`,
+    windows: `${DEFAULT_SITE_ORIGIN}/agy-plugins/install.ps1`,
+  });
   assert.equal(catalog.plugins.length, 3);
 
   const names = catalog.plugins.map((plugin) => plugin.name).sort();
@@ -102,8 +110,25 @@ test('loadCatalog loads all three real plugins with data URI logos and install c
       plugin.logoDataUri.slice('data:image/svg+xml;charset=utf-8,'.length),
     );
     assert.ok(decodedSvg.startsWith('<svg'), `expected decoded <svg> root for ${plugin.name}`);
-    assert.ok(plugin.installCommand.includes(`unzip -q ${plugin.archiveName} -d ./${plugin.name}`));
-    assert.ok(plugin.installCommand.includes(`agy plugin install ./${plugin.name}`));
+    assert.equal(
+      plugin.installCommand,
+      `curl -fsSL ${catalog.installerUrls.unix} | bash -s -- ${plugin.name}`,
+    );
+  }
+});
+
+test('loadCatalog honors explicit rawBase and rawOrigin overrides', () => {
+  const catalog = loadCatalog(repoRoot, '/custom/', 'https://fork.example.test/');
+
+  assert.deepEqual(catalog.installerUrls, {
+    unix: 'https://fork.example.test/custom/install.sh',
+    windows: 'https://fork.example.test/custom/install.ps1',
+  });
+  for (const plugin of catalog.plugins) {
+    assert.equal(
+      plugin.installCommand,
+      `curl -fsSL https://fork.example.test/custom/install.sh | bash -s -- ${plugin.name}`,
+    );
   }
 });
 

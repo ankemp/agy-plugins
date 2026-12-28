@@ -5,6 +5,8 @@ const PLUGIN_NAME_RE = /^[a-z0-9-]+$/;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 const XML_PROLOG_RE = /^\s*<\?xml[^?]*\?>\s*/i;
 
+export const DEFAULT_SITE_ORIGIN = 'https://ankemp.github.io';
+
 /**
  * Normalizes a Vite base URL path so it begins and ends with `/`.
  * Returns `'/'` for empty or root inputs, and defaults to `'/agy-plugins/'`.
@@ -22,18 +24,40 @@ export function normalizeBase(rawBase = '/agy-plugins/') {
 }
 
 /**
- * Builds the 4-line CLI install script for a flat release zip archive.
+ * Normalizes the site origin without a trailing slash.
  *
- * @param {{ name: string; zipUrl: string; sha256: string; archiveName: string }} plugin
+ * @param {string} [rawOrigin]
  * @returns {string}
  */
-export function buildInstallCommand({ name, zipUrl, sha256, archiveName }) {
-  return [
-    `curl -fLO ${zipUrl}`,
-    `echo "${sha256}  ${archiveName}" | shasum -a 256 -c -`,
-    `unzip -q ${archiveName} -d ./${name}`,
-    `agy plugin install ./${name}`,
-  ].join('\n');
+export function normalizeOrigin(rawOrigin = process.env.SITE_ORIGIN ?? DEFAULT_SITE_ORIGIN) {
+  const trimmed = String(rawOrigin).trim();
+  if (!trimmed) {
+    return DEFAULT_SITE_ORIGIN;
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * Builds the absolute URL for a hosted platform installer script.
+ *
+ * @param {'unix' | 'windows'} platform
+ * @param {string} [base='/agy-plugins/']
+ * @param {string} [origin=DEFAULT_SITE_ORIGIN]
+ * @returns {string}
+ */
+export function buildInstallerUrl(platform, base = '/agy-plugins/', origin = DEFAULT_SITE_ORIGIN) {
+  const scriptName = platform === 'windows' ? 'install.ps1' : 'install.sh';
+  return `${normalizeOrigin(origin)}${normalizeBase(base)}${scriptName}`;
+}
+
+/**
+ * Builds the single-line CLI install command for a plugin via the hosted installer.
+ *
+ * @param {{ name: string; installerUrl?: string }} plugin
+ * @returns {string}
+ */
+export function buildInstallCommand({ name, installerUrl = buildInstallerUrl('unix') }) {
+  return `curl -fsSL ${installerUrl} | bash -s -- ${name}`;
 }
 
 function readJsonFile(filePath, label) {
@@ -77,8 +101,21 @@ function loadSvgDataUri(pluginDir, logoRelPath, pluginName) {
  * `plugin.json.version` may differ during the two-commit release window.
  *
  * @param {string} repoRoot
+ * @param {string} [rawBase]
+ * @param {string} [rawOrigin]
  */
-export function loadCatalog(repoRoot) {
+export function loadCatalog(
+  repoRoot,
+  rawBase = process.env.SITE_BASE ?? '/agy-plugins/',
+  rawOrigin = process.env.SITE_ORIGIN ?? DEFAULT_SITE_ORIGIN,
+) {
+  const base = normalizeBase(rawBase);
+  const origin = normalizeOrigin(rawOrigin);
+  const installerUrls = {
+    unix: buildInstallerUrl('unix', base, origin),
+    windows: buildInstallerUrl('windows', base, origin),
+  };
+
   const marketplacePath = path.join(repoRoot, 'marketplace.json');
   const marketplace = readJsonFile(marketplacePath, 'marketplace.json');
 
@@ -164,9 +201,7 @@ export function loadCatalog(repoRoot) {
 
     const installCommand = buildInstallCommand({
       name,
-      zipUrl,
-      sha256,
-      archiveName,
+      installerUrl: installerUrls.unix,
     });
 
     return {
@@ -193,6 +228,7 @@ export function loadCatalog(repoRoot) {
     repositoryUrl: 'https://github.com/ankemp/agy-plugins',
     releasesUrl: 'https://github.com/ankemp/agy-plugins/releases',
     marketplaceRawUrl: 'https://raw.githubusercontent.com/ankemp/agy-plugins/main/marketplace.json',
+    installerUrls,
     plugins,
   };
 }

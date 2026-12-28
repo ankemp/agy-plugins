@@ -12,17 +12,23 @@ interface CatalogPlugin {
   suggestedPrompts: string[];
 }
 
+interface InstallerUrls {
+  unix: string;
+  windows: string;
+}
+
 interface AgyCatalog {
   marketplaceName: string;
   owner: string;
   repositoryUrl: string;
   releasesUrl: string;
   marketplaceRawUrl: string;
+  installerUrls: InstallerUrls;
   plugins: CatalogPlugin[];
 }
 
 declare module 'virtual:agy-catalog' {
   const catalog: AgyCatalog;
-  export type { AgyCatalog, CatalogPlugin };
+  export type { AgyCatalog, CatalogPlugin, InstallerUrls };
   export default catalog;
 }

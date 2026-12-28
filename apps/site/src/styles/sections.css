@@ -340,16 +340,78 @@
   overflow: hidden;
   background-color: var(--code-bg);
   border: 1px solid var(--code-border);
+  color-scheme: dark;
 }
 
 .cli-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.55rem 0.85rem;
+  gap: 0.6rem 0.75rem;
+  padding: 0.5rem 0.85rem;
   background-color: var(--code-surface);
   border-bottom: 1px solid var(--code-border);
+}
+
+.cli-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.cli-source-link {
+  font-size: var(--text-sm);
+  color: var(--code-muted);
+  text-decoration: underline;
+  text-decoration-color: var(--code-link-underline);
+  text-underline-offset: 3px;
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    text-decoration-color var(--dur-fast) var(--ease-out);
+}
+
+.cli-source-link:hover {
+  color: var(--code-ink);
+  text-decoration-color: currentColor;
+}
+
+.os-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.15rem;
+  border-radius: 7px;
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--code-border);
+}
+
+.os-tab {
+  min-height: 26px;
+  padding: 0.15rem 0.55rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-color: transparent;
+  color: var(--code-muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.os-tab:hover {
+  color: var(--code-ink);
+}
+
+.os-tab[aria-pressed="true"] {
+  background-color: var(--code-accent-bg);
+  border-color: var(--code-accent-border);
+  color: var(--code-accent);
 }
 
 .cli-title {
@@ -383,8 +445,8 @@
 }
 
 .btn-cli-copy[data-copy-state="copied"] {
-  border-color: #14b8a6;
-  color: #5eead4;
+  border-color: var(--code-accent-border);
+  color: var(--code-accent);
 }
 
 .cli-block pre {
@@ -446,11 +508,102 @@
   border: 1px solid var(--border-subtle);
 }
 
+.installer-panel {
+  margin-top: 1.75rem;
+}
+
+.installer-panel .cli-block {
+  margin-top: 0;
+}
+
+.installer-toolbar {
+  margin-top: 0.7rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+}
+
+.installer-summary {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.installer-reset {
+  background-color: transparent;
+  border: 0;
+  padding: 0.15rem 0;
+  font-size: var(--text-sm);
+}
+
+.installer-reset[hidden] {
+  display: none;
+}
+
 .table-scroll {
-  margin-top: 2rem;
+  margin-top: 1.5rem;
   overflow-x: auto;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
+}
+
+.col-select {
+  width: 44px;
+  text-align: center;
+}
+
+.plugin-checkbox {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.manual-install {
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.manual-install summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+  list-style-position: outside;
+  margin-left: 1rem;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.manual-install summary:hover {
+  color: var(--accent);
+}
+
+.manual-install-body {
+  margin-top: 0.75rem;
+  font-size: var(--text-body);
+  color: var(--ink-muted);
+  display: grid;
+  gap: 0.75rem;
+  max-width: 65ch;
+}
+
+.manual-install-body code {
+  font-size: var(--text-sm);
+}
+
+.manual-install-body pre {
+  padding: 0.8rem 0.95rem;
+  border-radius: 8px;
+  background-color: var(--code-bg);
+  border: 1px solid var(--code-border);
+  color: var(--code-ink);
+  color-scheme: dark;
+  overflow-x: auto;
+  line-height: 1.55;
 }
 
 .release-table {
@@ -667,6 +820,15 @@
 
   .checksum-label {
     grid-column: 1 / -1;
+  }
+
+  .cli-head {
+    padding: 0.55rem 0.7rem;
+  }
+
+  .cli-head-actions {
+    width: 100%;
+    justify-content: space-between;
   }
 
   .header-link span {
