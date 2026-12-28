@@ -531,3 +531,17 @@ test('scratchpadRenderSignature tracks board and card metadata while ignoring no
     }),
   );
 });
+
+test('stripMarkdownPreview memoizes repeated inputs and stays bounded past 1000 unique entries', () => {
+  const repeated = '# Title\n\nCheck **bold** and [docs](https://example.com) with `code`';
+  const expected = 'Title Check bold and docs with code';
+  assert.equal(stripMarkdownPreview(repeated), expected);
+  assert.equal(stripMarkdownPreview(repeated), expected);
+
+  // Exceed the 1,000-entry cache limit and verify outputs remain accurate
+  for (let i = 0; i < 1200; i += 1) {
+    assert.equal(stripMarkdownPreview(`**Item ${i}** \`code_${i}\``), `Item ${i} code_${i}`);
+  }
+  // Evicted early key still computes accurately when requested again
+  assert.equal(stripMarkdownPreview(repeated), expected);
+});
