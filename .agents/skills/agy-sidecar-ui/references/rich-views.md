@@ -307,7 +307,7 @@ Left-truncate long file paths so the filename stays legible in narrow panes by w
 .raw-meta { display: flex; flex-wrap: nowrap; align-items: baseline; gap: 2px 6px; margin-bottom: 8px; font-size: var(--text-xs); color: var(--ui-fg-muted); }
 .raw-meta .path { flex: 0 1 auto; min-width: 0; font-family: var(--ui-mono); font-size: var(--text-2xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
 .raw-meta .size { flex: none; white-space: nowrap; }
-.raw { margin: 0; padding: 12px; background: var(--ui-fill); border-radius: var(--r-lg); font-size: var(--text-xs); line-height: 1.6; white-space: pre-wrap; word-break: break-word; color: var(--ui-fg-2); tab-size: 2; }
+.raw { margin: 0; padding: 12px; background: var(--ui-fill); border-radius: var(--r-lg); font-size: var(--text-xs); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ui-fg-2); tab-size: 2; }
 ```
 
 **Iframe-safe copy:** `navigator.clipboard.writeText()` can fail under Hub Permissions-Policy; fall back to a fixed `opacity: 0` `<textarea>` + `ta.select()` + `document.execCommand('copy')`, swapping the button label (`Copy` → `Copied` / `Copy failed`) for `1200ms`.

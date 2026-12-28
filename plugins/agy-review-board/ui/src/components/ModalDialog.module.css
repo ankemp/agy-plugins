@@ -129,7 +129,7 @@
   font-size: var(--text-xs);
   color: var(--ui-fg);
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .errorBox {
