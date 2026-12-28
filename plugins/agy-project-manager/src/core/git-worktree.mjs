@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
-import { isPathContained, tryRealpath } from './paths.mjs';
+import { isPathContainedAsync, tryRealpath } from './paths.mjs';
 
 const execFile = promisify(execFileCb);
 const GIT_MAX_BUFFER = 10 * 1024 * 1024;
@@ -411,15 +411,28 @@ export function buildStatus(resolvedPath, inContainment, state, overrides = {}) 
  * @param {string} worktreePath
  * @param {{
  *   worktreesDir: string,
+ *   worktreesRootRealpath?: string | null,
  *   projectRepos?: Array<{ fsPath: string | null, defaultBranch: string | null }> | Awaited<ReturnType<typeof createRepoPathIndex>>,
  *   repoPathIndex?: Awaited<ReturnType<typeof createRepoPathIndex>> | null,
  * }} [options]
  */
 export async function inspectWorktree(worktreePath, options = {}) {
-  const { worktreesDir = '', projectRepos = [], repoPathIndex = null } = options;
+  const {
+    worktreesDir = '',
+    worktreesRootRealpath,
+    projectRepos = [],
+    repoPathIndex = null,
+  } = options;
   const repoLookup = isRepoPathIndex(repoPathIndex) ? repoPathIndex : projectRepos;
   const resolvedPath = path.resolve(worktreePath);
-  const inContainment = Boolean(worktreesDir && isPathContained(resolvedPath, worktreesDir));
+  const inContainment = Boolean(
+    worktreesDir &&
+      (await isPathContainedAsync(
+        resolvedPath,
+        worktreesDir,
+        worktreesRootRealpath !== undefined ? { rootRealpath: worktreesRootRealpath } : undefined,
+      )),
+  );
 
   let stat;
   try {
