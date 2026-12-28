@@ -214,7 +214,7 @@ test('groupTodosByLane safely handles __proto__ lane ID without mutating prototy
   const grouped = groupTodosByLane(todos, lanes);
 
   assert.equal(Object.getPrototypeOf(grouped), Object.prototype);
-  assert.equal(Object.prototype.hasOwnProperty.call(grouped, '__proto__'), true);
+  assert.equal(Object.hasOwn(grouped, '__proto__'), true);
   assert.deepEqual(
     grouped['__proto__'].map((t) => t.id),
     ['p1'],
