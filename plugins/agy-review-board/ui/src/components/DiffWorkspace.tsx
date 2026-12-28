@@ -1364,43 +1364,6 @@ export function DiffWorkspace({
   const hasScopeBanner = Boolean(activeBrief || contributingCommits.length > 0);
   const showGeneralBody = generalExpanded || generalComposerOpen;
 
-  const scopeBannerRef = useRef<HTMLElement | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure banner height when scopeExpanded toggles in environments without ResizeObserver
-  useEffect(() => {
-    if (!(scrollRoot instanceof HTMLElement)) return;
-    if (!hasScopeBanner) {
-      scrollRoot.style.setProperty('--scope-banner-offset', '0px');
-      return;
-    }
-
-    const bannerEl = scopeBannerRef.current;
-    if (!bannerEl) {
-      scrollRoot.style.setProperty('--scope-banner-offset', '0px');
-      return;
-    }
-
-    const measure = () => {
-      const height = bannerEl.getBoundingClientRect().height;
-      const offsetPx = Number.isFinite(height) && height > 0 ? Math.ceil(height) : 0;
-      scrollRoot.style.setProperty('--scope-banner-offset', `${offsetPx}px`);
-    };
-
-    measure();
-
-    if (typeof ResizeObserver === 'undefined') {
-      return;
-    }
-
-    const resizeObserver = new ResizeObserver(() => {
-      measure();
-    });
-    resizeObserver.observe(bannerEl);
-
-    return () => {
-      resizeObserver.disconnect();
-    };
-  }, [hasScopeBanner, scopeExpanded, scrollRoot]);
-
   return (
     <Virtualizer
       className={styles.virtualizerRoot}
@@ -1486,9 +1449,9 @@ export function DiffWorkspace({
         ) : null}
       </section>
 
-      {/* Sticky Scope Banner (Wave / Worker / Provenance) */}
+      {/* Scope Banner (Wave / Worker / Provenance) */}
       {hasScopeBanner ? (
-        <section ref={scopeBannerRef} className={styles.scopeBanner} aria-label="Scope details">
+        <section className={styles.scopeBanner} aria-label="Scope details">
           <div
             className={`${styles.panelHeader} ${scopeExpanded ? styles.panelHeaderExpanded : ''}`}
           >
