@@ -44,16 +44,10 @@ export function getErrorMessage(
   return fallback;
 }
 
-export function buildCodeFence(text: string): string {
-  const matches = text.match(/`+/g);
-  let maxLen = 2;
-  if (matches) {
-    for (const run of matches) {
-      if (run.length > maxLen) maxLen = run.length;
-    }
-  }
-  return '`'.repeat(maxLen + 1);
-}
+export {
+  buildCodeFence,
+  buildRoundMarkdownPreview,
+} from '../../../sidecars/review/shared/round-markdown';
 
 export function formatCommentLocation(
   comment: Pick<ReviewComment, 'filePath' | 'side' | 'lineNumber' | 'endLineNumber'>,
@@ -65,81 +59,4 @@ export function formatCommentLocation(
       ? `${comment.lineNumber}-${comment.endLineNumber}`
       : `${comment.lineNumber}`;
   return `${comment.filePath}:${range} (${comment.side})`;
-}
-
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-export function buildRoundMarkdownPreview(opts: {
-  comments: ReviewComment[];
-  generalNote: string;
-}): string {
-  const { comments, generalNote } = opts;
-  const lines: string[] = ['# Review Feedback Preview', '', `- **Comments:** ${comments.length}`];
-
-  const trimmedNote = generalNote.trim();
-  if (trimmedNote) {
-    lines.push('', '## General Note', '', trimmedNote);
-  }
-
-  const general = comments
-    .filter((c) => !c.filePath)
-    .sort((a, b) => compareStrings(a.createdAt, b.createdAt) || compareStrings(a.id, b.id));
-  const fileLevel = comments
-    .filter((c) => c.filePath && c.lineNumber <= 0)
-    .sort(
-      (a, b) =>
-        compareStrings(a.filePath, b.filePath) ||
-        compareStrings(a.createdAt, b.createdAt) ||
-        compareStrings(a.id, b.id),
-    );
-  const lineLevel = comments
-    .filter((c) => c.filePath && c.lineNumber > 0)
-    .sort(
-      (a, b) =>
-        compareStrings(a.filePath, b.filePath) ||
-        a.lineNumber - b.lineNumber ||
-        compareStrings(a.createdAt, b.createdAt) ||
-        (a.endLineNumber ?? a.lineNumber) - (b.endLineNumber ?? b.lineNumber) ||
-        compareStrings(a.side, b.side) ||
-        compareStrings(a.id, b.id),
-    );
-
-  if (general.length > 0) {
-    lines.push('', '## General Comments', '');
-    for (const comment of general) {
-      lines.push(`- ${comment.body.trim()}`);
-    }
-  }
-
-  if (fileLevel.length > 0) {
-    lines.push('', '## File-Level Comments');
-    let currentFile: string | null = null;
-    for (const comment of fileLevel) {
-      if (comment.filePath !== currentFile) {
-        currentFile = comment.filePath;
-        lines.push('', `### \`${currentFile}\``, '');
-      }
-      lines.push(`- ${comment.body.trim()}`);
-    }
-  }
-
-  if (lineLevel.length > 0) {
-    lines.push('', '## Line Comments');
-    for (const comment of lineLevel) {
-      const range =
-        comment.endLineNumber && comment.endLineNumber > comment.lineNumber
-          ? `${comment.lineNumber}-${comment.endLineNumber}`
-          : `${comment.lineNumber}`;
-      lines.push('', `### ${comment.filePath}:${range} (${comment.side})`, '');
-      if (comment.quote) {
-        const fence = buildCodeFence(comment.quote);
-        lines.push(fence, comment.quote, fence, '');
-      }
-      lines.push(comment.body.trim());
-    }
-  }
-
-  return lines.join('\n');
 }
