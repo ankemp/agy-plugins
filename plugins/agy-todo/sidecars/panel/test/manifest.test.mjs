@@ -29,10 +29,20 @@ test('plugin.json conforms to Antigravity plugin schema and references existing 
     assert.ok(ALLOWED_PLUGIN_KEYS.has(key), `Disallowed plugin.json key: ${key}`);
   }
   const logoBytes = readFileSync(join(pluginRoot, pkg.logo));
-  assert.ok(logoBytes.length > 0, 'logo.png must be non-empty');
+  assert.ok(logoBytes.length >= 33, 'logo.png must be at least 33 bytes');
   assert.deepEqual(
     logoBytes.subarray(0, 8),
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
+  assert.equal(logoBytes.toString('ascii', 12, 16), 'IHDR', 'logo.png must begin with IHDR chunk');
+  const width = logoBytes.readUInt32BE(16);
+  const height = logoBytes.readUInt32BE(20);
+  assert.equal(width, height, `logo.png must be square (got ${width}x${height})`);
+  assert.ok(width >= 128, `logo.png must be at least 128x128 (got ${width}x${height})`);
+  assert.equal(
+    logoBytes.subarray(logoBytes.length - 12).includes(Buffer.from('IEND', 'ascii')),
+    true,
+    'logo.png must end with an IEND chunk',
   );
 });
 
