@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { computeThemeFromColor } from '@agy/sidecar-ui';
 
 import vm from 'node:vm';
+import * as boardSchema from '../board-schema.mjs';
 
 const panelDir = join(import.meta.dirname, '..');
 const publicDir = join(panelDir, 'public');
@@ -28,7 +29,7 @@ const loadHelpers = vm.runInThisContext(
   `(function (window, globalThis) {\n${readFileSync(join(publicDir, 'helpers.js'), 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
   { filename: 'public/helpers.js' },
 );
-const helpersTarget = {};
+const helpersTarget = { AGYTodoBoardSchema: boardSchema };
 const {
   escapeHtml,
   partitionTodos,
@@ -171,6 +172,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/styles\.css"\s*\/?>/);
   assert.match(html, /<script\s+src="\/vendor\/sidecar-ui\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/vendor\/cm6-bundle\.js"><\/script>/);
+  assert.match(html, /<script\s+src="\/vendor\/board-schema\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/helpers\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/notes-editor\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/app\.js"><\/script>/);
@@ -179,6 +181,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   const preloadIdx = html.indexOf('<script src="/preload.js"></script>');
   const sidecarUiIdx = html.indexOf('<script src="/vendor/sidecar-ui.js"></script>');
   const cmIdx = html.indexOf('<script src="/vendor/cm6-bundle.js"></script>');
+  const boardSchemaIdx = html.indexOf('<script src="/vendor/board-schema.js"></script>');
   const helpersIdx = html.indexOf('<script src="/helpers.js"></script>');
   const notesEdIdx = html.indexOf('<script src="/notes-editor.js"></script>');
   const appIdx = html.indexOf('<script src="/app.js"></script>');
@@ -186,6 +189,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
     preloadIdx !== -1 &&
       sidecarUiIdx !== -1 &&
       cmIdx !== -1 &&
+      boardSchemaIdx !== -1 &&
       helpersIdx !== -1 &&
       notesEdIdx !== -1 &&
       appIdx !== -1,
@@ -193,7 +197,8 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   assert.ok(
     preloadIdx < sidecarUiIdx &&
       sidecarUiIdx < cmIdx &&
-      cmIdx < helpersIdx &&
+      cmIdx < boardSchemaIdx &&
+      boardSchemaIdx < helpersIdx &&
       helpersIdx < notesEdIdx &&
       notesEdIdx < appIdx,
     'Classic scripts must load in dependency order after preload.js and before app.js',
@@ -1157,6 +1162,7 @@ function createMockDomSandbox({
   };
   win.window = win;
   sandbox.globalThis = sandbox;
+  win.AGYTodoBoardSchema = boardSchema;
   win.AGYTodoHelpers = loadHelpers(win, win);
 
   const context = vm.createContext(sandbox);

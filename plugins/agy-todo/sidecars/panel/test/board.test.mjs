@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import * as boardSchema from '../board-schema.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const publicDir = join(__dirname, '..', 'public');
@@ -14,7 +15,7 @@ const loadHelpers = vm.runInThisContext(
   `(function (window, globalThis) {\n${readFileSync(helpersPath, 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
   { filename: 'public/helpers.js' },
 );
-const helpersTarget = {};
+const helpersTarget = { AGYTodoBoardSchema: boardSchema };
 const helpers = loadHelpers(helpersTarget, helpersTarget);
 
 const loadBoard = vm.runInThisContext(
