@@ -2,6 +2,14 @@ import { DEFAULT_SITE_ORIGIN } from './catalog';
 
 export type InstallerPlatform = 'unix' | 'windows';
 
+export interface PlatformNavigator {
+  userAgent?: string;
+  platform?: string;
+  userAgentData?: {
+    platform?: string;
+  };
+}
+
 export interface InstallerControllerOptions {
   baseUrl: string;
   orderedPluginNames: readonly string[];
@@ -23,11 +31,19 @@ function normalizeOrigin(origin: string): string {
   return (trimmed || DEFAULT_SITE_ORIGIN).replace(/\/+$/, '');
 }
 
-export function detectPlatform(nav?: { userAgent?: string; platform?: string }): InstallerPlatform {
-  const target = nav ?? (typeof navigator !== 'undefined' ? navigator : undefined);
-  const platform = target?.platform ?? '';
+export function detectPlatform(nav?: PlatformNavigator): InstallerPlatform {
+  const target =
+    nav ?? (typeof navigator !== 'undefined' ? (navigator as PlatformNavigator) : undefined);
+  const uaDataPlatform = target?.userAgentData?.platform?.trim() ?? '';
+  if (uaDataPlatform) {
+    return /^win/i.test(uaDataPlatform) ? 'windows' : 'unix';
+  }
+  const platform = target?.platform?.trim() ?? '';
+  if (platform) {
+    return /^win/i.test(platform) ? 'windows' : 'unix';
+  }
   const userAgent = target?.userAgent ?? '';
-  if (/win/i.test(platform) || /win/i.test(userAgent)) {
+  if (/\bwindows\b|\bwin32\b|\bwin64\b/i.test(userAgent)) {
     return 'windows';
   }
   return 'unix';

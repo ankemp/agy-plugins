@@ -284,6 +284,10 @@ test('install.ps1 passes PowerShell 5.1 static hygiene checks (and pwsh AST pars
   ]) {
     assert.ok(source.includes(token), `install.ps1 missing required token: ${token}`);
   }
+  assert.ok(
+    !/\bexit\s+0\b/i.test(source),
+    'install.ps1 must use return instead of exit 0 so irm | iex does not close the shell',
+  );
 
   const pwshCheck = spawnSync(
     'pwsh',

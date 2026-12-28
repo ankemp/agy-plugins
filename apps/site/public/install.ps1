@@ -10,6 +10,17 @@ param(
     [switch]$Help
 )
 
+& {
+param(
+    [string[]]$Plugins,
+    [switch]$All,
+    [switch]$List,
+    [switch]$DryRun,
+    [switch]$VerifyAttestation,
+    [string]$MarketplaceUrl,
+    [switch]$Help
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -149,7 +160,7 @@ function Write-CatalogList {
 
 if ($Help) {
     Show-Usage
-    exit 0
+    return
 }
 
 Assert-SafeUrl -Url $MarketplaceUrl -Label 'Marketplace URL'
@@ -166,8 +177,8 @@ if ($VerifyAttestation -and -not $DryRun -and -not $List -and -not $ghCmd) {
 }
 
 Write-Host "Fetching catalog from $MarketplaceUrl..."
-$catalogResponse = Invoke-WebRequest -Uri $MarketplaceUrl -UseBasicParsing
-$catalogData = $catalogResponse.Content | ConvertFrom-Json
+$rawCatalog = Invoke-RestMethod -Uri $MarketplaceUrl -UseBasicParsing
+$catalogData = if ($rawCatalog -is [string]) { $rawCatalog | ConvertFrom-Json } else { $rawCatalog }
 if ($null -eq $catalogData -or -not $catalogData.PSObject.Properties['plugins'] -or @($catalogData.plugins).Count -eq 0) {
     throw 'marketplace.json must define a non-empty plugins array.'
 }
@@ -221,12 +232,15 @@ $installedMap = Get-InstalledPluginVersions
 
 if ($List) {
     Write-CatalogList -CatalogPlugins $catalogPlugins -InstalledMap $installedMap
-    exit 0
+    return
 }
 
 $selectedPlugins = @()
 $normalizedRequested = @()
-foreach ($raw in $Plugins) {
+foreach ($raw in @($Plugins)) {
+    if ($null -eq $raw) {
+        continue
+    }
     foreach ($part in ($raw -split ',')) {
         $trimmed = $part.Trim()
         if ($trimmed) {
@@ -264,7 +278,8 @@ if ($All) {
     Write-Host ''
 
     while ($true) {
-        $selection = (Read-Host 'Select plugins (numbers like "1 2", "all", or "q" to quit) [all]').Trim()
+        $rawSelection = Read-Host 'Select plugins (numbers like "1 2", "all", or "q" to quit) [all]'
+        $selection = if ($null -eq $rawSelection) { '' } else { $rawSelection.Trim() }
         $lower = $selection.ToLowerInvariant()
         if (-not $lower -or $lower -eq 'a' -or $lower -eq 'all') {
             $selectedPlugins = $catalogPlugins
@@ -272,7 +287,7 @@ if ($All) {
         }
         if ($lower -eq 'q' -or $lower -eq 'quit') {
             Write-Host 'Canceled. No plugins were installed.'
-            exit 0
+            return
         }
 
         $tokens = $selection -split '[,\s]+' | Where-Object { $_ }
@@ -375,3 +390,4 @@ Write-Host 'Done:'
 foreach ($item in $summary) {
     Write-Host "  - $item"
 }
+} $Plugins $All $List $DryRun $VerifyAttestation $MarketplaceUrl $Help

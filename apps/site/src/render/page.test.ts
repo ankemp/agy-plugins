@@ -309,4 +309,37 @@ describe('renderPage', () => {
       expect(img.getAttribute('src')).toBe(img.getAttribute('data-dark-src'));
     }
   });
+
+  it('pre-selects Windows tabs and PowerShell commands when initialPlatform is windows', () => {
+    const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins/', 'light', 'windows'));
+
+    const winButtons = Array.from(
+      doc.querySelectorAll<HTMLButtonElement>('[data-installer-platform="windows"]'),
+    );
+    expect(winButtons.length).toBe(4);
+    for (const btn of winButtons) {
+      expect(btn.getAttribute('aria-pressed')).toBe('true');
+    }
+
+    const unixButtons = Array.from(
+      doc.querySelectorAll<HTMLButtonElement>('[data-installer-platform="unix"]'),
+    );
+    for (const btn of unixButtons) {
+      expect(btn.getAttribute('aria-pressed')).toBe('false');
+    }
+
+    const installSection = doc.getElementById('install');
+    expect(installSection?.querySelector('[data-installer-command]')?.textContent).toBe(
+      'irm https://ankemp.github.io/agy-plugins/install.ps1 | iex',
+    );
+    const sourceLink = installSection?.querySelector('[data-installer-source]');
+    expect(sourceLink?.getAttribute('href')).toBe('/agy-plugins/install.ps1');
+    expect(sourceLink?.textContent).toBe('View install.ps1');
+
+    for (const plugin of sampleCatalog.plugins) {
+      expect(doc.querySelector(`[data-plugin-command="${plugin.name}"]`)?.textContent).toBe(
+        `& ([scriptblock]::Create((irm https://ankemp.github.io/agy-plugins/install.ps1))) ${plugin.name}`,
+      );
+    }
+  });
 });

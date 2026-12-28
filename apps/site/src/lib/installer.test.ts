@@ -78,10 +78,22 @@ function requireEl<T extends Element>(root: ParentNode, selector: string): T {
 
 describe('installer helpers', () => {
   it('detects Windows vs Unix platforms from navigator metadata', () => {
+    expect(detectPlatform({ userAgentData: { platform: 'Windows' }, userAgent: 'Macintosh' })).toBe(
+      'windows',
+    );
+    expect(detectPlatform({ userAgentData: { platform: 'macOS' }, userAgent: 'Windows NT' })).toBe(
+      'unix',
+    );
+    expect(detectPlatform({ userAgentData: { platform: 'Linux' }, userAgent: 'Windows NT' })).toBe(
+      'unix',
+    );
     expect(detectPlatform({ platform: 'Win32', userAgent: 'Mozilla/5.0' })).toBe('windows');
     expect(
       detectPlatform({ platform: '', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64)' }),
     ).toBe('windows');
+    expect(
+      detectPlatform({ platform: '', userAgent: 'Mozilla/5.0 (Macintosh; Darwin 24.0)' }),
+    ).toBe('unix');
     expect(detectPlatform({ platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh)' })).toBe(
       'unix',
     );

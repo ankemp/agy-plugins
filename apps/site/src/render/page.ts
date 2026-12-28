@@ -5,7 +5,13 @@ import {
   getScreenshotDimensions,
   getScreenshotSrc,
 } from '../lib/catalog';
-import { buildInstallerCommand, getInstallerHref, getInstallerScriptUrl } from '../lib/installer';
+import {
+  type InstallerPlatform,
+  buildInstallerCommand,
+  getInstallerHref,
+  getInstallerScriptName,
+  getInstallerScriptUrl,
+} from '../lib/installer';
 import type { Theme } from '../lib/theme';
 import { renderWorkbenchMarkup } from '../workbench/index';
 
@@ -138,20 +144,20 @@ function formatShortSha(sha256: string): string {
   return `${sha256.slice(0, 12)}...${sha256.slice(-8)}`;
 }
 
-function renderOsSwitcher(label: string): string {
+function renderOsSwitcher(label: string, activePlatform: InstallerPlatform): string {
   return `
     <div class="os-switcher" role="group" aria-label="${escapeHtml(label)}">
       <button
         type="button"
         class="os-tab"
         data-installer-platform="unix"
-        aria-pressed="true"
+        aria-pressed="${String(activePlatform === 'unix')}"
       >macOS / Linux</button>
       <button
         type="button"
         class="os-tab"
         data-installer-platform="windows"
-        aria-pressed="false"
+        aria-pressed="${String(activePlatform === 'windows')}"
       >Windows</button>
     </div>
   `;
@@ -162,10 +168,14 @@ function renderPluginSection(
   baseUrl: string,
   initialTheme: Theme,
   index: number,
-  unixInstallerUrl: string,
+  activePlatform: InstallerPlatform,
+  installerUrl: string,
 ): string {
   const copy = PLUGIN_COPY[plugin.name] ?? getFallbackCopy(plugin);
-  const installCmd = getInstallCommand(plugin, unixInstallerUrl);
+  const installCmd =
+    activePlatform === 'windows'
+      ? buildInstallerCommand('windows', installerUrl, [plugin.name])
+      : getInstallCommand(plugin, installerUrl);
   const lightSrc = getScreenshotSrc(baseUrl, plugin.name, 'light');
   const darkSrc = getScreenshotSrc(baseUrl, plugin.name, 'dark');
   const activeSrc = initialTheme === 'dark' ? darkSrc : lightSrc;
@@ -236,7 +246,7 @@ function renderPluginSection(
 
               <div class="cli-block">
                 <div class="cli-head">
-                  ${renderOsSwitcher(`Installer platform for ${plugin.displayName}`)}
+                  ${renderOsSwitcher(`Installer platform for ${plugin.displayName}`, activePlatform)}
                   <button
                     type="button"
                     class="btn-cli-copy"
@@ -335,15 +345,26 @@ export function renderPage(
   catalog: AgyCatalog,
   baseUrl: string,
   initialTheme: Theme = 'light',
+  initialPlatform: InstallerPlatform = 'unix',
 ): string {
   const orderedPlugins = getOrderedPlugins(catalog.plugins);
-  const unixInstallerUrl = catalog.installerUrls?.unix ?? getInstallerScriptUrl(baseUrl, 'unix');
+  const activeInstallerUrl =
+    catalog.installerUrls?.[initialPlatform] ?? getInstallerScriptUrl(baseUrl, initialPlatform);
+  const activeInstallerHref = getInstallerHref(baseUrl, initialPlatform);
+  const activeInstallerName = getInstallerScriptName(initialPlatform);
   const unixInstallerHref = getInstallerHref(baseUrl, 'unix');
   const windowsInstallerHref = getInstallerHref(baseUrl, 'windows');
-  const interactiveCmd = buildInstallerCommand('unix', unixInstallerUrl, []);
+  const interactiveCmd = buildInstallerCommand(initialPlatform, activeInstallerUrl, []);
   const pluginSectionsHtml = orderedPlugins
     .map((plugin, index) =>
-      renderPluginSection(plugin, baseUrl, initialTheme, index, unixInstallerUrl),
+      renderPluginSection(
+        plugin,
+        baseUrl,
+        initialTheme,
+        index,
+        initialPlatform,
+        activeInstallerUrl,
+      ),
     )
     .join('');
   const installRowsHtml = renderInstallTableRows(orderedPlugins);
@@ -422,15 +443,15 @@ export function renderPage(
             <div class="installer-panel">
               <div class="cli-block">
                 <div class="cli-head">
-                  ${renderOsSwitcher('Installer platform')}
+                  ${renderOsSwitcher('Installer platform', initialPlatform)}
                   <div class="cli-head-actions">
                     <a
                       class="cli-source-link"
-                      href="${escapeHtml(unixInstallerHref)}"
+                      href="${escapeHtml(activeInstallerHref)}"
                       target="_blank"
                       rel="noreferrer"
                       data-installer-source
-                    >View install.sh</a>
+                    >View ${escapeHtml(activeInstallerName)}</a>
                     <button
                       type="button"
                       class="btn-cli-copy"
