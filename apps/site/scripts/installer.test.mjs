@@ -94,9 +94,9 @@ function createStoredZip(entries) {
   return Buffer.concat([...localParts, centralDir, endRecord]);
 }
 
-function runAsync(command, args, { stdin, env } = {}) {
+function runAsync(command, args, { stdin, env, cwd } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { env, cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -126,7 +126,7 @@ function sha256Hex(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
-async function createTestHarness({ tamperTodoSha = false } = {}) {
+async function createTestHarness({ tamperTodoSha = false, onCatalogRequest } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-installer-test-'));
   const logFile = path.join(tmpDir, 'agy-calls.log');
   const stubAgy = path.join(tmpDir, 'stub-agy.sh');
@@ -190,7 +190,7 @@ exit 1
 
   let server;
   const baseUrl = await new Promise((resolve, reject) => {
-    server = http.createServer((req, res) => {
+    server = http.createServer(async (req, res) => {
       const reqPath = (req.url ?? '/').split('?')[0];
       if (reqPath === '/marketplace.json') {
         const addr = server.address();
@@ -220,8 +220,14 @@ exit 1
             },
           ],
         });
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(body);
+        try {
+          if (onCatalogRequest) {
+            await onCatalogRequest();
+          }
+        } finally {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(body);
+        }
         return;
       }
       const data = files.get(reqPath);
@@ -240,9 +246,10 @@ exit 1
     });
   });
 
-  const run = (args, { stdin, extraEnv = {} } = {}) =>
+  const run = (args, { stdin, extraEnv = {}, cwd } = {}) =>
     runAsync('/bin/bash', [unixInstallerPath, ...args], {
       stdin,
+      cwd,
       env: {
         ...process.env,
         AGY_MARKETPLACE_URL: `${baseUrl}/marketplace.json`,
@@ -408,6 +415,126 @@ test('install.sh aborts before extracting when SHA-256 checksum mismatches', asy
   } finally {
     await harness.cleanup();
   }
+});
+
+test('install.sh rejects CLI glob arguments without expanding against cwd', async () => {
+  const globCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-glob-cli-'));
+  fs.mkdirSync(path.join(globCwd, 'agy-todo'));
+  const harness = await createTestHarness();
+  try {
+    const positionalRes = await harness.run(['agy-*'], { cwd: globCwd });
+    assert.notEqual(positionalRes.status, 0);
+    assert.match(positionalRes.stderr, /Unknown plugin: agy-\*/);
+    assert.equal(harness.readCalls().length, 0);
+
+    const flagRes = await harness.run(['--plugin', 'agy-*'], { cwd: globCwd });
+    assert.notEqual(flagRes.status, 0);
+    assert.match(flagRes.stderr, /Unknown plugin: agy-\*/);
+    assert.equal(harness.readCalls().length, 0);
+  } finally {
+    await harness.cleanup();
+    fs.rmSync(globCwd, { recursive: true, force: true });
+  }
+});
+
+test('install.sh parse_selection_tokens rejects overflow and globs, handles octal numbers and lists', async () => {
+  const selCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-glob-sel-'));
+  fs.writeFileSync(path.join(selCwd, '1'), '');
+  fs.writeFileSync(path.join(selCwd, '2'), '');
+  try {
+    const runParser = (input) =>
+      runAsync(
+        '/bin/bash',
+        [
+          '-c',
+          `set -euo pipefail
+source "$1"
+PLUGIN_NAMES=(p1 p2 p3 p4 p5 p6 p7 p8 p9)
+SELECTED_INDICES=()
+parse_selection_tokens "$2"
+printf '%s\\n' "\${SELECTED_INDICES[*]-}"`,
+          '_',
+          unixInstallerPath,
+          input,
+        ],
+        { cwd: selCwd },
+      );
+
+    const overflowRes = await runParser('999999999999999999999');
+    assert.notEqual(overflowRes.status, 0, 'integer overflow token must be rejected');
+
+    const octalRes = await runParser('08 09');
+    assert.equal(octalRes.status, 0, octalRes.stderr);
+    assert.equal(octalRes.stdout.trim(), '7 8');
+
+    const globRes = await runParser('*');
+    assert.notEqual(globRes.status, 0, 'glob token * must be rejected');
+
+    const listRes = await runParser('1, 3');
+    assert.equal(listRes.status, 0, listRes.stderr);
+    assert.equal(listRes.stdout.trim(), '0 2');
+  } finally {
+    fs.rmSync(selCwd, { recursive: true, force: true });
+  }
+});
+
+test('install.sh cleans up temp directory and exits 143 on SIGTERM', async () => {
+  const isolatedTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sigterm-test-'));
+  let child;
+  let hookError = null;
+  let hookRan = false;
+  const harness = await createTestHarness({
+    onCatalogRequest: async () => {
+      hookRan = true;
+      try {
+        assert.equal(
+          fs.readdirSync(isolatedTmpDir).length,
+          1,
+          'mktemp -d must create exactly one temp dir under TMPDIR before curl runs',
+        );
+        child.kill('SIGTERM');
+      } catch (err) {
+        hookError = err;
+      }
+    },
+  });
+  try {
+    const exitInfo = await new Promise((resolve, reject) => {
+      child = spawn('/bin/bash', [unixInstallerPath, '--list'], {
+        env: {
+          ...process.env,
+          AGY_MARKETPLACE_URL: `${harness.baseUrl}/marketplace.json`,
+          AGY_BIN: path.join(isolatedTmpDir, 'no-agy'),
+          AGY_ALLOW_INSECURE_HTTP: '1',
+          TMPDIR: isolatedTmpDir,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      child.on('error', reject);
+      child.on('close', (code, signal) => resolve({ code, signal }));
+    });
+    assert.equal(hookRan, true, 'onCatalogRequest hook must have fired');
+    assert.ifError(hookError);
+    assert.equal(exitInfo.code, 143, `expected exit code 143, got ${JSON.stringify(exitInfo)}`);
+    assert.deepEqual(
+      fs.readdirSync(isolatedTmpDir),
+      [],
+      'temp dir under TMPDIR must be cleaned up on SIGTERM',
+    );
+  } finally {
+    await harness.cleanup();
+    fs.rmSync(isolatedTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('install.sh defines main(), BASH_SOURCE guard, and isolates unzip stdin', () => {
+  const source = fs.readFileSync(unixInstallerPath, 'utf8');
+  assert.match(source, /^main\(\) \{$/m);
+  assert.match(
+    source.trimEnd(),
+    /if \[ "\$\{BASH_SOURCE\[0\]:-\$0\}" = "\$0" \]; then\n {2}main "\$@"\nfi$/,
+  );
+  assert.match(source, /unzip -qo "\$zip_path" -d "\$extract_dir" <\/dev\/null/);
 });
 
 test('install.ps1 E2E via pwsh when installed', async (t) => {
