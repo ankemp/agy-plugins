@@ -7,6 +7,7 @@ import catalog from 'virtual:agy-catalog';
 import { getOrderedPlugins } from './lib/catalog';
 import { bindCopyButtons } from './lib/clipboard';
 import { bindPageHideCleanup, detectPlatform, initInstallerController } from './lib/installer';
+import { initParallax } from './lib/parallax';
 import { initThemeController, readStoredTheme } from './lib/theme';
 import { renderPage } from './render/page';
 import { initWorkbench } from './workbench/index';
@@ -19,6 +20,7 @@ if (root) {
   root.innerHTML = renderPage(catalog, import.meta.env.BASE_URL, initialTheme, initialPlatform);
 
   const themeController = initThemeController(document);
+  const cleanupParallax = initParallax(root, window);
   const workbenchEl = root.querySelector<HTMLElement>('[data-wb]');
   const cleanupWorkbench = workbenchEl ? initWorkbench(workbenchEl) : () => {};
   const cleanupInstaller = initInstallerController(root, {
@@ -43,6 +45,7 @@ if (root) {
 
   bindPageHideCleanup(window, () => {
     window.removeEventListener('scroll', syncHeaderScroll);
+    cleanupParallax();
     cleanupWorkbench();
     cleanupInstaller();
     cleanupCopy();

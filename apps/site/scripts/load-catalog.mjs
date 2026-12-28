@@ -73,7 +73,10 @@ function readJsonFile(filePath, label) {
   }
 }
 
-function loadSvgDataUri(pluginDir, logoRelPath, pluginName) {
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8, 0xff]);
+
+function loadLogoDataUri(pluginDir, logoRelPath, pluginName) {
   const resolvedPluginDir = path.resolve(pluginDir);
   const logoPath = path.resolve(resolvedPluginDir, logoRelPath);
   const relativeCheck = path.relative(resolvedPluginDir, logoPath);
@@ -81,16 +84,50 @@ function loadSvgDataUri(pluginDir, logoRelPath, pluginName) {
     throw new Error(`Plugin "${pluginName}" logo path escapes plugin directory: ${logoRelPath}`);
   }
   if (!fs.existsSync(logoPath)) {
-    throw new Error(`Missing logo SVG for plugin "${pluginName}": ${logoRelPath} (${logoPath})`);
+    throw new Error(`Missing logo file for plugin "${pluginName}": ${logoRelPath} (${logoPath})`);
   }
-  const rawSvg = fs.readFileSync(logoPath, 'utf8');
-  const trimmedSvg = rawSvg.replace(XML_PROLOG_RE, '').trim();
-  if (!trimmedSvg.startsWith('<svg')) {
-    throw new Error(
-      `Plugin "${pluginName}" logo file must have an <svg> root element: ${logoPath}`,
-    );
+
+  const ext = path.extname(logoPath).toLowerCase();
+  if (ext === '.svg') {
+    const rawSvg = fs.readFileSync(logoPath, 'utf8');
+    const trimmedSvg = rawSvg.replace(XML_PROLOG_RE, '').trim();
+    if (!trimmedSvg.startsWith('<svg')) {
+      throw new Error(
+        `Plugin "${pluginName}" logo file must have an <svg> root element: ${logoPath}`,
+      );
+    }
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(trimmedSvg)}`;
   }
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(trimmedSvg)}`;
+
+  const bytes = fs.readFileSync(logoPath);
+  if (ext === '.png') {
+    if (bytes.length < PNG_SIGNATURE.length || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
+      throw new Error(`Plugin "${pluginName}" PNG logo has invalid signature: ${logoPath}`);
+    }
+    return `data:image/png;base64,${bytes.toString('base64')}`;
+  }
+
+  if (ext === '.webp') {
+    if (
+      bytes.length < 12 ||
+      bytes.subarray(0, 4).toString('ascii') !== 'RIFF' ||
+      bytes.subarray(8, 12).toString('ascii') !== 'WEBP'
+    ) {
+      throw new Error(`Plugin "${pluginName}" WebP logo has invalid signature: ${logoPath}`);
+    }
+    return `data:image/webp;base64,${bytes.toString('base64')}`;
+  }
+
+  if (ext === '.jpg' || ext === '.jpeg') {
+    if (bytes.length < JPEG_SIGNATURE.length || !bytes.subarray(0, 3).equals(JPEG_SIGNATURE)) {
+      throw new Error(`Plugin "${pluginName}" JPEG logo has invalid signature: ${logoPath}`);
+    }
+    return `data:image/jpeg;base64,${bytes.toString('base64')}`;
+  }
+
+  throw new Error(
+    `Plugin "${pluginName}" logo uses unsupported extension "${ext || '(none)'}": ${logoPath}`,
+  );
 }
 
 /**
@@ -176,7 +213,7 @@ export function loadCatalog(
       typeof manifest?.logo === 'string' && manifest.logo.trim()
         ? manifest.logo.trim()
         : 'assets/logo.svg';
-    const logoDataUri = loadSvgDataUri(pluginDir, logoRelPath, name);
+    const logoDataUri = loadLogoDataUri(pluginDir, logoRelPath, name);
 
     const displayName =
       typeof manifest?.displayName === 'string' && manifest.displayName.trim()

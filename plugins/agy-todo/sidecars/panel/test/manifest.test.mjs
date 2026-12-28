@@ -19,18 +19,21 @@ const ALLOWED_PLUGIN_KEYS = new Set([
   'disabled',
 ]);
 
-test('plugin.json conforms to Antigravity plugin schema and references existing SVG logo', () => {
+test('plugin.json conforms to Antigravity plugin schema and references existing PNG logo', () => {
   const pkg = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
   assert.equal(pkg.name, 'agy-todo');
   assert.equal(pkg.displayName, 'AGY Todo');
-  assert.equal(pkg.logo, 'assets/logo.svg');
+  assert.equal(pkg.logo, 'assets/logo.png');
   assert.equal('suggestedPrompts' in pkg, false);
   for (const key of Object.keys(pkg)) {
     assert.ok(ALLOWED_PLUGIN_KEYS.has(key), `Disallowed plugin.json key: ${key}`);
   }
-  const logoSvg = readFileSync(join(pluginRoot, pkg.logo), 'utf8');
-  assert.match(logoSvg, /<svg[\s>]/);
-  assert.match(logoSvg, /viewBox="0 0 128 128"/);
+  const logoBytes = readFileSync(join(pluginRoot, pkg.logo));
+  assert.ok(logoBytes.length > 0, 'logo.png must be non-empty');
+  assert.deepEqual(
+    logoBytes.subarray(0, 8),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
 });
 
 test('sidecar.json uses snake_case AUX_PANE schema and ESM package.json', () => {

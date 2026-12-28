@@ -103,13 +103,18 @@ test('loadCatalog loads all three real plugins with data URI logos and install c
     assert.ok(plugin.author.length > 0);
     assert.ok(Array.isArray(plugin.suggestedPrompts));
     assert.ok(
-      plugin.logoDataUri.startsWith('data:image/svg+xml;charset=utf-8,'),
-      `expected SVG data URI for ${plugin.name}`,
+      plugin.logoDataUri.startsWith('data:image/png;base64,'),
+      `expected PNG data URI for ${plugin.name}`,
     );
-    const decodedSvg = decodeURIComponent(
-      plugin.logoDataUri.slice('data:image/svg+xml;charset=utf-8,'.length),
+    const decodedPng = Buffer.from(
+      plugin.logoDataUri.slice('data:image/png;base64,'.length),
+      'base64',
     );
-    assert.ok(decodedSvg.startsWith('<svg'), `expected decoded <svg> root for ${plugin.name}`);
+    assert.deepEqual(
+      decodedPng.subarray(0, 8),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      `expected valid PNG signature for ${plugin.name}`,
+    );
     assert.equal(
       plugin.installCommand,
       `curl -fsSL ${catalog.installerUrls.unix} | bash -s -- ${plugin.name}`,
@@ -216,7 +221,65 @@ test('loadCatalog falls back to manifest description and marketplace owner', () 
   }
 });
 
-test('loadCatalog throws clearly on missing logo SVG', () => {
+test('loadCatalog rejects invalid SVG logo roots and unsupported extensions', () => {
+  const fixtureBadSvg = createFixtureRepo({
+    marketplacePlugins: [
+      {
+        name: 'bad-svg-plugin',
+        version: '1.0.0',
+        source: {
+          url: 'https://example.com/releases/bad-svg-plugin-v1.0.0.zip',
+          sha256: VALID_SHA,
+        },
+      },
+    ],
+    manifests: {
+      'bad-svg-plugin': {
+        name: 'bad-svg-plugin',
+        displayName: 'Bad SVG',
+        version: '1.0.0',
+        logo: 'assets/logo.svg',
+      },
+    },
+    logos: {
+      'plugins/bad-svg-plugin/assets/logo.svg': '<div>not an svg</div>',
+    },
+  });
+
+  const fixtureBadExt = createFixtureRepo({
+    marketplacePlugins: [
+      {
+        name: 'bad-ext-plugin',
+        version: '1.0.0',
+        source: {
+          url: 'https://example.com/releases/bad-ext-plugin-v1.0.0.zip',
+          sha256: VALID_SHA,
+        },
+      },
+    ],
+    manifests: {
+      'bad-ext-plugin': {
+        name: 'bad-ext-plugin',
+        displayName: 'Bad Ext',
+        version: '1.0.0',
+        logo: 'assets/logo.bmp',
+      },
+    },
+    logos: {
+      'plugins/bad-ext-plugin/assets/logo.bmp': 'BM',
+    },
+  });
+
+  try {
+    assert.throws(() => loadCatalog(fixtureBadSvg), /<svg> root element/i);
+    assert.throws(() => loadCatalog(fixtureBadExt), /unsupported extension/i);
+  } finally {
+    fs.rmSync(fixtureBadSvg, { recursive: true, force: true });
+    fs.rmSync(fixtureBadExt, { recursive: true, force: true });
+  }
+});
+
+test('loadCatalog throws clearly on missing logo file', () => {
   const fixture = createFixtureRepo({
     marketplacePlugins: [
       {
