@@ -1292,3 +1292,185 @@ test('POST /api/files/save forwards includeListing and preserves default files a
   });
   assert.equal(resInvalid.status, 400);
 });
+
+test('GET /api/scratchpad and GET /api/files support standalone ETag/304, SidecarApp ?version= unchanged, and includeSettings gating', async (t) => {
+  const root = makeTempDir('agy-todo-cond-http-');
+  const dataDir = join(root, 'data');
+  const wsDir = join(root, 'ws');
+  mkdirSync(wsDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const workspaceUri = pathToFileURL(wsDir).href;
+
+  // 1. Standalone mode: ETag + If-None-Match -> 304 Not Modified with empty body
+  const standalone = await startServer({ port: 0, dataDir });
+  t.after(() => standalone.close());
+  const baseUrl = `http://127.0.0.1:${standalone.port}`;
+
+  await postJson(baseUrl, '/api/notes', { workspaceUri, notes: 'Initial note' });
+  await postJson(baseUrl, '/api/files/save', {
+    scope: 'project',
+    workspaceUri,
+    filename: 'a.md',
+    content: '# A',
+    includeListing: false,
+  });
+
+  const s1 = await fetchJson(
+    baseUrl,
+    `/api/scratchpad?workspaceUri=${encodeURIComponent(workspaceUri)}`,
+  );
+  assert.equal(s1.status, 200);
+  const sEtag = s1.headers.get('etag');
+  assert.ok(sEtag, 'Expected ETag header on /api/scratchpad');
+  assert.ok(s1.data.version, 'Expected version token on /api/scratchpad');
+
+  const s304 = await fetch(
+    `${baseUrl}/api/scratchpad?workspaceUri=${encodeURIComponent(workspaceUri)}`,
+    { headers: { 'If-None-Match': sEtag } },
+  );
+  assert.equal(s304.status, 304);
+  assert.equal(await s304.text(), '');
+
+  // Modifying scratchpad invalidates ETag -> returns 200 with updated notes
+  await postJson(baseUrl, '/api/notes', { workspaceUri, notes: 'Modified note' });
+  const s2 = await fetchJson(
+    baseUrl,
+    `/api/scratchpad?workspaceUri=${encodeURIComponent(workspaceUri)}`,
+    { headers: { 'If-None-Match': sEtag } },
+  );
+  assert.equal(s2.status, 200);
+  assert.equal(s2.data.notes, 'Modified note');
+  assert.notEqual(s2.headers.get('etag'), sEtag);
+
+  // /api/files with includeSettings=1 includes settings; includeSettings=0 omits settings
+  const fWithSettings = await fetchJson(
+    baseUrl,
+    `/api/files?scope=project&workspaceUri=${encodeURIComponent(workspaceUri)}&includeSettings=1`,
+  );
+  assert.equal(fWithSettings.status, 200);
+  assert.ok(fWithSettings.data.settings);
+  const fEtag = fWithSettings.headers.get('etag');
+  assert.ok(fEtag);
+
+  const fWithoutSettings = await fetchJson(
+    baseUrl,
+    `/api/files?scope=project&workspaceUri=${encodeURIComponent(workspaceUri)}&includeSettings=0`,
+  );
+  assert.equal(fWithoutSettings.status, 200);
+  assert.equal(Object.hasOwn(fWithoutSettings.data, 'settings'), false);
+
+  // Conditional /api/files with matching If-None-Match -> 304 with empty body
+  const f304 = await fetch(
+    `${baseUrl}/api/files?scope=project&workspaceUri=${encodeURIComponent(workspaceUri)}&includeSettings=0`,
+    { headers: { 'If-None-Match': fEtag } },
+  );
+  assert.equal(f304.status, 304);
+  assert.equal(await f304.text(), '');
+
+  // 2. SidecarApp mode: query-parameter ?version= returns compact { unchanged: true, version }
+  const mockSdk = createMockSidecarSdk();
+  const sdkServer = await startServer({
+    dataDir,
+    sidecarSdk: mockSdk,
+    forceSidecarSdk: true,
+  });
+  t.after(() => sdkServer.close());
+  const sdkUrl = `http://127.0.0.1:${sdkServer.port}`;
+
+  const sdkScratch1 = await fetchJson(
+    sdkUrl,
+    `/api/scratchpad?workspaceUri=${encodeURIComponent(workspaceUri)}`,
+  );
+  assert.equal(sdkScratch1.status, 200);
+  assert.ok(sdkScratch1.data.version);
+
+  const sdkScratchUnchanged = await fetchJson(
+    sdkUrl,
+    `/api/scratchpad?workspaceUri=${encodeURIComponent(workspaceUri)}&version=${encodeURIComponent(sdkScratch1.data.version)}`,
+  );
+  assert.equal(sdkScratchUnchanged.status, 200);
+  assert.deepEqual(sdkScratchUnchanged.data, {
+    unchanged: true,
+    version: sdkScratch1.data.version,
+  });
+
+  const sdkFiles1 = await fetchJson(
+    sdkUrl,
+    `/api/files?scope=project&workspaceUri=${encodeURIComponent(workspaceUri)}&includeSettings=1`,
+  );
+  assert.equal(sdkFiles1.status, 200);
+  assert.ok(sdkFiles1.data.version);
+
+  const sdkFilesUnchanged = await fetchJson(
+    sdkUrl,
+    `/api/files?scope=project&workspaceUri=${encodeURIComponent(workspaceUri)}&includeSettings=0&version=${encodeURIComponent(sdkFiles1.data.version)}`,
+  );
+  assert.equal(sdkFilesUnchanged.status, 200);
+  assert.deepEqual(sdkFilesUnchanged.data, {
+    unchanged: true,
+    version: sdkFiles1.data.version,
+  });
+});
+
+test('GET /api/files skips fileStore.getSettings() on conditional requests and includeSettings=0', async () => {
+  let settingsCalls = 0;
+  let listCalls = 0;
+  const mockFileStore = {
+    async listFilesConditional(scope, _workspaceUri, knownVersion) {
+      const currentVersion = 'f:project:abc:v1';
+      const matched =
+        typeof knownVersion === 'function'
+          ? knownVersion(currentVersion)
+          : knownVersion === currentVersion;
+      if (matched) {
+        return { unchanged: true, version: currentVersion };
+      }
+      listCalls += 1;
+      return {
+        unchanged: false,
+        version: currentVersion,
+        data: { scope, projectKey: 'abc', directory: '/tmp', files: [] },
+      };
+    },
+    async getSettings() {
+      settingsCalls += 1;
+      return { defaultEditor: 'system', customEditorCommand: '' };
+    },
+  };
+
+  const routes = createApiRoutes({}, null, mockFileStore);
+  const getFiles = routes.find((r) => r.method === 'GET' && r.path === '/api/files');
+
+  // Unchanged conditional call skips both listFiles and getSettings
+  const unchangedRes = await getFiles.handler({
+    scope: 'project',
+    workspaceUri: 'file:///repo',
+    version: 'f:project:abc:v1',
+  });
+  assert.equal(unchangedRes.status, 200);
+  assert.deepEqual(JSON.parse(unchangedRes.body), { unchanged: true, version: 'f:project:abc:v1' });
+  assert.equal(listCalls, 0);
+  assert.equal(settingsCalls, 0);
+
+  // Changed conditional call (without includeSettings=1) skips getSettings
+  const changedRes = await getFiles.handler({
+    scope: 'project',
+    workspaceUri: 'file:///repo',
+    version: 'f:project:abc:stale',
+  });
+  assert.equal(changedRes.status, 200);
+  assert.equal(listCalls, 1);
+  assert.equal(settingsCalls, 0);
+  assert.equal(Object.hasOwn(JSON.parse(changedRes.body), 'settings'), false);
+
+  // Explicit includeSettings=1 fetches settings
+  const optInRes = await getFiles.handler({
+    scope: 'project',
+    workspaceUri: 'file:///repo',
+    includeSettings: '1',
+  });
+  assert.equal(optInRes.status, 200);
+  assert.equal(settingsCalls, 1);
+  assert.equal(JSON.parse(optInRes.body).settings.defaultEditor, 'system');
+});

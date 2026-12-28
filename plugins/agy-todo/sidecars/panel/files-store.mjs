@@ -2,7 +2,7 @@ import { createReadStream, promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeBufferAtomicAsync, writeJsonAtomicAsync } from '@agy/plugin-utils';
+import { sha256Prefix, writeBufferAtomicAsync, writeJsonAtomicAsync } from '@agy/plugin-utils';
 
 import { createKeyedQueue, quarantineCorruptFile, resolveDataDir } from './store-utils.mjs';
 import { NotFoundError, ValidationError, resolveProjectAsync, withFileLock } from './store.mjs';
@@ -373,6 +373,59 @@ export function createFileStore(options = {}) {
     };
   }
 
+  async function computeFilesVersion(scopeInfo) {
+    let dirStat;
+    let entries;
+    try {
+      [dirStat, entries] = await Promise.all([
+        fsp.stat(scopeInfo.directory),
+        fsp.readdir(scopeInfo.directory, { withFileTypes: true }),
+      ]);
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+        return `f:${scopeInfo.scopeKey}:absent`;
+      }
+      throw error;
+    }
+
+    const candidates = entries.filter((entry) => !entry.name.includes('.tmp.'));
+    const statParts = [];
+    let nextIdx = 0;
+
+    async function worker() {
+      while (nextIdx < candidates.length) {
+        const entry = candidates[nextIdx];
+        nextIdx += 1;
+        const candidate = join(scopeInfo.directory, entry.name);
+        try {
+          let st = await fsp.lstat(candidate);
+          let sym = 0;
+          if (st.isSymbolicLink()) {
+            sym = 1;
+            st = await fsp.stat(candidate);
+          }
+          if (st.isFile()) {
+            statParts.push(`${entry.name}\0${st.mtimeMs}\0${st.size}\0${st.ino ?? 0}\0${sym}`);
+          }
+        } catch {
+          // Ignore non-regular, disappeared, or broken symlink entries.
+        }
+      }
+    }
+
+    const workerCount = Math.min(LIST_CONCURRENCY, candidates.length);
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    }
+
+    statParts.sort();
+    const digest = sha256Prefix(
+      `${dirStat.mtimeMs}\n${statParts.length}\n${statParts.join('\n')}`,
+      16,
+    );
+    return `f:${scopeInfo.scopeKey}:${digest}`;
+  }
+
   async function readFilesList(scopeInfo) {
     let entries;
     let realDir;
@@ -441,6 +494,36 @@ export function createFileStore(options = {}) {
 
   return {
     dataDir,
+
+    async getFilesVersion(scope, workspaceUri) {
+      const scopeInfo = await resolveScope(scope, workspaceUri);
+      return enqueueScope(scopeInfo.scopeKey, () => computeFilesVersion(scopeInfo));
+    },
+
+    async listFilesConditional(scope, workspaceUri, knownVersion = null) {
+      const scopeInfo = await resolveScope(scope, workspaceUri);
+      return enqueueScope(scopeInfo.scopeKey, async () => {
+        const version = await computeFilesVersion(scopeInfo);
+        const isMatch =
+          version &&
+          (typeof knownVersion === 'function'
+            ? knownVersion(version)
+            : Boolean(knownVersion && version === knownVersion));
+        if (isMatch) {
+          return { unchanged: true, version };
+        }
+        return {
+          unchanged: false,
+          version,
+          data: {
+            scope: scopeInfo.scope,
+            projectKey: scopeInfo.projectKey,
+            directory: scopeInfo.directory,
+            files: await readFilesList(scopeInfo),
+          },
+        };
+      });
+    },
 
     async listFiles(scope, workspaceUri) {
       const scopeInfo = await resolveScope(scope, workspaceUri);

@@ -2159,10 +2159,14 @@
     });
   }
 
-  function buildExternalSyncUpdateListener(resolvedCm, onChange) {
+  function buildExternalSyncUpdateListener(resolvedCm, onChange, options) {
     if (!resolvedCm.EditorView || !resolvedCm.EditorView.updateListener) {
       return [];
     }
+    var deferValue = Boolean(
+      (options && options.deferChangeValue) ||
+        (typeof onChange === 'function' && onChange.length === 0),
+    );
     return resolvedCm.EditorView.updateListener.of(function (viewUpdate) {
       if (!viewUpdate || !viewUpdate.docChanged || typeof onChange !== 'function') {
         return;
@@ -2179,7 +2183,11 @@
       if (isExternal) {
         return;
       }
-      onChange(viewUpdate.state.doc.toString(), viewUpdate);
+      if (deferValue) {
+        onChange(undefined, viewUpdate);
+      } else {
+        onChange(viewUpdate.state.doc.toString(), viewUpdate);
+      }
     });
   }
 
@@ -2287,7 +2295,11 @@
       extensions.push(resolvedCm.EditorView.domEventHandlers(domHandlers));
     }
 
-    extensions.push(buildExternalSyncUpdateListener(resolvedCm, opts.onChange));
+    extensions.push(
+      buildExternalSyncUpdateListener(resolvedCm, opts.onChange, {
+        deferChangeValue: Boolean(opts.deferChangeValue),
+      }),
+    );
     return extensions;
   }
 
@@ -2511,6 +2523,10 @@
       blurFlushed = false;
     }
 
+    var deferChangeValue = Boolean(
+      opts.deferChangeValue || (typeof opts.onChange === 'function' && opts.onChange.length === 0),
+    );
+
     function buildCurrentState(docText) {
       var extensions = buildEditorExtensions({
         cm: resolvedCm,
@@ -2520,6 +2536,7 @@
         ariaLabel: ariaLabel,
         modeCompartment: modeCompartment,
         editableCompartment: editableCompartment,
+        deferChangeValue: deferChangeValue,
         onChange: function (value, viewUpdate) {
           markFocusActive();
           if (typeof opts.onChange === 'function') {
@@ -2546,6 +2563,9 @@
       fallbackEl.hidden = true;
     }
     toggleElementClass(mountEl, 'is-disabled', isDisabled);
+    if (typeof mountEl.setAttribute === 'function') {
+      mountEl.setAttribute('aria-disabled', isDisabled ? 'true' : 'false');
+    }
     syncModeToggleUi(currentMode, mountEl, modeToggleEl);
 
     var win = resolveWindowTarget(opts);
@@ -2663,7 +2683,11 @@
         if (destroyed) {
           return;
         }
-        isDisabled = Boolean(disabled);
+        var nextDisabled = Boolean(disabled);
+        if (nextDisabled === isDisabled) {
+          return;
+        }
+        isDisabled = nextDisabled;
         toggleElementClass(mountEl, 'is-disabled', isDisabled);
         if (typeof mountEl.setAttribute === 'function') {
           mountEl.setAttribute('aria-disabled', isDisabled ? 'true' : 'false');

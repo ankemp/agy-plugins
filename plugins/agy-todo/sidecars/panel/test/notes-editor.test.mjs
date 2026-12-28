@@ -2732,3 +2732,110 @@ test('computeLivePreviewSpecs and buildDecorationSet scale linearly on 3000-line
   });
   assert.equal(vpDecoSet.size, 150);
 });
+
+test('setDisabled short-circuits no-op calls without dispatching CodeMirror transactions', () => {
+  const { editor, doc, MiniElement, storage, cm } = loadEditorWithDomEnv({ withCreateRange: true });
+  const mountEl = new MiniElement('div', doc);
+  const fallbackEl = new MiniElement('textarea', doc);
+  const modeToggleEl = new MiniElement('button', doc);
+
+  let dispatchCalls = 0;
+  class CountingEditorView {
+    constructor({ state, parent }) {
+      this.state = state;
+      this.parent = parent;
+      this.dom = doc.createElement('div');
+      if (parent && typeof parent.appendChild === 'function') {
+        parent.appendChild(this.dom);
+      }
+    }
+    dispatch(...specs) {
+      dispatchCalls += 1;
+      const tr =
+        specs.length === 1 && typeof specs[0].state === 'object'
+          ? specs[0]
+          : this.state.update(...specs);
+      this.state = tr.state;
+    }
+    setState(newState) {
+      this.state = newState;
+    }
+    destroy() {}
+  }
+  CountingEditorView.lineWrapping = cm.EditorView.lineWrapping;
+  CountingEditorView.editable = cm.EditorView.editable;
+  CountingEditorView.updateListener = cm.EditorView.updateListener;
+  CountingEditorView.domEventHandlers = cm.EditorView.domEventHandlers;
+  CountingEditorView.contentAttributes = cm.EditorView.contentAttributes;
+  const instrumentedCm = { ...cm, EditorView: CountingEditorView };
+
+  const controller = editor.createNotesEditor({
+    mountEl,
+    fallbackEl,
+    modeToggleEl,
+    storage,
+    cm: instrumentedCm,
+    disabled: false,
+  });
+
+  // Calling setDisabled(false) when already enabled dispatches 0 transactions
+  dispatchCalls = 0;
+  controller.setDisabled(false);
+  controller.setDisabled(false);
+  assert.equal(dispatchCalls, 0);
+
+  // Toggling to true dispatches once; repeated true dispatches 0
+  controller.setDisabled(true);
+  assert.equal(dispatchCalls, 1);
+  controller.setDisabled(true);
+  assert.equal(dispatchCalls, 1);
+
+  // Toggling back to false dispatches once; repeated false dispatches 0
+  controller.setDisabled(false);
+  assert.equal(dispatchCalls, 2);
+  controller.setDisabled(false);
+  assert.equal(dispatchCalls, 2);
+
+  controller.destroy();
+});
+
+test('buildExternalSyncUpdateListener defers doc.toString() across 200 keystrokes when deferChangeValue is enabled', () => {
+  const { editor, cm } = loadEditorWithDomEnv();
+  let changeCalls = 0;
+  let toStringCalls = 0;
+
+  const extensions = editor.buildEditorExtensions({
+    cm,
+    mode: 'live',
+    disabled: false,
+    deferChangeValue: true,
+    onChange: () => {
+      changeCalls += 1;
+    },
+  });
+
+  let state = cm.EditorState.create({
+    doc: 'a'.repeat(50 * 1024),
+    extensions: [extensions[extensions.length - 1]],
+  });
+  const listeners = state.facet(cm.EditorView.updateListener);
+
+  for (let i = 0; i < 200; i += 1) {
+    const tr = state.update({
+      changes: { from: i, to: i, insert: 'x' },
+      userEvent: 'input.type',
+    });
+    state = tr.state;
+    const origToString = state.doc.toString.bind(state.doc);
+    state.doc.toString = () => {
+      toStringCalls += 1;
+      return origToString();
+    };
+    for (const fn of listeners) {
+      fn({ docChanged: true, state, transactions: [tr] });
+    }
+  }
+
+  assert.equal(changeCalls, 200);
+  assert.equal(toStringCalls, 0);
+});
