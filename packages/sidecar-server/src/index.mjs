@@ -129,32 +129,126 @@ export function isTokenValid(req, url, expectedToken) {
 }
 
 /**
- * Validate `Host` (loopback `bindHost:<port>` or `localhost:<port>`) and optional `Origin`
- * (`http://<host>`) headers to block cross-origin CSRF and DNS rebinding on standalone servers.
- * @param {import('node:http').IncomingMessage} req
- * @param {number | string} boundPort
- * @param {{ bindHost?: string }} [options]
+ * Safely normalize a single HTTP request header value (string or string[]) to a trimmed string.
+ * @param {import('node:http').IncomingMessage | { headers?: Record<string, string | string[] | undefined> }} req
+ * @param {string} name Lowercase header name
+ * @returns {string}
+ */
+export function getSingleHeader(req, name) {
+  const raw = req?.headers?.[name];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * Resolve the bound TCP port for a request using `server.address()`, `req.socket.localPort`,
+ * and an optional fallback port. Returns `0` if no valid port (> 0) can be determined.
+ * @param {import('node:http').Server | { address?: () => unknown } | null | undefined} server
+ * @param {import('node:http').IncomingMessage | { socket?: { localPort?: number } } | null | undefined} req
+ * @param {number} [fallbackPort=0]
+ * @returns {number}
+ */
+export function resolveServerPort(server, req, fallbackPort = 0) {
+  const addr = server?.address?.();
+  if (addr && typeof addr === 'object' && Number.isInteger(addr.port) && addr.port > 0) {
+    return addr.port;
+  }
+  const socketPort = req?.socket?.localPort;
+  if (Number.isInteger(socketPort) && socketPort > 0) {
+    return socketPort;
+  }
+  if (Number.isInteger(fallbackPort) && fallbackPort > 0) {
+    return fallbackPort;
+  }
+  return 0;
+}
+
+/**
+ * Return true when `host` is a loopback `Host` header (`127.0.0.1`, `localhost`, or `[::1]`)
+ * matching `port` (DNS rebinding guard).
+ * @param {string} host
+ * @param {number} port
  * @returns {boolean}
  */
-export function isAllowedHostAndOrigin(req, boundPort, { bindHost = '127.0.0.1' } = {}) {
-  const rawHost = req.headers.host;
-  if (typeof rawHost !== 'string') {
+export function isAllowedLoopbackHost(host, port) {
+  if (typeof host !== 'string' || !Number.isInteger(port) || port <= 0) {
     return false;
   }
-  const host = rawHost.trim().toLowerCase();
-  const normalizedBindHost = String(bindHost).trim().toLowerCase();
-  const allowedHosts = new Set([`${normalizedBindHost}:${boundPort}`, `localhost:${boundPort}`]);
-  if (!allowedHosts.has(host)) {
+  const normalized = host.trim().toLowerCase();
+  if (!normalized) return false;
+  if (
+    normalized === `127.0.0.1:${port}` ||
+    normalized === `localhost:${port}` ||
+    normalized === `[::1]:${port}`
+  ) {
+    return true;
+  }
+  return (
+    port === 80 &&
+    (normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '[::1]')
+  );
+}
+
+/**
+ * Return true when `origin` is an `http://` loopback origin (`127.0.0.1`, `localhost`, or `[::1]`)
+ * matching `port`. Rejects `'null'` and cross-origin values.
+ * @param {string} origin
+ * @param {number} port
+ * @returns {boolean}
+ */
+export function isAllowedLoopbackOrigin(origin, port) {
+  if (typeof origin !== 'string' || !origin || !Number.isInteger(port) || port <= 0) {
+    return false;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:') return false;
+    const effectivePort = parsed.port || '80';
+    if (effectivePort !== String(port)) return false;
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate loopback `Host` (DNS rebinding), `Origin`, and `Sec-Fetch-Site` headers for a request.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number} port
+ * @param {{
+ *   requireHost?: boolean,
+ *   checkSecFetchSite?: boolean,
+ *   allowCrossSiteWithValidOrigin?: boolean,
+ * }} [options]
+ * @returns {boolean}
+ */
+export function isAllowedLoopbackRequest(
+  req,
+  port,
+  { requireHost = false, checkSecFetchSite = true, allowCrossSiteWithValidOrigin = true } = {},
+) {
+  const host = getSingleHeader(req, 'host');
+  if ((requireHost || host || req?.httpVersion === '1.1') && !isAllowedLoopbackHost(host, port)) {
     return false;
   }
 
-  const rawOrigin = req.headers.origin;
-  if (rawOrigin !== undefined) {
-    if (typeof rawOrigin !== 'string') {
-      return false;
-    }
-    const origin = rawOrigin.trim().toLowerCase();
-    if (origin !== `http://${host}`) {
+  const origin = getSingleHeader(req, 'origin');
+  const hasAllowedOrigin = origin ? isAllowedLoopbackOrigin(origin, port) : false;
+  if (origin && !hasAllowedOrigin) {
+    return false;
+  }
+
+  if (checkSecFetchSite) {
+    const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
+    if (allowCrossSiteWithValidOrigin) {
+      if (!origin && secFetchSite === 'cross-site') {
+        return false;
+      }
+    } else if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
       return false;
     }
   }
@@ -164,17 +258,13 @@ export function isAllowedHostAndOrigin(req, boundPort, { bindHost = '127.0.0.1' 
 
 /**
  * Return true when the request's `Content-Type` media type is `application/json`
- * (case-insensitive, allowing parameters such as `; charset=utf-8`).
+ * (ignoring parameters such as `; charset=utf-8`).
  * @param {import('node:http').IncomingMessage} req
  * @returns {boolean}
  */
 export function hasJsonContentType(req) {
-  const raw = req.headers['content-type'];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof value !== 'string') {
-    return false;
-  }
-  const mediaType = value.split(';', 1)[0].trim().toLowerCase();
+  const contentType = getSingleHeader(req, 'content-type').toLowerCase();
+  const mediaType = contentType.split(';', 1)[0].trim();
   return mediaType === 'application/json';
 }
 

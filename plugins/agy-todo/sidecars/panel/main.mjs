@@ -9,10 +9,11 @@ import {
   createMockPreloadScript,
   hasJsonContentType,
   hasSidecarEnv,
-  isAllowedHostAndOrigin,
+  isAllowedLoopbackRequest,
   isDirectExecution,
   isTokenValid,
   readRequestBody,
+  resolveServerPort,
   sendGzippableResponse,
 } from '@agy/sidecar-server';
 
@@ -390,13 +391,12 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
     },
     handler: async (req, res, resolvedFallback) => {
       try {
-        const addr = server.address();
-        const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+        const boundPort = resolveServerPort(server, req, port);
         const url = new URL(req.url || '/', `http://${BIND_HOST}:${boundPort}`);
         const method = (req.method || 'GET').toUpperCase();
 
         if (url.pathname.startsWith('/api/')) {
-          if (!isAllowedHostAndOrigin(req, boundPort, { bindHost: BIND_HOST })) {
+          if (!isAllowedLoopbackRequest(req, boundPort, { requireHost: true })) {
             sendJson(req, res, 403, { error: 'Forbidden' });
             return;
           }
