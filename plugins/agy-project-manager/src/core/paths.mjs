@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 /**
  * Resolve default AGY configuration directories, allowing env overrides.
@@ -38,15 +38,6 @@ export function fileUriToPath(uri) {
 }
 
 /**
- * Convert a filesystem path into a canonical file:// URI.
- * @param {string} fsPath
- * @returns {string}
- */
-export function pathToFileUri(fsPath) {
-  return pathToFileURL(path.resolve(fsPath)).href;
-}
-
-/**
  * Resolve realpath if target exists on disk; return null on non-string, empty, or error.
  * @param {string | null | undefined} targetPath
  * @returns {Promise<string | null>}
@@ -69,44 +60,6 @@ export async function tryRealpath(targetPath) {
  */
 export async function resolveRealOrResolved(targetPath) {
   return (await tryRealpath(targetPath)) ?? path.resolve(targetPath);
-}
-
-/**
- * Resolve the realpath of targetPath or its deepest existing ancestor.
- * Fails closed (returns null) on dangling symlinks or unresolvable ancestors.
- * @param {string} targetPath
- * @returns {string | null}
- */
-function resolveTargetRealpath(targetPath) {
-  let current = path.resolve(targetPath);
-  const trailing = [];
-
-  while (true) {
-    try {
-      const realAncestor = fs.realpathSync(current);
-      return trailing.length > 0 ? path.join(realAncestor, ...trailing) : realAncestor;
-    } catch (err) {
-      // Do not walk past a dangling symlink; fail closed so symlink escapes cannot hide behind ENOENT.
-      try {
-        if (fs.lstatSync(current).isSymbolicLink()) {
-          return null;
-        }
-      } catch {
-        // Segment does not exist on disk yet.
-      }
-
-      if (err?.code !== 'ENOENT') {
-        return null;
-      }
-
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return null;
-      }
-      trailing.unshift(path.basename(current));
-      current = parent;
-    }
-  }
 }
 
 /**
@@ -162,39 +115,6 @@ function checkStrictContainment(resolvedTarget, resolvedRoot) {
 }
 
 /**
- * Resolve and validate targetPath containment within rootDir synchronously.
- * @param {string} targetPath
- * @param {string} rootDir
- * @param {{ rootRealpath?: string | null }} [options]
- * @returns {string | null}
- */
-function resolveContainedPathSync(targetPath, rootDir, options) {
-  if (typeof targetPath !== 'string' || !targetPath) {
-    return null;
-  }
-
-  let resolvedRoot;
-  if (options && Object.hasOwn(options, 'rootRealpath') && options.rootRealpath !== undefined) {
-    if (typeof options.rootRealpath !== 'string' || !options.rootRealpath) {
-      return null;
-    }
-    resolvedRoot = path.resolve(options.rootRealpath);
-  } else {
-    if (typeof rootDir !== 'string' || !rootDir) {
-      return null;
-    }
-    try {
-      resolvedRoot = fs.realpathSync(path.resolve(rootDir));
-    } catch {
-      return null;
-    }
-  }
-
-  const resolvedTarget = resolveTargetRealpath(targetPath);
-  return checkStrictContainment(resolvedTarget, resolvedRoot);
-}
-
-/**
  * Resolve and validate targetPath containment within rootDir asynchronously.
  * @param {string} targetPath
  * @param {string} rootDir
@@ -225,35 +145,6 @@ async function resolveContainedPathAsync(targetPath, rootDir, options) {
 
   const resolvedTarget = await resolveTargetRealpathAsync(targetPath);
   return checkStrictContainment(resolvedTarget, resolvedRoot);
-}
-
-/**
- * Check whether targetPath is strictly contained inside rootDir after realpath resolution.
- * Rejects rootDir itself, prefix collisions (e.g. /worktrees-other), and symlink escapes.
- * @param {string} targetPath
- * @param {string} rootDir
- * @param {{ rootRealpath?: string | null }} [options]
- * @returns {boolean}
- */
-export function isPathContained(targetPath, rootDir, options) {
-  return resolveContainedPathSync(targetPath, rootDir, options) !== null;
-}
-
-/**
- * Assert that targetPath is strictly contained within rootDir and return its resolved path.
- * @param {string} targetPath
- * @param {string} rootDir
- * @param {{ rootRealpath?: string | null }} [options]
- * @returns {string}
- */
-export function assertSafeContainedPath(targetPath, rootDir, options) {
-  const resolvedTarget = resolveContainedPathSync(targetPath, rootDir, options);
-  if (!resolvedTarget) {
-    const err = new Error(`Path is outside containment root: ${targetPath}`);
-    err.code = 'PATH_OUTSIDE_ROOT';
-    throw err;
-  }
-  return resolvedTarget;
 }
 
 /**

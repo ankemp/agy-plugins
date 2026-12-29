@@ -56,18 +56,6 @@ function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyI
   return index;
 }
 
-export function getAllSnapshotFiles(res: ReviewSnapshotDataResponse): DiffFileSummary[] {
-  return [
-    ...res.files,
-    ...res.worktrees.flatMap((wt) =>
-      wt.files.map((f) => ({
-        ...f,
-        worktreePath: f.worktreePath ?? wt.worktreePath,
-      })),
-    ),
-  ];
-}
-
 export function getSelectedPatchKey(
   snapshot: ReviewSnapshotDataResponse | null,
   selectedFileKey: string | null,
@@ -84,7 +72,7 @@ export function isPatchKeyActiveInSnapshot(
   return getSnapshotKeyIndex(snapshot).activePatchKeys.has(patchKey);
 }
 
-export function trimCacheLru<T>(
+function trimCacheLru<T>(
   entries: Record<string, T | undefined>,
   maxEntries: number,
   protectedKeys: ReadonlySet<string>,

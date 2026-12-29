@@ -1,5 +1,5 @@
-export const DEFAULT_INITIAL_FALLBACK_DELAY_MS = 150;
-export const DEFAULT_TOOL_INPUT_FALLBACK_DELAY_MS = 5000;
+const DEFAULT_INITIAL_FALLBACK_DELAY_MS = 150;
+const DEFAULT_TOOL_INPUT_FALLBACK_DELAY_MS = 5000;
 
 /**
  * Extract a validated initial full state payload from an `open_project_manager` tool result.
