@@ -977,50 +977,7 @@
     if (typeof sidecarUi?.copyTextSafe === 'function') {
       return sidecarUi.copyTextSafe(text);
     }
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        // Fall back to hidden textarea + execCommand below
-      }
-    }
-    if (typeof document.execCommand !== 'function' || !document.body) {
-      return false;
-    }
-    const textarea = document.createElement('textarea');
-    textarea.value = String(text ?? '');
-    textarea.setAttribute('readonly', '');
-    textarea.setAttribute('aria-hidden', 'true');
-    textarea.style.position = 'fixed';
-    textarea.style.top = '0';
-    textarea.style.left = '-9999px';
-    textarea.style.opacity = '0';
-    const previousFocus = document.activeElement;
-    document.body.appendChild(textarea);
-    try {
-      if (typeof textarea.focus === 'function') {
-        textarea.focus();
-      }
-      if (typeof textarea.select === 'function') {
-        textarea.select();
-      }
-      if (typeof textarea.setSelectionRange === 'function') {
-        textarea.setSelectionRange(0, textarea.value.length);
-      }
-      return Boolean(document.execCommand('copy'));
-    } catch {
-      return false;
-    } finally {
-      textarea.remove();
-      if (
-        previousFocus &&
-        previousFocus.isConnected !== false &&
-        typeof previousFocus.focus === 'function'
-      ) {
-        previousFocus.focus();
-      }
-    }
+    return false;
   }
 
   function closeExportModal() {
