@@ -1338,38 +1338,53 @@ test('POST /api/files/save forwards includeListing and preserves default files a
   const baseUrl = `http://127.0.0.1:${handle.port}`;
 
   // Omitted includeListing defaults to true -> returns full files array
-  const resDefault = await postJson(baseUrl, '/api/files/save', {
-    scope: 'project',
-    workspaceUri,
-    filename: 'first.txt',
-    content: 'hello',
-    encoding: 'utf8',
-  });
+  const resDefault = await postJson(
+    baseUrl,
+    '/api/files/save',
+    {
+      scope: 'project',
+      workspaceUri,
+      filename: 'first.txt',
+      content: 'hello',
+      encoding: 'utf8',
+    },
+    handle.uiToken,
+  );
   assert.equal(resDefault.status, 200);
   assert.equal(Array.isArray(resDefault.data.files), true);
   assert.equal(resDefault.data.files.length, 1);
 
   // includeListing: false omits files from response
-  const resSkipped = await postJson(baseUrl, '/api/files/save', {
-    scope: 'project',
-    workspaceUri,
-    filename: 'second.txt',
-    content: 'world',
-    encoding: 'utf8',
-    includeListing: false,
-  });
+  const resSkipped = await postJson(
+    baseUrl,
+    '/api/files/save',
+    {
+      scope: 'project',
+      workspaceUri,
+      filename: 'second.txt',
+      content: 'world',
+      encoding: 'utf8',
+      includeListing: false,
+    },
+    handle.uiToken,
+  );
   assert.equal(resSkipped.status, 200);
   assert.equal(Object.hasOwn(resSkipped.data, 'files'), false);
   assert.equal(resSkipped.data.savedFile.name, 'second.txt');
 
   // Non-boolean includeListing returns 400
-  const resInvalid = await postJson(baseUrl, '/api/files/save', {
-    scope: 'project',
-    workspaceUri,
-    filename: 'third.txt',
-    content: 'bad',
-    encoding: 'utf8',
-    includeListing: 'no',
-  });
+  const resInvalid = await postJson(
+    baseUrl,
+    '/api/files/save',
+    {
+      scope: 'project',
+      workspaceUri,
+      filename: 'third.txt',
+      content: 'bad',
+      encoding: 'utf8',
+      includeListing: 'no',
+    },
+    handle.uiToken,
+  );
   assert.equal(resInvalid.status, 400);
 });
