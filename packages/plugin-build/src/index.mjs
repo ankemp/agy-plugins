@@ -6,8 +6,8 @@ import { ALLOWED_LOGO_EXTENSIONS, validateLogoFile } from './logo.mjs';
 
 export { ALLOWED_LOGO_EXTENSIONS, validateLogoFile };
 
-export const DEFAULT_MAX_HTML_BYTES = 10 * 1024 * 1024;
-export const CREATE_REQUIRE_BANNER =
+const DEFAULT_MAX_HTML_BYTES = 10 * 1024 * 1024;
+const CREATE_REQUIRE_BANNER =
   "import { createRequire as __agyCreateRequire } from 'node:module'; const require = __agyCreateRequire(import.meta.url);";
 
 const ALLOWED_MANIFEST_KEYS = new Set([
@@ -37,11 +37,6 @@ function isPlainObject(value) {
 /** Remove directory if present and recreate it empty. */
 export function cleanDir(dirPath) {
   fs.rmSync(dirPath, { recursive: true, force: true });
-  fs.mkdirSync(dirPath, { recursive: true });
-}
-
-/** Ensure a directory exists. */
-export function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true });
 }
 
@@ -147,7 +142,7 @@ export async function bundleBrowserEntry({
  * @param {{ maxBytes?: number }} [options]
  * @returns {string[]} errors
  */
-export function validateSelfContainedHtml(htmlPath, options = {}) {
+function validateSelfContainedHtml(htmlPath, options = {}) {
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_HTML_BYTES;
   const errors = [];
   if (!fs.existsSync(htmlPath)) {
@@ -399,7 +394,7 @@ export function validatePluginBundle(pluginDir, options = {}) {
  * @param {string} target
  * @param {{ strict?: boolean }} [options]
  */
-export function runAgyValidate(target, options = {}) {
+function runAgyValidate(target, options = {}) {
   const strict = options.strict ?? true;
   const args = ['plugin', 'validate', ...(strict ? ['--strict'] : []), target];
   const res = spawnSync('agy', args, { stdio: 'inherit' });
