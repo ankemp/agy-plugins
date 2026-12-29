@@ -66,14 +66,13 @@ agy plugin validate --strict https://github.com/ankemp/agy-todo
 - `mcp_config.json` — Antigravity MCP server configuration registering `agy-todo`.
 - `mcp/server.mjs` — Zero-dependency JSON-RPC 2.0 stdio MCP server exposing AGY Todo tools.
 - `skills/todo/SKILL.md` — `/todo` skill routing explicit AGY Todo requests through `agy-todo` MCP tools.
-- `assets/logo.svg` — 128×128 plugin icon.
+- `assets/logo.png` — 256×256 plugin icon.
 - `sidecars/panel/sidecar.json` — Auxiliary Pane sidecar manifest (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`).
-- `sidecars/panel/package.json` — ESM Node configuration (`"type": "module"`).
 - `sidecars/panel/files-store.mjs` — Project- and global-scoped sidecar file storage and editor settings persistence.
 - `sidecars/panel/editor.mjs` — Cross-platform external editor launcher (`subl`, `code`, `cursor`, `agy`, system default, or custom command).
 
 ## Testing
 
 ```bash
-cd sidecars/panel && npm test
+pnpm --filter agy-todo test
 ```

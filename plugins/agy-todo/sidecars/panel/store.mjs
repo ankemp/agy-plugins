@@ -9,9 +9,20 @@ import {
   writeJsonAtomicAsync,
 } from '@agy/plugin-utils';
 
+import {
+  DEFAULT_BOARD_LANES,
+  FORBIDDEN_LANE_IDS,
+  VALID_LANE_ROLES,
+  cloneDefaultLanes,
+  findDefaultLane,
+  findDoneLane,
+  isPlainObject,
+  resolveTodoLaneId,
+  sanitizeBoard,
+} from './board-schema.mjs';
 import { createKeyedQueue, quarantineCorruptFile, resolveDataDir } from './store-utils.mjs';
 
-export { withFileLock };
+export { DEFAULT_BOARD_LANES, withFileLock };
 
 export class ValidationError extends Error {
   constructor(message) {
@@ -171,28 +182,7 @@ export function resolveProjectAsync(workspaceInput) {
   return pending;
 }
 
-export const DEFAULT_BOARD_LANES = Object.freeze([
-  Object.freeze({ id: 'lane_todo', title: 'To Do', role: 'default' }),
-  Object.freeze({ id: 'lane_in_progress', title: 'In Progress', role: 'active' }),
-  Object.freeze({ id: 'lane_review', title: 'Review', role: 'active' }),
-  Object.freeze({ id: 'lane_done', title: 'Done', role: 'done' }),
-]);
-
-const VALID_LANE_ROLES = new Set(['default', 'active', 'done']);
 const VALID_BOARD_MODES = new Set(['list', 'kanban']);
-const FORBIDDEN_LANE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function isPlainObject(value) {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-function cloneDefaultLanes() {
-  return DEFAULT_BOARD_LANES.map((lane) => ({
-    id: lane.id,
-    title: lane.title,
-    role: lane.role,
-  }));
-}
 
 function generateLaneId(existingIds) {
   let id = `lane_${randomUUID().slice(0, 8)}`;
@@ -200,18 +190,6 @@ function generateLaneId(existingIds) {
     id = `lane_${randomUUID().slice(0, 8)}`;
   }
   return id;
-}
-
-function findDefaultLane(lanes) {
-  return (
-    lanes.find((lane) => lane.role === 'default') ??
-    lanes.find((lane) => lane.role !== 'done') ??
-    lanes[0]
-  );
-}
-
-function findDoneLane(lanes) {
-  return lanes.find((lane) => lane.role === 'done') ?? null;
 }
 
 function resolveLane(lanes, laneRef) {
@@ -232,19 +210,6 @@ function resolveLane(lanes, laneRef) {
     throw new ValidationError(`Ambiguous lane reference: ${ref}`);
   }
   throw new ValidationError(`Unknown lane: ${ref}`);
-}
-
-function resolveTodoLaneId(todo, lanes) {
-  if (typeof todo.laneId === 'string' && lanes.some((lane) => lane.id === todo.laneId)) {
-    return todo.laneId;
-  }
-  if (todo.done) {
-    const doneLane = findDoneLane(lanes);
-    if (doneLane) {
-      return doneLane.id;
-    }
-  }
-  return findDefaultLane(lanes).id;
 }
 
 function sortLaneItems(itemsWithIndex) {
@@ -316,52 +281,6 @@ function sanitizeTodo(rawTodo) {
     todo.previousLaneId = rawTodo.previousLaneId === null ? null : rawTodo.previousLaneId.trim();
   }
   return todo;
-}
-
-function sanitizeBoard(rawBoard) {
-  if (!isPlainObject(rawBoard)) {
-    return null;
-  }
-  const mode = rawBoard.mode === 'kanban' ? 'kanban' : 'list';
-  let lanes = [];
-  if (Array.isArray(rawBoard.lanes)) {
-    const seenIds = new Set();
-    let seenDefault = false;
-    let seenDone = false;
-    for (const entry of rawBoard.lanes) {
-      if (!isPlainObject(entry)) {
-        continue;
-      }
-      const id = typeof entry.id === 'string' ? entry.id.trim() : '';
-      const title = typeof entry.title === 'string' ? entry.title.trim() : '';
-      if (!id || !title || seenIds.has(id) || FORBIDDEN_LANE_IDS.has(id)) {
-        continue;
-      }
-      let role = VALID_LANE_ROLES.has(entry.role) ? entry.role : 'active';
-      if (role === 'default') {
-        if (seenDefault) {
-          role = 'active';
-        } else {
-          seenDefault = true;
-        }
-      } else if (role === 'done') {
-        if (seenDone) {
-          role = 'active';
-        } else {
-          seenDone = true;
-        }
-      }
-      seenIds.add(id);
-      lanes.push({ id, title, role });
-    }
-  }
-  if (lanes.length === 0) {
-    lanes = cloneDefaultLanes();
-  } else if (!lanes.some((lane) => lane.role === 'default')) {
-    const fallbackDefault = lanes.find((lane) => lane.role !== 'done') ?? lanes[0];
-    fallbackDefault.role = 'default';
-  }
-  return { mode, lanes };
 }
 
 function ensureBoard(pad, initialMode = 'list') {
@@ -763,15 +682,28 @@ export function createStore(options = {}) {
   const projectsDir = join(dataDir, 'projects');
   const indexFile = join(dataDir, 'index.json');
   const enqueueProject = createKeyedQueue();
+  const registeredProjects = new Map();
   let indexQueue = Promise.resolve();
 
   function projectFilePath(projectKey) {
     return join(projectsDir, `${projectKey}.json`);
   }
 
-  function enqueueIndexUpdate(project, updatedAt) {
-    const run = indexQueue.then(() =>
-      withFileLock(`${indexFile}.lock`, async () => {
+  function needsIndexRegistration(project) {
+    const registered = registeredProjects.get(project.projectKey);
+    return (
+      !registered ||
+      registered.canonicalPath !== project.canonicalPath ||
+      registered.displayName !== project.displayName
+    );
+  }
+
+  function ensureIndexRegistered(project, updatedAt) {
+    const run = indexQueue.then(async () => {
+      if (!needsIndexRegistration(project)) {
+        return;
+      }
+      await withFileLock(`${indexFile}.lock`, async () => {
         let indexData = {};
         let rawIndex = null;
         try {
@@ -799,8 +731,12 @@ export function createStore(options = {}) {
           updatedAt,
         };
         await writeJsonAtomicAsync(indexFile, indexData);
-      }),
-    );
+      });
+      registeredProjects.set(project.projectKey, {
+        canonicalPath: project.canonicalPath,
+        displayName: project.displayName,
+      });
+    });
     indexQueue = run.catch(() => {});
     return run;
   }
@@ -832,16 +768,19 @@ export function createStore(options = {}) {
 
   async function mutateProject(workspaceUri, mutator) {
     const project = await resolveProjectAsync(workspaceUri);
-    return enqueueProject(project.projectKey, () =>
+    const pad = await enqueueProject(project.projectKey, () =>
       withFileLock(`${projectFilePath(project.projectKey)}.lock`, async () => {
-        const pad = await loadProjectScratchpad(project);
-        mutator(pad, project);
-        pad.updatedAt = new Date().toISOString();
-        await writeJsonAtomicAsync(projectFilePath(project.projectKey), pad);
-        await enqueueIndexUpdate(project, pad.updatedAt);
-        return pad;
+        const currentPad = await loadProjectScratchpad(project);
+        mutator(currentPad, project);
+        currentPad.updatedAt = new Date().toISOString();
+        await writeJsonAtomicAsync(projectFilePath(project.projectKey), currentPad);
+        return currentPad;
       }),
     );
+    if (needsIndexRegistration(project)) {
+      await ensureIndexRegistered(project, pad.updatedAt);
+    }
+    return pad;
   }
 
   return {
@@ -859,6 +798,17 @@ export function createStore(options = {}) {
       }
       return mutateProject(workspaceUri, (pad) => {
         pad.notes = notes;
+      });
+    },
+
+    async appendNotes(workspaceUri, text) {
+      if (typeof text !== 'string') {
+        throw new ValidationError('text must be a string');
+      }
+      return mutateProject(workspaceUri, (pad) => {
+        const existing = pad.notes || '';
+        pad.notes =
+          existing.length > 0 && text.length > 0 ? `${existing}\n\n${text}` : existing || text;
       });
     },
 

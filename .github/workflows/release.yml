@@ -16,7 +16,6 @@ permissions:
   contents: read
 
 env:
-  NX_NO_CLOUD: 'true'
   AGY_SKIP_CLI_VALIDATE: '1'
 
 concurrency:
@@ -90,9 +89,13 @@ jobs:
           RELEASE_PLUGIN: ${{ steps.meta.outputs.plugin }}
         run: |
           if [ "${RELEASE_MODE}" = "plugin" ]; then
-            pnpm nx run-many -p "${RELEASE_PLUGIN}" -t typecheck,build,test,validate --output-style=stream
+            pnpm --filter "${RELEASE_PLUGIN}" --if-present run typecheck
+            pnpm --filter "${RELEASE_PLUGIN}" --if-present run build
+            pnpm --filter "${RELEASE_PLUGIN}" --if-present run test
+            pnpm --filter "${RELEASE_PLUGIN}" --if-present run validate
+            pnpm run validate:contrast
           else
-            pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
+            pnpm run check:ci
           fi
 
       - name: Package plugin release zip(s) and SHA-256 sums

@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { createMcpServer } from '../../../mcp/server.mjs';
+
 const SERVER_PATH = fileURLToPath(new URL('../../../mcp/server.mjs', import.meta.url));
 
 function makeTempDir(prefix = 'agy-todo-mcp-') {
@@ -217,6 +219,92 @@ test('MCP server handles initialize, ping, tools/list, files, scratchpad, and er
   for (const tool of listToolsResp.result.tools) {
     assert.equal(typeof tool.description, 'string');
     assert.equal(tool.inputSchema?.type, 'object');
+  }
+  const toolsByName = new Map(listToolsResp.result.tools.map((tool) => [tool.name, tool]));
+  const expectedWriteScope = {
+    type: 'string',
+    enum: ['project', 'global'],
+    default: 'project',
+    description:
+      'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
+  };
+  const expectedReadScope = {
+    type: 'string',
+    enum: ['project', 'global'],
+    default: 'project',
+    description: 'Storage scope.',
+  };
+  const expectedScopedWorkspaceUri = {
+    type: 'string',
+    description: 'Workspace filesystem path or file:// URI (required when scope is "project").',
+  };
+  const expectedWorkspaceUri = {
+    type: 'string',
+    description: 'Workspace filesystem path or file:// URI.',
+  };
+  const expectedTodoId = {
+    type: 'string',
+    description: 'Todo item ID (e.g., tod_...).',
+  };
+
+  for (const name of ['save_file', 'edit_file']) {
+    const props = toolsByName.get(name).inputSchema.properties;
+    assert.deepEqual(props.scope, expectedWriteScope);
+    assert.deepEqual(props.workspaceUri, expectedScopedWorkspaceUri);
+  }
+  for (const name of ['list_files', 'read_file']) {
+    const props = toolsByName.get(name).inputSchema.properties;
+    assert.deepEqual(props.scope, expectedReadScope);
+    assert.deepEqual(props.workspaceUri, expectedScopedWorkspaceUri);
+  }
+  for (const [name, description] of [
+    ['save_file', 'Content encoding.'],
+    ['read_file', 'Output content encoding.'],
+  ]) {
+    const encoding = toolsByName.get(name).inputSchema.properties.encoding;
+    assert.deepEqual(encoding, {
+      type: 'string',
+      enum: ['utf8', 'base64'],
+      default: 'utf8',
+      description,
+    });
+    assert.deepEqual(Object.keys(encoding), ['type', 'enum', 'default', 'description']);
+  }
+  for (const name of [
+    'get_scratchpad',
+    'add_todo',
+    'toggle_todo',
+    'update_todo',
+    'move_todo',
+    'delete_todo',
+    'configure_board',
+    'append_notes',
+    'add_link',
+  ]) {
+    const props = toolsByName.get(name).inputSchema.properties;
+    assert.deepEqual(props.workspaceUri, expectedWorkspaceUri);
+  }
+  for (const name of ['toggle_todo', 'update_todo', 'move_todo', 'delete_todo']) {
+    const props = toolsByName.get(name).inputSchema.properties;
+    assert.deepEqual(props.id, expectedTodoId);
+  }
+
+  // Shared schema property constants are frozen against runtime mutation
+  const inProcessTools = new Map(
+    createMcpServer({ dataDir }).tools.map((tool) => [tool.name, tool]),
+  );
+  for (const prop of [
+    inProcessTools.get('save_file').inputSchema.properties.scope,
+    inProcessTools.get('save_file').inputSchema.properties.scope.enum,
+    inProcessTools.get('list_files').inputSchema.properties.scope,
+    inProcessTools.get('save_file').inputSchema.properties.workspaceUri,
+    inProcessTools.get('save_file').inputSchema.properties.encoding,
+    inProcessTools.get('save_file').inputSchema.properties.encoding.enum,
+    inProcessTools.get('read_file').inputSchema.properties.encoding,
+    inProcessTools.get('get_scratchpad').inputSchema.properties.workspaceUri,
+    inProcessTools.get('toggle_todo').inputSchema.properties.id,
+  ]) {
+    assert.equal(Object.isFrozen(prop), true);
   }
 
   // 3. save_file defaults extensionless non-dotfiles to .md, auto-renames, supports overwrite, keeps projectDir clean
@@ -1043,4 +1131,88 @@ test('kanban card and board MCP tools', async (t) => {
   assert.equal(deleteMissing.data.code, 'NOT_FOUND');
 
   client.assertAllStdoutLinesValidJson();
+});
+
+test('MCP append_notes in append mode calls store.appendNotes once and preserves concurrent appends', async (t) => {
+  const root = makeTempDir('agy-todo-mcp-append-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const projectDir = join(root, 'repo');
+  mkdirSync(projectDir, { recursive: true });
+  const workspaceUri = pathToFileURL(projectDir).href;
+
+  // 1. Verify append_notes delegates to store.appendNotes() without calling getScratchpad() or saveNotes()
+  const calls = [];
+  const spyServer = createMcpServer({
+    store: {
+      async getScratchpad() {
+        calls.push('getScratchpad');
+        return { notes: 'stale' };
+      },
+      async saveNotes() {
+        calls.push('saveNotes');
+        return { notes: 'replaced' };
+      },
+      async appendNotes(uri, text) {
+        calls.push(`appendNotes:${uri}:${text}`);
+        return { notes: text };
+      },
+    },
+  });
+
+  const spyResp = parseToolResult(
+    await spyServer.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'atomic note' },
+      },
+    }),
+  );
+  assert.equal(spyResp.isError, false);
+  assert.deepEqual(calls, [`appendNotes:${workspaceUri}:atomic note`]);
+
+  // 2. Verify two simultaneous MCP append_notes calls preserve both strings
+  const serverA = createMcpServer({ dataDir });
+  const serverB = createMcpServer({ dataDir });
+  const [r1, r2] = await Promise.all([
+    serverA.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'Alpha note' },
+      },
+    }),
+    serverB.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: 'Beta note' },
+      },
+    }),
+  ]);
+  assert.equal(parseToolResult(r1).isError, false);
+  assert.equal(parseToolResult(r2).isError, false);
+
+  const finalResp = parseToolResult(
+    await serverA.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'get_scratchpad',
+        arguments: { workspaceUri },
+      },
+    }),
+  );
+  const segments = finalResp.data.notes.split('\n\n');
+  assert.equal(segments.length, 2);
+  assert.equal(segments.includes('Alpha note'), true);
+  assert.equal(segments.includes('Beta note'), true);
 });

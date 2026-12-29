@@ -1,6 +1,6 @@
 # agy-plugins
 
-Monorepo for personal Antigravity plugins built with `pnpm` workspaces and lightweight `Nx` orchestration.
+Monorepo for personal Antigravity plugins built with `pnpm` workspaces.
 
 ## Included Plugins
 
@@ -39,7 +39,7 @@ pnpm plugins:zip    # Package dist/plugins/<name> into dist/releases/<name>-v<ve
 ### Day-to-Day Watch Mode
 
 ```bash
-pnpm nx run agy-todo:dev
+pnpm --filter agy-todo dev
 ```
 
 Because `~/.gemini/config/plugins/<name>` symlinks directly to `dist/plugins/<name>/`, rebuilding updates the installed plugin in place while preserving your `config.json` enable/disable state and `sidecar_data/` directories.
@@ -67,16 +67,15 @@ agy plugin install ./<unpacked-plugin-dir>
 
 ### Cutting a Release
 
-Each plugin defines an Nx `release` target (`scripts/release-plugin.mjs`) that bumps its version files, runs `typecheck`, `build`, `test`, `validate`, and `plugins:zip`, commits, cuts an annotated `<plugin>-v<version>` tag, and pushes to `origin`:
+Each plugin defines a `release` script (`scripts/release-plugin.mjs`) that bumps its version files, runs `typecheck`, `build`, `test`, `validate`, and `plugins:zip`, commits, cuts an annotated `<plugin>-v<version>` tag, and pushes to `origin`:
 
 ```bash
 # Release a single plugin (explicit semver or patch|minor|major)
-pnpm nx run agy-todo:release -- --version=1.0.1
-pnpm nx run agy-todo:release -- --version=patch --dry-run
+pnpm --filter agy-todo release -- --version=1.0.1
+pnpm --filter agy-todo release -- --version=patch --dry-run
 
-# Inspect plugins affected since a tag or release them sequentially
-pnpm nx show projects --affected --base=v0.1.0 --head=HEAD --projects='plugins/*'
-pnpm nx affected -t release --base=v0.1.0 --parallel=1 -- --version=patch
+# Inspect plugins affected since a tag (propagates shared packages/* changes)
+pnpm --filter "...[v0.1.0]" list --depth -1 --parseable | grep '/plugins/'
 ```
 
 Pushing `<plugin>-v<version>` (or running the **Release** workflow via `workflow_dispatch`) triggers GitHub Actions to:

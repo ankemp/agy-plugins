@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { TOKENS_CSS_PATH } from '@agy/sidecar-ui';
+import { BASE_CSS_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const __dirname = import.meta.dirname;
 const SOURCE_STYLES_PATH = join(__dirname, '..', 'public', 'styles.css');
@@ -30,10 +30,10 @@ function readStyles() {
   if (existsSync(BUILT_STYLES_PATH)) {
     return readFileSync(BUILT_STYLES_PATH, 'utf8');
   }
-  return `${readFileSync(TOKENS_CSS_PATH, 'utf8')}\n${readSourceStyles()}`;
+  return `${readFileSync(TOKENS_CSS_PATH, 'utf8')}\n${readFileSync(BASE_CSS_PATH, 'utf8')}\n${readSourceStyles()}`;
 }
 
-test('source styles.css delegates host tokens and dark-mode overrides to @agy/sidecar-ui', () => {
+test('source styles.css delegates host tokens, dark-mode overrides, and shared base rules to @agy/sidecar-ui', () => {
   const sourceCss = readSourceStyles();
 
   assert.doesNotMatch(sourceCss, /--ui-bg\s*:/, 'source styles.css must not redefine --ui-bg');
@@ -57,6 +57,33 @@ test('source styles.css delegates host tokens and dark-mode overrides to @agy/si
     sourceCss,
     /@media\s*\(prefers-color-scheme:\s*dark\)/,
     'source styles.css must not duplicate OS dark fallback',
+  );
+  assert.doesNotMatch(sourceCss, /--pad-x\s*:/, 'source styles.css must not redefine --pad-x');
+  assert.doesNotMatch(sourceCss, /--col\s*:/, 'source styles.css must not redefine --col');
+  assert.doesNotMatch(
+    sourceCss,
+    /^::-webkit-scrollbar/m,
+    'source styles.css must not duplicate global scrollbar rules',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /@keyframes\s+(ping|rise|shimmer)\b/,
+    'source styles.css must not duplicate shared keyframes',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /^\.skel\s*\{/m,
+    'source styles.css must not duplicate .skel primitive',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /\.select::after/,
+    'source styles.css must not duplicate .select::after chevron',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)/,
+    'source styles.css must not duplicate global reduced-motion rule',
   );
 });
 
@@ -107,7 +134,7 @@ test('styles.css supports data-theme="dark" and scopes OS dark fallback to :root
     'Expected @media (prefers-color-scheme: dark) scoped to :root:not([data-theme="light"])',
   );
   assert.match(css, /--ui-success:\s*#63984f/, 'Expected light --ui-success hue');
-  assert.match(css, /--ui-warning:\s*#bca136/, 'Expected light --ui-warning hue');
+  assert.match(css, /--ui-warning:\s*#9a7b0a/, 'Expected light --ui-warning hue');
   assert.match(css, /--ui-success:\s*#7aae66/, 'Expected dark --ui-success hue');
   assert.match(css, /--ui-warning:\s*#cab43e/, 'Expected dark --ui-warning hue');
 });

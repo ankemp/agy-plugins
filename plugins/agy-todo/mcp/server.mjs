@@ -16,6 +16,38 @@ const SERVER_INFO = {
   version: manifest.version,
 };
 
+const FILE_SCOPE_ENUM = Object.freeze(['project', 'global']);
+const FILE_WRITE_SCOPE_PROP = Object.freeze({
+  type: 'string',
+  enum: FILE_SCOPE_ENUM,
+  default: 'project',
+  description:
+    'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
+});
+const FILE_READ_SCOPE_PROP = Object.freeze({
+  type: 'string',
+  enum: FILE_SCOPE_ENUM,
+  default: 'project',
+  description: 'Storage scope.',
+});
+const SCOPED_WORKSPACE_URI_PROP = Object.freeze({
+  type: 'string',
+  description: 'Workspace filesystem path or file:// URI (required when scope is "project").',
+});
+const WORKSPACE_URI_PROP = Object.freeze({
+  type: 'string',
+  description: 'Workspace filesystem path or file:// URI.',
+});
+const TODO_ID_PROP = Object.freeze({
+  type: 'string',
+  description: 'Todo item ID (e.g., tod_...).',
+});
+const FILE_ENCODING_PROP_BASE = Object.freeze({
+  type: 'string',
+  enum: Object.freeze(['utf8', 'base64']),
+  default: 'utf8',
+});
+
 const TOOLS = [
   {
     name: 'save_file',
@@ -32,24 +64,12 @@ const TOOLS = [
           type: 'string',
           description: `File contents (utf8 text or base64 bytes). Maximum decoded size is ${MAX_FILE_BYTES} bytes.`,
         },
-        scope: {
-          type: 'string',
-          enum: ['project', 'global'],
-          default: 'project',
-          description:
-            'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
-        },
-        workspaceUri: {
-          type: 'string',
-          description:
-            'Workspace filesystem path or file:// URI (required when scope is "project").',
-        },
-        encoding: {
-          type: 'string',
-          enum: ['utf8', 'base64'],
-          default: 'utf8',
+        scope: FILE_WRITE_SCOPE_PROP,
+        workspaceUri: SCOPED_WORKSPACE_URI_PROP,
+        encoding: Object.freeze({
+          ...FILE_ENCODING_PROP_BASE,
           description: 'Content encoding.',
-        },
+        }),
         overwrite: {
           type: 'boolean',
           default: false,
@@ -85,18 +105,8 @@ const TOOLS = [
           type: 'string',
           description: 'Replacement text (use an empty string to delete target).',
         },
-        scope: {
-          type: 'string',
-          enum: ['project', 'global'],
-          default: 'project',
-          description:
-            'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
-        },
-        workspaceUri: {
-          type: 'string',
-          description:
-            'Workspace filesystem path or file:// URI (required when scope is "project").',
-        },
+        scope: FILE_WRITE_SCOPE_PROP,
+        workspaceUri: SCOPED_WORKSPACE_URI_PROP,
       },
       required: ['filename', 'target', 'replacement'],
     },
@@ -107,17 +117,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        scope: {
-          type: 'string',
-          enum: ['project', 'global'],
-          default: 'project',
-          description: 'Storage scope.',
-        },
-        workspaceUri: {
-          type: 'string',
-          description:
-            'Workspace filesystem path or file:// URI (required when scope is "project").',
-        },
+        scope: FILE_READ_SCOPE_PROP,
+        workspaceUri: SCOPED_WORKSPACE_URI_PROP,
       },
     },
   },
@@ -131,23 +132,12 @@ const TOOLS = [
           type: 'string',
           description: 'Single-segment file name to read.',
         },
-        scope: {
-          type: 'string',
-          enum: ['project', 'global'],
-          default: 'project',
-          description: 'Storage scope.',
-        },
-        workspaceUri: {
-          type: 'string',
-          description:
-            'Workspace filesystem path or file:// URI (required when scope is "project").',
-        },
-        encoding: {
-          type: 'string',
-          enum: ['utf8', 'base64'],
-          default: 'utf8',
+        scope: FILE_READ_SCOPE_PROP,
+        workspaceUri: SCOPED_WORKSPACE_URI_PROP,
+        encoding: Object.freeze({
+          ...FILE_ENCODING_PROP_BASE,
           description: 'Output content encoding.',
-        },
+        }),
         startLine: {
           type: 'integer',
           minimum: 1,
@@ -173,10 +163,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
       },
       required: ['workspaceUri'],
     },
@@ -188,10 +175,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
         text: {
           type: 'string',
           description: 'Todo item or card title text.',
@@ -215,14 +199,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
-        id: {
-          type: 'string',
-          description: 'Todo item ID (e.g., tod_...).',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
+        id: TODO_ID_PROP,
         done: {
           type: 'boolean',
           description: 'Optional target done state; toggles current state if omitted.',
@@ -238,14 +216,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
-        id: {
-          type: 'string',
-          description: 'Todo item ID (e.g., tod_...).',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
+        id: TODO_ID_PROP,
         text: {
           type: 'string',
           description: 'Optional replacement title text (must be non-empty when provided).',
@@ -270,14 +242,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
-        id: {
-          type: 'string',
-          description: 'Todo item ID (e.g., tod_...).',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
+        id: TODO_ID_PROP,
         lane: {
           type: 'string',
           description: 'Target lane ID or case-insensitive title.',
@@ -297,14 +263,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
-        id: {
-          type: 'string',
-          description: 'Todo item ID (e.g., tod_...).',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
+        id: TODO_ID_PROP,
       },
       required: ['workspaceUri', 'id'],
     },
@@ -316,10 +276,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
         mode: {
           type: 'string',
           enum: ['list', 'kanban'],
@@ -394,10 +351,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
         text: {
           type: 'string',
           description: 'Markdown note text.',
@@ -420,10 +374,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
         label: {
           type: 'string',
           default: '',
@@ -625,13 +576,7 @@ export function createMcpServer({ dataDir, store, fileStore } = {}) {
       if (mode === 'replace') {
         return resolvedStore.saveNotes(args.workspaceUri, args.text);
       }
-      const pad = await resolvedStore.getScratchpad(args.workspaceUri);
-      const existing = pad.notes || '';
-      const nextNotes =
-        existing.length > 0 && args.text.length > 0
-          ? `${existing}\n\n${args.text}`
-          : existing || args.text;
-      return resolvedStore.saveNotes(args.workspaceUri, nextNotes);
+      return resolvedStore.appendNotes(args.workspaceUri, args.text);
     },
 
     async add_link(args) {

@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import * as boardSchema from '../board-schema.mjs';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const publicDir = join(__dirname, '..', 'public');
+const publicDir = join(import.meta.dirname, '..', 'public');
 const boardPath = join(publicDir, 'board.js');
 const helpersPath = join(publicDir, 'helpers.js');
 
@@ -14,7 +13,7 @@ const loadHelpers = vm.runInThisContext(
   `(function (window, globalThis) {\n${readFileSync(helpersPath, 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
   { filename: 'public/helpers.js' },
 );
-const helpersTarget = {};
+const helpersTarget = { AGYTodoBoardSchema: boardSchema };
 const helpers = loadHelpers(helpersTarget, helpersTarget);
 
 const loadBoard = vm.runInThisContext(
@@ -204,6 +203,37 @@ class MockElement extends MockEventTarget {
     markConnected(child, this.isConnected);
     this.children.push(child);
     return child;
+  }
+  insertBefore(child, refChild) {
+    if (!refChild) return this.appendChild(child);
+    if (child === refChild) return child;
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.children.indexOf(refChild);
+    if (idx === -1) return this.appendChild(child);
+    child.parentNode = this;
+    const markConnected = (node, connected) => {
+      node.isConnected = connected;
+      for (const c of node.children) markConnected(c, connected);
+    };
+    markConnected(child, this.isConnected);
+    this.children.splice(idx, 0, child);
+    return child;
+  }
+  replaceChild(newChild, oldChild) {
+    if (newChild === oldChild) return oldChild;
+    const idx = this.children.indexOf(oldChild);
+    if (idx === -1) return oldChild;
+    if (newChild.parentNode) newChild.parentNode.removeChild(newChild);
+    const markConnected = (node, connected) => {
+      node.isConnected = connected;
+      for (const c of node.children) markConnected(c, connected);
+    };
+    oldChild.parentNode = null;
+    markConnected(oldChild, false);
+    newChild.parentNode = this;
+    markConnected(newChild, this.isConnected);
+    this.children[idx] = newChild;
+    return oldChild;
   }
   removeChild(child) {
     const idx = this.children.indexOf(child);
@@ -671,7 +701,7 @@ test('drag-and-drop handles edge auto-scroll, drop indicators, post-removal inde
   assert.equal(todoCards[0].classList.contains('kanban-card-dragging'), true);
   assert.equal(h.controller.isInteractionActive(), true);
 
-  // Near right edge triggers auto-scroll loop
+  // Near right edge triggers coalesced drop indicator + auto-scroll loop
   todoCards[2].dispatchEvent({
     type: 'dragover',
     target: todoCards[2],
@@ -679,6 +709,8 @@ test('drag-and-drop handles edge auto-scroll, drop indicators, post-removal inde
     clientY: 280,
     dataTransfer,
   });
+  assert.ok(h.pendingRafCount() > 0);
+  h.flushRaf();
   assert.equal(lanes[0].classList.contains('kanban-drop-target'), true);
   assert.equal(todoCards[2].classList.contains('kanban-drop-after'), true);
   assert.ok(h.pendingRafCount() > 0);
@@ -710,6 +742,7 @@ test('drag-and-drop handles edge auto-scroll, drop indicators, post-removal inde
     clientY: 10,
     dataTransfer,
   });
+  h.flushRaf();
   assert.equal(inProgCard.classList.contains('kanban-drop-before'), true);
   inProgCard.dispatchEvent({
     type: 'drop',
@@ -730,6 +763,7 @@ test('drag-and-drop handles edge auto-scroll, drop indicators, post-removal inde
     clientY: 50,
     dataTransfer,
   });
+  h.flushRaf();
   assert.equal(lanes[2].classList.contains('kanban-drop-target'), true);
   lanes[2].dispatchEvent({
     type: 'drop',
@@ -1276,9 +1310,17 @@ test('scroll preservation, card tabIndex, fresh todo lookup, omitted unchanged l
     { text: 'Renamed only', description: 'Latest desc' },
   ]);
 
-  // Original editBtn was detached by re-render; focus restores to re-rendered card element
+  // Keyed reconciliation keeps editBtn connected and restores focus directly to it
   const rerenderedCard = h.boardEl.querySelectorAll('.kanban-card')[0];
-  assert.equal(editBtn.isConnected, false);
+  assert.equal(rerenderedCard, latestCard);
+  assert.equal(editBtn.isConnected, true);
+  assert.equal(h.doc.activeElement, editBtn);
+
+  // When a trigger element is detached before modal close, focus falls back to the card element
+  const detachedTrigger = h.doc.createElement('button');
+  detachedTrigger.isConnected = false;
+  h.controller.openCardModal(initialPad.todos[0], initialPad.board, detachedTrigger);
+  h.controller.closeCardModal();
   assert.equal(h.doc.activeElement, rerenderedCard);
 });
 
@@ -1378,4 +1420,367 @@ test('destroy() with open composer does not trigger redundant board re-render an
   h.controller.destroy();
   assert.equal(appendCalls, 0);
   assert.equal((h.win._listeners.get('dragend:bub') || []).length, 0);
+  assert.equal((h.win._listeners.get('resize:bub') || []).length, 0);
+  for (const type of [
+    'click',
+    'change',
+    'dragstart',
+    'dragover',
+    'dragleave',
+    'drop',
+    'dragend',
+    'scroll',
+  ]) {
+    assert.equal((h.boardEl._listeners.get(`${type}:bub`) || []).length, 0);
+  }
+  assert.equal((h.jumpPillsEl._listeners.get('click:bub') || []).length, 0);
+});
+
+test('keyed reconciliation on 500-card board reuses 499 unchanged cards and skips redundant stripMarkdownPreview calls', () => {
+  let stripCalls = 0;
+  const spyHelpers = {
+    ...helpers,
+    stripMarkdownPreview(md) {
+      stripCalls += 1;
+      return helpers.stripMarkdownPreview(md);
+    },
+  };
+  const h = createMockHarness();
+  const lanes = [
+    { id: 'l1', title: 'Backlog', role: 'default' },
+    { id: 'l2', title: 'To Do', role: 'active' },
+    { id: 'l3', title: 'In Progress', role: 'active' },
+    { id: 'l4', title: 'Review', role: 'active' },
+    { id: 'l5', title: 'QA', role: 'active' },
+    { id: 'l6', title: 'Done', role: 'done' },
+  ];
+  const todos = [];
+  for (let i = 0; i < 500; i += 1) {
+    const lane = lanes[i % lanes.length];
+    todos.push({
+      id: `t_${i}`,
+      text: `Card ${i}`,
+      description: `**Desc** for card ${i}`,
+      laneId: lane.id,
+      order: Math.floor(i / lanes.length),
+      done: lane.role === 'done',
+    });
+  }
+
+  const controller = boardApi.createKanbanBoard({
+    rootEl: h.rootEl,
+    drawerEl: h.drawerEl,
+    jumpPillsEl: h.jumpPillsEl,
+    boardEl: h.boardEl,
+    document: h.doc,
+    window: h.win,
+    helpers: spyHelpers,
+  });
+
+  let createdNodes = 0;
+  const origCreateElement = h.doc.createElement;
+  h.doc.createElement = (tag) => {
+    createdNodes += 1;
+    return origCreateElement(tag);
+  };
+
+  controller.render({ version: 1, displayName: 'Large', board: { mode: 'kanban', lanes }, todos });
+  const initialCards = new Map(
+    h.boardEl.querySelectorAll('.kanban-card').map((el) => [el.dataset.todoId, el]),
+  );
+  const initialLanes = new Map(
+    h.boardEl.querySelectorAll('.kanban-lane').map((el) => [el.dataset.laneId, el]),
+  );
+  const initialPills = new Map(
+    h.jumpPillsEl.querySelectorAll('.kanban-jump-pill').map((el) => [el.dataset.laneId, el]),
+  );
+  assert.equal(initialCards.size, 500);
+  assert.equal(stripCalls, 500);
+
+  // Edit 1 card title and description
+  stripCalls = 0;
+  createdNodes = 0;
+  const updatedTodos = todos.map((t) =>
+    t.id === 't_0' ? { ...t, text: 'Card 0 edited', description: '*Updated* preview' } : t,
+  );
+  controller.render({
+    version: 1,
+    displayName: 'Large',
+    board: { mode: 'kanban', lanes },
+    todos: updatedTodos,
+  });
+
+  assert.equal(createdNodes, 0);
+  assert.equal(stripCalls, 1);
+  const afterEditCards = h.boardEl.querySelectorAll('.kanban-card');
+  assert.equal(afterEditCards.length, 500);
+  for (const el of afterEditCards) {
+    assert.equal(el, initialCards.get(el.dataset.todoId));
+  }
+  assert.equal(
+    initialCards.get('t_0').querySelector('.kanban-card-title').textContent,
+    'Card 0 edited',
+  );
+  assert.equal(
+    initialCards.get('t_0').querySelector('.kanban-card-desc').textContent,
+    'Updated preview',
+  );
+  for (const el of h.boardEl.querySelectorAll('.kanban-lane')) {
+    assert.equal(el, initialLanes.get(el.dataset.laneId));
+  }
+  for (const el of h.jumpPillsEl.querySelectorAll('.kanban-jump-pill')) {
+    assert.equal(el, initialPills.get(el.dataset.laneId));
+  }
+
+  // Move 1 card across lanes -> reuses card DOM node and updates counts without recreating nodes
+  stripCalls = 0;
+  createdNodes = 0;
+  const movedTodos = updatedTodos.map((t) =>
+    t.id === 't_0' ? { ...t, laneId: 'l2', order: 0 } : t,
+  );
+  controller.render({
+    version: 1,
+    displayName: 'Large',
+    board: { mode: 'kanban', lanes },
+    todos: movedTodos,
+  });
+  assert.equal(createdNodes, 0);
+  assert.equal(stripCalls, 0);
+  assert.equal(initialCards.get('t_0').dataset.laneId, 'l2');
+  assert.equal(initialCards.get('t_0').querySelector('.kanban-card-lane-select').value, 'l2');
+  assert.equal(initialLanes.get('l1').querySelector('.kanban-lane-count').textContent, '83');
+  assert.equal(initialLanes.get('l2').querySelector('.kanban-lane-count').textContent, '85');
+
+  // Renaming/adding/reordering lanes synchronizes <select> options on reused cards
+  const renamedLanes = [
+    { id: 'l2', title: 'Ready', role: 'default' },
+    { id: 'l1', title: 'Icebox', role: 'active' },
+    { id: 'l3', title: 'In Progress', role: 'active' },
+    { id: 'l4', title: 'Review', role: 'active' },
+    { id: 'l5', title: 'QA', role: 'active' },
+    { id: 'l6', title: 'Shipped', role: 'done' },
+  ];
+  controller.render({
+    version: 1,
+    displayName: 'Large',
+    board: { mode: 'kanban', lanes: renamedLanes },
+    todos: movedTodos,
+  });
+  const reusedSelect = initialCards.get('t_0').querySelector('.kanban-card-lane-select');
+  assert.deepEqual(
+    reusedSelect.children.map((opt) => [opt.value, opt.textContent]),
+    renamedLanes.map((l) => [l.id, l.title]),
+  );
+  assert.equal(reusedSelect.value, 'l2');
+  controller.destroy();
+  h.controller.destroy();
+});
+
+test('inline composer open, cancel, and submit avoid full board rebuilds', async () => {
+  let pad = makeScratchpad();
+  let renderCount = 0;
+  let h;
+  h = createMockHarness({
+    onAddCard: async (text, description, laneId) => {
+      pad = {
+        ...pad,
+        todos: [...pad.todos, { id: 't_added', text, description, laneId, order: 99, done: false }],
+      };
+      renderCount += 1;
+      h.controller.render(pad);
+    },
+  });
+  h.controller.render(pad);
+
+  const initialLane0 = h.boardEl.querySelectorAll('.kanban-lane')[0];
+  const initialCard0 = initialLane0.querySelectorAll('.kanban-card')[0];
+  let createdTags = [];
+  const origCreateElement = h.doc.createElement;
+  h.doc.createElement = (tag) => {
+    createdTags.push(tag);
+    return origCreateElement(tag);
+  };
+
+  // Opening composer touches only target lane footer (no section/card nodes created)
+  initialLane0.querySelector('.kanban-add-btn').click();
+  assert.equal(createdTags.includes('section'), false);
+  assert.equal(createdTags.includes('select'), false);
+  assert.equal(h.boardEl.querySelectorAll('.kanban-lane')[0], initialLane0);
+  assert.equal(h.boardEl.querySelectorAll('.kanban-card')[0], initialCard0);
+  assert.equal(h.doc.activeElement, initialLane0.querySelector('.kanban-add-form').firstChild);
+
+  // Canceling composer swaps only target lane footer back to button
+  createdTags = [];
+  const cancelBtn = initialLane0
+    .querySelector('.kanban-add-form')
+    .querySelectorAll('button')
+    .find((b) => b.textContent === 'Cancel');
+  cancelBtn.click();
+  assert.deepEqual(createdTags, ['button']);
+  assert.equal(h.boardEl.querySelectorAll('.kanban-card')[0], initialCard0);
+
+  // Submitting composer runs a single reconciliation pass and closes composer locally
+  initialLane0.querySelector('.kanban-add-btn').click();
+  const form = initialLane0.querySelector('.kanban-add-form');
+  form.querySelector('input').value = 'Single pass card';
+  form.querySelector('textarea').value = '**Details**';
+  createdTags = [];
+  form.dispatchEvent({ type: 'submit', target: form });
+  await flushMicrotasks();
+
+  assert.equal(renderCount, 1);
+  assert.equal(h.boardEl.querySelector('.kanban-add-form'), null);
+  assert.equal(h.boardEl.querySelectorAll('.kanban-lane')[0], initialLane0);
+  assert.equal(h.boardEl.querySelectorAll('.kanban-card')[0], initialCard0);
+  assert.equal(createdTags.includes('section'), false);
+  assert.equal(
+    h.boardEl.querySelectorAll('.kanban-card').some((c) => c.dataset.todoId === 't_added'),
+    true,
+  );
+});
+
+test('120 simulated dragover events cache board rect and matchMedia with zero reflow interleavings and invalidate on scroll/resize', () => {
+  const h = createMockHarness();
+  h.controller.render(
+    makeScratchpad({
+      todos: [
+        { id: 't1', text: 'One', laneId: 'lane_todo', order: 0, done: false },
+        { id: 't2', text: 'Two', laneId: 'lane_todo', order: 1, done: false },
+        { id: 't3', text: 'Three', laneId: 'lane_todo', order: 2, done: false },
+      ],
+    }),
+  );
+
+  let boardRectReads = 0;
+  let matchMediaReads = 0;
+  let reflowInterleavings = 0;
+  let layoutDirty = false;
+
+  const origBoardRect = h.boardEl.getBoundingClientRect.bind(h.boardEl);
+  h.boardEl.getBoundingClientRect = () => {
+    if (layoutDirty) {
+      reflowInterleavings += 1;
+      layoutDirty = false;
+    }
+    boardRectReads += 1;
+    return origBoardRect();
+  };
+
+  const origMatchMedia = h.win.matchMedia;
+  h.win.matchMedia = (q) => {
+    matchMediaReads += 1;
+    return origMatchMedia(q);
+  };
+
+  const cards = h.boardEl.querySelectorAll('.kanban-card');
+  const lanes = h.boardEl.querySelectorAll('.kanban-lane');
+  for (const el of [...cards, ...lanes]) {
+    const origWrite = el.classList._write.bind(el.classList);
+    el.classList._write = () => {
+      origWrite();
+      layoutDirty = true;
+    };
+  }
+  cards[1]._rect = { left: 10, right: 260, top: 100, bottom: 200, width: 250, height: 100 };
+  cards[2]._rect = { left: 10, right: 260, top: 200, bottom: 300, width: 250, height: 100 };
+
+  cards[0].dispatchEvent({ type: 'dragstart', target: cards[0] });
+  layoutDirty = false;
+  for (let i = 0; i < 120; i += 1) {
+    const targetCard = i % 2 === 0 ? cards[1] : cards[2];
+    targetCard.dispatchEvent({
+      type: 'dragover',
+      target: targetCard,
+      clientX: 350,
+      clientY: i % 2 === 0 ? 120 : 280,
+    });
+  }
+  h.flushRaf();
+
+  assert.equal(boardRectReads, 1);
+  assert.equal(matchMediaReads, 1);
+  assert.equal(reflowInterleavings, 0);
+
+  // Scroll invalidates board rect cache -> triggers 1 re-read on next dragover frame
+  layoutDirty = false;
+  h.boardEl.dispatchEvent({ type: 'scroll', target: h.boardEl });
+  cards[1].dispatchEvent({ type: 'dragover', target: cards[1], clientX: 180, clientY: 180 });
+  h.flushRaf();
+  assert.equal(boardRectReads, 2);
+  assert.equal(matchMediaReads, 1);
+
+  // Window resize invalidates board rect cache -> triggers 1 re-read on next dragover frame
+  layoutDirty = false;
+  h.win.dispatchEvent({ type: 'resize', target: h.win });
+  cards[2].dispatchEvent({ type: 'dragover', target: cards[2], clientX: 180, clientY: 220 });
+  h.flushRaf();
+  assert.equal(boardRectReads, 3);
+  assert.equal(matchMediaReads, 1);
+
+  cards[0].dispatchEvent({ type: 'dragend', target: cards[0] });
+});
+
+test('openCardModal sets initial focus, traps Tab/Shift+Tab, and holds focus on modalEl while busy', async () => {
+  let resolveUpdate = null;
+  const h = createMockHarness({
+    onUpdateCard: () =>
+      new Promise((resolve) => {
+        resolveUpdate = resolve;
+      }),
+  });
+  const scratchpad = makeScratchpad();
+  h.controller.render(scratchpad);
+
+  const card = h.boardEl.querySelector('.kanban-card');
+  card.focus();
+  card.click();
+
+  const modalEl = h.doc.body.querySelector('.kanban-modal');
+  assert.ok(modalEl, 'Expected card modal to be mounted');
+  assert.equal(modalEl.getAttribute('tabindex'), '-1');
+
+  const titleInput = modalEl.querySelector('.kanban-modal-title-input');
+  assert.equal(h.doc.activeElement, titleInput, 'Expected titleInput to receive initial focus');
+
+  const focusables = helpers.getFocusableElements(modalEl);
+  assert.ok(focusables.length >= 2, 'Expected multiple focusable controls inside card modal');
+  const firstEl = focusables[0];
+  const lastEl = focusables[focusables.length - 1];
+
+  // Tab from last focusable wraps to first
+  lastEl.focus();
+  const forwardWrap = h.doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false });
+  assert.equal(forwardWrap.defaultPrevented, true);
+  assert.equal(forwardWrap.propagationStopped, true);
+  assert.equal(h.doc.activeElement, firstEl);
+
+  // Shift+Tab from first focusable wraps to last
+  firstEl.focus();
+  const backwardWrap = h.doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true });
+  assert.equal(backwardWrap.defaultPrevented, true);
+  assert.equal(backwardWrap.propagationStopped, true);
+  assert.equal(h.doc.activeElement, lastEl);
+
+  // Trigger Save so setModalBusy(true) disables all controls
+  const saveBtn = lastEl;
+  saveBtn.click();
+  assert.equal(titleInput.disabled, true);
+  assert.equal(saveBtn.disabled, true);
+  assert.deepEqual(helpers.getFocusableElements(modalEl), []);
+
+  // While busy, Tab and Shift+Tab must not escape and must hold focus on modalEl
+  const busyTab = h.doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false });
+  assert.equal(busyTab.defaultPrevented, true);
+  assert.equal(busyTab.propagationStopped, true);
+  assert.equal(h.doc.activeElement, modalEl);
+
+  const busyShiftTab = h.doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true });
+  assert.equal(busyShiftTab.defaultPrevented, true);
+  assert.equal(busyShiftTab.propagationStopped, true);
+  assert.equal(h.doc.activeElement, modalEl);
+
+  // Complete save and ensure modal closes cleanly
+  resolveUpdate();
+  await flushMicrotasks();
+  assert.equal(h.doc.body.querySelector('.kanban-modal'), null);
 });

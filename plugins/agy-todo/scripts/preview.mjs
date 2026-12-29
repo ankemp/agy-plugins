@@ -29,7 +29,7 @@ Seeded sample notes for browser preview of \`agy-todo\`.
 - [ ] Inspect \`360px\` narrow pane layout
 
 \`\`\`bash
-pnpm nx run agy-todo:preview -- --port 4810
+pnpm --filter agy-todo preview --port 4810
 \`\`\`
 `;
 
@@ -57,11 +57,12 @@ export function assertBuiltBundle(publicDir = BUILT_PUBLIC_DIR) {
   const requiredAssets = [
     path.join(publicDir, 'vendor', 'cm6-bundle.js'),
     path.join(publicDir, 'vendor', 'sidecar-ui.js'),
+    path.join(publicDir, 'vendor', 'board-schema.js'),
     path.join(publicDir, 'board.js'),
   ];
   for (const assetPath of requiredAssets) {
     if (!fs.existsSync(assetPath)) {
-      throw new Error('agy-todo is not built. Run "pnpm nx run agy-todo:build" first.');
+      throw new Error('agy-todo is not built. Run "pnpm --filter agy-todo build" first.');
     }
   }
 }

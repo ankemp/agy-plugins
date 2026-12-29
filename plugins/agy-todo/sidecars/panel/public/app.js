@@ -16,6 +16,7 @@
     haveFilesListChanged,
     scratchpadRenderSignature,
     filePathToUri,
+    trapModalFocus,
   } = window.AGYTodoHelpers;
 
   const sidecarUi = window.AGYSidecarUI;
@@ -23,6 +24,7 @@
     typeof sidecarUi?.createSidecarClient === 'function' ? sidecarUi.createSidecarClient() : null;
 
   const MAX_FILE_BYTES = 10 * 1024 * 1024;
+  const UPLOAD_CONCURRENCY = 4;
   const POLL_ACTIVE_MS = 1500;
   const POLL_EMPTY_MS = 3000;
   const POLL_HIDDEN_MS = 60000;
@@ -1043,6 +1045,7 @@
     modalEl.setAttribute('role', 'dialog');
     modalEl.setAttribute('aria-modal', 'true');
     modalEl.setAttribute('aria-labelledby', 'export-modal-title');
+    modalEl.setAttribute('tabindex', '-1');
 
     const headerEl = document.createElement('div');
     headerEl.className = 'kanban-modal-header';
@@ -1096,6 +1099,12 @@
 
     let closed = false;
     function onKeyDown(event) {
+      if (event && event.key === 'Tab') {
+        if (typeof trapModalFocus === 'function') {
+          trapModalFocus(modalEl, event, document);
+        }
+        return;
+      }
       if (event && event.key === 'Escape') {
         if (typeof event.preventDefault === 'function') {
           event.preventDefault();
@@ -1129,52 +1138,20 @@
     document.addEventListener('keydown', onKeyDown, true);
 
     downloadBtn.addEventListener('click', () => {
-      const popup = typeof window.open === 'function' ? window.open('', '_blank') : null;
-      if (!popup) {
-        showToast('Popup blocked — copy the Markdown from the dialog.');
+      if (typeof sidecarUi?.downloadBlobSafe !== 'function') {
+        showToast('Download unavailable — copy the Markdown from the dialog.');
         return;
       }
       const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-      const blobUrl = URL.createObjectURL(blob);
       const filename = `${safeBase}-scratchpad.md`;
-      let revoked = false;
-      const revoke = () => {
-        if (revoked) return;
-        revoked = true;
-        URL.revokeObjectURL(blobUrl);
-      };
-      let triggered = false;
-      try {
-        const popupDoc = popup.document;
-        if (popupDoc && typeof popupDoc.createElement === 'function' && popupDoc.body) {
-          const link = popupDoc.createElement('a');
-          link.href = blobUrl;
-          link.download = filename;
-          popupDoc.body.appendChild(link);
-          if (typeof link.click === 'function') {
-            link.click();
-          }
-          link.remove();
-          triggered = true;
-        }
-      } catch {
-        triggered = false;
-      }
-      if (triggered) {
-        if (typeof popup.addEventListener === 'function') {
-          popup.addEventListener('pagehide', revoke, { once: true });
-        }
+      const result = sidecarUi.downloadBlobSafe(blob, filename);
+      if (result?.ok && result.method === 'popup') {
+        showToast('Opened download in a new tab');
+      } else if (result?.ok && result.method === 'anchor') {
+        showToast('Download started');
       } else {
-        if (popup.location) {
-          try {
-            popup.location.href = blobUrl;
-          } catch {
-            // ignore inaccessible popup location
-          }
-        }
-        setTimeout(revoke, 60_000);
+        showToast('Download unavailable — copy the Markdown from the dialog.');
       }
-      showToast('Opened download in a new tab');
     });
 
     if (typeof textareaEl.focus === 'function') {
@@ -1222,6 +1199,12 @@
     filesTabGlobalEl.classList.toggle('is-active', !isProject);
     filesTabGlobalEl.setAttribute('aria-selected', isProject ? 'false' : 'true');
     filesTabGlobalEl.setAttribute('tabindex', isProject ? '-1' : '0');
+    if (filesListEl) {
+      filesListEl.setAttribute(
+        'aria-labelledby',
+        isProject ? 'files-tab-project' : 'files-tab-global',
+      );
+    }
   }
 
   function selectFilesScope(scope, { moveFocus = false } = {}) {
@@ -1500,6 +1483,7 @@
           }
           if (nextIndex !== null) {
             event.preventDefault();
+            event.stopPropagation();
             items[nextIndex].focus();
           }
         });
@@ -1545,13 +1529,21 @@
     renderNotes({ resetHistory });
   }
 
-  function closeLinkForm() {
+  function closeLinkForm({ restoreFocus = false } = {}) {
     linkFormEl.hidden = true;
     toggleLinkFormBtnEl.setAttribute('aria-expanded', 'false');
     linkLabelInputEl.value = '';
     linkUrlInputEl.value = '';
     linkErrorEl.textContent = '';
     linkErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      toggleLinkFormBtnEl &&
+      toggleLinkFormBtnEl.isConnected !== false &&
+      typeof toggleLinkFormBtnEl.focus === 'function'
+    ) {
+      toggleLinkFormBtnEl.focus();
+    }
   }
 
   function openLinkForm() {
@@ -1562,13 +1554,21 @@
     linkLabelInputEl.focus();
   }
 
-  function closeNewFileForm() {
+  function closeNewFileForm({ restoreFocus = false } = {}) {
     fileNewFormEl.hidden = true;
     fileNewBtnEl.setAttribute('aria-expanded', 'false');
     fileNewNameInputEl.value = '';
     fileNewContentInputEl.value = '';
     fileNewErrorEl.textContent = '';
     fileNewErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      fileNewBtnEl &&
+      fileNewBtnEl.isConnected !== false &&
+      typeof fileNewBtnEl.focus === 'function'
+    ) {
+      fileNewBtnEl.focus();
+    }
   }
 
   function openNewFileForm() {
@@ -1581,12 +1581,20 @@
     fileNewNameInputEl.focus();
   }
 
-  function closePathImportForm() {
+  function closePathImportForm({ restoreFocus = false } = {}) {
     filePathFormEl.hidden = true;
     filePathBtnEl.setAttribute('aria-expanded', 'false');
     filePathInputEl.value = '';
     filePathErrorEl.textContent = '';
     filePathErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      filePathBtnEl &&
+      filePathBtnEl.isConnected !== false &&
+      typeof filePathBtnEl.focus === 'function'
+    ) {
+      filePathBtnEl.focus();
+    }
   }
 
   function openPathImportForm() {
@@ -1599,11 +1607,19 @@
     filePathInputEl.focus();
   }
 
-  function closeEditorSettingsPanel() {
+  function closeEditorSettingsPanel({ restoreFocus = false } = {}) {
     editorSettingsPanelEl.hidden = true;
     editorSettingsBtnEl.setAttribute('aria-expanded', 'false');
     editorSettingsErrorEl.textContent = '';
     editorSettingsErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      editorSettingsBtnEl &&
+      editorSettingsBtnEl.isConnected !== false &&
+      typeof editorSettingsBtnEl.focus === 'function'
+    ) {
+      editorSettingsBtnEl.focus();
+    }
   }
 
   function openEditorSettingsPanel() {
@@ -1614,6 +1630,9 @@
     editorSettingsBtnEl.setAttribute('aria-expanded', 'true');
     editorSettingsErrorEl.textContent = '';
     editorSettingsErrorEl.hidden = true;
+    if (editorDefaultSelectEl && typeof editorDefaultSelectEl.focus === 'function') {
+      editorDefaultSelectEl.focus();
+    }
   }
 
   function closeAllFilePanels() {
@@ -1731,33 +1750,63 @@
     }
 
     const errors = [];
-    let savedCount = 0;
-
+    const validFiles = [];
     for (const file of files) {
       if (file.size > MAX_FILE_BYTES) {
         errors.push(`"${file.name}" exceeds 10 MB limit`);
-        continue;
+      } else {
+        validFiles.push(file);
       }
+    }
 
+    let savedCount = 0;
+    let nextIdx = 0;
+
+    async function uploadWorker() {
+      while (nextIdx < validFiles.length) {
+        const file = validFiles[nextIdx];
+        nextIdx += 1;
+        try {
+          const buffer = await file.arrayBuffer();
+          const content = arrayBufferToBase64(buffer);
+          await postJson('/api/files/save', {
+            ...fileScopePayload(targetScope, targetUri),
+            filename: file.name,
+            content,
+            encoding: 'base64',
+            includeListing: false,
+          });
+          savedCount += 1;
+        } catch (err) {
+          errors.push(`"${file.name}": ${err.message || 'upload failed'}`);
+        }
+      }
+    }
+
+    const workerCount = Math.min(UPLOAD_CONCURRENCY, validFiles.length);
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
+    }
+
+    const isSameTarget = () =>
+      targetScope === activeFilesScope &&
+      (targetScope !== 'project' || targetUri === activeWorkspaceUri);
+
+    if (savedCount > 0 && isSameTarget()) {
+      const seq = ++filesLoadSeq;
+      const params = new URLSearchParams({ scope: targetScope });
+      if (targetScope === 'project' && targetUri) {
+        params.set('workspaceUri', targetUri);
+      }
       try {
-        const buffer = await file.arrayBuffer();
-        const content = arrayBufferToBase64(buffer);
-        const res = await postJson('/api/files/save', {
-          ...fileScopePayload(targetScope, targetUri),
-          filename: file.name,
-          content,
-          encoding: 'base64',
-        });
-        savedCount += 1;
-        if (
-          targetScope === activeFilesScope &&
-          (targetScope !== 'project' || targetUri === activeWorkspaceUri)
-        ) {
-          filesList = Array.isArray(res?.files) ? res.files : filesList;
+        const data = await sidecarRequest(`/api/files?${params.toString()}`);
+        if (seq === filesLoadSeq && isSameTarget()) {
+          filesList = Array.isArray(data?.files) ? data.files : filesList;
           renderFiles();
         }
       } catch (err) {
-        errors.push(`"${file.name}": ${err.message || 'upload failed'}`);
+        console.error('Failed to refresh files after upload:', err);
+        errors.push(err.message || 'Failed to refresh file list');
       }
     }
 
@@ -1868,13 +1917,7 @@
     }
   }
 
-  async function switchWorkspace(nextUri) {
-    await autosaver.flush().catch((err) => {
-      console.error('Failed to flush notes before workspace switch:', err);
-    });
-
-    const seq = ++loadSeq;
-    activeWorkspaceUri = nextUri;
+  function resetWorkspaceState() {
     scratchpad = null;
     lastRenderedScratchpadSig = '';
     editingTodoId = null;
@@ -1898,6 +1941,16 @@
     closeLinkForm();
     closeAllFilePanels();
     showFilesStatus('');
+  }
+
+  async function switchWorkspace(nextUri) {
+    await autosaver.flush().catch((err) => {
+      console.error('Failed to flush notes before workspace switch:', err);
+    });
+
+    const seq = ++loadSeq;
+    activeWorkspaceUri = nextUri;
+    resetWorkspaceState();
     setViewState('app');
     renderHeader();
     renderWorkspaceSelector();
@@ -1953,60 +2006,75 @@
         params.set('workspaceUri', targetUri);
       }
 
-      try {
-        const filesData = await sidecarRequest(`/api/files?${params.toString()}`);
-        anySucceeded = true;
-        if (
-          targetScope === activeFilesScope &&
-          startFilesLoadSeq === filesLoadSeq &&
-          (targetScope !== 'project' || targetUri === activeWorkspaceUri)
-        ) {
-          const nextFiles = Array.isArray(filesData?.files) ? filesData.files : [];
-          if (!editingFileName && !openMenuForFile && haveFilesListChanged(filesList, nextFiles)) {
-            filesList = nextFiles;
-            renderFiles();
-          }
-        }
-      } catch (err) {
-        anyFailed = true;
-        console.error('Failed to refresh files:', err);
-      }
-
-      if (targetUri && targetUri === activeWorkspaceUri && startLoadSeq === loadSeq) {
+      const filesRefresh = (async () => {
         try {
-          const nextScratchpad = await sidecarRequest(
-            `/api/scratchpad?workspaceUri=${encodeURIComponent(targetUri)}`,
-          );
+          const filesData = await sidecarRequest(`/api/files?${params.toString()}`);
           anySucceeded = true;
-          if (targetUri === activeWorkspaceUri && startLoadSeq === loadSeq && nextScratchpad) {
-            const nextSig = scratchpadRenderSignature(nextScratchpad);
-            scratchpad = nextScratchpad;
-            notesEditor.setDisabled(false);
-            if (nextSig !== lastRenderedScratchpadSig) {
-              renderHeader();
-              renderLinks();
-              if (!editingTodoId && !kanbanBoard?.isInteractionActive()) {
-                todosRenderDeferred = false;
-                renderTodos();
-              } else {
-                todosRenderDeferred = true;
-              }
-              lastRenderedScratchpadSig = nextSig;
-            }
+          if (
+            targetScope === activeFilesScope &&
+            startFilesLoadSeq === filesLoadSeq &&
+            (targetScope !== 'project' || targetUri === activeWorkspaceUri)
+          ) {
+            const nextFiles = Array.isArray(filesData?.files) ? filesData.files : [];
             if (
-              shouldApplyNotesRefresh({
-                isFocused: notesEditor.isFocused(),
-                hasPending: autosaver.hasPending(),
-              })
+              !editingFileName &&
+              !openMenuForFile &&
+              haveFilesListChanged(filesList, nextFiles)
             ) {
-              renderNotes();
+              filesList = nextFiles;
+              renderFiles();
             }
           }
         } catch (err) {
           anyFailed = true;
-          console.error('Failed to refresh scratchpad:', err);
+          console.error('Failed to refresh files:', err);
         }
-      }
+      })();
+
+      const scratchpadRefresh =
+        targetUri && targetUri === activeWorkspaceUri && startLoadSeq === loadSeq
+          ? (async () => {
+              try {
+                const nextScratchpad = await sidecarRequest(
+                  `/api/scratchpad?workspaceUri=${encodeURIComponent(targetUri)}`,
+                );
+                anySucceeded = true;
+                if (
+                  targetUri === activeWorkspaceUri &&
+                  startLoadSeq === loadSeq &&
+                  nextScratchpad
+                ) {
+                  const nextSig = scratchpadRenderSignature(nextScratchpad);
+                  scratchpad = nextScratchpad;
+                  notesEditor.setDisabled(false);
+                  if (nextSig !== lastRenderedScratchpadSig) {
+                    renderHeader();
+                    renderLinks();
+                    if (!editingTodoId && !kanbanBoard?.isInteractionActive()) {
+                      todosRenderDeferred = false;
+                      renderTodos();
+                    } else {
+                      todosRenderDeferred = true;
+                    }
+                    lastRenderedScratchpadSig = nextSig;
+                  }
+                  if (
+                    shouldApplyNotesRefresh({
+                      isFocused: notesEditor.isFocused(),
+                      hasPending: autosaver.hasPending(),
+                    })
+                  ) {
+                    renderNotes();
+                  }
+                }
+              } catch (err) {
+                anyFailed = true;
+                console.error('Failed to refresh scratchpad:', err);
+              }
+            })()
+          : Promise.resolve();
+
+      await Promise.all([filesRefresh, scratchpadRefresh]);
 
       if (!isHidden()) {
         if (!anyFailed && anySucceeded) {
@@ -2035,29 +2103,7 @@
           loadSeq++;
           filesLoadSeq++;
           activeWorkspaceUri = null;
-          scratchpad = null;
-          lastRenderedScratchpadSig = '';
-          editingTodoId = null;
-          todosRenderDeferred = false;
-          if (deferredFlushTimer !== null) {
-            clearTimeout(deferredFlushTimer);
-            deferredFlushTimer = null;
-          }
-          closeExportModal();
-          closeTodoDetails();
-          destroyInlineTodoEditor();
-          kanbanBoard?.resetTransientState({ closeDrawer: true });
-          if (lanesToggleBtnEl) {
-            lanesToggleBtnEl.setAttribute('aria-expanded', 'false');
-          }
-          editingFileName = null;
-          openMenuForFile = null;
-          filesList = [];
-          notesEditor.setValue('', { resetHistory: true });
-          notesEditor.setDisabled(true);
-          closeLinkForm();
-          closeAllFilePanels();
-          showFilesStatus('');
+          resetWorkspaceState();
           setViewState('empty');
           return;
         }
@@ -2089,13 +2135,14 @@
   });
 
   linkCancelBtnEl.addEventListener('click', () => {
-    closeLinkForm();
+    closeLinkForm({ restoreFocus: true });
   });
 
   linkFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeLinkForm();
+      event.stopPropagation();
+      closeLinkForm({ restoreFocus: true });
     }
   });
 
@@ -2112,7 +2159,7 @@
 
     try {
       await applyMutation((uri) => postJson('/api/links/add', { workspaceUri: uri, label, url }));
-      closeLinkForm();
+      closeLinkForm({ restoreFocus: true });
     } catch (err) {
       linkErrorEl.textContent = err.message || 'Invalid link URL';
       linkErrorEl.hidden = false;
@@ -2168,17 +2215,18 @@
     });
   }
 
-  if (todosModeTabsEl) {
-    todosModeTabsEl.addEventListener('keydown', (event) => {
-      const tabs = ['list', 'kanban'];
+  function bindRovingTablist(tablistEl, tabs, getActiveValue, onSelect) {
+    if (!tablistEl) return;
+    tablistEl.addEventListener('keydown', (event) => {
+      const targetIndex =
+        event.target != null ? tabs.findIndex((tab) => tab.el === event.target) : -1;
       const currentIndex =
-        event.target === todosModeKanbanEl
-          ? 1
-          : event.target === todosModeListEl
-            ? 0
-            : currentTodosMode === 'kanban'
-              ? 1
-              : 0;
+        targetIndex !== -1
+          ? targetIndex
+          : Math.max(
+              0,
+              tabs.findIndex((tab) => tab.value === getActiveValue()),
+            );
       let nextIndex = null;
       if (event.key === 'ArrowRight') {
         nextIndex = (currentIndex + 1) % tabs.length;
@@ -2192,10 +2240,22 @@
       if (nextIndex !== null) {
         event.preventDefault();
         event.stopPropagation();
-        void selectTodosMode(tabs[nextIndex], { moveFocus: true });
+        onSelect(tabs[nextIndex].value, { moveFocus: true });
       }
     });
   }
+
+  bindRovingTablist(
+    todosModeTabsEl,
+    [
+      { value: 'list', el: todosModeListEl },
+      { value: 'kanban', el: todosModeKanbanEl },
+    ],
+    () => currentTodosMode,
+    (mode, opts) => {
+      void selectTodosMode(mode, opts);
+    },
+  );
 
   if (lanesToggleBtnEl && kanbanBoard) {
     lanesToggleBtnEl.addEventListener('click', () => {
@@ -2296,34 +2356,17 @@
     selectFilesScope('global');
   });
 
-  if (filesTabListEl) {
-    filesTabListEl.addEventListener('keydown', (event) => {
-      const tabs = ['project', 'global'];
-      const currentIndex =
-        event.target === filesTabGlobalEl
-          ? 1
-          : event.target === filesTabProjectEl
-            ? 0
-            : activeFilesScope === 'global'
-              ? 1
-              : 0;
-      let nextIndex = null;
-      if (event.key === 'ArrowRight') {
-        nextIndex = (currentIndex + 1) % tabs.length;
-      } else if (event.key === 'ArrowLeft') {
-        nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
-      } else if (event.key === 'Home') {
-        nextIndex = 0;
-      } else if (event.key === 'End') {
-        nextIndex = tabs.length - 1;
-      }
-      if (nextIndex !== null) {
-        event.preventDefault();
-        event.stopPropagation();
-        selectFilesScope(tabs[nextIndex], { moveFocus: true });
-      }
-    });
-  }
+  bindRovingTablist(
+    filesTabListEl,
+    [
+      { value: 'project', el: filesTabProjectEl },
+      { value: 'global', el: filesTabGlobalEl },
+    ],
+    () => activeFilesScope,
+    (scope, opts) => {
+      selectFilesScope(scope, opts);
+    },
+  );
 
   fileNewBtnEl.addEventListener('click', () => {
     if (fileNewFormEl.hidden) {
@@ -2334,13 +2377,14 @@
   });
 
   fileNewCancelBtnEl.addEventListener('click', () => {
-    closeNewFileForm();
+    closeNewFileForm({ restoreFocus: true });
   });
 
   fileNewFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeNewFileForm();
+      event.stopPropagation();
+      closeNewFileForm({ restoreFocus: true });
     }
   });
 
@@ -2375,7 +2419,7 @@
         filesList = Array.isArray(res?.files) ? res.files : filesList;
         renderFiles();
       }
-      closeNewFileForm();
+      closeNewFileForm({ restoreFocus: true });
     } catch (err) {
       fileNewErrorEl.textContent = err.message || 'Failed to save file';
       fileNewErrorEl.hidden = false;
@@ -2401,13 +2445,14 @@
   });
 
   filePathCancelBtnEl.addEventListener('click', () => {
-    closePathImportForm();
+    closePathImportForm({ restoreFocus: true });
   });
 
   filePathFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closePathImportForm();
+      event.stopPropagation();
+      closePathImportForm({ restoreFocus: true });
     }
   });
 
@@ -2439,7 +2484,7 @@
         filesList = Array.isArray(res?.files) ? res.files : filesList;
         renderFiles();
       }
-      closePathImportForm();
+      closePathImportForm({ restoreFocus: true });
     } catch (err) {
       filePathErrorEl.textContent = err.message || 'Failed to import file';
       filePathErrorEl.hidden = false;
@@ -2457,7 +2502,8 @@
   editorSettingsPanelEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeEditorSettingsPanel();
+      event.stopPropagation();
+      closeEditorSettingsPanel({ restoreFocus: true });
     }
   });
 
@@ -2540,15 +2586,20 @@
     renderFiles();
   });
 
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && openMenuForFile !== null) {
-      event.preventDefault();
-      const targetFile = openMenuForFile;
-      openMenuForFile = null;
-      renderFiles();
-      restoreOpenMenuFocus(targetFile);
-    }
-  });
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.key === 'Escape' && openMenuForFile !== null) {
+        event.preventDefault();
+        event.stopPropagation();
+        const targetFile = openMenuForFile;
+        openMenuForFile = null;
+        renderFiles();
+        restoreOpenMenuFocus(targetFile);
+      }
+    },
+    true,
+  );
 
   filesListEl.addEventListener('scroll', () => {
     if (openMenuForFile !== null) {

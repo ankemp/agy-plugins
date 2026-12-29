@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { validateLogoFile } from '../../../packages/plugin-build/src/logo.mjs';
 
 const PLUGIN_NAME_RE = /^[a-z0-9-]+$/;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
-const XML_PROLOG_RE = /^\s*<\?xml[^?]*\?>\s*/i;
+
+export const DEFAULT_SITE_ORIGIN = 'https://ankemp.github.io';
 
 /**
  * Normalizes a Vite base URL path so it begins and ends with `/`.
@@ -14,26 +16,45 @@ const XML_PROLOG_RE = /^\s*<\?xml[^?]*\?>\s*/i;
  */
 export function normalizeBase(rawBase = '/agy-plugins/') {
   const trimmed = String(rawBase).trim();
-  if (!trimmed || trimmed === '/') {
-    return '/';
-  }
-  const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
+  const stripped = trimmed.replace(/^\/+|\/+$/g, '');
+  return stripped ? `/${stripped}/` : '/';
 }
 
 /**
- * Builds the 4-line CLI install script for a flat release zip archive.
+ * Normalizes the site origin without a trailing slash.
  *
- * @param {{ name: string; zipUrl: string; sha256: string; archiveName: string }} plugin
+ * @param {string} [rawOrigin]
  * @returns {string}
  */
-export function buildInstallCommand({ name, zipUrl, sha256, archiveName }) {
-  return [
-    `curl -fLO ${zipUrl}`,
-    `echo "${sha256}  ${archiveName}" | shasum -a 256 -c -`,
-    `unzip -q ${archiveName} -d ./${name}`,
-    `agy plugin install ./${name}`,
-  ].join('\n');
+export function normalizeOrigin(rawOrigin = process.env.SITE_ORIGIN ?? DEFAULT_SITE_ORIGIN) {
+  const trimmed = String(rawOrigin).trim();
+  if (!trimmed) {
+    return DEFAULT_SITE_ORIGIN;
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * Builds the absolute URL for a hosted platform installer script.
+ *
+ * @param {'unix' | 'windows'} platform
+ * @param {string} [base='/agy-plugins/']
+ * @param {string} [origin=DEFAULT_SITE_ORIGIN]
+ * @returns {string}
+ */
+export function buildInstallerUrl(platform, base = '/agy-plugins/', origin = DEFAULT_SITE_ORIGIN) {
+  const scriptName = platform === 'windows' ? 'install.ps1' : 'install.sh';
+  return `${normalizeOrigin(origin)}${normalizeBase(base)}${scriptName}`;
+}
+
+/**
+ * Builds the single-line CLI install command for a plugin via the hosted installer.
+ *
+ * @param {{ name: string; installerUrl?: string }} plugin
+ * @returns {string}
+ */
+export function buildInstallCommand({ name, installerUrl = buildInstallerUrl('unix') }) {
+  return `curl -fsSL ${installerUrl} | bash -s -- ${name}`;
 }
 
 function readJsonFile(filePath, label) {
@@ -49,36 +70,37 @@ function readJsonFile(filePath, label) {
   }
 }
 
-function loadSvgDataUri(pluginDir, logoRelPath, pluginName) {
-  const resolvedPluginDir = path.resolve(pluginDir);
-  const logoPath = path.resolve(resolvedPluginDir, logoRelPath);
-  const relativeCheck = path.relative(resolvedPluginDir, logoPath);
-  if (relativeCheck.startsWith('..') || path.isAbsolute(relativeCheck)) {
-    throw new Error(`Plugin "${pluginName}" logo path escapes plugin directory: ${logoRelPath}`);
+function resolveValidatedLogoPath(pluginDir, logoRelPath, pluginName) {
+  const result = validateLogoFile(pluginDir, logoRelPath);
+  if (!result.ok) {
+    throw new Error(`Plugin "${pluginName}" ${result.error}`);
   }
-  if (!fs.existsSync(logoPath)) {
-    throw new Error(`Missing logo SVG for plugin "${pluginName}": ${logoRelPath} (${logoPath})`);
-  }
-  const rawSvg = fs.readFileSync(logoPath, 'utf8');
-  const trimmedSvg = rawSvg.replace(XML_PROLOG_RE, '').trim();
-  if (!trimmedSvg.startsWith('<svg')) {
-    throw new Error(
-      `Plugin "${pluginName}" logo file must have an <svg> root element: ${logoPath}`,
-    );
-  }
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(trimmedSvg)}`;
+  return result.resolvedPath;
 }
 
 /**
  * Loads and validates the build-time plugin catalog from `marketplace.json`,
- * each `plugins/<name>/plugin.json`, and each plugin's SVG logo.
+ * each `plugins/<name>/plugin.json`, and each plugin's logo asset.
  *
  * `marketplace.json` is authoritative for `version`, `source.url`, and `source.sha256`.
  * `plugin.json.version` may differ during the two-commit release window.
  *
  * @param {string} repoRoot
+ * @param {string} [rawBase]
+ * @param {string} [rawOrigin]
  */
-export function loadCatalog(repoRoot) {
+export function loadCatalog(
+  repoRoot,
+  rawBase = process.env.SITE_BASE ?? '/agy-plugins/',
+  rawOrigin = process.env.SITE_ORIGIN ?? DEFAULT_SITE_ORIGIN,
+) {
+  const base = normalizeBase(rawBase);
+  const origin = normalizeOrigin(rawOrigin);
+  const installerUrls = {
+    unix: buildInstallerUrl('unix', base, origin),
+    windows: buildInstallerUrl('windows', base, origin),
+  };
+
   const marketplacePath = path.join(repoRoot, 'marketplace.json');
   const marketplace = readJsonFile(marketplacePath, 'marketplace.json');
 
@@ -139,7 +161,7 @@ export function loadCatalog(repoRoot) {
       typeof manifest?.logo === 'string' && manifest.logo.trim()
         ? manifest.logo.trim()
         : 'assets/logo.svg';
-    const logoDataUri = loadSvgDataUri(pluginDir, logoRelPath, name);
+    const logoPath = resolveValidatedLogoPath(pluginDir, logoRelPath, name);
 
     const displayName =
       typeof manifest?.displayName === 'string' && manifest.displayName.trim()
@@ -164,9 +186,7 @@ export function loadCatalog(repoRoot) {
 
     const installCommand = buildInstallCommand({
       name,
-      zipUrl,
-      sha256,
-      archiveName,
+      installerUrl: installerUrls.unix,
     });
 
     return {
@@ -178,7 +198,7 @@ export function loadCatalog(repoRoot) {
       sha256,
       archiveName,
       installCommand,
-      logoDataUri,
+      logoPath,
       author,
       suggestedPrompts,
     };
@@ -193,6 +213,7 @@ export function loadCatalog(repoRoot) {
     repositoryUrl: 'https://github.com/ankemp/agy-plugins',
     releasesUrl: 'https://github.com/ankemp/agy-plugins/releases',
     marketplaceRawUrl: 'https://raw.githubusercontent.com/ankemp/agy-plugins/main/marketplace.json',
+    installerUrls,
     plugins,
   };
 }
