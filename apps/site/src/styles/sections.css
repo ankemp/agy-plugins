@@ -239,6 +239,7 @@
   pointer-events: none;
   inset: auto -10% -18% -10%;
   width: 120%;
+  max-width: none;
   height: 122%;
   object-position: center bottom;
 }
