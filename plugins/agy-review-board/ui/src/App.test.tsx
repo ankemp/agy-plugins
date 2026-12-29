@@ -1749,7 +1749,7 @@ describe('App image pipeline, LRU revocation, auth, and sidebar badges', () => {
 
     // Sidebar badges: img for raster, bin for non-image binary, +N/-N for svg and ts
     const sidebar = container.querySelector('aside[aria-label="Review scope and file tree"]')!;
-    const sidebarRows = Array.from(sidebar.querySelectorAll('[role="button"]'));
+    const sidebarRows = Array.from(sidebar.querySelectorAll('button'));
     const pngRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/logo.png'));
     const binRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/data.bin'));
     const svgRow = sidebarRows.find((el) => el.getAttribute('title')?.includes('assets/icon.svg'));
@@ -2747,5 +2747,88 @@ describe('App SSE diff memoization & stable callbacks', () => {
 
     expect(deleteCalls).toEqual([{ repoRoot: '/repo', branch: 'feat/test', id: 'c-life-1' }]);
     expect(container.textContent).not.toContain('Updated inline note');
+  });
+
+  it('blocks [, ], and v global shortcuts while PlanDrawer is open and updates Plan button aria-expanded', async () => {
+    const files = [
+      makeFile({ path: 'src/a.ts', contentHash: 'hash-a' }),
+      makeFile({ path: 'src/b.ts', contentHash: 'hash-b' }),
+    ];
+    const snapshot = makeSnapshot({ files });
+    const viewedRequests: Array<{ filePath: string; viewed: boolean }> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/api/review/stream')) {
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent('snapshot', snapshot);
+        return s.response;
+      }
+      if (url.includes('/api/review/file-diffs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      if (url.includes('/api/review/plan')) {
+        return jsonResponse({ name: 'implementation_plan.md', content: '# Plan\n\nDetails' });
+      }
+      if (url.includes('/api/review/viewed')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          filePath: string;
+          viewed: boolean;
+        };
+        viewedRequests.push(body);
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const planBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'Plan',
+    )!;
+    expect(planBtn.getAttribute('aria-expanded')).toBe('false');
+
+    // Open PlanDrawer via Plan button.
+    planBtn.focus();
+    await act(async () => {
+      planBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(planBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('[role="dialog"][aria-label="Plan artifacts"]')).not.toBeNull();
+
+    // Press ], [, and v while PlanDrawer is open — background selection and viewed state must not change.
+    const sidebar = container.querySelector('aside[aria-label="Review scope and file tree"]')!;
+    const getSelectedFileTitle = () =>
+      sidebar
+        .querySelector<HTMLButtonElement>('button[aria-current="true"]')
+        ?.getAttribute('title');
+    const initialSelected = getSelectedFileTitle();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: ']', cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '[', cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'v', cancelable: true }));
+    });
+    await flushMicrotasks();
+
+    expect(getSelectedFileTitle()).toBe(initialSelected);
+    expect(viewedRequests).toHaveLength(0);
+
+    // Escape closes PlanDrawer and restores focus to Plan button.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector('[role="dialog"][aria-label="Plan artifacts"]')).toBeNull();
+    expect(planBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(planBtn);
   });
 });

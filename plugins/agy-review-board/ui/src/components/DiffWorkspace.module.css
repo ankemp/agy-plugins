@@ -3,7 +3,6 @@
   min-height: 0;
   min-width: 0;
   overflow: auto;
-  padding: var(--space-4);
 }
 
 .workspace {
@@ -11,22 +10,12 @@
   flex-direction: column;
   gap: var(--space-3);
   min-width: 0;
-  padding-bottom: var(--space-6);
+  padding: var(--space-4) var(--space-4) calc(var(--space-4) + var(--space-6));
 }
 
-/* Panels & Scope Banner */
+/* Panels */
 
 .panel {
-  border: 1px solid var(--ui-border);
-  border-radius: var(--r-lg);
-  background: var(--ui-surface);
-  box-shadow: var(--shadow-sm);
-}
-
-.scopeBanner {
-  position: sticky;
-  top: 0;
-  z-index: 20;
   border: 1px solid var(--ui-border);
   border-radius: var(--r-lg);
   background: var(--ui-surface);
@@ -101,7 +90,7 @@
   line-height: 1.5;
   color: var(--ui-fg-2);
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   max-height: 220px;
   overflow-y: auto;
 }
@@ -174,11 +163,6 @@
 .pillSuccess {
   background: var(--ui-success-soft);
   color: var(--ui-success);
-}
-
-.pillDanger {
-  background: var(--ui-danger-soft);
-  color: var(--ui-danger);
 }
 
 /* Inline Comment Rows (General & File-Level) */
@@ -260,7 +244,8 @@
   border-radius: var(--r-lg);
   background: var(--ui-surface);
   box-shadow: var(--shadow-sm);
-  scroll-margin-top: calc(var(--scope-banner-offset, 0px) + var(--space-4));
+  overflow: clip;
+  scroll-margin-top: var(--space-4);
 }
 
 .fileCardActive {
@@ -271,20 +256,20 @@
 }
 
 .fileHeader {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
   background: var(--ui-surface-alt);
-  border-radius: var(--r-lg);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .fileHeaderExpanded {
   border-bottom: 1px solid var(--ui-border);
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
 }
 
 .fileHeaderLeft {
@@ -292,7 +277,11 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  flex: 1 1 260px;
+  flex: 1 1 auto;
+}
+
+.fileHeaderLeft .pill {
+  flex-shrink: 0;
 }
 
 .expandBtn {
@@ -329,7 +318,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .statCounts {
@@ -437,7 +427,7 @@
   line-height: 1.4;
   color: var(--ui-fg-2);
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   max-height: 120px;
   overflow-y: auto;
 }

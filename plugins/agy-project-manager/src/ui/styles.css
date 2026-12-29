@@ -2,18 +2,33 @@
   --pm-bg-primary: #ffffff;
   --pm-bg-secondary: #f6f7f8;
   --pm-bg-tertiary: #eceef1;
+  --pm-bg-inverse: #14171a;
+  --pm-bg-disabled: #f1f3f5;
+  --pm-bg-info: #eff6ff;
   --pm-bg-danger: #fef2f2;
-  --pm-bg-warning: #fffbeb;
   --pm-bg-success: #ecfdf5;
+  --pm-bg-warning: #fffbeb;
   --pm-text-primary: #14171a;
   --pm-text-secondary: #53606e;
-  --pm-text-tertiary: #718090;
+  --pm-text-tertiary: #5c6a78;
+  --pm-text-inverse: #ffffff;
+  --pm-text-disabled: #6c7785;
+  --pm-text-info: #1d4ed8;
   --pm-text-danger: #b91c1c;
-  --pm-text-warning: #b45309;
   --pm-text-success: #047857;
+  --pm-text-warning: #b45309;
   --pm-border-primary: #d8dee4;
   --pm-border-secondary: #e7ebf0;
+  --pm-border-inverse: #2f353e;
+  --pm-border-info: #93c5fd;
+  --pm-border-danger: #fca5a5;
+  --pm-border-success: #6ee7b7;
+  --pm-border-warning: #fcd34d;
   --pm-ring-primary: #0d9488;
+  --pm-ring-info: #2563eb;
+  --pm-ring-danger: #dc2626;
+  --pm-ring-success: #059669;
+  --pm-ring-warning: #d97706;
   --pm-font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --pm-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -22,18 +37,33 @@
   --pm-bg-primary: #141619;
   --pm-bg-secondary: #1c1f24;
   --pm-bg-tertiary: #252930;
+  --pm-bg-inverse: #eef1f4;
+  --pm-bg-disabled: #1a1d22;
+  --pm-bg-info: #172554;
   --pm-bg-danger: #2c1719;
-  --pm-bg-warning: #2b2214;
   --pm-bg-success: #122921;
+  --pm-bg-warning: #2b2214;
   --pm-text-primary: #eef1f4;
   --pm-text-secondary: #a1aab5;
-  --pm-text-tertiary: #7b8490;
+  --pm-text-tertiary: #8b95a3;
+  --pm-text-inverse: #141619;
+  --pm-text-disabled: #7b8490;
+  --pm-text-info: #93c5fd;
   --pm-text-danger: #f87171;
-  --pm-text-warning: #fbbf24;
   --pm-text-success: #34d399;
+  --pm-text-warning: #fbbf24;
   --pm-border-primary: #2f353e;
   --pm-border-secondary: #252a32;
+  --pm-border-inverse: #d8dee4;
+  --pm-border-info: #1d4ed8;
+  --pm-border-danger: #991b1b;
+  --pm-border-success: #065f46;
+  --pm-border-warning: #92400e;
   --pm-ring-primary: #2dd4bf;
+  --pm-ring-info: #60a5fa;
+  --pm-ring-danger: #f87171;
+  --pm-ring-success: #34d399;
+  --pm-ring-warning: #fbbf24;
 }
 
 *,
@@ -73,7 +103,7 @@ input {
   padding: 0;
   margin: -1px;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
 }
@@ -82,7 +112,6 @@ input {
   display: none !important;
 }
 
-.tabular-nums,
 .count-pill,
 .stat-num {
   font-variant-numeric: tabular-nums;
@@ -263,7 +292,9 @@ input {
 }
 
 .btn:disabled {
-  opacity: 0.52;
+  background: var(--color-background-disabled, var(--pm-bg-disabled));
+  color: var(--color-text-disabled, var(--pm-text-disabled));
+  border-color: var(--color-border-secondary, var(--pm-border-secondary));
   cursor: not-allowed;
 }
 
@@ -297,7 +328,11 @@ input {
 .btn-danger {
   background: var(--color-background-danger, var(--pm-bg-danger));
   color: var(--color-text-danger, var(--pm-text-danger));
-  border-color: var(--color-text-danger, var(--pm-text-danger));
+  border-color: var(--color-border-danger, var(--pm-border-danger));
+}
+
+.btn-danger:focus-visible {
+  outline-color: var(--color-ring-danger, var(--pm-ring-danger));
 }
 
 .btn-danger:hover:not(:disabled) {
@@ -307,7 +342,21 @@ input {
 .btn-warning {
   background: var(--color-background-warning, var(--pm-bg-warning));
   color: var(--color-text-warning, var(--pm-text-warning));
-  border-color: var(--color-text-warning, var(--pm-text-warning));
+  border-color: var(--color-border-warning, var(--pm-border-warning));
+}
+
+.btn-warning:focus-visible {
+  outline-color: var(--color-ring-warning, var(--pm-ring-warning));
+}
+
+.btn-warning:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.surface-inverse {
+  background: var(--color-background-inverse, var(--pm-bg-inverse));
+  color: var(--color-text-inverse, var(--pm-text-inverse));
+  border: 1px solid var(--color-border-inverse, var(--pm-border-inverse));
 }
 
 .count-pill {
@@ -366,8 +415,9 @@ input {
 }
 
 .badge-info {
-  background: var(--color-background-tertiary, var(--pm-bg-tertiary));
-  color: var(--color-text-secondary, var(--pm-text-secondary));
+  background: var(--color-background-info, var(--pm-bg-info));
+  color: var(--color-text-info, var(--pm-text-info));
+  border-color: var(--color-border-info, var(--pm-border-info));
 }
 
 .banners-region {
@@ -392,16 +442,34 @@ input {
   min-width: 0;
 }
 
+.banner-info {
+  background: var(--color-background-info, var(--pm-bg-info));
+  color: var(--color-text-info, var(--pm-text-info));
+  border-color: var(--color-border-info, var(--pm-border-info));
+}
+
+.banner-info :focus-visible {
+  outline-color: var(--color-ring-info, var(--pm-ring-info));
+}
+
 .banner-danger {
   background: var(--color-background-danger, var(--pm-bg-danger));
   color: var(--color-text-danger, var(--pm-text-danger));
-  border-color: var(--color-text-danger, var(--pm-text-danger));
+  border-color: var(--color-border-danger, var(--pm-border-danger));
+}
+
+.banner-danger :focus-visible {
+  outline-color: var(--color-ring-danger, var(--pm-ring-danger));
 }
 
 .banner-warning {
   background: var(--color-background-warning, var(--pm-bg-warning));
   color: var(--color-text-warning, var(--pm-text-warning));
-  border-color: var(--color-text-warning, var(--pm-text-warning));
+  border-color: var(--color-border-warning, var(--pm-border-warning));
+}
+
+.banner-warning :focus-visible {
+  outline-color: var(--color-ring-warning, var(--pm-ring-warning));
 }
 
 .banner-head {
@@ -476,9 +544,23 @@ input {
   padding: 8px 12px;
   border-radius: 8px;
   font-size: 12px;
-  border: 1px solid var(--color-border-primary, var(--pm-border-primary));
+  border: 1px solid var(--color-border-success, var(--pm-border-success));
   background: var(--color-background-success, var(--pm-bg-success));
   color: var(--color-text-success, var(--pm-text-success));
+}
+
+.toast :focus-visible {
+  outline-color: var(--color-ring-success, var(--pm-ring-success));
+}
+
+.toast.banner-warning {
+  border-color: var(--color-border-warning, var(--pm-border-warning));
+  background: var(--color-background-warning, var(--pm-bg-warning));
+  color: var(--color-text-warning, var(--pm-text-warning));
+}
+
+.toast.banner-warning :focus-visible {
+  outline-color: var(--color-ring-warning, var(--pm-ring-warning));
 }
 
 .toast > span {
@@ -772,7 +854,7 @@ input {
 }
 
 .checkbox-label.is-disabled {
-  color: var(--color-text-tertiary, var(--pm-text-tertiary));
+  color: var(--color-text-disabled, var(--pm-text-disabled));
   cursor: not-allowed;
 }
 

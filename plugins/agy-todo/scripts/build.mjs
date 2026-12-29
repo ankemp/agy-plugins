@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { bundleBrowserEntry, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
-import { CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
+import { BASE_CSS_PATH, CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(import.meta.dirname, '..');
 const repoRoot = path.resolve(pluginRoot, '../..');
@@ -38,6 +38,15 @@ export async function build() {
       minify: true,
       banner: '/* Built CodeMirror 6 + Lezer Markdown bundle for AGY Todo. */',
     }),
+    bundleBrowserEntry({
+      entryPoint: path.join(pluginRoot, 'sidecars/panel/board-schema.mjs'),
+      outfile: path.join(outDir, 'sidecars/panel/public/vendor/board-schema.js'),
+      format: 'iife',
+      globalName: 'AGYTodoBoardSchema',
+      target: ['es2020'],
+      minify: true,
+      banner: '/* Built shared board schema bundle for AGY Todo. */',
+    }),
   ]);
 
   // Copy static assets (excluding any legacy vendor directory)
@@ -47,12 +56,13 @@ export async function build() {
     { exclude: ['.DS_Store', '__pycache__', 'vendor'] },
   );
 
-  // Prepend canonical @agy/sidecar-ui host tokens ahead of plugin styles.
+  // Prepend canonical @agy/sidecar-ui host tokens and base styles ahead of plugin styles.
   const tokensCss = fs.readFileSync(TOKENS_CSS_PATH, 'utf8');
+  const baseCss = fs.readFileSync(BASE_CSS_PATH, 'utf8');
   const appCss = fs.readFileSync(path.join(pluginRoot, 'sidecars/panel/public/styles.css'), 'utf8');
   fs.writeFileSync(
     path.join(outDir, 'sidecars/panel/public/styles.css'),
-    `${tokensCss}\n/* --- agy-todo panel styles --- */\n${appCss}`,
+    `${tokensCss}\n${baseCss}\n/* --- agy-todo panel styles --- */\n${appCss}`,
     'utf8',
   );
 

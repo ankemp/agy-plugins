@@ -65,6 +65,23 @@
         </div>
       </header>
 
+      <section id="error-state" class="error-state" role="alert" hidden>
+        <div class="error-card">
+          <div class="error-icon-wrap" aria-hidden="true">
+            <svg class="error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <line x1="12" y1="8" x2="12" y2="12.5"></line>
+              <circle cx="12" cy="16" r="0.75" fill="currentColor" stroke="none"></circle>
+            </svg>
+          </div>
+          <h2 class="error-title">Unable to load workspace</h2>
+          <p id="error-message" class="error-description">
+            The scratchpad could not be loaded for this workspace. Check the sidecar connection and try again.
+          </p>
+          <button id="error-retry-btn" class="btn btn-primary error-retry-btn" type="button">Retry</button>
+        </div>
+      </section>
+
       <section id="links-section" class="links-section" aria-label="Saved links">
         <div id="links-strip" class="links-strip">
           <div id="links-list" class="links-list"></div>
@@ -112,8 +129,8 @@
             </div>
           </div>
         </form>
-        <ul id="todos-list" class="todos-list"></ul>
-        <div id="todos-board-wrap" class="todos-board-wrap" hidden>
+        <ul id="todos-list" class="todos-list" role="tabpanel" aria-labelledby="todos-mode-list"></ul>
+        <div id="todos-board-wrap" class="todos-board-wrap" role="tabpanel" aria-labelledby="todos-mode-kanban" hidden>
           <div id="todos-lanes-drawer" class="kanban-lanes-drawer" hidden></div>
           <div id="todos-jump-pills" class="kanban-jump-pills"></div>
           <div id="todos-board" class="todos-board-track"></div>
@@ -184,7 +201,7 @@
 
         <div id="files-status" class="files-status" role="status" aria-live="polite" hidden></div>
         <div id="files-drop-hint" class="files-drop-hint" hidden>Drop files here to save</div>
-        <ul id="files-list" class="files-list"></ul>
+        <ul id="files-list" class="files-list" role="tabpanel" aria-labelledby="files-tab-project"></ul>
       </section>
 
       <section id="notes-section" class="notes-section" aria-label="Notes">
@@ -202,6 +219,7 @@
 
   <script src="/vendor/sidecar-ui.js"></script>
   <script src="/vendor/cm6-bundle.js"></script>
+  <script src="/vendor/board-schema.js"></script>
   <script src="/helpers.js"></script>
   <script src="/notes-editor.js"></script>
   <script src="/board.js"></script>

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
-import { startServer } from '../main.mjs';
+import { createApiRoutes, startServer } from '../main.mjs';
 
 function makeTempDir(prefix = 'agy-todo-server-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -222,6 +222,11 @@ test('standalone mode serves static assets and /preload.js with accurate MIME ty
       path: '/vendor/cm6-bundle.js',
       contentType: 'application/javascript; charset=utf-8',
       snippet: 'AGYCodeMirror',
+    },
+    {
+      path: '/vendor/board-schema.js',
+      contentType: 'application/javascript; charset=utf-8',
+      snippet: 'AGYTodoBoardSchema',
     },
     {
       path: '/notes-editor.js',
@@ -1359,6 +1364,54 @@ test('standalone mode compresses large responses with gzip and sets Vary: Accept
   assert.match(String(headers.vary || ''), /accept-encoding/i);
   const decompressed = gunzipSync(rawBody).toString('utf8');
   assert.ok(decompressed.includes('/api/scratchpad'));
+
+  // Verify every static route returns gzip + Vary: Accept-Encoding and identical uncompressed bytes
+  const staticPaths = [
+    '/',
+    '/styles.css',
+    '/app.js',
+    '/helpers.js',
+    '/notes-editor.js',
+    '/board.js',
+    '/vendor/sidecar-ui.js',
+    '/vendor/cm6-bundle.js',
+  ];
+  const rawGet = (path, reqHeaders = {}) =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest(
+        { hostname: '127.0.0.1', port: handle.port, path, method: 'GET', headers: reqHeaders },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () =>
+            resolve({
+              statusCode: res.statusCode,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            }),
+          );
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  for (const staticPath of staticPaths) {
+    const [plain, compressed] = await Promise.all([
+      rawGet(staticPath, { 'Accept-Encoding': 'identity' }),
+      rawGet(staticPath, { 'Accept-Encoding': 'gzip' }),
+    ]);
+    assert.equal(plain.statusCode, 200, `Expected 200 for plain ${staticPath}`);
+    assert.equal(plain.headers['content-encoding'], undefined);
+    assert.equal(compressed.statusCode, 200, `Expected 200 for gzip ${staticPath}`);
+    assert.equal(compressed.headers['content-encoding'], 'gzip');
+    assert.match(String(compressed.headers.vary || ''), /accept-encoding/i);
+    assert.deepEqual(
+      gunzipSync(compressed.body),
+      plain.body,
+      `Expected gzipped body to match plain bytes for ${staticPath}`,
+    );
+  }
 });
 
 for (const mode of ['standalone', 'sidecar_sdk']) {
@@ -1629,3 +1682,151 @@ for (const mode of ['standalone', 'sidecar_sdk']) {
     }
   });
 }
+
+test('GET /api/files runs listFiles() and getSettings() concurrently and returns the same JSON shape', async () => {
+  let listStarted = false;
+  let settingsStarted = false;
+  let releaseBoth;
+  const bothStarted = new Promise((resolve) => {
+    releaseBoth = resolve;
+  });
+  const checkBarrier = () => {
+    if (listStarted && settingsStarted) {
+      releaseBoth();
+    }
+  };
+
+  const mockFileStore = {
+    async listFiles(scope, _workspaceUri) {
+      listStarted = true;
+      checkBarrier();
+      await Promise.race([
+        bothStarted,
+        new Promise((_, reject) =>
+          setTimeout(
+            () => reject(new Error('GET /api/files waited for listFiles before getSettings')),
+            500,
+          ),
+        ),
+      ]);
+      return {
+        scope,
+        projectKey: 'abc123',
+        directory: '/tmp/files',
+        files: [
+          {
+            name: 'a.md',
+            size: 1,
+            updatedAt: '2026-01-01T00:00:00.000Z',
+            path: '/tmp/a.md',
+            scope,
+          },
+        ],
+      };
+    },
+    async getSettings() {
+      settingsStarted = true;
+      checkBarrier();
+      await Promise.race([
+        bothStarted,
+        new Promise((_, reject) =>
+          setTimeout(
+            () => reject(new Error('GET /api/files did not start getSettings concurrently')),
+            500,
+          ),
+        ),
+      ]);
+      return { defaultEditor: 'code', customEditorCommand: '' };
+    },
+  };
+
+  const routes = createApiRoutes({}, null, mockFileStore);
+  const getFilesRoute = routes.find((r) => r.method === 'GET' && r.path === '/api/files');
+  assert.ok(getFilesRoute);
+
+  const response = await getFilesRoute.handler({
+    scope: 'project',
+    workspaceUri: 'file:///repo',
+  });
+  assert.equal(response.status, 200);
+  const payload = JSON.parse(response.body);
+  assert.deepEqual(payload, {
+    scope: 'project',
+    projectKey: 'abc123',
+    directory: '/tmp/files',
+    files: [
+      {
+        name: 'a.md',
+        size: 1,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        path: '/tmp/a.md',
+        scope: 'project',
+      },
+    ],
+    settings: { defaultEditor: 'code', customEditorCommand: '' },
+  });
+});
+
+test('POST /api/files/save forwards includeListing and preserves default files array when omitted', async (t) => {
+  const root = makeTempDir('agy-todo-save-include-');
+  const dataDir = join(root, 'data');
+  const wsDir = join(root, 'repo');
+  mkdirSync(wsDir, { recursive: true });
+  const workspaceUri = pathToFileURL(wsDir).href;
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const handle = await startServer({ port: 0, dataDir });
+  t.after(() => handle.close());
+  const baseUrl = `http://127.0.0.1:${handle.port}`;
+
+  // Omitted includeListing defaults to true -> returns full files array
+  const resDefault = await postJson(
+    baseUrl,
+    '/api/files/save',
+    {
+      scope: 'project',
+      workspaceUri,
+      filename: 'first.txt',
+      content: 'hello',
+      encoding: 'utf8',
+    },
+    handle.uiToken,
+  );
+  assert.equal(resDefault.status, 200);
+  assert.equal(Array.isArray(resDefault.data.files), true);
+  assert.equal(resDefault.data.files.length, 1);
+
+  // includeListing: false omits files from response
+  const resSkipped = await postJson(
+    baseUrl,
+    '/api/files/save',
+    {
+      scope: 'project',
+      workspaceUri,
+      filename: 'second.txt',
+      content: 'world',
+      encoding: 'utf8',
+      includeListing: false,
+    },
+    handle.uiToken,
+  );
+  assert.equal(resSkipped.status, 200);
+  assert.equal(Object.hasOwn(resSkipped.data, 'files'), false);
+  assert.equal(resSkipped.data.savedFile.name, 'second.txt');
+
+  // Non-boolean includeListing returns 400
+  const resInvalid = await postJson(
+    baseUrl,
+    '/api/files/save',
+    {
+      scope: 'project',
+      workspaceUri,
+      filename: 'third.txt',
+      content: 'bad',
+      encoding: 'utf8',
+      includeListing: 'no',
+    },
+    handle.uiToken,
+  );
+  assert.equal(resInvalid.status, 400);
+});

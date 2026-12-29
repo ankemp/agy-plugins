@@ -4,12 +4,25 @@
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(root);
   } else {
-    root.AGYTodoHelpers = factory();
+    root.AGYTodoHelpers = factory(root);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (root) {
   'use strict';
+
+  const boardSchema = root && root.AGYTodoBoardSchema;
+  if (!boardSchema) {
+    throw new Error('AGYTodoBoardSchema must be loaded before helpers.js');
+  }
+  const {
+    DEFAULT_BOARD_LANES,
+    findDefaultLane,
+    findDoneLane,
+    isPlainObject,
+    getEffectiveBoard,
+    resolveTodoLaneId,
+  } = boardSchema;
 
   const HTML_ESCAPE_MAP = {
     '&': '&amp;',
@@ -50,114 +63,6 @@
     return { open, done };
   }
 
-  const DEFAULT_BOARD_LANES = Object.freeze([
-    Object.freeze({ id: 'lane_todo', title: 'To Do', role: 'default' }),
-    Object.freeze({ id: 'lane_in_progress', title: 'In Progress', role: 'active' }),
-    Object.freeze({ id: 'lane_review', title: 'Review', role: 'active' }),
-    Object.freeze({ id: 'lane_done', title: 'Done', role: 'done' }),
-  ]);
-
-  const VALID_LANE_ROLES = new Set(['default', 'active', 'done']);
-
-  function isPlainObject(value) {
-    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-  }
-
-  function cloneDefaultLanes() {
-    return DEFAULT_BOARD_LANES.map((lane) => ({
-      id: lane.id,
-      title: lane.title,
-      role: lane.role,
-    }));
-  }
-
-  function findDefaultLane(lanes) {
-    return (
-      lanes.find((lane) => lane.role === 'default') ||
-      lanes.find((lane) => lane.role !== 'done') ||
-      lanes[0]
-    );
-  }
-
-  function findDoneLane(lanes) {
-    return lanes.find((lane) => lane.role === 'done') || null;
-  }
-
-  /**
-   * Returns a sanitized, non-mutating board configuration for a scratchpad.
-   * Falls back to `mode: 'list'` and `DEFAULT_BOARD_LANES` when `board` is absent or invalid.
-   * @param {unknown} scratchpad
-   * @returns {{ mode: 'list' | 'kanban', lanes: Array<{ id: string, title: string, role: string }> }}
-   */
-  function getEffectiveBoard(scratchpad) {
-    const rawBoard =
-      isPlainObject(scratchpad) && isPlainObject(scratchpad.board) ? scratchpad.board : null;
-    if (!rawBoard) {
-      return { mode: 'list', lanes: cloneDefaultLanes() };
-    }
-    const mode = rawBoard.mode === 'kanban' ? 'kanban' : 'list';
-    let lanes = [];
-    if (Array.isArray(rawBoard.lanes)) {
-      const seenIds = new Set();
-      let seenDefault = false;
-      let seenDone = false;
-      for (const entry of rawBoard.lanes) {
-        if (!isPlainObject(entry)) {
-          continue;
-        }
-        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
-        const title = typeof entry.title === 'string' ? entry.title.trim() : '';
-        if (!id || !title || seenIds.has(id)) {
-          continue;
-        }
-        let role = VALID_LANE_ROLES.has(entry.role) ? entry.role : 'active';
-        if (role === 'default') {
-          if (seenDefault) {
-            role = 'active';
-          } else {
-            seenDefault = true;
-          }
-        } else if (role === 'done') {
-          if (seenDone) {
-            role = 'active';
-          } else {
-            seenDone = true;
-          }
-        }
-        seenIds.add(id);
-        lanes.push({ id, title, role });
-      }
-    }
-    if (lanes.length === 0) {
-      lanes = cloneDefaultLanes();
-    } else if (!lanes.some((lane) => lane.role === 'default')) {
-      const fallbackDefault = lanes.find((lane) => lane.role !== 'done') || lanes[0];
-      fallbackDefault.role = 'default';
-    }
-    return { mode, lanes };
-  }
-
-  /**
-   * Resolves a todo's effective lane ID: exact match on `todo.laneId`,
-   * else the `done` lane when `todo.done` is truthy, else the `default`/first lane.
-   * @param {{ laneId?: string, done?: boolean }} todo
-   * @param {Array<{ id: string, role?: string }>} lanes
-   * @returns {string}
-   */
-  function resolveTodoLaneId(todo, lanes) {
-    const laneList = Array.isArray(lanes) && lanes.length > 0 ? lanes : DEFAULT_BOARD_LANES;
-    if (todo && typeof todo.laneId === 'string' && laneList.some((l) => l.id === todo.laneId)) {
-      return todo.laneId;
-    }
-    if (todo && todo.done) {
-      const doneLane = findDoneLane(laneList);
-      if (doneLane) {
-        return doneLane.id;
-      }
-    }
-    return findDefaultLane(laneList).id;
-  }
-
   /**
    * Groups todos into a plain object keyed by lane ID, sorted by numeric `order` ascending
    * and then original array index.
@@ -168,16 +73,28 @@
   function groupTodosByLane(todos, lanes) {
     const laneList = Array.isArray(lanes) && lanes.length > 0 ? lanes : DEFAULT_BOARD_LANES;
     const buckets = Object.create(null);
+    const laneIds = new Set();
     for (const lane of laneList) {
       buckets[lane.id] = [];
+      laneIds.add(lane.id);
     }
+    const doneLane = findDoneLane(laneList);
+    const doneLaneId = doneLane ? doneLane.id : null;
+    const defaultLaneId = findDefaultLane(laneList).id;
     const list = Array.isArray(todos) ? todos : [];
     for (let i = 0; i < list.length; i += 1) {
       const todo = list[i];
       if (!todo) {
         continue;
       }
-      const laneId = resolveTodoLaneId(todo, laneList);
+      let laneId;
+      if (typeof todo.laneId === 'string' && laneIds.has(todo.laneId)) {
+        laneId = todo.laneId;
+      } else if (todo.done && doneLaneId !== null) {
+        laneId = doneLaneId;
+      } else {
+        laneId = defaultLaneId;
+      }
       if (buckets[laneId]) {
         buckets[laneId].push({ todo, index: i });
       }
@@ -245,6 +162,9 @@
     return out;
   }
 
+  const STRIP_MARKDOWN_CACHE_LIMIT = 1000;
+  const stripMarkdownCache = new Map();
+
   /**
    * Strips common Markdown syntax into clean single-line plain text for compact previews.
    * @param {unknown} markdown
@@ -253,6 +173,13 @@
   function stripMarkdownPreview(markdown) {
     if (typeof markdown !== 'string') {
       return '';
+    }
+    if (markdown === '') {
+      return '';
+    }
+    const cached = stripMarkdownCache.get(markdown);
+    if (cached !== undefined) {
+      return cached;
     }
     const MAX_PREVIEW_INPUT = 4000;
     const sample =
@@ -287,7 +214,13 @@
     text = text.replace(/~~([^~\n]+)~~/g, '$1');
     text = text.replace(/(^|[^\w*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?=[^\w*]|$)/g, '$1$2');
     text = text.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1$2');
-    return text.replace(/\s+/g, ' ').trim();
+    const result = text.replace(/\s+/g, ' ').trim();
+    if (stripMarkdownCache.size >= STRIP_MARKDOWN_CACHE_LIMIT) {
+      const oldestKey = stripMarkdownCache.keys().next().value;
+      stripMarkdownCache.delete(oldestKey);
+    }
+    stripMarkdownCache.set(markdown, result);
+    return result;
   }
 
   function appendTodoMarkdownLines(lines, todo) {
@@ -672,6 +605,189 @@
     return 'file:///' + encodedSegments.join('/');
   }
 
+  /**
+   * Collects visible, enabled, keyboard-tabbable descendants inside `container` in DOM order.
+   * Works in both real browser DOMs and lightweight mock DOM trees without relying on
+   * complex CSS selectors.
+   * @param {Element | null | undefined} container
+   * @returns {Array<Element>}
+   */
+  function getFocusableElements(container) {
+    if (!container?.children) {
+      return [];
+    }
+    const view = container.ownerDocument?.defaultView || null;
+    const getComputed =
+      typeof view?.getComputedStyle === 'function'
+        ? (el) => {
+            try {
+              return view.getComputedStyle(el);
+            } catch {
+              return null;
+            }
+          }
+        : null;
+
+    const results = [];
+
+    function getAttr(el, name) {
+      return typeof el.getAttribute === 'function' ? el.getAttribute(name) : null;
+    }
+
+    function hasAttr(el, name) {
+      return typeof el.hasAttribute === 'function'
+        ? el.hasAttribute(name)
+        : getAttr(el, name) !== null;
+    }
+
+    function isSubtreeHiddenOrInert(el) {
+      if (el.hidden === true || hasAttr(el, 'hidden')) {
+        return true;
+      }
+      if (el.inert === true || hasAttr(el, 'inert')) {
+        return true;
+      }
+      if (getAttr(el, 'aria-disabled') === 'true') {
+        return true;
+      }
+      if (el.style?.display === 'none') {
+        return true;
+      }
+      if (getComputed) {
+        const cs = getComputed(el);
+        if (cs?.display === 'none') {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function isElementTabbable(el) {
+      if (el.disabled === true || hasAttr(el, 'disabled')) {
+        return false;
+      }
+      if (el.style?.visibility === 'hidden') {
+        return false;
+      }
+      if (getComputed) {
+        const cs = getComputed(el);
+        if (cs?.visibility === 'hidden') {
+          return false;
+        }
+      }
+
+      const tabIndexAttr = getAttr(el, 'tabindex');
+      if (tabIndexAttr !== null) {
+        const parsed = Number.parseInt(tabIndexAttr, 10);
+        return !Number.isNaN(parsed) && parsed >= 0;
+      }
+
+      const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+      if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') {
+        return true;
+      }
+      if (tag === 'INPUT') {
+        const type = String(el.type || getAttr(el, 'type') || '').toLowerCase();
+        return type !== 'hidden';
+      }
+      if (tag === 'A' || tag === 'AREA') {
+        return hasAttr(el, 'href') || Boolean(el.href);
+      }
+      const contentEditable = getAttr(el, 'contenteditable');
+      if (contentEditable === '' || contentEditable === 'true' || el.isContentEditable === true) {
+        return true;
+      }
+      return false;
+    }
+
+    function walk(node) {
+      const children = node.children;
+      if (!children) {
+        return;
+      }
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (!child || isSubtreeHiddenOrInert(child)) {
+          continue;
+        }
+        if (isElementTabbable(child)) {
+          results.push(child);
+        }
+        walk(child);
+      }
+    }
+
+    walk(container);
+    return results;
+  }
+
+  /**
+   * Handles `Tab` and `Shift+Tab` inside a modal dialog container to keep focus trapped.
+   * When no enabled focusable descendants exist (e.g. while busy), prevents escape and
+   * focuses `container` (which should have `tabindex="-1"`).
+   * @param {Element | null | undefined} container
+   * @param {KeyboardEvent | null | undefined} event
+   * @param {Document | null | undefined} [doc]
+   * @returns {boolean} True when the Tab event was intercepted and handled.
+   */
+  function trapModalFocus(container, event, doc) {
+    if (!container || !event || event.key !== 'Tab') {
+      return false;
+    }
+    const focusables = getFocusableElements(container);
+    const ownerDoc =
+      doc || container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const active = ownerDoc ? ownerDoc.activeElement : null;
+
+    if (focusables.length === 0) {
+      if (typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      if (typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+      }
+      if (typeof container.focus === 'function') {
+        container.focus();
+      }
+      return true;
+    }
+
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const currentIndex = focusables.indexOf(active);
+
+    if (event.shiftKey) {
+      if (currentIndex <= 0) {
+        if (typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        if (typeof event.stopPropagation === 'function') {
+          event.stopPropagation();
+        }
+        if (typeof last.focus === 'function') {
+          last.focus();
+        }
+        return true;
+      }
+      return false;
+    }
+
+    if (currentIndex === -1 || currentIndex === focusables.length - 1) {
+      if (typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      if (typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+      }
+      if (typeof first.focus === 'function') {
+        first.focus();
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   return {
     escapeHtml,
     partitionTodos,
@@ -691,5 +807,7 @@
     haveFilesListChanged,
     scratchpadRenderSignature,
     filePathToUri,
+    getFocusableElements,
+    trapModalFocus,
   };
 });

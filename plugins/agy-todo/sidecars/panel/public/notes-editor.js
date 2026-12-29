@@ -76,9 +76,9 @@
       }
       if (typeof __dirname === 'string') {
         try {
-          var fs = require('fs');
-          var path = require('path');
-          var vm = require('vm');
+          var fs = require('node:fs');
+          var path = require('node:path');
+          var vm = require('node:vm');
           var bundlePath = path.join(__dirname, 'vendor', 'cm6-bundle.js');
           if (!fs.existsSync(bundlePath)) {
             bundlePath = path.join(
@@ -125,7 +125,7 @@
     }
     if (typeof require === 'function') {
       try {
-        var urlMod = require('url');
+        var urlMod = require('node:url');
         if (urlMod && typeof urlMod.URL === 'function') {
           return urlMod.URL;
         }
@@ -874,7 +874,7 @@
             return;
           }
 
-          if (name.indexOf('ATXHeading') === 0 && name.length === 11) {
+          if (name.startsWith('ATXHeading') && name.length === 11) {
             var level = name.charAt(10);
             if (level >= '1' && level <= '6') {
               addHeadingSpecs(state, nodeRef.node, level, hasFocus, specs, addLineSpec);
@@ -1268,9 +1268,9 @@
           lead % 2 === 1 &&
           trail % 2 === 1 &&
           lead + trail <= selected.length &&
-          selected.slice(lead, selected.length - trail).indexOf('*') === -1;
+          !selected.slice(lead, selected.length - trail).includes('*');
       } else {
-        canUnwrapInside = selected.slice(mLen, selected.length - mLen).indexOf(marker) === -1;
+        canUnwrapInside = !selected.slice(mLen, selected.length - mLen).includes(marker);
       }
 
       if (canUnwrapInside) {
@@ -1362,7 +1362,7 @@
       to > state.doc.length ||
       from >= to ||
       typeof text !== 'string' ||
-      !Object.prototype.hasOwnProperty.call(DELIMITER_PAIRS, text)
+      !Object.hasOwn(DELIMITER_PAIRS, text)
     ) {
       return null;
     }
@@ -1436,9 +1436,21 @@
     if (!event || event.altKey || event.shiftKey) {
       return false;
     }
+    var platform = null;
+    if (typeof navigator !== 'undefined' && navigator) {
+      if (
+        navigator.userAgentData &&
+        typeof navigator.userAgentData.platform === 'string' &&
+        navigator.userAgentData.platform.length > 0
+      ) {
+        platform = navigator.userAgentData.platform;
+      } else if (typeof navigator.platform === 'string') {
+        platform = navigator.platform;
+      }
+    }
     var hasMod;
-    if (typeof navigator !== 'undefined' && typeof navigator.platform === 'string') {
-      var isMac = /Mac|iPod|iPhone|iPad/i.test(navigator.platform);
+    if (platform !== null) {
+      var isMac = /Mac|iPod|iPhone|iPad/i.test(platform);
       hasMod = isMac
         ? Boolean(event.metaKey) && !event.ctrlKey
         : Boolean(event.ctrlKey) && !event.metaKey;
@@ -1449,9 +1461,7 @@
       return false;
     }
     var key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
-    return (
-      Object.prototype.hasOwnProperty.call(CLAIMED_MOD_KEYS, key) || event.code === 'Backquote'
-    );
+    return Object.hasOwn(CLAIMED_MOD_KEYS, key) || event.code === 'Backquote';
   }
 
   function makeCommandHandler(resolvedCm, computeFn) {

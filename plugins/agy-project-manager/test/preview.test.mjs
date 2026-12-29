@@ -13,6 +13,35 @@ import {
 const TEST_DIR = import.meta.dirname;
 const REPO_ROOT = path.resolve(TEST_DIR, '../../..');
 const BUILT_APP_HTML_PATH = path.join(REPO_ROOT, 'dist/plugins/agy-project-manager/ui/app.html');
+const UI_STYLES_PATH = path.join(REPO_ROOT, 'plugins/agy-project-manager/src/ui/styles.css');
+const UI_APP_PATH = path.join(REPO_ROOT, 'plugins/agy-project-manager/src/ui/app.js');
+
+function toFallbackVarName(hostVar) {
+  if (hostVar === '--font-sans') return '--pm-font-sans';
+  if (hostVar.startsWith('--color-background-')) {
+    return `--pm-bg-${hostVar.slice('--color-background-'.length)}`;
+  }
+  if (hostVar.startsWith('--color-text-')) {
+    return `--pm-text-${hostVar.slice('--color-text-'.length)}`;
+  }
+  if (hostVar.startsWith('--color-border-')) {
+    return `--pm-border-${hostVar.slice('--color-border-'.length)}`;
+  }
+  if (hostVar.startsWith('--color-ring-')) {
+    return `--pm-ring-${hostVar.slice('--color-ring-'.length)}`;
+  }
+  throw new Error(`Unexpected host variable: ${hostVar}`);
+}
+
+function parseCssVarBlock(css, selectorPattern) {
+  const match = css.match(selectorPattern);
+  assert.ok(match, `expected CSS block matching ${selectorPattern}`);
+  const vars = {};
+  for (const decl of match[1].matchAll(/(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);/g)) {
+    vars[decl[1].trim()] = decl[2].trim();
+  }
+  return vars;
+}
 
 const EXPECTED_HOST_THEME_KEYS = [
   '--color-background-primary',
@@ -135,6 +164,60 @@ describe('agy-project-manager preview fixture & theme contract', () => {
         assert.ok(vars[key].length > 0, `empty value for ${theme}.${key}`);
       }
     }
+  });
+
+  it('styles.css defines all 31 light/dark --pm-* fallbacks, binds all 31 host tokens, and avoids sidecar tokens', () => {
+    const css = fs.readFileSync(UI_STYLES_PATH, 'utf8');
+    const lightFallbacks = parseCssVarBlock(css, /:root\s*\{([^}]*)\}/);
+    const darkFallbacks = parseCssVarBlock(css, /:root\[data-theme="dark"\]\s*\{([^}]*)\}/);
+
+    assert.ok(
+      typeof lightFallbacks['--pm-font-mono'] === 'string' &&
+        lightFallbacks['--pm-font-mono'].length > 0,
+      'expected --pm-font-mono fallback in :root',
+    );
+
+    for (const hostVar of EXPECTED_HOST_THEME_KEYS) {
+      const pmVar = toFallbackVarName(hostVar);
+      assert.equal(
+        lightFallbacks[pmVar],
+        HOST_THEME_VARS.light[hostVar],
+        `light fallback ${pmVar} should match HOST_THEME_VARS.light[${hostVar}]`,
+      );
+      if (hostVar !== '--font-sans') {
+        assert.equal(
+          darkFallbacks[pmVar],
+          HOST_THEME_VARS.dark[hostVar],
+          `dark fallback ${pmVar} should match HOST_THEME_VARS.dark[${hostVar}]`,
+        );
+      }
+      const bindingPattern = new RegExp(
+        `var\\(\\s*${hostVar}\\s*,\\s*var\\(\\s*${pmVar}\\s*\\)\\s*\\)`,
+      );
+      assert.match(
+        css,
+        bindingPattern,
+        `expected styles.css to bind ${hostVar} with ${pmVar} fallback`,
+      );
+    }
+
+    assert.doesNotMatch(
+      css,
+      /var\(\s*--(background|card|foreground|ui-[a-z0-9-]+)\b/,
+      'styles.css must not bind sidecar host tokens or --ui-* variables',
+    );
+  });
+
+  it('app.js registers app.ontoolcancelled before await app.connect()', () => {
+    const appSource = fs.readFileSync(UI_APP_PATH, 'utf8');
+    const cancelledIdx = appSource.indexOf('app.ontoolcancelled =');
+    const connectIdx = appSource.indexOf('await app.connect()');
+    assert.ok(cancelledIdx !== -1, 'expected app.ontoolcancelled registration in app.js');
+    assert.ok(connectIdx !== -1, 'expected await app.connect() in app.js');
+    assert.ok(
+      cancelledIdx < connectIdx,
+      'app.ontoolcancelled must be registered before await app.connect()',
+    );
   });
 });
 
@@ -491,6 +574,7 @@ describe('agy-project-manager preview HTTP server', () => {
       assert.ok(hostHtml.includes('src="/app.html"'));
       assert.ok(hostHtml.includes('/__preview/rpc'));
       assert.ok(hostHtml.includes('ui/notifications/host-context-changed'));
+      assert.ok(hostHtml.includes('ui/notifications/tool-cancelled'));
 
       const appRes = await fetch(`http://127.0.0.1:${preview.port}/app.html`);
       assert.equal(appRes.status, 200);

@@ -590,7 +590,7 @@ test('purgeArchivedConversations reuses conv.diskBytes on clean disk fallback an
     }
 
     // 1. Clean disk fallback: brain/c-clean should be walked only once (during loadProjectConversations)
-    const cleanBrainDir = path.join(sandbox.rootDir, 'brain', 'c-clean');
+    const cleanBrainDir = await fs.realpath(path.join(sandbox.rootDir, 'brain', 'c-clean'));
     let cleanBrainReaddirCalls = 0;
     const origReaddir = fs.readdir.bind(fs);
     t.mock.method(fs, 'readdir', async (targetPath, options) => {
@@ -724,10 +724,10 @@ test('purgeArchivedConversations never walks brain/ directories of excluded conv
       await fs.writeFile(path.join(brainDir, 'artifact.md'), Buffer.alloc(256));
     }
 
-    const excludedBrainDirs = [
-      path.join(sandbox.rootDir, 'brain', 'c-excluded-recent'),
-      path.join(sandbox.rootDir, 'brain', 'c-excluded-running'),
-    ];
+    const excludedBrainDirs = await Promise.all([
+      fs.realpath(path.join(sandbox.rootDir, 'brain', 'c-excluded-recent')),
+      fs.realpath(path.join(sandbox.rootDir, 'brain', 'c-excluded-running')),
+    ]);
     const touchedExcludedPaths = [];
 
     const origReaddir = fs.readdir.bind(fs);

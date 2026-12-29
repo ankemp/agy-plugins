@@ -4,7 +4,6 @@ import {
   DEFAULT_SCREENSHOT_DIMENSIONS,
   PLUGIN_ORDER,
   SCREENSHOT_DIMENSIONS,
-  getInstallCommand,
   getOrderedPlugins,
   getScreenshotDimensions,
   getScreenshotSrc,
@@ -16,13 +15,13 @@ function makePlugin(name: string, overrides: Partial<CatalogPlugin> = {}): Catal
   return {
     name,
     displayName: name,
-    version: '1.0.0',
+    version: '1.1.0',
     description: `${name} description`,
-    zipUrl: `https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/${name}-v1.0.0.zip`,
+    zipUrl: `https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/${name}-v1.1.0.zip`,
     sha256: SAMPLE_SHA,
-    archiveName: `${name}-v1.0.0.zip`,
+    archiveName: `${name}-v1.1.0.zip`,
     installCommand: `precomputed ${name}`,
-    logoDataUri: 'data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E',
+    logoUrl: `/agy-plugins/assets/${name}-logo.png`,
     author: 'ankemp',
     suggestedPrompts: [],
     ...overrides,
@@ -50,33 +49,6 @@ describe('catalog helpers', () => {
 
     // Does not mutate input array
     expect(shuffled[0]?.name).toBe('agy-project-manager');
-  });
-
-  it('returns precomputed installCommand when present', () => {
-    const plugin = makePlugin('agy-todo', {
-      installCommand: 'echo custom-install',
-    });
-
-    expect(getInstallCommand(plugin)).toBe('echo custom-install');
-  });
-
-  it('formats the 4-line flat-archive CLI install command when installCommand is omitted', () => {
-    const cmd = getInstallCommand({
-      name: 'agy-review-board',
-      zipUrl:
-        'https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-review-board-v0.4.0.zip',
-      sha256: SAMPLE_SHA,
-      archiveName: 'agy-review-board-v0.4.0.zip',
-    });
-
-    expect(cmd).toBe(
-      [
-        'curl -fLO https://github.com/ankemp/agy-plugins/releases/download/v0.1.0/agy-review-board-v0.4.0.zip',
-        `echo "${SAMPLE_SHA}  agy-review-board-v0.4.0.zip" | shasum -a 256 -c -`,
-        'unzip -q agy-review-board-v0.4.0.zip -d ./agy-review-board',
-        'agy plugin install ./agy-review-board',
-      ].join('\n'),
-    );
   });
 
   it('builds subpath-safe screenshot URLs preserving the configured base path', () => {

@@ -925,13 +925,13 @@ test('getFullState and direct scanCruft scale fs.realpath linearly O(R + W) inst
   const small = await measureScale(10, 20);
   const large = await measureScale(30, 60);
 
-  // Expected O(R + 2W): at (10, 20) -> 50; at (30, 60) -> 150 (vs quadratic 240 -> 1,920)
+  // Expected O(R + 3W): R repo realpaths + W cruft env realpaths + W async containment realpaths + W parent repo realpaths (vs quadratic 240 -> 1,920)
   assert.ok(
-    small.fullStateCalls <= 10 + 2 * 20 + 5,
+    small.fullStateCalls <= 10 + 3 * 20 + 5,
     `expected O(R + W) realpath calls at (10, 20), got ${small.fullStateCalls}`,
   );
   assert.ok(
-    large.fullStateCalls <= 30 + 2 * 60 + 5,
+    large.fullStateCalls <= 30 + 3 * 60 + 5,
     `expected O(R + W) realpath calls at (30, 60), got ${large.fullStateCalls}`,
   );
   assert.ok(
@@ -940,11 +940,11 @@ test('getFullState and direct scanCruft scale fs.realpath linearly O(R + W) inst
   );
 
   assert.ok(
-    small.directCruftCalls <= 10 + 2 * 20 + 5,
+    small.directCruftCalls <= 10 + 3 * 20 + 5,
     `expected O(R + W) realpath calls in direct scanCruft at (10, 20), got ${small.directCruftCalls}`,
   );
   assert.ok(
-    large.directCruftCalls <= 30 + 2 * 60 + 5,
+    large.directCruftCalls <= 30 + 3 * 60 + 5,
     `expected O(R + W) realpath calls in direct scanCruft at (30, 60), got ${large.directCruftCalls}`,
   );
   assert.ok(

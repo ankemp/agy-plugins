@@ -25,7 +25,6 @@ import {
   ValidationError,
   createStore,
   normalizeLinkUrl,
-  resolveProject,
   resolveProjectAsync,
 } from '../store.mjs';
 
@@ -46,7 +45,7 @@ function git(cwd, args) {
   });
 }
 
-test('1. Git worktree canonicalization maps main repo, worktree root, and nested subdir to same projectKey', (t) => {
+test('1. Git worktree canonicalization maps main repo, worktree root, and nested subdir to same projectKey', async (t) => {
   const root = makeTempDir('agy-todo-wt-');
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
@@ -64,9 +63,9 @@ test('1. Git worktree canonicalization maps main repo, worktree root, and nested
   mkdirSync(nestedDir, { recursive: true });
 
   const realMain = realpathSync(mainRepo);
-  const fromMain = resolveProject(pathToFileURL(mainRepo).href);
-  const fromWt = resolveProject(pathToFileURL(wtDir).href);
-  const fromNested = resolveProject(pathToFileURL(nestedDir).href);
+  const fromMain = await resolveProjectAsync(pathToFileURL(mainRepo).href);
+  const fromWt = await resolveProjectAsync(pathToFileURL(wtDir).href);
+  const fromNested = await resolveProjectAsync(pathToFileURL(nestedDir).href);
 
   assert.equal(fromMain.canonicalPath, realMain);
   assert.equal(fromWt.canonicalPath, realMain);
@@ -77,20 +76,20 @@ test('1. Git worktree canonicalization maps main repo, worktree root, and nested
   assert.match(fromMain.projectKey, /^[0-9a-f]{16}$/);
 });
 
-test('2. Encoded file:// URIs decode spaces/UTF-8 and empty workspaceInput throws ValidationError', (t) => {
+test('2. Encoded file:// URIs decode spaces/UTF-8 and empty workspaceInput throws ValidationError', async (t) => {
   const root = makeTempDir('agy-todo-uri-');
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
   const unicodeDir = join(root, 'My Proj café');
   mkdirSync(unicodeDir, { recursive: true });
 
-  const resolved = resolveProject(pathToFileURL(unicodeDir).href);
+  const resolved = await resolveProjectAsync(pathToFileURL(unicodeDir).href);
   assert.equal(resolved.canonicalPath, realpathSync(unicodeDir));
   assert.equal(resolved.displayName, 'My Proj café');
 
   for (const invalid of ['', '   ', null, undefined]) {
-    assert.throws(
-      () => resolveProject(invalid),
+    await assert.rejects(
+      () => resolveProjectAsync(invalid),
       (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
     );
   }
@@ -136,7 +135,7 @@ test('4. Read-before-write returns empty scratchpad without touching disk, and C
   const store = createStore({ dataDir });
   assert.equal(store.dataDir, dataDir);
 
-  const info = store.resolveProject(workspaceUri);
+  const info = await store.resolveProjectAsync(workspaceUri);
   const projectFile = join(dataDir, 'projects', `${info.projectKey}.json`);
   const indexFile = join(dataDir, 'index.json');
 
@@ -197,7 +196,7 @@ test('4. Read-before-write returns empty scratchpad without touching disk, and C
   const index = JSON.parse(readFileSync(indexFile, 'utf8'));
   assert.equal(index[info.projectKey].canonicalPath, info.canonicalPath);
   assert.equal(index[info.projectKey].displayName, info.displayName);
-  assert.equal(index[info.projectKey].updatedAt, afterNotes.updatedAt);
+  assert.equal(index[info.projectKey].updatedAt, afterLink.updatedAt);
 
   // Unknown todo/link IDs throw NotFoundError
   await assert.rejects(
@@ -257,7 +256,7 @@ test('6. Corrupt JSON file is quarantined and getScratchpad returns a fresh empt
   mkdirSync(projectsDir, { recursive: true });
 
   const uri = pathToFileURL(workspaceDir).href;
-  const info = resolveProject(uri);
+  const info = await resolveProjectAsync(uri);
   const corruptTarget = join(projectsDir, `${info.projectKey}.json`);
   writeFileSync(corruptTarget, '{truncated', 'utf8');
 
@@ -303,7 +302,7 @@ test('7. Two independent createStore instances serialize writes via file lock wi
   const texts = pad.todos.map((item) => item.text).sort();
   assert.deepEqual(texts, ['From A1', 'From A2', 'From B1', 'From B2']);
 
-  const info = resolveProject(projectDir);
+  const info = await resolveProjectAsync(projectDir);
   assert.equal(existsSync(join(dataDir, 'projects', `${info.projectKey}.json.lock`)), false);
   assert.equal(existsSync(join(dataDir, 'index.json.lock')), false);
 });
@@ -317,7 +316,7 @@ test('8. Stale lockfiles are evicted and cleaned up during mutations', async (t)
   mkdirSync(projectDir, { recursive: true });
   mkdirSync(projectsDir, { recursive: true });
 
-  const info = resolveProject(projectDir);
+  const info = await resolveProjectAsync(projectDir);
   const staleLock = join(projectsDir, `${info.projectKey}.json.lock`);
   writeFileSync(staleLock, 'stale', 'utf8');
   const oldDate = new Date(Date.now() - 60_000);
@@ -330,7 +329,7 @@ test('8. Stale lockfiles are evicted and cleaned up during mutations', async (t)
   assert.equal(existsSync(staleLock), false);
 });
 
-test('9. resolveProjectAsync matches resolveProject for linked worktrees, nested subdirs, files, and ValidationError cases', async (t) => {
+test('9. resolveProjectAsync resolves linked worktrees, nested subdirs, files, and ValidationError cases', async (t) => {
   clearGitRepoRootCache();
   const root = makeTempDir('agy-todo-async-wt-');
   t.after(() => {
@@ -352,13 +351,18 @@ test('9. resolveProjectAsync matches resolveProject for linked worktrees, nested
   const nestedDir = join(wtDir, 'src', 'nested');
   mkdirSync(nestedDir, { recursive: true });
 
+  const realMain = realpathSync(mainRepo);
+  const expected = await resolveProjectAsync(pathToFileURL(mainRepo).href);
+  assert.equal(expected.canonicalPath, realMain);
+  assert.equal(expected.displayName, 'main-repo');
+  assert.match(expected.projectKey, /^[0-9a-f]{16}$/);
+
   for (const input of [
-    pathToFileURL(mainRepo).href,
     pathToFileURL(wtDir).href,
     pathToFileURL(nestedDir).href,
     pathToFileURL(readmePath).href,
   ]) {
-    assert.deepEqual(await resolveProjectAsync(input), resolveProject(input));
+    assert.deepEqual(await resolveProjectAsync(input), expected);
   }
 
   for (const invalid of ['', '   ', null, undefined, 'http://example.com/repo']) {
@@ -431,7 +435,7 @@ test('11. Untouched v1 isolation: getScratchpad, addTodo, and toggleTodo omit bo
   const uri = pathToFileURL(workspaceDir).href;
 
   const store = createStore({ dataDir });
-  const info = store.resolveProject(uri);
+  const info = await store.resolveProjectAsync(uri);
   const projectFile = join(dataDir, 'projects', `${info.projectKey}.json`);
 
   const empty = await store.getScratchpad(uri);
@@ -501,7 +505,7 @@ test('12. Lazy materialization seeds DEFAULT_BOARD_LANES and round-trips additiv
   await store1.updateTodo(uri, idOpen1, { description: '  Markdown details  ' });
   await store1.toggleTodo(uri, idOpen1, true);
 
-  const info = store1.resolveProject(uri);
+  const info = await store1.resolveProjectAsync(uri);
   const persisted = JSON.parse(
     readFileSync(join(dataDir, 'projects', `${info.projectKey}.json`), 'utf8'),
   );
@@ -533,7 +537,7 @@ test('13. Lane-targeted mutations materialize mode: list, enforce partial-patch 
     () => store.addTodo(uri, 'Bad lane', { lane: 'Nope' }),
     (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
   );
-  const info = store.resolveProject(uri);
+  const info = await store.resolveProjectAsync(uri);
   assert.equal(existsSync(join(dataDir, 'projects', `${info.projectKey}.json`)), false);
 
   // addTodo with lane keeps board.mode === 'list', resolves laneId over lane
@@ -996,7 +1000,7 @@ test('18. hardened board invariants: 1-lane setDoneLane, 2-lane deleteLane promo
   const uri = pathToFileURL(workspaceDir).href;
 
   const store = createStore({ dataDir });
-  const { projectKey } = store.resolveProject(uri);
+  const { projectKey } = await store.resolveProjectAsync(uri);
   const projectFile = join(dataDir, 'projects', `${projectKey}.json`);
 
   // (1) 1-lane board setDoneLane rejects with ValidationError leaving open todo done === false & lane role === 'default'
@@ -1107,4 +1111,129 @@ test('18. hardened board invariants: 1-lane setDoneLane, 2-lane deleteLane promo
     false,
   );
   assert.equal(loaded.board.lanes.length, 3);
+});
+
+test('14. Repeat writes skip index.json rewrites and mutateProject releases project lock before index registration', async (t) => {
+  const root = makeTempDir('agy-todo-index-reg-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const ws1 = join(root, 'ws-one');
+  const ws2 = join(root, 'ws-two');
+  const dataDir = join(root, 'data');
+  mkdirSync(ws1, { recursive: true });
+  mkdirSync(ws2, { recursive: true });
+  const uri1 = pathToFileURL(ws1).href;
+  const uri2 = pathToFileURL(ws2).href;
+
+  const store = createStore({ dataDir });
+  const info1 = await store.resolveProjectAsync(uri1);
+  const info2 = await store.resolveProjectAsync(uri2);
+  const indexFile = join(dataDir, 'index.json');
+  const indexLock = `${indexFile}.lock`;
+  const proj2File = join(dataDir, 'projects', `${info2.projectKey}.json`);
+  const proj2Lock = `${proj2File}.lock`;
+
+  // Seed corrupt index.json to verify quarantine still runs on first project registration
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(indexFile, '{not valid json', 'utf8');
+
+  const first = await store.saveNotes(uri1, 'first write');
+  assert.equal(existsSync(indexFile), true);
+  const quarantined = readdirSync(dataDir).filter((name) => name.startsWith('index.corrupt.'));
+  assert.equal(quarantined.length, 1);
+
+  const indexBefore = readFileSync(indexFile, 'utf8');
+  const parsedBefore = JSON.parse(indexBefore);
+  assert.equal(parsedBefore[info1.projectKey].canonicalPath, info1.canonicalPath);
+  assert.equal(parsedBefore[info1.projectKey].displayName, info1.displayName);
+  assert.equal(parsedBefore[info1.projectKey].updatedAt, first.updatedAt);
+
+  // Hold index.json.lock externally: repeat saveNotes on registered ws1 must succeed
+  // immediately without touching index.json.lock or rewriting index.json.
+  writeFileSync(indexLock, String(process.pid), { flag: 'wx' });
+  try {
+    const second = await store.saveNotes(uri1, 'second write');
+    assert.equal(second.notes, 'second write');
+    const third = await store.saveNotes(uri1, 'third write');
+    assert.equal(third.notes, 'third write');
+    assert.equal(readFileSync(indexFile, 'utf8'), indexBefore);
+
+    // For an unregistered workspace (ws2), mutateProject writes <projectKey>.json and
+    // releases <projectKey>.json.lock BEFORE waiting on index.json.lock.
+    const ws2Promise = store.saveNotes(uri2, 'ws2 initial');
+    const deadline = Date.now() + 2000;
+    while ((!existsSync(proj2File) || existsSync(proj2Lock)) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(
+      existsSync(proj2File),
+      true,
+      'Expected ws2 project file written while index lock held',
+    );
+    assert.equal(
+      existsSync(proj2Lock),
+      false,
+      'Expected ws2 project lock released before index lock',
+    );
+
+    // Release index.json.lock so ws2 registration completes cleanly
+    rmSync(indexLock, { force: true });
+    await ws2Promise;
+  } finally {
+    rmSync(indexLock, { force: true });
+  }
+
+  const indexAfter = JSON.parse(readFileSync(indexFile, 'utf8'));
+  assert.equal(indexAfter[info2.projectKey].canonicalPath, info2.canonicalPath);
+  assert.equal(indexAfter[info2.projectKey].displayName, info2.displayName);
+  assert.equal(existsSync(indexLock), false);
+});
+
+test('appendNotes preserves separator semantics, validates input, and serializes concurrent appends without lost updates', async (t) => {
+  const root = makeTempDir('agy-todo-append-notes-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const wsDir = join(root, 'repo');
+  mkdirSync(wsDir, { recursive: true });
+  const uri = pathToFileURL(wsDir).href;
+
+  const store = createStore({ dataDir });
+
+  // Non-string text rejected
+  await assert.rejects(
+    () => store.appendNotes(uri, 123),
+    (err) => err instanceof ValidationError && err.code === 'VALIDATION_ERROR',
+  );
+
+  // Empty initial + empty text stays empty
+  const emptyPad = await store.appendNotes(uri, '');
+  assert.equal(emptyPad.notes, '');
+
+  // Empty initial + non-empty sets notes without leading separator
+  const firstPad = await store.appendNotes(uri, 'First line');
+  assert.equal(firstPad.notes, 'First line');
+
+  // Existing + empty text preserves existing without trailing separator
+  const unchangedPad = await store.appendNotes(uri, '');
+  assert.equal(unchangedPad.notes, 'First line');
+
+  // Existing + non-empty joins with \n\n
+  const secondPad = await store.appendNotes(uri, 'Second line');
+  assert.equal(secondPad.notes, 'First line\n\nSecond line');
+
+  // Concurrent appends across two store instances preserve both strings
+  const storeA = createStore({ dataDir });
+  const storeB = createStore({ dataDir });
+  await Promise.all([
+    storeA.appendNotes(uri, 'Concurrent A'),
+    storeB.appendNotes(uri, 'Concurrent B'),
+  ]);
+
+  const finalPad = await store.getScratchpad(uri);
+  const parts = finalPad.notes.split('\n\n');
+  assert.equal(parts.length, 4);
+  assert.equal(parts[0], 'First line');
+  assert.equal(parts[1], 'Second line');
+  assert.equal(parts.includes('Concurrent A'), true);
+  assert.equal(parts.includes('Concurrent B'), true);
 });

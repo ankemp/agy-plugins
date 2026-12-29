@@ -199,8 +199,16 @@ export function SendReviewModal({
         </>
       }
     >
-      {error ? <div className={modalStyles.errorBox}>{error}</div> : null}
-      {toast ? <div className={styles.toastBox}>{toast}</div> : null}
+      {error ? (
+        <div className={modalStyles.errorBox} role="alert">
+          {error}
+        </div>
+      ) : null}
+      {toast ? (
+        <div className={styles.toastBox} role="status">
+          {toast}
+        </div>
+      ) : null}
 
       {conversationId === null ? (
         <div className={styles.noticeBox}>{noConversationTooltip}</div>
@@ -215,6 +223,7 @@ export function SendReviewModal({
             <button
               type="button"
               className={styles.linkBtn}
+              aria-expanded={showOtherComments}
               onClick={() => setShowOtherComments((v) => !v)}
             >
               {showOtherComments

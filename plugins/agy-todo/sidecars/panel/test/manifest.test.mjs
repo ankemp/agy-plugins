@@ -19,18 +19,31 @@ const ALLOWED_PLUGIN_KEYS = new Set([
   'disabled',
 ]);
 
-test('plugin.json conforms to Antigravity plugin schema and references existing SVG logo', () => {
+test('plugin.json conforms to Antigravity plugin schema and references existing PNG logo', () => {
   const pkg = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
   assert.equal(pkg.name, 'agy-todo');
   assert.equal(pkg.displayName, 'AGY Todo');
-  assert.equal(pkg.logo, 'assets/logo.svg');
+  assert.equal(pkg.logo, 'assets/logo.png');
   assert.equal('suggestedPrompts' in pkg, false);
   for (const key of Object.keys(pkg)) {
     assert.ok(ALLOWED_PLUGIN_KEYS.has(key), `Disallowed plugin.json key: ${key}`);
   }
-  const logoSvg = readFileSync(join(pluginRoot, pkg.logo), 'utf8');
-  assert.match(logoSvg, /<svg[\s>]/);
-  assert.match(logoSvg, /viewBox="0 0 128 128"/);
+  const logoBytes = readFileSync(join(pluginRoot, pkg.logo));
+  assert.ok(logoBytes.length >= 33, 'logo.png must be at least 33 bytes');
+  assert.deepEqual(
+    logoBytes.subarray(0, 8),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
+  assert.equal(logoBytes.toString('ascii', 12, 16), 'IHDR', 'logo.png must begin with IHDR chunk');
+  const width = logoBytes.readUInt32BE(16);
+  const height = logoBytes.readUInt32BE(20);
+  assert.equal(width, height, `logo.png must be square (got ${width}x${height})`);
+  assert.ok(width >= 128, `logo.png must be at least 128x128 (got ${width}x${height})`);
+  assert.equal(
+    logoBytes.subarray(logoBytes.length - 12).includes(Buffer.from('IEND', 'ascii')),
+    true,
+    'logo.png must end with an IEND chunk',
+  );
 });
 
 test('sidecar.json uses snake_case AUX_PANE schema and ESM package.json', () => {
@@ -46,8 +59,8 @@ test('sidecar.json uses snake_case AUX_PANE schema and ESM package.json', () => 
       title: 'AGY Todo',
     },
   ]);
-  const panelPkg = JSON.parse(readFileSync(join(panelDir, 'package.json'), 'utf8'));
-  assert.equal(panelPkg.type, 'module');
+  const pluginPkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
+  assert.equal(pluginPkg.type, 'module');
   assert.equal(existsSync(join(pluginRoot, '.gitignore')), true);
 });
 
