@@ -25,17 +25,16 @@ const PLUGIN_COPY: Record<string, PluginCopy> = {
     sectionId: 'review-board',
     heading: 'Review agent diffs alongside your plan',
     summary:
-      "Open a compact launcher in Antigravity's side pane (AUX_PANE) and inspect multi-wave changes in a full-width /review browser workspace.",
+      "Launch a compact panel in Antigravity's side pane (AUX_PANE), then inspect multi-wave edits in a full-width /review browser workspace.",
     screenshotAlt:
       'AGY Review Board workspace showing a file tree, split CSS and TypeScript diffs, five scope pivot tabs, and an inline review comment with Resolve, Edit, and Delete controls.',
-    caption:
-      'AGY Review Board sample workspace with split diffs, scope pivots, and inline comment controls.',
+    caption: 'Sample workspace with split diffs, scope pivots, and inline comment controls.',
     capabilities: [
-      'Isolate changes across 5 scope pivots (All, Wave, Worker, Provenance, and Round).',
-      'Render long diffs through virtualized @pierre/diffs rendering without WASM, with auto-collapse on large files.',
-      'Compare changed images and SVGs with a reveal slider, and re-anchor comments by quoted text when edits shift line numbers.',
-      'Open the Plan and Spec drawer via Jump to Plan links and send feedback into follow-up review rounds through the Stop hook.',
-      'Navigate diffs, modals, and the scope sidebar by keyboard with focus traps, roving tablists, sticky banner clearance, and reduced-motion support.',
+      'Filter changes across 5 scope pivots (All, Wave, Worker, Provenance, and Round).',
+      'Scroll long diffs with virtualized @pierre/diffs rendering without WASM, with large files collapsed automatically.',
+      'Compare updated images and SVGs with a reveal slider, and re-anchor comments by quoted text when edits shift lines.',
+      'Open the Plan and Spec drawer via Jump to Plan links and send feedback into follow-up rounds through the Stop hook.',
+      'Move through diffs, modals, and the scope sidebar by keyboard with focus traps, roving tablists, and reduced-motion support.',
     ],
     visualPosition: 'right',
   },
@@ -43,17 +42,17 @@ const PLUGIN_COPY: Record<string, PluginCopy> = {
     sectionId: 'todo',
     heading: 'Keep project notes beside your editor',
     summary:
-      'Store per-project links, checklists, an optional Kanban board, and Markdown notes in the AUX_PANE side pane without touching your repo.',
+      'Track per-project links, checklists, an optional Kanban board, and Markdown notes in the AUX_PANE side pane without cluttering your repo.',
     screenshotAlt:
       'AGY Todo side pane showing quick links, List and Kanban controls, a Project and Global files shelf with Attach, Copy, and Open buttons, and a live-preview Markdown scratchpad.',
     caption:
-      'AGY Todo side pane showing quick links, List and Kanban controls, the files shelf, and live-preview Markdown notes.',
+      'Sample side pane with quick links, List and Kanban controls, the files shelf, and live-preview Markdown notes.',
     capabilities: [
-      'Switch any project between a checklist and an opt-in Kanban board with horizontal lanes, lane jump pills, drag-and-drop, and a + Details drawer.',
-      'Write notes in a CodeMirror 6 live-preview Markdown editor inside the AUX_PANE side pane.',
+      'Switch any project between a checklist and an opt-in Kanban board with horizontal lanes, jump pills, drag-and-drop, and a + Details drawer.',
+      'Edit notes in a CodeMirror 6 live-preview Markdown editor inside the AUX_PANE side pane.',
       'Let agents read and update your scratchpad and board through 13 MCP tools over stdio (including update_todo, move_todo, delete_todo, and configure_board) and the /todo skill.',
-      'Pin bookmarks in a quick links strip, attach files from the Project and Global shelf as @path references, and open files safely without shell execution on Windows.',
-      "Share one scratchpad across a repo's branches and worktrees while storing all notes outside target git repositories.",
+      'Pin bookmarks, attach files from the Project and Global shelf as @path references, and open files without shell execution on Windows.',
+      "Share one scratchpad across a repo's branches and worktrees while keeping all notes outside target git repositories.",
     ],
     visualPosition: 'left',
   },
@@ -61,15 +60,15 @@ const PLUGIN_COPY: Record<string, PluginCopy> = {
     sectionId: 'project-manager',
     heading: 'Clean up worktrees without agent guesswork',
     summary:
-      'Inspect Antigravity projects, git worktrees, disk cruft, and archived conversations in one panel, then confirm every removal yourself.',
+      'Review Antigravity projects, git worktrees, disk cruft, and archived conversations in one place, then confirm every deletion yourself.',
     screenshotAlt:
       'Project Manager panel showing three project cards with clean, dirty, unpushed, and missing worktree states; Delete, Prune, and Purge archived actions; and a collapsed Orphans and Disk Cruft bar.',
     caption:
-      'AGY Project Manager panel showing project cards, environment state indicators, cleanup actions, and the Orphans and Disk Cruft bar.',
+      'Sample panel with project cards, environment state indicators, cleanup actions, and the Orphans and Disk Cruft bar.',
     capabilities: [
-      'Limit agents to read-only MCP tools while locking destructive cleanup to app-only confirmations in the UI.',
-      'Inspect 7 environment states across repos with tiered delete and prune safeguards, including repository-contained -D recovery for unmerged branches.',
-      'Load orphaned worktrees, backups, and empty directories on demand via app_get_cruft_details, and purge archived conversations older than a chosen age cutoff.',
+      'Restrict agents to read-only MCP tools while locking destructive cleanup to app-only UI confirmations.',
+      'Check 7 environment states across repos with tiered delete and prune safeguards, including repository-contained -D recovery for unmerged branches.',
+      'Load orphaned worktrees, backups, and empty directories on demand via app_get_cruft_details, and purge archived conversations older than your cutoff.',
       "Run as a single-file MCP App in Antigravity's global sidebar and AUX_PANE side pane, backed by an 8-tool stdio server with launch-time hydration and keyboard navigation.",
     ],
     visualPosition: 'right',
@@ -189,12 +188,13 @@ function renderPluginSection(
             <div class="plugin-heading-lockup">
               <img
                 class="plugin-logo"
-                src="${escapeHtml(plugin.logoDataUri)}"
-                width="40"
-                height="40"
+                src="${escapeHtml(plugin.logoUrl)}"
+                width="56"
+                height="56"
                 alt=""
                 aria-hidden="true"
                 decoding="async"
+                data-parallax-float
               />
               <h2 id="heading-${escapeHtml(copy.sectionId)}">${escapeHtml(copy.heading)}</h2>
             </div>
@@ -296,9 +296,9 @@ function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): strin
             <div class="table-plugin-cell">
               <img
                 class="table-logo"
-                src="${escapeHtml(plugin.logoDataUri)}"
-                width="24"
-                height="24"
+                src="${escapeHtml(plugin.logoUrl)}"
+                width="28"
+                height="28"
                 alt=""
                 aria-hidden="true"
                 decoding="async"
@@ -333,6 +333,66 @@ function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): strin
     .join('');
 }
 
+interface HeroGadgetConfig {
+  pluginName: string;
+  className: string;
+  href: string;
+  ariaLabel: string;
+  alt: string;
+  scroll: string;
+  pointer: string;
+}
+
+const HERO_GADGET_CONFIG: Record<string, HeroGadgetConfig> = {
+  'agy-review-board': {
+    pluginName: 'agy-review-board',
+    className: 'orbit-review-board',
+    href: '#review-board',
+    ariaLabel: 'Jump to AGY Review Board',
+    alt: 'AGY Review Board dual-screen diff slate',
+    scroll: '-0.09',
+    pointer: '11',
+  },
+  'agy-todo': {
+    pluginName: 'agy-todo',
+    className: 'orbit-todo',
+    href: '#todo',
+    ariaLabel: 'Jump to AGY Todo',
+    alt: 'AGY Todo floating mission clipboard',
+    scroll: '-0.13',
+    pointer: '16',
+  },
+  'agy-project-manager': {
+    pluginName: 'agy-project-manager',
+    className: 'orbit-project-manager',
+    href: '#project-manager',
+    ariaLabel: 'Jump to AGY Project Manager',
+    alt: 'AGY Project Manager folder cargo pod',
+    scroll: '-0.15',
+    pointer: '18',
+  },
+};
+
+function renderHeroGadget(plugin: CatalogPlugin | undefined, config: HeroGadgetConfig): string {
+  const logoUrl = escapeHtml(plugin?.logoUrl ?? '');
+  return `
+                <a
+                  class="orbit-gadget ${config.className}"
+                  href="${config.href}"
+                  aria-label="${config.ariaLabel}"
+                  data-parallax-layer
+                  data-parallax-scroll="${config.scroll}"
+                  data-parallax-pointer="${config.pointer}"
+                >
+                  <img
+                    src="${logoUrl}"
+                    width="512"
+                    height="512"
+                    alt="${config.alt}"
+                  />
+                </a>`;
+}
+
 export function renderPage(
   catalog: AgyCatalog,
   baseUrl: string,
@@ -361,13 +421,36 @@ export function renderPage(
     .join('');
   const installRowsHtml = renderInstallTableRows(orderedPlugins);
 
+  const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+  const brandBase = escapeHtml(normalizedBase);
+  const pluginByName = new Map(orderedPlugins.map((plugin) => [plugin.name, plugin]));
+  const reviewBoardGadget = renderHeroGadget(
+    pluginByName.get('agy-review-board'),
+    HERO_GADGET_CONFIG['agy-review-board'],
+  );
+  const todoGadget = renderHeroGadget(pluginByName.get('agy-todo'), HERO_GADGET_CONFIG['agy-todo']);
+  const projectManagerGadget = renderHeroGadget(
+    pluginByName.get('agy-project-manager'),
+    HERO_GADGET_CONFIG['agy-project-manager'],
+  );
+
   return `
     <div class="site-shell">
       <a class="skip-link" href="#main-content">Skip to content</a>
 
       <header class="site-header" data-site-header>
         <div class="container header-inner">
-          <a class="site-brand" href="#top">agy-plugins</a>
+          <a class="site-brand" href="#top">
+            <img
+              class="brand-mark"
+              src="${brandBase}brand/astro-plug.webp"
+              width="28"
+              height="28"
+              alt=""
+              aria-hidden="true"
+            />
+            <span>agy-plugins</span>
+          </a>
 
           <nav class="site-nav" aria-label="Primary">
             <a href="#review-board">Review Board</a>
@@ -403,19 +486,76 @@ export function renderPage(
 
       <main id="main-content">
         <section class="hero" id="top" aria-labelledby="hero-heading">
-          <div class="hero-backdrop" aria-hidden="true"></div>
-          <div class="container hero-inner">
-            <div class="hero-copy">
-              <h1 id="hero-heading">Local plugins for Google Antigravity</h1>
-              <p class="hero-subtitle">
-                Review diffs, keep project notes, and clean up worktrees without adding files to your git repos. Every release comes with a SHA-256 checksum.
-              </p>
-              <div class="hero-cta-wrap">
-                <a class="btn-primary" href="#install">Install plugins</a>
+          <div class="hero-cover" data-parallax-stage>
+            <img
+              class="parallax-layer parallax-far"
+              src="${brandBase}parallax/hero-bay-far.webp"
+              width="1920"
+              height="1080"
+              alt=""
+              aria-hidden="true"
+              data-parallax-layer
+              data-parallax-scroll="0.06"
+              data-parallax-pointer="-6"
+              data-parallax-scale="1.14"
+            />
+            <div class="hero-horizon-fade" aria-hidden="true"></div>
+
+            <div class="container hero-cover-inner">
+              <div
+                class="hero-copy"
+                data-parallax-layer
+                data-parallax-scroll="-0.06"
+                data-parallax-pointer="4"
+              >
+                <h1 id="hero-heading">Local plugins for Google Antigravity</h1>
+                <p class="hero-subtitle">
+                  Review agent diffs, keep project notes, and clean up git worktrees without touching your repos. Every release zip ships with a SHA-256 checksum.
+                </p>
+                <div class="hero-cta-wrap">
+                  <a class="btn-primary" href="#install">Install plugins</a>
+                </div>
+              </div>
+
+              <div class="hero-kit" role="group" aria-label="Included plugins">
+                ${reviewBoardGadget}
+
+                <div
+                  class="orbit-mascot"
+                  data-parallax-layer
+                  data-parallax-scroll="-0.11"
+                  data-parallax-pointer="14"
+                >
+                  <img
+                    src="${brandBase}brand/astro-plug.webp"
+                    width="512"
+                    height="512"
+                    alt="Zero-G Astro-Plug mascot hovering over glowing teal rings"
+                  />
+                </div>
+
+                ${todoGadget}
+
+                ${projectManagerGadget}
               </div>
             </div>
 
-            <div class="hero-stage">
+            <img
+              class="parallax-layer parallax-near"
+              src="${brandBase}parallax/hero-bay-near.webp"
+              width="3840"
+              height="2160"
+              alt=""
+              aria-hidden="true"
+              data-parallax-layer
+              data-parallax-scroll="-0.22"
+              data-parallax-pointer="24"
+              data-parallax-scale="1.14"
+            />
+          </div>
+
+          <div class="hero-stage-band">
+            <div class="container hero-stage">
               ${renderWorkbenchMarkup()}
             </div>
           </div>
@@ -547,7 +687,17 @@ agy plugin install ./&lt;plugin-name&gt;</code></pre>
       <footer class="site-footer">
         <div class="container footer-inner">
           <div class="footer-brand-group">
-            <span class="site-brand footer-brand">agy-plugins</span>
+            <span class="site-brand footer-brand">
+              <img
+                class="brand-mark"
+                src="${brandBase}brand/astro-plug.webp"
+                width="28"
+                height="28"
+                alt=""
+                aria-hidden="true"
+              />
+              <span>agy-plugins</span>
+            </span>
             <p class="footer-note">Local plugins for Google Antigravity. Release links and SHA-256 checksums are published from the verified catalog.</p>
           </div>
           <nav class="footer-links" aria-label="Footer">

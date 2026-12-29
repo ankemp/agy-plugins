@@ -126,6 +126,25 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
 
   assertNonEmptyFile(path.join(distRoot, 'favicon.svg'), 'dist/site/favicon.svg');
 
+  const expectedStaticWebps = [
+    { relPath: path.join('brand', 'astro-plug.webp'), width: 512, height: 512 },
+    { relPath: path.join('parallax', 'hero-bay-far.webp'), width: 1920, height: 1080 },
+    { relPath: path.join('parallax', 'hero-bay-near.webp'), width: 3840, height: 2160 },
+  ];
+  for (const asset of expectedStaticWebps) {
+    const assetPath = path.join(distRoot, asset.relPath);
+    if (assertNonEmptyFile(assetPath, `dist/site/${asset.relPath.replaceAll('\\', '/')}`)) {
+      const actualDims = readWebpDimensions(assetPath);
+      if (!actualDims) {
+        fail(`Could not parse WebP dimensions for ${path.relative(repoRoot, assetPath)}`);
+      } else if (actualDims.width !== asset.width || actualDims.height !== asset.height) {
+        fail(
+          `Unexpected dimensions for ${asset.relPath.replaceAll('\\', '/')}: got ${actualDims.width}x${actualDims.height}, expected ${asset.width}x${asset.height}`,
+        );
+      }
+    }
+  }
+
   const unixInstallerPath = path.join(distRoot, 'install.sh');
   if (assertNonEmptyFile(unixInstallerPath, 'dist/site/install.sh')) {
     const unixScript = fs.readFileSync(unixInstallerPath, 'utf8');
@@ -177,9 +196,12 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
     const content = fs.readFileSync(jsFile, 'utf8');
     combinedHtmlAndJs += `\n${content}`;
 
-    if (/["'`]\/(?:screenshots|assets)\//.test(content)) {
+    if (base !== '/' && /["'`]\/(?:screenshots|assets|brand|parallax)\//.test(content)) {
+      fail(`Unprefixed root-absolute asset literal found in ${path.relative(repoRoot, jsFile)}`);
+    }
+    if (content.includes('data:image/png;base64,')) {
       fail(
-        `Unprefixed root-absolute /screenshots/ or /assets/ literal found in ${path.relative(repoRoot, jsFile)}`,
+        `Inlined base64 PNG data URI found in ${path.relative(repoRoot, jsFile)} (plugin logos must be emitted as hashed assets)`,
       );
     }
   }

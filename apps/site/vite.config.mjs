@@ -24,21 +24,26 @@ function collectCatalogWatchPaths(rootDir) {
     const manifestPath = path.join(pluginDir, 'plugin.json');
     if (fs.existsSync(manifestPath)) {
       paths.push(manifestPath);
+      const resolvedPluginDir = path.resolve(pluginDir);
       try {
         const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
         const logoRel =
           typeof manifest?.logo === 'string' && manifest.logo.trim()
             ? manifest.logo.trim()
             : 'assets/logo.svg';
-        const logoPath = path.resolve(pluginDir, logoRel);
-        if (fs.existsSync(logoPath)) {
+        const logoPath = path.resolve(resolvedPluginDir, logoRel);
+        const rel = path.relative(resolvedPluginDir, logoPath);
+        if (
+          !path.isAbsolute(logoRel) &&
+          rel !== '' &&
+          !rel.startsWith('..') &&
+          !path.isAbsolute(rel)
+        ) {
           paths.push(logoPath);
         }
       } catch {
-        const fallbackLogoPath = path.join(pluginDir, 'assets', 'logo.svg');
-        if (fs.existsSync(fallbackLogoPath)) {
-          paths.push(fallbackLogoPath);
-        }
+        paths.push(path.join(resolvedPluginDir, 'assets', 'logo.png'));
+        paths.push(path.join(resolvedPluginDir, 'assets', 'logo.svg'));
       }
     }
   }
@@ -66,7 +71,18 @@ function agyCatalogPlugin() {
         watchSet.add(watchPath);
         this.addWatchFile(watchPath);
       }
-      return `export default ${JSON.stringify(catalog)};`;
+      const imports = [];
+      const serializedPlugins = catalog.plugins.map((plugin, index) => {
+        const ident = `logo_${index}`;
+        imports.push(`import ${ident} from ${JSON.stringify(plugin.logoPath)};`);
+        const { logoPath: _logoPath, ...rest } = plugin;
+        return `Object.assign(${JSON.stringify(rest)}, { logoUrl: ${ident} })`;
+      });
+      const { plugins: _plugins, ...catalogMeta } = catalog;
+      return [
+        ...imports,
+        `export default Object.assign(${JSON.stringify(catalogMeta)}, { plugins: [${serializedPlugins.join(', ')}] });`,
+      ].join('\n');
     },
     configureServer(server) {
       const initialPaths = collectCatalogWatchPaths(repoRoot);
@@ -96,6 +112,11 @@ function agyCatalogPlugin() {
 
 export default defineConfig({
   base: normalizeBase(process.env.SITE_BASE ?? '/agy-plugins/'),
+  server: {
+    fs: {
+      allow: [repoRoot],
+    },
+  },
   build: {
     outDir: '../../dist/site',
     emptyOutDir: true,

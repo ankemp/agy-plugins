@@ -2,6 +2,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import esbuild from 'esbuild';
+import { ALLOWED_LOGO_EXTENSIONS, validateLogoFile } from './logo.mjs';
+
+export { ALLOWED_LOGO_EXTENSIONS, validateLogoFile };
 
 export const DEFAULT_MAX_HTML_BYTES = 10 * 1024 * 1024;
 export const CREATE_REQUIRE_BANNER =
@@ -322,12 +325,9 @@ export function validatePluginBundle(pluginDir, options = {}) {
           }
         }
         if (typeof manifest.logo === 'string' && manifest.logo.trim() !== '') {
-          const resolvedRoot = path.resolve(pluginDir);
-          const resolvedLogo = path.resolve(pluginDir, manifest.logo);
-          if (path.isAbsolute(manifest.logo) || !resolvedLogo.startsWith(resolvedRoot + path.sep)) {
-            errors.push(`plugin.json logo path escapes plugin directory: ${manifest.logo}`);
-          } else if (!fs.existsSync(resolvedLogo) || fs.statSync(resolvedLogo).size === 0) {
-            errors.push(`plugin.json logo file missing or empty: ${manifest.logo}`);
+          const logoCheck = validateLogoFile(pluginDir, manifest.logo);
+          if (!logoCheck.ok) {
+            errors.push(`plugin.json ${logoCheck.error}`);
           }
         }
       }

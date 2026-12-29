@@ -17,7 +17,7 @@ function makePlugin(
     sha256,
     archiveName,
     installCommand: `curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- ${overrides.name}`,
-    logoDataUri: `data:image/svg+xml;charset=utf-8,%3Csvg%20data-name%3D%22${overrides.name}%22%3E%3C%2Fsvg%3E`,
+    logoUrl: `/agy-plugins/assets/${overrides.name}-logo.png`,
     author: 'ankemp',
     suggestedPrompts: ['Open workspace'],
     ...overrides,
@@ -157,7 +157,7 @@ describe('renderPage', () => {
 
       const plugin = sampleCatalog.plugins.find((entry) => entry.name === item.name)!;
       const logoImg = section?.querySelector<HTMLImageElement>('img.plugin-logo');
-      expect(logoImg?.getAttribute('src')).toBe(plugin.logoDataUri);
+      expect(logoImg?.getAttribute('src')).toBe(plugin.logoUrl);
 
       const screenshot = section?.querySelector<HTMLImageElement>('img[data-screenshot-plugin]');
       expect(screenshot?.getAttribute('data-screenshot-plugin')).toBe(item.name);
@@ -354,6 +354,46 @@ describe('renderPage', () => {
       expect(doc.querySelector(`[data-plugin-command="${plugin.name}"]`)?.textContent).toBe(
         `& ([scriptblock]::Create((irm https://ankemp.github.io/agy-plugins/install.ps1))) ${plugin.name}`,
       );
+    }
+  });
+
+  it('normalizes missing trailing slash on baseUrl for hero and brand assets', () => {
+    const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins', 'light'));
+    const brandMark = doc.querySelector<HTMLImageElement>('.brand-mark');
+    expect(brandMark?.getAttribute('src')).toBe('/agy-plugins/brand/astro-plug.webp');
+
+    const farLayer = doc.querySelector<HTMLImageElement>('.parallax-far');
+    expect(farLayer?.getAttribute('src')).toBe('/agy-plugins/parallax/hero-bay-far.webp');
+
+    const mascot = doc.querySelector<HTMLImageElement>('.orbit-mascot img');
+    expect(mascot?.getAttribute('src')).toBe('/agy-plugins/brand/astro-plug.webp');
+
+    const nearLayer = doc.querySelector<HTMLImageElement>('.parallax-near');
+    expect(nearLayer?.getAttribute('src')).toBe('/agy-plugins/parallax/hero-bay-near.webp');
+  });
+
+  it('renders accessible hero-kit group and calibrated parallax attributes', () => {
+    const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins/', 'light'));
+
+    const heroKit = doc.querySelector('.hero-kit');
+    expect(heroKit?.getAttribute('role')).toBe('group');
+    expect(heroKit?.getAttribute('aria-label')).toBe('Included plugins');
+
+    const farLayer = doc.querySelector('.parallax-far');
+    expect(farLayer?.getAttribute('data-parallax-scale')).toBe('1.14');
+    expect(farLayer?.getAttribute('data-parallax-scroll')).toBe('0.06');
+
+    const nearLayer = doc.querySelector('.parallax-near');
+    expect(nearLayer?.getAttribute('width')).toBe('3840');
+    expect(nearLayer?.getAttribute('height')).toBe('2160');
+    expect(nearLayer?.getAttribute('data-parallax-scroll')).toBe('-0.22');
+
+    const nearScroll = Number(nearLayer?.getAttribute('data-parallax-scroll'));
+    const orbitLayers = Array.from(doc.querySelectorAll('.hero-kit [data-parallax-layer]'));
+    expect(orbitLayers.length).toBe(4);
+    for (const el of orbitLayers) {
+      const scroll = Number(el.getAttribute('data-parallax-scroll'));
+      expect(Math.abs(nearScroll)).toBeGreaterThan(Math.abs(scroll));
     }
   });
 });
