@@ -318,6 +318,10 @@ describe('sendGzippableResponse', () => {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address();
 
+    const gzipSyncSpy = mock.method(zlib, 'gzipSync', () => {
+      throw new Error('zlib.gzipSync must not be called for dynamic gzip responses');
+    });
+
     try {
       // Warmup
       const warm = await httpGet(port, '/data', { 'Accept-Encoding': 'gzip' });
@@ -350,24 +354,27 @@ describe('sendGzippableResponse', () => {
       await pinger;
       histogram.disable();
 
-      const eventLoopP99Ms = histogram.percentile(99) / 1e6;
+      assert.equal(gzipSyncSpy.mock.callCount(), 0);
+
+      // Use p95 rather than single-sample p99 so transient CI runner jitter doesn't flake
+      // while still catching synchronous compression stalls (~50-80+ ms per 2 MiB payload).
+      const eventLoopP95Ms = histogram.percentile(95) / 1e6;
       pingLatencies.sort((a, b) => a - b);
-      const pingP99Ms =
+      const pingP95Ms =
         pingLatencies[
-          Math.min(pingLatencies.length - 1, Math.ceil(0.99 * pingLatencies.length) - 1)
+          Math.min(pingLatencies.length - 1, Math.ceil(0.95 * pingLatencies.length) - 1)
         ] ?? 0;
 
-      // Synchronous gzip on a 2 MiB semi-random JSON payload stalls the event loop
-      // by ~50-80+ ms, whereas async zlib.gzip keeps p99 around 1-3 ms.
       assert.ok(
-        eventLoopP99Ms < 20,
-        `Expected event-loop p99 delay < 20 ms during 2 MiB gzip, got ${eventLoopP99Ms.toFixed(2)} ms`,
+        eventLoopP95Ms < 20,
+        `Expected event-loop p95 delay < 20 ms during 2 MiB gzip, got ${eventLoopP95Ms.toFixed(2)} ms`,
       );
       assert.ok(
-        pingP99Ms < 20,
-        `Expected concurrent /ping p99 latency < 20 ms during 2 MiB gzip, got ${pingP99Ms.toFixed(2)} ms`,
+        pingP95Ms < 20,
+        `Expected concurrent /ping p95 latency < 20 ms during 2 MiB gzip, got ${pingP95Ms.toFixed(2)} ms`,
       );
     } finally {
+      gzipSyncSpy.mock.restore();
       await new Promise((resolve) => server.close(resolve));
     }
   });
