@@ -1,6 +1,6 @@
 {
   "name": "agy-project-manager",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "MCP server and MCP App UI for inspecting and cleaning up Antigravity projects, environments, git worktrees, and cruft.",
