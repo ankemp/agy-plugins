@@ -6298,4 +6298,115 @@ describe('standalone preload token isolation and API CSRF hardening', () => {
       await new Promise((resolve) => mockServer.close(() => resolve()));
     }
   });
+
+  test('standalone server enforces loopback origin guard while host mode disables it with token and content-type checks intact', async () => {
+    // Standalone server (default enforceLoopbackGuard: true) rejects plugin:// origin with 403.
+    const standalonePluginRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: 'plugin://agy-review-board',
+        'Sec-Fetch-Site': 'same-origin',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(standalonePluginRes.status, 403);
+
+    // Host mode (enforceLoopbackGuard: false) permits embedded/proxied origins with valid auth
+    // while keeping header-only X-Sidecar-Token (401) and JSON Content-Type (415) checks intact.
+    let fallbackHits = 0;
+    const mockServer = http.createServer((req, res) => {
+      fallbackHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url }));
+    });
+    const [sdkHandler] = mockServer.listeners('request');
+    mockServer.removeAllListeners('request');
+    const router = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+    mainModule.attachRouterHttpHandler(mockServer, {
+      router,
+      uiToken: UI_TOKEN,
+      enforceLoopbackGuard: false,
+      fallbackHandler: sdkHandler,
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const sdkBase = `http://127.0.0.1:${mockServer.address().port}`;
+    try {
+      for (const headers of [
+        { Origin: 'plugin://agy-review-board', 'Sec-Fetch-Site': 'same-origin' },
+        { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' },
+        { Origin: 'https://gateway.example', 'Sec-Fetch-Site': 'cross-site' },
+      ]) {
+        const res = await fetch(`${sdkBase}/api/context`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'X-Sidecar-Token': UI_TOKEN,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ workspaceUris: [] }),
+        });
+        assert.equal(res.status, 200, `expected 200 for Origin=${headers.Origin}`);
+      }
+
+      const fallbackRes = await fetch(`${sdkBase}/_sidecar/ping`, {
+        method: 'POST',
+        headers: {
+          Origin: 'null',
+          'X-Sidecar-Token': UI_TOKEN,
+        },
+      });
+      assert.equal(fallbackRes.status, 200);
+      assert.equal(fallbackHits, 1);
+
+      const missingTokenRes = await fetch(`${sdkBase}/api/context`, {
+        method: 'POST',
+        headers: {
+          Origin: 'plugin://agy-review-board',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ workspaceUris: [] }),
+      });
+      assert.equal(missingTokenRes.status, 401);
+
+      const queryOnlyRes = await fetch(
+        `${sdkBase}/api/context?token=${encodeURIComponent(UI_TOKEN)}`,
+        {
+          method: 'POST',
+          headers: {
+            Origin: 'plugin://agy-review-board',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ workspaceUris: [] }),
+        },
+      );
+      assert.equal(queryOnlyRes.status, 401);
+
+      const textPlainRes = await fetch(`${sdkBase}/api/context`, {
+        method: 'POST',
+        headers: {
+          Origin: 'plugin://agy-review-board',
+          'X-Sidecar-Token': UI_TOKEN,
+          'Content-Type': 'text/plain',
+        },
+        body: JSON.stringify({ workspaceUris: [] }),
+      });
+      assert.equal(textPlainRes.status, 415);
+    } finally {
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
+  });
 });

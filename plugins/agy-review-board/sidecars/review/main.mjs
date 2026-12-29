@@ -102,12 +102,13 @@ async function readJsonRequestBody(req, res, url, onReady) {
  *   },
  *   uiToken?: string,
  *   port?: number,
+ *   enforceLoopbackGuard?: boolean,
  *   fallbackHandler?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void,
  * }} options
  */
 export function attachRouterHttpHandler(
   server,
-  { router, uiToken = '', port = 0, fallbackHandler },
+  { router, uiToken = '', port = 0, enforceLoopbackGuard = true, fallbackHandler },
 ) {
   return attachHttpRouter(server, {
     fallbackHandler,
@@ -128,9 +129,9 @@ export function attachRouterHttpHandler(
         return;
       }
 
-      // 2. Global non-GET Host / Origin / Sec-Fetch-Site CSRF and token auth guard.
+      // 2. Global non-GET Host / Origin / Sec-Fetch-Site CSRF (standalone) and token auth guard.
       if (method !== 'GET') {
-        if (!isAllowedLoopbackRequest(req, hostPort)) {
+        if (enforceLoopbackGuard && !isAllowedLoopbackRequest(req, hostPort)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Forbidden' }));
           return;
@@ -356,6 +357,7 @@ async function startMain() {
       router,
       uiToken,
       port: Number.isInteger(boundPort) && boundPort > 0 ? boundPort : 0,
+      enforceLoopbackGuard: false,
     });
     const actualPort = server?.address?.()?.port;
     if (typeof actualPort === 'number') {
