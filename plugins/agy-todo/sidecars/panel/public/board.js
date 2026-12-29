@@ -26,6 +26,50 @@
     }
   }
 
+  function insertChildBefore(parent, child, refChild) {
+    if (!parent || !child) {
+      return;
+    }
+    if (typeof parent.insertBefore === 'function') {
+      parent.insertBefore(child, refChild || null);
+      return;
+    }
+    if (!refChild) {
+      parent.appendChild(child);
+      return;
+    }
+    const children = Array.from(parent.children || []);
+    const refIdx = children.indexOf(refChild);
+    if (refIdx === -1) {
+      parent.appendChild(child);
+      return;
+    }
+    const toReappend = children.slice(refIdx).filter((node) => node !== child);
+    for (const node of toReappend) {
+      parent.removeChild(node);
+    }
+    parent.appendChild(child);
+    for (const node of toReappend) {
+      parent.appendChild(node);
+    }
+  }
+
+  function replaceChildNode(parent, newChild, oldChild) {
+    if (!parent || !newChild) {
+      return;
+    }
+    if (!oldChild || oldChild.parentNode !== parent) {
+      parent.appendChild(newChild);
+      return;
+    }
+    if (typeof parent.replaceChild === 'function') {
+      parent.replaceChild(newChild, oldChild);
+      return;
+    }
+    insertChildBefore(parent, newChild, oldChild);
+    parent.removeChild(oldChild);
+  }
+
   function makeEl(doc, tag, className, text) {
     const el = doc.createElement(tag);
     if (className) {
@@ -49,6 +93,73 @@
 
   function isElementConnected(el) {
     return Boolean(el && el.isConnected !== false);
+  }
+
+  function matchesSelector(el, selector) {
+    if (!el) {
+      return false;
+    }
+    if (selector.startsWith('.')) {
+      return Boolean(el.classList && el.classList.contains(selector.slice(1)));
+    }
+    if (selector.startsWith('[')) {
+      const eqIdx = selector.indexOf('=');
+      if (eqIdx === -1) {
+        const attr = selector.slice(1, -1);
+        return typeof el.hasAttribute === 'function'
+          ? el.hasAttribute(attr)
+          : el.getAttribute?.(attr) != null;
+      }
+      const attr = selector.slice(1, eqIdx);
+      const expected = selector.slice(eqIdx + 2, -2);
+      return typeof el.getAttribute === 'function' && el.getAttribute(attr) === expected;
+    }
+    return typeof el.tagName === 'string' && el.tagName.toUpperCase() === selector.toUpperCase();
+  }
+
+  function closestWithin(target, selector, boundaryEl) {
+    if (!target) {
+      return null;
+    }
+    if (typeof target.closest === 'function') {
+      const found = target.closest(selector);
+      if (!found) {
+        return null;
+      }
+      if (
+        !boundaryEl ||
+        found === boundaryEl ||
+        typeof boundaryEl.contains !== 'function' ||
+        boundaryEl.contains(found)
+      ) {
+        return found;
+      }
+      return null;
+    }
+    let cur = target;
+    while (cur) {
+      if (matchesSelector(cur, selector)) {
+        return cur;
+      }
+      if (cur === boundaryEl) {
+        break;
+      }
+      cur = cur.parentNode || cur.parentElement || null;
+    }
+    return null;
+  }
+
+  function getDataAttr(el, datasetKey, attrName) {
+    if (!el) {
+      return '';
+    }
+    if (el.dataset && el.dataset[datasetKey]) {
+      return String(el.dataset[datasetKey]);
+    }
+    if (typeof el.getAttribute === 'function') {
+      return String(el.getAttribute(attrName) || '');
+    }
+    return '';
   }
 
   function isInteractiveTarget(target, boundaryEl) {
@@ -124,11 +235,20 @@
     let lastReportedInteraction = false;
 
     const pillElsById = new Map();
+    const pillRecordsById = new Map();
     const laneElsById = new Map();
+    const laneRecordsById = new Map();
     const cardElsById = new Map();
+    const cardRecordsById = new Map();
+    const todosById = new Map();
     let dragOverLaneId = null;
     let dragOverCardId = null;
     let dragOverPosition = null;
+    let dragBoardRectCache = null;
+    let dragReducedMotionCache = null;
+    const dragCardRectCache = new Map();
+    let pendingDragOver = null;
+    let dragOverFrameHandle = null;
 
     function getHelpers() {
       if (options.helpers) {
@@ -205,6 +325,45 @@
       }
     }
 
+    function invalidateDragGeometry() {
+      dragBoardRectCache = null;
+      dragCardRectCache.clear();
+    }
+
+    function getCachedBoardRect() {
+      if (dragBoardRectCache !== null) {
+        return dragBoardRectCache;
+      }
+      if (!boardEl || typeof boardEl.getBoundingClientRect !== 'function') {
+        return null;
+      }
+      const rect = boardEl.getBoundingClientRect();
+      if (!rect || typeof rect.left !== 'number' || typeof rect.right !== 'number') {
+        return null;
+      }
+      dragBoardRectCache = rect;
+      return rect;
+    }
+
+    function getCachedPrefersReducedMotion() {
+      if (dragReducedMotionCache === null) {
+        dragReducedMotionCache = prefersReducedMotion();
+      }
+      return dragReducedMotionCache;
+    }
+
+    function getCachedCardRect(cardEl) {
+      if (!cardEl || typeof cardEl.getBoundingClientRect !== 'function') {
+        return null;
+      }
+      if (dragCardRectCache.has(cardEl)) {
+        return dragCardRectCache.get(cardEl);
+      }
+      const rect = cardEl.getBoundingClientRect();
+      dragCardRectCache.set(cardEl, rect || null);
+      return rect || null;
+    }
+
     function applyAutoScrollStep(dir) {
       if (!boardEl || dir === 0) {
         return false;
@@ -220,6 +379,9 @@
         next = maxScroll;
       }
       boardEl.scrollLeft = next;
+      if (next !== current) {
+        dragCardRectCache.clear();
+      }
       return next !== current;
     }
 
@@ -243,25 +405,15 @@
       autoScrollHandle = scheduleFrame(tickAutoScroll);
     }
 
-    function updateAutoScroll(event) {
-      if (!activeDrag || !boardEl || !event || typeof event.clientX !== 'number') {
+    function updateAutoScrollWithCoords(clientX, rect, reducedMotion) {
+      if (!activeDrag || !boardEl || typeof clientX !== 'number' || !rect) {
         stopAutoScroll();
         return;
       }
-      if (typeof boardEl.getBoundingClientRect !== 'function') {
-        stopAutoScroll();
-        return;
-      }
-      const rect = boardEl.getBoundingClientRect();
-      if (!rect || typeof rect.left !== 'number' || typeof rect.right !== 'number') {
-        stopAutoScroll();
-        return;
-      }
-      const x = event.clientX;
       let dir = 0;
-      if (x >= rect.left && x < rect.left + EDGE_SCROLL_ZONE_PX) {
+      if (clientX >= rect.left && clientX < rect.left + EDGE_SCROLL_ZONE_PX) {
         dir = -1;
-      } else if (x <= rect.right && x > rect.right - EDGE_SCROLL_ZONE_PX) {
+      } else if (clientX <= rect.right && clientX > rect.right - EDGE_SCROLL_ZONE_PX) {
         dir = 1;
       }
 
@@ -269,7 +421,7 @@
         stopAutoScroll();
         return;
       }
-      if (prefersReducedMotion()) {
+      if (reducedMotion) {
         stopAutoScroll();
         applyAutoScrollStep(dir);
         return;
@@ -278,25 +430,6 @@
       if (!autoScrollHandle) {
         autoScrollHandle = scheduleFrame(tickAutoScroll);
       }
-    }
-
-    function prepareDragOver(event) {
-      if (!activeDrag) {
-        return false;
-      }
-      if (event) {
-        if (typeof event.preventDefault === 'function') {
-          event.preventDefault();
-        }
-        if (typeof event.stopPropagation === 'function') {
-          event.stopPropagation();
-        }
-        if (event.dataTransfer) {
-          event.dataTransfer.dropEffect = 'move';
-        }
-      }
-      updateAutoScroll(event);
-      return true;
     }
 
     function clearDropIndicators() {
@@ -332,9 +465,20 @@
       }
     }
 
+    function cancelPendingDragOver() {
+      pendingDragOver = null;
+      if (dragOverFrameHandle) {
+        cancelFrame(dragOverFrameHandle);
+        dragOverFrameHandle = null;
+      }
+    }
+
     function endDrag() {
+      cancelPendingDragOver();
       stopAutoScroll();
       clearDropIndicators();
+      invalidateDragGeometry();
+      dragReducedMotionCache = null;
       if (activeDrag?.cardEl) {
         activeDrag.cardEl.classList.remove('kanban-card-dragging');
       }
@@ -345,24 +489,43 @@
       }
     }
 
-    function resolveDropPosition(cardEl, event) {
-      if (
-        event &&
-        typeof event.clientY === 'number' &&
-        cardEl &&
-        typeof cardEl.getBoundingClientRect === 'function'
-      ) {
-        const rect = cardEl.getBoundingClientRect();
+    function resolveDropPositionFromClientY(cardEl, clientY) {
+      if (typeof clientY === 'number' && cardEl) {
+        const rect = getCachedCardRect(cardEl);
         if (
           rect &&
           typeof rect.top === 'number' &&
           typeof rect.height === 'number' &&
           rect.height > 0
         ) {
-          return event.clientY >= rect.top + rect.height / 2 ? 'after' : 'before';
+          return clientY >= rect.top + rect.height / 2 ? 'after' : 'before';
         }
       }
       return 'before';
+    }
+
+    function flushPendingDragOver() {
+      dragOverFrameHandle = null;
+      if (!activeDrag || destroyed || !pendingDragOver) {
+        pendingDragOver = null;
+        return;
+      }
+      const pending = pendingDragOver;
+      pendingDragOver = null;
+
+      // Read phase: use drag-session cached geometry before any class mutations.
+      const boardRect = getCachedBoardRect();
+      const reducedMotion = getCachedPrefersReducedMotion();
+      const pos =
+        pending.cardEl && pending.cardId
+          ? resolveDropPositionFromClientY(pending.cardEl, pending.clientY)
+          : null;
+
+      // Write phase: update drop indicators and auto-scroll state.
+      if (pending.laneId) {
+        setDropIndicator(pending.laneId, pending.cardId, pos);
+      }
+      updateAutoScrollWithCoords(pending.clientX, boardRect, reducedMotion);
     }
 
     function computePostRemovalIndex(draggedTodoId, targetLaneId, targetCardId, position) {
@@ -431,7 +594,12 @@
     function setActiveJumpPill(laneId) {
       activeJumpLaneId = laneId;
       pillElsById.forEach((pillEl, id) => {
-        pillEl.classList.toggle('is-active', id === laneId);
+        const isActive = id === laneId;
+        pillEl.classList.toggle('is-active', isActive);
+        const rec = pillRecordsById.get(id);
+        if (rec) {
+          rec.active = isActive;
+        }
       });
     }
 
@@ -449,6 +617,119 @@
       }
     }
 
+    function onJumpPillsClick(event) {
+      const pill = closestWithin(event?.target, '.kanban-jump-pill', jumpPillsEl);
+      if (!pill) {
+        return;
+      }
+      const laneId = getDataAttr(pill, 'laneId', 'data-lane-id');
+      if (laneId) {
+        scrollToLane(laneId);
+      }
+    }
+
+    function onBoardClick(event) {
+      const target = event?.target;
+      if (!target) {
+        return;
+      }
+      const addBtn = closestWithin(target, '.kanban-add-btn', boardEl);
+      if (addBtn) {
+        const laneEl = closestWithin(addBtn, '.kanban-lane', boardEl);
+        const laneId = getDataAttr(laneEl, 'laneId', 'data-lane-id');
+        if (laneId) {
+          const prevLaneId = openComposerLaneId;
+          openComposerLaneId = laneId;
+          shouldFocusComposer = true;
+          syncInteractionState();
+          if (prevLaneId && prevLaneId !== laneId) {
+            syncLaneFooter(prevLaneId);
+          }
+          syncLaneFooter(laneId);
+        }
+        return;
+      }
+
+      const cardEl = closestWithin(target, '.kanban-card', boardEl);
+      if (!cardEl) {
+        return;
+      }
+      const todoId = getDataAttr(cardEl, 'todoId', 'data-todo-id');
+      const todo = todosById.get(todoId);
+      if (!todo) {
+        return;
+      }
+
+      const editBtn = closestWithin(target, '[aria-label="Edit card"]', cardEl);
+      if (editBtn) {
+        openCardModal(todo, lastBoard, editBtn);
+        return;
+      }
+
+      const deleteBtn = closestWithin(target, '[aria-label="Delete card"]', cardEl);
+      if (deleteBtn) {
+        if (!onDeleteCard) {
+          return;
+        }
+        invokeAction(() => onDeleteCard(todo.id)).catch((err) => {
+          notifyToast(extractErrorMessage(err));
+        });
+        return;
+      }
+
+      if (isInteractiveTarget(target, cardEl)) {
+        return;
+      }
+      if (String(win?.getSelection?.()?.toString?.() || '').length > 0) {
+        return;
+      }
+      openCardModal(todo, lastBoard, cardEl);
+    }
+
+    function onBoardChange(event) {
+      const selectEl = closestWithin(event?.target, '.kanban-card-lane-select', boardEl);
+      if (!selectEl) {
+        return;
+      }
+      const cardEl = closestWithin(selectEl, '.kanban-card', boardEl);
+      if (!cardEl) {
+        return;
+      }
+      const todoId = getDataAttr(cardEl, 'todoId', 'data-todo-id');
+      const currentLaneId = getDataAttr(cardEl, 'laneId', 'data-lane-id');
+      const targetLaneId = selectEl.value;
+      if (!todoId || !targetLaneId || targetLaneId === currentLaneId || !onMoveCard) {
+        return;
+      }
+      invokeAction(() => onMoveCard(todoId, targetLaneId)).catch((err) => {
+        selectEl.value = currentLaneId;
+        notifyToast(extractErrorMessage(err));
+      });
+    }
+
+    function onBoardDragStart(event) {
+      const cardEl = closestWithin(event?.target, '.kanban-card', boardEl);
+      if (!cardEl) {
+        return;
+      }
+      const todoId = getDataAttr(cardEl, 'todoId', 'data-todo-id');
+      const fromLaneId = getDataAttr(cardEl, 'laneId', 'data-lane-id');
+      if (!todoId) {
+        return;
+      }
+      invalidateDragGeometry();
+      dragReducedMotionCache = null;
+      activeDrag = { todoId, fromLaneId, cardEl };
+      cardEl.classList.add('kanban-card-dragging');
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        if (typeof event.dataTransfer.setData === 'function') {
+          event.dataTransfer.setData('text/plain', todoId);
+        }
+      }
+      syncInteractionState();
+    }
+
     function onBoardDragOver(event) {
       if (!activeDrag) {
         return;
@@ -456,7 +737,25 @@
       if (event && typeof event.preventDefault === 'function') {
         event.preventDefault();
       }
-      updateAutoScroll(event);
+      const cardEl = closestWithin(event?.target, '.kanban-card', boardEl);
+      const laneEl = cardEl
+        ? closestWithin(cardEl, '.kanban-lane', boardEl)
+        : closestWithin(event?.target, '.kanban-lane', boardEl);
+      if (laneEl && event?.dataTransfer) {
+        event.dataTransfer.dropEffect = 'move';
+      }
+      const laneId = laneEl ? getDataAttr(laneEl, 'laneId', 'data-lane-id') : null;
+      const cardId = cardEl ? getDataAttr(cardEl, 'todoId', 'data-todo-id') : null;
+      pendingDragOver = {
+        laneId: laneId || null,
+        cardId: cardId || null,
+        cardEl: cardEl || null,
+        clientX: event?.clientX,
+        clientY: event?.clientY,
+      };
+      if (!dragOverFrameHandle) {
+        dragOverFrameHandle = scheduleFrame(flushPendingDragOver);
+      }
     }
 
     function onBoardDragLeave(event) {
@@ -469,18 +768,70 @@
       }
     }
 
+    function onBoardDrop(event) {
+      if (!activeDrag) {
+        return;
+      }
+      const cardEl = closestWithin(event?.target, '.kanban-card', boardEl);
+      const laneEl = cardEl
+        ? closestWithin(cardEl, '.kanban-lane', boardEl)
+        : closestWithin(event?.target, '.kanban-lane', boardEl);
+      if (!laneEl) {
+        return;
+      }
+      const laneId = getDataAttr(laneEl, 'laneId', 'data-lane-id');
+      if (!laneId) {
+        return;
+      }
+      if (cardEl) {
+        const cardId = getDataAttr(cardEl, 'todoId', 'data-todo-id');
+        const pos = resolveDropPositionFromClientY(cardEl, event?.clientY);
+        handleDrop(laneId, cardId, pos, event);
+      } else {
+        handleDrop(laneId, null, null, event);
+      }
+    }
+
+    function onBoardDragEnd() {
+      if (activeDrag) {
+        endDrag();
+      }
+    }
+
+    function onBoardScroll() {
+      if (activeDrag) {
+        invalidateDragGeometry();
+      }
+    }
+
     function onWindowDragEnd() {
       if (activeDrag) {
         endDrag();
       }
     }
 
+    function onWindowResize() {
+      if (activeDrag) {
+        invalidateDragGeometry();
+      }
+    }
+
+    if (jumpPillsEl && typeof jumpPillsEl.addEventListener === 'function') {
+      jumpPillsEl.addEventListener('click', onJumpPillsClick);
+    }
     if (boardEl && typeof boardEl.addEventListener === 'function') {
+      boardEl.addEventListener('click', onBoardClick);
+      boardEl.addEventListener('change', onBoardChange);
+      boardEl.addEventListener('dragstart', onBoardDragStart);
       boardEl.addEventListener('dragover', onBoardDragOver);
       boardEl.addEventListener('dragleave', onBoardDragLeave);
+      boardEl.addEventListener('drop', onBoardDrop);
+      boardEl.addEventListener('dragend', onBoardDragEnd);
+      boardEl.addEventListener('scroll', onBoardScroll);
     }
     if (win && typeof win.addEventListener === 'function') {
       win.addEventListener('dragend', onWindowDragEnd);
+      win.addEventListener('resize', onWindowResize);
     }
 
     function closeCardModal(closeOpts) {
@@ -801,32 +1152,71 @@
       if (!jumpPillsEl || !doc) {
         return;
       }
-      clearChildren(jumpPillsEl);
-      pillElsById.clear();
-
       if (lanes.length === 0) {
+        clearChildren(jumpPillsEl);
+        pillElsById.clear();
+        pillRecordsById.clear();
         return;
       }
       if (!activeJumpLaneId || !lanes.some((l) => l.id === activeJumpLaneId)) {
         activeJumpLaneId = lanes[0].id;
       }
 
+      const nextLaneIds = new Set();
       for (const lane of lanes) {
+        nextLaneIds.add(lane.id);
+      }
+      for (const [id, rec] of pillRecordsById.entries()) {
+        if (!nextLaneIds.has(id)) {
+          if (rec.el.parentNode === jumpPillsEl) {
+            jumpPillsEl.removeChild(rec.el);
+          }
+          pillRecordsById.delete(id);
+          pillElsById.delete(id);
+        }
+      }
+
+      for (let i = 0; i < lanes.length; i += 1) {
+        const lane = lanes[i];
         const count = Array.isArray(grouped[lane.id]) ? grouped[lane.id].length : 0;
-        const pill = makeEl(
-          doc,
-          'button',
-          `kanban-jump-pill${lane.id === activeJumpLaneId ? ' is-active' : ''}`,
-        );
-        pill.type = 'button';
-        setDataAttr(pill, 'laneId', 'data-lane-id', lane.id);
-        pill.appendChild(makeEl(doc, 'span', '', lane.title));
-        pill.appendChild(makeEl(doc, 'span', 'kanban-lane-count', String(count)));
-        pill.addEventListener('click', () => {
-          scrollToLane(lane.id);
-        });
-        pillElsById.set(lane.id, pill);
-        jumpPillsEl.appendChild(pill);
+        const isActive = lane.id === activeJumpLaneId;
+        let rec = pillRecordsById.get(lane.id);
+        if (!rec) {
+          const pill = makeEl(doc, 'button', `kanban-jump-pill${isActive ? ' is-active' : ''}`);
+          pill.type = 'button';
+          setDataAttr(pill, 'laneId', 'data-lane-id', lane.id);
+          const titleEl = makeEl(doc, 'span', '', lane.title);
+          const countEl = makeEl(doc, 'span', 'kanban-lane-count', String(count));
+          pill.appendChild(titleEl);
+          pill.appendChild(countEl);
+          rec = {
+            el: pill,
+            titleEl,
+            countEl,
+            title: lane.title,
+            count,
+            active: isActive,
+          };
+          pillRecordsById.set(lane.id, rec);
+          pillElsById.set(lane.id, pill);
+        } else {
+          if (rec.title !== lane.title) {
+            rec.titleEl.textContent = lane.title;
+            rec.title = lane.title;
+          }
+          if (rec.count !== count) {
+            rec.countEl.textContent = String(count);
+            rec.count = count;
+          }
+          if (rec.active !== isActive) {
+            rec.el.classList.toggle('is-active', isActive);
+            rec.active = isActive;
+          }
+        }
+        const currentAtIndex = jumpPillsEl.children[i] || null;
+        if (currentAtIndex !== rec.el) {
+          insertChildBefore(jumpPillsEl, rec.el, currentAtIndex);
+        }
       }
     }
 
@@ -1035,107 +1425,139 @@
       drawerEl.appendChild(addForm);
     }
 
-    function createCardElement(todo, lane, lanes, board, helpers) {
-      const cardEl = makeEl(doc, 'div', `kanban-card${todo.done ? ' is-done' : ''}`);
+    function syncSelectOptions(selectEl, lanes, selectedLaneId) {
+      clearChildren(selectEl);
+      for (const optLane of lanes) {
+        const opt = makeEl(doc, 'option', '', optLane.title);
+        opt.value = optLane.id;
+        opt.selected = optLane.id === selectedLaneId;
+        selectEl.appendChild(opt);
+      }
+      selectEl.value = selectedLaneId;
+    }
+
+    function createCardRecord(todo, lane, lanes, laneOptionsSig, helpers) {
+      const nextText = todo.text || '';
+      const nextDesc = typeof todo.description === 'string' ? todo.description : '';
+      const nextDone = Boolean(todo.done);
+      const cardEl = makeEl(doc, 'div', `kanban-card${nextDone ? ' is-done' : ''}`);
       cardEl.tabIndex = -1;
       cardEl.draggable = true;
       cardEl.setAttribute('draggable', 'true');
       setDataAttr(cardEl, 'todoId', 'data-todo-id', todo.id);
       setDataAttr(cardEl, 'laneId', 'data-lane-id', lane.id);
 
-      const titleEl = makeEl(doc, 'div', 'kanban-card-title', todo.text || '');
+      const titleEl = makeEl(doc, 'div', 'kanban-card-title', nextText);
       cardEl.appendChild(titleEl);
 
-      const previewText = helpers ? helpers.stripMarkdownPreview(todo.description) : '';
+      let descEl = null;
+      const previewText = helpers && nextDesc ? helpers.stripMarkdownPreview(nextDesc) : '';
       if (previewText) {
-        cardEl.appendChild(makeEl(doc, 'div', 'kanban-card-desc', previewText));
+        descEl = makeEl(doc, 'div', 'kanban-card-desc', previewText);
+        cardEl.appendChild(descEl);
       }
 
       const footerEl = makeEl(doc, 'div', 'kanban-card-footer');
       const selectEl = makeEl(doc, 'select', 'kanban-card-lane-select');
       selectEl.setAttribute('aria-label', 'Move card to lane');
-      for (const optLane of lanes) {
-        const opt = makeEl(doc, 'option', '', optLane.title);
-        opt.value = optLane.id;
-        opt.selected = optLane.id === lane.id;
-        selectEl.appendChild(opt);
-      }
-      selectEl.value = lane.id;
-      selectEl.addEventListener('change', () => {
-        const targetLaneId = selectEl.value;
-        if (!targetLaneId || targetLaneId === lane.id || !onMoveCard) {
-          return;
-        }
-        invokeAction(() => onMoveCard(todo.id, targetLaneId)).catch((err) => {
-          selectEl.value = lane.id;
-          notifyToast(extractErrorMessage(err));
-        });
-      });
+      syncSelectOptions(selectEl, lanes, lane.id);
 
       const editBtn = makeEl(doc, 'button', 'btn btn-ghost btn-xs', 'Edit');
       editBtn.type = 'button';
       editBtn.setAttribute('aria-label', 'Edit card');
-      editBtn.addEventListener('click', () => {
-        openCardModal(todo, board, editBtn);
-      });
 
       const deleteBtn = makeEl(doc, 'button', 'btn btn-ghost btn-xs', 'Delete');
       deleteBtn.type = 'button';
       deleteBtn.setAttribute('aria-label', 'Delete card');
-      deleteBtn.addEventListener('click', () => {
-        if (!onDeleteCard) {
-          return;
-        }
-        invokeAction(() => onDeleteCard(todo.id)).catch((err) => {
-          notifyToast(extractErrorMessage(err));
-        });
-      });
 
       footerEl.appendChild(selectEl);
       footerEl.appendChild(editBtn);
       footerEl.appendChild(deleteBtn);
       cardEl.appendChild(footerEl);
 
-      cardEl.addEventListener('click', (event) => {
-        if (isInteractiveTarget(event?.target, cardEl)) {
-          return;
-        }
-        if (String(win?.getSelection?.()?.toString?.() || '').length > 0) {
-          return;
-        }
-        openCardModal(todo, board, cardEl);
-      });
+      return {
+        cardEl,
+        titleEl,
+        descEl,
+        footerEl,
+        selectEl,
+        text: nextText,
+        description: nextDesc,
+        done: nextDone,
+        laneId: lane.id,
+        laneOptionsSig,
+      };
+    }
 
-      cardEl.addEventListener('dragstart', (event) => {
-        activeDrag = { todoId: todo.id, fromLaneId: lane.id, cardEl };
-        cardEl.classList.add('kanban-card-dragging');
-        if (event?.dataTransfer) {
-          event.dataTransfer.effectAllowed = 'move';
-          if (typeof event.dataTransfer.setData === 'function') {
-            event.dataTransfer.setData('text/plain', todo.id);
+    function reconcileCardElement(todo, lane, lanes, laneOptionsSig, helpers) {
+      let rec = cardRecordsById.get(todo.id);
+      if (!rec) {
+        rec = createCardRecord(todo, lane, lanes, laneOptionsSig, helpers);
+        cardRecordsById.set(todo.id, rec);
+        cardElsById.set(todo.id, rec.cardEl);
+        return rec.cardEl;
+      }
+
+      const nextText = todo.text || '';
+      const nextDesc = typeof todo.description === 'string' ? todo.description : '';
+      const nextDone = Boolean(todo.done);
+      const nextLaneId = lane.id;
+
+      if (
+        rec.text === nextText &&
+        rec.description === nextDesc &&
+        rec.done === nextDone &&
+        rec.laneId === nextLaneId &&
+        rec.laneOptionsSig === laneOptionsSig
+      ) {
+        return rec.cardEl;
+      }
+
+      if (rec.done !== nextDone) {
+        rec.cardEl.classList.toggle('is-done', nextDone);
+        rec.done = nextDone;
+      }
+      if (rec.text !== nextText) {
+        rec.titleEl.textContent = nextText;
+        rec.text = nextText;
+      }
+      if (rec.description !== nextDesc) {
+        const previewText = helpers && nextDesc ? helpers.stripMarkdownPreview(nextDesc) : '';
+        if (previewText) {
+          if (rec.descEl) {
+            rec.descEl.textContent = previewText;
+          } else {
+            rec.descEl = makeEl(doc, 'div', 'kanban-card-desc', previewText);
+            insertChildBefore(rec.cardEl, rec.descEl, rec.footerEl);
           }
+        } else if (rec.descEl) {
+          if (rec.descEl.parentNode === rec.cardEl) {
+            rec.cardEl.removeChild(rec.descEl);
+          }
+          rec.descEl = null;
         }
-        syncInteractionState();
-      });
-
-      cardEl.addEventListener('dragover', (event) => {
-        if (!prepareDragOver(event)) {
-          return;
+        rec.description = nextDesc;
+      }
+      if (rec.laneOptionsSig !== laneOptionsSig) {
+        syncSelectOptions(rec.selectEl, lanes, nextLaneId);
+        rec.laneOptionsSig = laneOptionsSig;
+      }
+      if (rec.laneId !== nextLaneId) {
+        setDataAttr(rec.cardEl, 'laneId', 'data-lane-id', nextLaneId);
+        for (const opt of rec.selectEl.children) {
+          opt.selected = opt.value === nextLaneId;
         }
-        const pos = resolveDropPosition(cardEl, event);
-        setDropIndicator(lane.id, todo.id, pos);
-      });
+        rec.selectEl.value = nextLaneId;
+        rec.laneId = nextLaneId;
+      }
 
-      cardEl.addEventListener('drop', (event) => {
-        const pos = resolveDropPosition(cardEl, event);
-        handleDrop(lane.id, todo.id, pos, event);
-      });
+      return rec.cardEl;
+    }
 
-      cardEl.addEventListener('dragend', () => {
-        endDrag();
-      });
-
-      return cardEl;
+    function createAddCardButton() {
+      const addBtn = makeEl(doc, 'button', 'kanban-add-btn', '+ Add card');
+      addBtn.type = 'button';
+      return addBtn;
     }
 
     function createAddCardComposer(lane) {
@@ -1161,9 +1583,13 @@
         if (submitting) {
           return;
         }
+        const prevLaneId = openComposerLaneId;
         openComposerLaneId = null;
+        shouldFocusComposer = false;
         syncInteractionState();
-        renderInternal();
+        if (prevLaneId) {
+          syncLaneFooter(prevLaneId);
+        }
       });
 
       form.addEventListener('submit', (event) => {
@@ -1192,8 +1618,9 @@
           .then(() => {
             if (openComposerLaneId === lane.id) {
               openComposerLaneId = null;
+              shouldFocusComposer = false;
               syncInteractionState();
-              renderInternal();
+              syncLaneFooter(lane.id);
             }
           })
           .catch((err) => {
@@ -1214,6 +1641,91 @@
       return form;
     }
 
+    function syncLaneFooter(laneId) {
+      const rec = laneRecordsById.get(laneId);
+      if (!rec || !doc) {
+        return;
+      }
+      const shouldShowComposer = openComposerLaneId === laneId;
+      if (shouldShowComposer === rec.hasComposer) {
+        if (shouldShowComposer && shouldFocusComposer) {
+          shouldFocusComposer = false;
+          const composerTitle = rec.footerEl?.firstChild;
+          if (composerTitle && typeof composerTitle.focus === 'function') {
+            composerTitle.focus();
+          }
+        }
+        return;
+      }
+      let nextFooter;
+      if (shouldShowComposer) {
+        const lane = (lastBoard?.lanes || []).find((l) => l.id === laneId) || { id: laneId };
+        nextFooter = createAddCardComposer(lane);
+      } else {
+        nextFooter = createAddCardButton();
+      }
+      replaceChildNode(rec.laneEl, nextFooter, rec.footerEl);
+      rec.footerEl = nextFooter;
+      rec.hasComposer = shouldShowComposer;
+      if (shouldShowComposer && shouldFocusComposer) {
+        shouldFocusComposer = false;
+        const composerTitle = nextFooter.firstChild;
+        if (composerTitle && typeof composerTitle.focus === 'function') {
+          composerTitle.focus();
+        }
+      }
+    }
+
+    function createLaneRecord(lane, count) {
+      const laneEl = makeEl(doc, 'section', 'kanban-lane');
+      setDataAttr(laneEl, 'laneId', 'data-lane-id', lane.id);
+
+      const headerEl = makeEl(doc, 'div', 'kanban-lane-header');
+      const titleEl = makeEl(doc, 'span', 'kanban-lane-title', lane.title);
+      headerEl.appendChild(titleEl);
+      let roleEl = null;
+      if (lane.role === 'default') {
+        roleEl = makeEl(doc, 'span', 'kanban-lane-role', 'Default');
+        headerEl.appendChild(roleEl);
+      } else if (lane.role === 'done') {
+        roleEl = makeEl(doc, 'span', 'kanban-lane-role', 'Done');
+        headerEl.appendChild(roleEl);
+      }
+      const countEl = makeEl(doc, 'span', 'kanban-lane-count', String(count));
+      headerEl.appendChild(countEl);
+      laneEl.appendChild(headerEl);
+
+      const cardsEl = makeEl(doc, 'div', 'kanban-lane-cards');
+      setDataAttr(cardsEl, 'laneId', 'data-lane-id', lane.id);
+      laneEl.appendChild(cardsEl);
+
+      const hasComposer = openComposerLaneId === lane.id;
+      const footerEl = hasComposer ? createAddCardComposer(lane) : createAddCardButton();
+      laneEl.appendChild(footerEl);
+      if (hasComposer && shouldFocusComposer) {
+        shouldFocusComposer = false;
+        const composerTitle = footerEl.firstChild;
+        if (composerTitle && typeof composerTitle.focus === 'function') {
+          composerTitle.focus();
+        }
+      }
+
+      return {
+        laneEl,
+        headerEl,
+        titleEl,
+        roleEl,
+        countEl,
+        cardsEl,
+        emptyEl: null,
+        footerEl,
+        title: lane.title,
+        role: lane.role,
+        count,
+        hasComposer,
+      };
+    }
+
     function renderBoardTrack(board, lanes, grouped, helpers) {
       if (!boardEl || !doc) {
         return;
@@ -1222,76 +1734,128 @@
         endDrag();
       }
       const prevScrollLeft = boardEl.scrollLeft;
-      clearChildren(boardEl);
-      laneElsById.clear();
-      cardElsById.clear();
 
+      let laneOptionsSig = '';
+      for (let i = 0; i < lanes.length; i += 1) {
+        if (i > 0) laneOptionsSig += '\x01';
+        laneOptionsSig += `${lanes[i].id}\x00${lanes[i].title}`;
+      }
+
+      const nextLaneIds = new Set();
+      const nextTodoIds = new Set();
       for (const lane of lanes) {
+        nextLaneIds.add(lane.id);
         const laneTodos = Array.isArray(grouped[lane.id]) ? grouped[lane.id] : [];
-        const laneEl = makeEl(doc, 'section', 'kanban-lane');
-        setDataAttr(laneEl, 'laneId', 'data-lane-id', lane.id);
-
-        const headerEl = makeEl(doc, 'div', 'kanban-lane-header');
-        headerEl.appendChild(makeEl(doc, 'span', 'kanban-lane-title', lane.title));
-        if (lane.role === 'default') {
-          headerEl.appendChild(makeEl(doc, 'span', 'kanban-lane-role', 'Default'));
-        } else if (lane.role === 'done') {
-          headerEl.appendChild(makeEl(doc, 'span', 'kanban-lane-role', 'Done'));
-        }
-        headerEl.appendChild(makeEl(doc, 'span', 'kanban-lane-count', String(laneTodos.length)));
-        laneEl.appendChild(headerEl);
-
-        const cardsEl = makeEl(doc, 'div', 'kanban-lane-cards');
-        setDataAttr(cardsEl, 'laneId', 'data-lane-id', lane.id);
-
-        if (laneTodos.length === 0) {
-          cardsEl.appendChild(makeEl(doc, 'div', 'feed-empty', 'No cards'));
-        } else {
-          for (const todo of laneTodos) {
-            const cardEl = createCardElement(todo, lane, lanes, board, helpers);
-            cardElsById.set(todo.id, cardEl);
-            cardsEl.appendChild(cardEl);
+        for (const todo of laneTodos) {
+          if (todo) {
+            nextTodoIds.add(todo.id);
           }
         }
-        laneEl.appendChild(cardsEl);
+      }
 
-        if (openComposerLaneId === lane.id) {
-          const composerForm = createAddCardComposer(lane);
-          laneEl.appendChild(composerForm);
-          if (shouldFocusComposer) {
-            shouldFocusComposer = false;
-            const composerTitle = composerForm.firstChild;
-            if (composerTitle && typeof composerTitle.focus === 'function') {
-              composerTitle.focus();
+      // Remove deleted cards before reconciling lanes.
+      for (const [todoId, cardRec] of cardRecordsById.entries()) {
+        if (!nextTodoIds.has(todoId)) {
+          if (cardRec.cardEl.parentNode) {
+            cardRec.cardEl.parentNode.removeChild(cardRec.cardEl);
+          }
+          cardRecordsById.delete(todoId);
+          cardElsById.delete(todoId);
+        }
+      }
+
+      // Remove deleted lanes before reconciling lane order.
+      for (const [laneId, laneRec] of laneRecordsById.entries()) {
+        if (!nextLaneIds.has(laneId)) {
+          if (laneRec.laneEl.parentNode === boardEl) {
+            boardEl.removeChild(laneRec.laneEl);
+          }
+          laneRecordsById.delete(laneId);
+          laneElsById.delete(laneId);
+        }
+      }
+
+      for (let i = 0; i < lanes.length; i += 1) {
+        const lane = lanes[i];
+        const laneTodos = Array.isArray(grouped[lane.id]) ? grouped[lane.id] : [];
+        let laneRec = laneRecordsById.get(lane.id);
+        if (!laneRec) {
+          laneRec = createLaneRecord(lane, laneTodos.length);
+          laneRecordsById.set(lane.id, laneRec);
+          laneElsById.set(lane.id, laneRec.laneEl);
+        } else {
+          if (laneRec.title !== lane.title) {
+            laneRec.titleEl.textContent = lane.title;
+            laneRec.title = lane.title;
+          }
+          if (laneRec.role !== lane.role) {
+            const roleText =
+              lane.role === 'default' ? 'Default' : lane.role === 'done' ? 'Done' : '';
+            if (roleText) {
+              if (laneRec.roleEl) {
+                laneRec.roleEl.textContent = roleText;
+              } else {
+                laneRec.roleEl = makeEl(doc, 'span', 'kanban-lane-role', roleText);
+                insertChildBefore(laneRec.headerEl, laneRec.roleEl, laneRec.countEl);
+              }
+            } else if (laneRec.roleEl) {
+              if (laneRec.roleEl.parentNode === laneRec.headerEl) {
+                laneRec.headerEl.removeChild(laneRec.roleEl);
+              }
+              laneRec.roleEl = null;
+            }
+            laneRec.role = lane.role;
+          }
+          if (laneRec.count !== laneTodos.length) {
+            laneRec.countEl.textContent = String(laneTodos.length);
+            laneRec.count = laneTodos.length;
+          }
+          syncLaneFooter(lane.id);
+        }
+
+        const cardsEl = laneRec.cardsEl;
+        if (laneTodos.length === 0) {
+          for (let k = cardsEl.children.length - 1; k >= 0; k -= 1) {
+            const child = cardsEl.children[k];
+            if (child !== laneRec.emptyEl) {
+              cardsEl.removeChild(child);
             }
           }
+          if (!laneRec.emptyEl) {
+            laneRec.emptyEl = makeEl(doc, 'div', 'feed-empty', 'No cards');
+            cardsEl.appendChild(laneRec.emptyEl);
+          } else if (laneRec.emptyEl.parentNode !== cardsEl) {
+            cardsEl.appendChild(laneRec.emptyEl);
+          }
         } else {
-          const addBtn = makeEl(doc, 'button', 'kanban-add-btn', '+ Add card');
-          addBtn.type = 'button';
-          addBtn.addEventListener('click', () => {
-            openComposerLaneId = lane.id;
-            shouldFocusComposer = true;
-            syncInteractionState();
-            renderInternal();
-          });
-          laneEl.appendChild(addBtn);
+          if (laneRec.emptyEl) {
+            if (laneRec.emptyEl.parentNode === cardsEl) {
+              cardsEl.removeChild(laneRec.emptyEl);
+            }
+            laneRec.emptyEl = null;
+          }
+          for (let j = 0; j < laneTodos.length; j += 1) {
+            const todo = laneTodos[j];
+            const cardEl = reconcileCardElement(todo, lane, lanes, laneOptionsSig, helpers);
+            const currentAtJ = cardsEl.children[j] || null;
+            if (currentAtJ !== cardEl) {
+              insertChildBefore(cardsEl, cardEl, currentAtJ);
+            }
+          }
+          while (cardsEl.children.length > laneTodos.length) {
+            cardsEl.removeChild(cardsEl.children[cardsEl.children.length - 1]);
+          }
         }
 
-        laneEl.addEventListener('dragover', (event) => {
-          if (!prepareDragOver(event)) {
-            return;
-          }
-          setDropIndicator(lane.id, null, null);
-        });
-
-        laneEl.addEventListener('drop', (event) => {
-          handleDrop(lane.id, null, null, event);
-        });
-
-        laneElsById.set(lane.id, laneEl);
-        boardEl.appendChild(laneEl);
+        const currentLaneAtIndex = boardEl.children[i] || null;
+        if (currentLaneAtIndex !== laneRec.laneEl) {
+          insertChildBefore(boardEl, laneRec.laneEl, currentLaneAtIndex);
+        }
       }
-      boardEl.scrollLeft = prevScrollLeft;
+
+      if (boardEl.scrollLeft !== prevScrollLeft) {
+        boardEl.scrollLeft = prevScrollLeft;
+      }
     }
 
     function renderInternal() {
@@ -1304,11 +1868,19 @@
       const todos = Array.isArray(lastScratchpad.todos) ? lastScratchpad.todos : [];
       const grouped = h ? h.groupTodosByLane(todos, lanes) : {};
 
+      todosById.clear();
+      for (const todo of todos) {
+        if (todo && todo.id != null) {
+          todosById.set(String(todo.id), todo);
+        }
+      }
+
       lastBoard = board;
       lastGrouped = grouped;
 
       if (openComposerLaneId !== null && !lanes.some((l) => l.id === openComposerLaneId)) {
         openComposerLaneId = null;
+        shouldFocusComposer = false;
         syncInteractionState();
       }
 
@@ -1349,7 +1921,7 @@
 
     function resetTransientState(resetOpts) {
       const shouldCloseDrawer = Boolean(resetOpts?.closeDrawer);
-      const hadComposer = openComposerLaneId !== null;
+      const prevComposerLaneId = openComposerLaneId;
       openComposerLaneId = null;
       shouldFocusComposer = false;
       focusedDrawerEl = null;
@@ -1362,8 +1934,8 @@
         }
       }
       syncInteractionState();
-      if (hadComposer && lastScratchpad && !destroyed) {
-        renderInternal();
+      if (prevComposerLaneId && !destroyed) {
+        syncLaneFooter(prevComposerLaneId);
       }
     }
 
@@ -1373,16 +1945,31 @@
       }
       destroyed = true;
       resetTransientState({ closeDrawer: true });
+      if (jumpPillsEl && typeof jumpPillsEl.removeEventListener === 'function') {
+        jumpPillsEl.removeEventListener('click', onJumpPillsClick);
+      }
       if (boardEl && typeof boardEl.removeEventListener === 'function') {
+        boardEl.removeEventListener('click', onBoardClick);
+        boardEl.removeEventListener('change', onBoardChange);
+        boardEl.removeEventListener('dragstart', onBoardDragStart);
         boardEl.removeEventListener('dragover', onBoardDragOver);
         boardEl.removeEventListener('dragleave', onBoardDragLeave);
+        boardEl.removeEventListener('drop', onBoardDrop);
+        boardEl.removeEventListener('dragend', onBoardDragEnd);
+        boardEl.removeEventListener('scroll', onBoardScroll);
       }
       if (win && typeof win.removeEventListener === 'function') {
         win.removeEventListener('dragend', onWindowDragEnd);
+        win.removeEventListener('resize', onWindowResize);
       }
       pillElsById.clear();
+      pillRecordsById.clear();
       laneElsById.clear();
+      laneRecordsById.clear();
       cardElsById.clear();
+      cardRecordsById.clear();
+      todosById.clear();
+      dragCardRectCache.clear();
     }
 
     return {

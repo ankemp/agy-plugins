@@ -15,7 +15,14 @@
   if (!boardSchema) {
     throw new Error('AGYTodoBoardSchema must be loaded before helpers.js');
   }
-  const { DEFAULT_BOARD_LANES, isPlainObject, getEffectiveBoard, resolveTodoLaneId } = boardSchema;
+  const {
+    DEFAULT_BOARD_LANES,
+    findDefaultLane,
+    findDoneLane,
+    isPlainObject,
+    getEffectiveBoard,
+    resolveTodoLaneId,
+  } = boardSchema;
 
   const HTML_ESCAPE_MAP = {
     '&': '&amp;',
@@ -66,16 +73,28 @@
   function groupTodosByLane(todos, lanes) {
     const laneList = Array.isArray(lanes) && lanes.length > 0 ? lanes : DEFAULT_BOARD_LANES;
     const buckets = Object.create(null);
+    const laneIds = new Set();
     for (const lane of laneList) {
       buckets[lane.id] = [];
+      laneIds.add(lane.id);
     }
+    const doneLane = findDoneLane(laneList);
+    const doneLaneId = doneLane ? doneLane.id : null;
+    const defaultLaneId = findDefaultLane(laneList).id;
     const list = Array.isArray(todos) ? todos : [];
     for (let i = 0; i < list.length; i += 1) {
       const todo = list[i];
       if (!todo) {
         continue;
       }
-      const laneId = resolveTodoLaneId(todo, laneList);
+      let laneId;
+      if (typeof todo.laneId === 'string' && laneIds.has(todo.laneId)) {
+        laneId = todo.laneId;
+      } else if (todo.done && doneLaneId !== null) {
+        laneId = doneLaneId;
+      } else {
+        laneId = defaultLaneId;
+      }
       if (buckets[laneId]) {
         buckets[laneId].push({ todo, index: i });
       }
@@ -143,6 +162,9 @@
     return out;
   }
 
+  const STRIP_MARKDOWN_CACHE_LIMIT = 1000;
+  const stripMarkdownCache = new Map();
+
   /**
    * Strips common Markdown syntax into clean single-line plain text for compact previews.
    * @param {unknown} markdown
@@ -151,6 +173,13 @@
   function stripMarkdownPreview(markdown) {
     if (typeof markdown !== 'string') {
       return '';
+    }
+    if (markdown === '') {
+      return '';
+    }
+    const cached = stripMarkdownCache.get(markdown);
+    if (cached !== undefined) {
+      return cached;
     }
     const MAX_PREVIEW_INPUT = 4000;
     const sample =
@@ -185,7 +214,13 @@
     text = text.replace(/~~([^~\n]+)~~/g, '$1');
     text = text.replace(/(^|[^\w*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?=[^\w*]|$)/g, '$1$2');
     text = text.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1$2');
-    return text.replace(/\s+/g, ' ').trim();
+    const result = text.replace(/\s+/g, ' ').trim();
+    if (stripMarkdownCache.size >= STRIP_MARKDOWN_CACHE_LIMIT) {
+      const oldestKey = stripMarkdownCache.keys().next().value;
+      stripMarkdownCache.delete(oldestKey);
+    }
+    stripMarkdownCache.set(markdown, result);
+    return result;
   }
 
   function appendTodoMarkdownLines(lines, todo) {
