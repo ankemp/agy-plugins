@@ -4,10 +4,13 @@ import path from 'node:path';
 import {
   attachHttpRouter,
   createMockPreloadScript,
+  hasJsonContentType,
   hasSidecarEnv as hasHostSidecarEnv,
+  isAllowedLoopbackRequest,
   isDirectExecution,
   isTokenValid,
   readRequestBody,
+  resolveServerPort,
   sendGzippableResponse,
 } from '@agy/sidecar-server';
 
@@ -63,6 +66,11 @@ async function readJsonRequestBody(req, res, url, onReady) {
     }
   }
   if (body.length > 0) {
+    if (!hasJsonContentType(req)) {
+      res.writeHead(415, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unsupported Media Type: expected application/json' }));
+      return;
+    }
     try {
       const parsed = JSON.parse(body);
       if (parsed && typeof parsed === 'object') {
@@ -93,15 +101,19 @@ async function readJsonRequestBody(req, res, url, onReady) {
  *     close?: () => void,
  *   },
  *   uiToken?: string,
+ *   port?: number,
  *   fallbackHandler?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void,
  * }} options
  */
-export function attachRouterHttpHandler(server, { router, uiToken = '', fallbackHandler }) {
+export function attachRouterHttpHandler(
+  server,
+  { router, uiToken = '', port = 0, fallbackHandler },
+) {
   return attachHttpRouter(server, {
     fallbackHandler,
     onClose: () => router.close?.(),
     handler: (req, res, resolvedFallback) => {
-      const hostPort = server.address?.()?.port ?? 0;
+      const hostPort = resolveServerPort(server, req, port);
       const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
       const pathname = url.pathname;
       const method = (req.method || 'GET').toUpperCase();
@@ -116,11 +128,19 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
         return;
       }
 
-      // 2. Global non-GET auth guard (matches sidecar-bridge.md §2).
-      if (method !== 'GET' && !isTokenValid(req, url, uiToken)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unauthorized' }));
-        return;
+      // 2. Global non-GET Host / Origin / Sec-Fetch-Site CSRF and token auth guard.
+      if (method !== 'GET') {
+        if (!isAllowedLoopbackRequest(req, hostPort)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden' }));
+          return;
+        }
+        const isPluginRoute = isStreamRoute || isPostRoute;
+        if (!isTokenValid(req, url, uiToken, { allowQuery: !isPluginRoute })) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
       }
 
       // 3. Authorized non-POST on POST/stream routes returns 405.
@@ -237,14 +257,27 @@ export async function createStandaloneServer({ router, uiToken, port = 0 }) {
   attachRouterHttpHandler(server, {
     router,
     uiToken,
+    port,
     fallbackHandler: (req, res) => {
-      const hostPort = server.address()?.port ?? port;
+      const hostPort = resolveServerPort(server, req, port);
       const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
       const method = (req.method || 'GET').toUpperCase();
       if (method === 'GET' && url.pathname === '/preload.js') {
+        if (!isAllowedLoopbackRequest(req, hostPort, { allowCrossSiteWithValidOrigin: false })) {
+          res.writeHead(403, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end('Forbidden');
+          return;
+        }
         res.writeHead(200, {
           'Content-Type': 'application/javascript; charset=utf-8',
           'Cache-Control': 'no-store',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(mockPreloadJs);
         return;
@@ -322,6 +355,7 @@ async function startMain() {
     attachRouterHttpHandler(server, {
       router,
       uiToken,
+      port: Number.isInteger(boundPort) && boundPort > 0 ? boundPort : 0,
     });
     const actualPort = server?.address?.()?.port;
     if (typeof actualPort === 'number') {
