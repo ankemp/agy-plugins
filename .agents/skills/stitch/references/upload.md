@@ -16,7 +16,7 @@ Pass `--route` to record the uploaded screen in `.stitch/manifest.json` as the r
 
 ## 3. Upload `DESIGN.md`
 
-Extract `DESIGN.md` from existing code via [design-md.md](design-md.md) or author and validate it via [../flows/design.md](../flows/design.md), then upload and bind it to the project with `stitch upload design DESIGN.md --json`.
+Extract `DESIGN.md` from existing code via [design-md.md](design-md.md) or author and validate it via [../flows/design.md](../flows/design.md), then upload and bind it to the project with `stitch upload design DESIGN.md --json`. On Canvas projects (the default when `canvas` is enabled), edit the project's `DESIGN.md` file and ask the Stitch agent to apply it instead, following the design system steps in [canvas-projects.md](canvas-projects.md).
 
 ## 4. Verify on Canvas
 

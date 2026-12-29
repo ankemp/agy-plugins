@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -12,6 +11,7 @@ import manifest from '../../plugin.json' with { type: 'json' };
 import { getDefaultConfigPaths } from '../core/paths.mjs';
 import {
   getFullState,
+  getCruftDetails,
   deleteEnvironment,
   forceDeleteBranch,
   pruneOrphans,
@@ -25,7 +25,6 @@ export const OPEN_MANAGER_MAX_PAYLOAD_BYTES = 512 * 1024;
 
 const SERVER_DIR = import.meta.dirname;
 const BUNDLED_APP_HTML_PATH = path.resolve(SERVER_DIR, '../ui/app.html');
-const LEGACY_APP_HTML_PATH = path.resolve(SERVER_DIR, '../../dist/app.html');
 
 const OPEN_MANAGER_META = createEntrypointMeta(APP_RESOURCE_URI, [
   { type: 'aux_pane', title: 'Projects' },
@@ -71,7 +70,7 @@ export function formatSummaryText(summary) {
 function resolveAppHtmlPath(options) {
   if (options?.appHtmlPath) return options.appHtmlPath;
   if (process.env.PROJECT_MANAGER_APP_HTML) return process.env.PROJECT_MANAGER_APP_HTML;
-  return existsSync(BUNDLED_APP_HTML_PATH) ? BUNDLED_APP_HTML_PATH : LEGACY_APP_HTML_PATH;
+  return BUNDLED_APP_HTML_PATH;
 }
 
 async function handleDeleteEnvironmentTool(config, args) {
@@ -281,7 +280,7 @@ export function createMcpServer(options = {}) {
       _meta: OPEN_MANAGER_META,
     },
     async (args) => {
-      const state = await getFullState(config);
+      const state = await getFullState(config, { includeCruftDetails: false });
       const projectFilter = args?.projectFilter ?? null;
       const text = formatSummaryText(state.summary);
       const baseStructuredContent = {
@@ -354,8 +353,28 @@ export function createMcpServer(options = {}) {
       _meta: APP_ONLY_META,
     },
     async () => {
-      const state = await getFullState(config);
+      const state = await getFullState(config, { includeCruftDetails: false });
       return toolResult(formatSummaryText(state.summary), state);
+    },
+  );
+
+  server.registerTool(
+    'app_get_cruft_details',
+    {
+      title: 'Get Cruft Details',
+      description:
+        'Inspect unreferenced worktrees, backup files, and empty directories on demand for the MCP App UI.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      const cruft = await getCruftDetails(config);
+      const { unreferencedWorktrees, backupFiles, emptyDirs, total } = cruft.counts;
+      const text =
+        `Cruft details: ${total} item(s) ` +
+        `(${unreferencedWorktrees} unreferenced worktrees, ${backupFiles} backups, ${emptyDirs} empty dirs).`;
+      return toolResult(text, cruft);
     },
   );
 

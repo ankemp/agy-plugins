@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { TOKENS_CSS_PATH } from '@agy/sidecar-ui';
+import { BASE_CSS_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const __dirname = import.meta.dirname;
 const SOURCE_STYLES_PATH = join(__dirname, '..', 'public', 'styles.css');
@@ -30,10 +30,10 @@ function readStyles() {
   if (existsSync(BUILT_STYLES_PATH)) {
     return readFileSync(BUILT_STYLES_PATH, 'utf8');
   }
-  return `${readFileSync(TOKENS_CSS_PATH, 'utf8')}\n${readSourceStyles()}`;
+  return `${readFileSync(TOKENS_CSS_PATH, 'utf8')}\n${readFileSync(BASE_CSS_PATH, 'utf8')}\n${readSourceStyles()}`;
 }
 
-test('source styles.css delegates host tokens and dark-mode overrides to @agy/sidecar-ui', () => {
+test('source styles.css delegates host tokens, dark-mode overrides, and shared base rules to @agy/sidecar-ui', () => {
   const sourceCss = readSourceStyles();
 
   assert.doesNotMatch(sourceCss, /--ui-bg\s*:/, 'source styles.css must not redefine --ui-bg');
@@ -57,6 +57,33 @@ test('source styles.css delegates host tokens and dark-mode overrides to @agy/si
     sourceCss,
     /@media\s*\(prefers-color-scheme:\s*dark\)/,
     'source styles.css must not duplicate OS dark fallback',
+  );
+  assert.doesNotMatch(sourceCss, /--pad-x\s*:/, 'source styles.css must not redefine --pad-x');
+  assert.doesNotMatch(sourceCss, /--col\s*:/, 'source styles.css must not redefine --col');
+  assert.doesNotMatch(
+    sourceCss,
+    /^::-webkit-scrollbar/m,
+    'source styles.css must not duplicate global scrollbar rules',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /@keyframes\s+(ping|rise|shimmer)\b/,
+    'source styles.css must not duplicate shared keyframes',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /^\.skel\s*\{/m,
+    'source styles.css must not duplicate .skel primitive',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /\.select::after/,
+    'source styles.css must not duplicate .select::after chevron',
+  );
+  assert.doesNotMatch(
+    sourceCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)/,
+    'source styles.css must not duplicate global reduced-motion rule',
   );
 });
 
@@ -107,7 +134,7 @@ test('styles.css supports data-theme="dark" and scopes OS dark fallback to :root
     'Expected @media (prefers-color-scheme: dark) scoped to :root:not([data-theme="light"])',
   );
   assert.match(css, /--ui-success:\s*#63984f/, 'Expected light --ui-success hue');
-  assert.match(css, /--ui-warning:\s*#bca136/, 'Expected light --ui-warning hue');
+  assert.match(css, /--ui-warning:\s*#9a7b0a/, 'Expected light --ui-warning hue');
   assert.match(css, /--ui-success:\s*#7aae66/, 'Expected dark --ui-success hue');
   assert.match(css, /--ui-warning:\s*#cab43e/, 'Expected dark --ui-warning hue');
 });
@@ -181,6 +208,43 @@ test('styles.css defines centered 760px column, sticky header, skeleton/empty/to
   assert.match(css, /@keyframes\s+rise\b/, 'Expected @keyframes rise for .empty-card');
   assert.match(css, /scrollbar-width:\s*thin;/, 'Expected thin Hub scrollbar styling');
   assert.match(css, /var\(--ui-ring\)/, 'Expected :focus-visible ring using --ui-ring');
+});
+
+test('styles.css caps narrow-viewport selects at 140px, enforces header min-width: 0, and styles error recovery state', () => {
+  const css = readStyles();
+
+  assert.match(
+    css,
+    /@media\s*\(max-width:\s*420px\)\s*\{[^}]*\.select select,\s*\.workspace-select\s*\{[^}]*max-width:\s*140px;/,
+    'Expected @media (max-width: 420px) select max-width: 140px',
+  );
+  assert.match(
+    css,
+    /\.app-header\s*\{[^}]*min-width:\s*0;/,
+    'Expected min-width: 0 on .app-header',
+  );
+  assert.match(
+    css,
+    /\.project-identity\s*\{[^}]*min-width:\s*0;/,
+    'Expected min-width: 0 on .project-identity',
+  );
+  assert.match(
+    css,
+    /\.select select,\s*\.workspace-select,\s*\.editor-select\s*\{[^}]*min-width:\s*0;/,
+    'Expected min-width: 0 on .workspace-select',
+  );
+  assert.match(css, /\.error-state\s*\{/, 'Expected .error-state rule');
+  assert.match(
+    css,
+    /\.error-card\s*\{[^}]*var\(--ui-card\)/,
+    'Expected .error-card to use --ui-card',
+  );
+  assert.match(
+    css,
+    /\.error-icon-wrap\s*\{[^}]*var\(--ui-error\)/,
+    'Expected .error-icon-wrap to use --ui-error',
+  );
+  assert.match(css, /\.error-retry-btn\s*\{/, 'Expected .error-retry-btn rule');
 });
 
 test('styles.css styles hybrid Markdown notes editor, Live Preview tokens, Source toggle, and 360px narrow wrapping', () => {
@@ -276,4 +340,115 @@ test('styles.css styles hybrid Markdown notes editor, Live Preview tokens, Sourc
     'Expected horizontal rule styling with var(--ui-line)',
   );
   assert.match(css, /--ui-line/, 'Expected indent guides/dividers to use var(--ui-line)');
+});
+
+test('styles.css styles Kanban full-bleed track, lanes, cards, drawer, modal, and List progressive disclosure', () => {
+  const css = readStyles();
+
+  const requiredKanbanSelectors = [
+    '.todos-section.is-kanban',
+    '.todos-board-track',
+    '.kanban-lane',
+    '.kanban-lane-header',
+    '.kanban-lane-role',
+    '.kanban-card',
+    '.kanban-card-dragging',
+    '.kanban-drop-target',
+    '.kanban-drop-before',
+    '.kanban-drop-after',
+    '.kanban-jump-pills',
+    '.kanban-jump-pill',
+    '.kanban-lanes-drawer',
+    '.kanban-modal-backdrop',
+    '.kanban-modal',
+    '.kanban-modal-header',
+    '.kanban-modal-body',
+    '.kanban-modal-footer',
+    '.feed-empty',
+    '.todo-details-toggle',
+    '.todo-desc-preview',
+    '.todo-inline-editor',
+  ];
+
+  for (const sel of requiredKanbanSelectors) {
+    assert.ok(css.includes(sel), `Expected styles.css to include ${sel}`);
+  }
+
+  assert.match(
+    css,
+    /\.todos-section\.is-kanban\s*\{[^}]*padding:\s*12px\s+var\(--pad-x\);/,
+    'Expected full-bleed breakout padding: 12px var(--pad-x) on .todos-section.is-kanban',
+  );
+  assert.match(
+    css,
+    /\.kanban-modal-backdrop\s*\{[^}]*z-index:\s*45;/,
+    'Expected z-index: 45 on .kanban-modal-backdrop',
+  );
+  assert.match(
+    css,
+    /\.todos-board-track\s*\{[^}]*overflow-x:\s*auto;/,
+    'Expected horizontal scroll containment on .todos-board-track',
+  );
+});
+
+test('styles.css defines loading caption, live/stale warning indicator, and export modal reusing modal primitives', () => {
+  const css = readStyles();
+
+  const requiredDriftSelectors = ['.loading-caption', '.live', '.live.stale', '.export-modal'];
+
+  for (const sel of requiredDriftSelectors) {
+    assert.ok(css.includes(sel), `Expected styles.css to include ${sel}`);
+  }
+
+  assert.match(
+    css,
+    /\.live\.stale\s*\{[^}]*var\(--ui-warning\)/,
+    'Expected .live.stale to use var(--ui-warning)',
+  );
+  assert.match(css, /\.empty-card\s*\{/, 'Expected .empty-card selector to remain preserved');
+});
+
+test('styles.css places CM6 editor overrides after .notes-editor .cm-content and styles disabled buttons, active mode buttons, and todo description layout', () => {
+  const css = readStyles();
+
+  const cmContentIdx = css.indexOf('.notes-editor .cm-content');
+  const kanbanModalEditorIdx = css.indexOf('.notes-editor.kanban-modal-editor');
+  const todoInlineEditorIdx = css.indexOf('.notes-editor.todo-inline-desc-editor');
+  assert.ok(cmContentIdx !== -1, 'Expected .notes-editor .cm-content rule');
+  assert.ok(
+    kanbanModalEditorIdx > cmContentIdx,
+    'Expected .notes-editor.kanban-modal-editor after .notes-editor .cm-content',
+  );
+  assert.ok(
+    todoInlineEditorIdx > cmContentIdx,
+    'Expected .notes-editor.todo-inline-desc-editor after .notes-editor .cm-content',
+  );
+
+  assert.match(
+    css,
+    /\.notes-editor\.kanban-modal-editor:focus-within\s*\{[^}]*border-color:/,
+    'Expected .notes-editor.kanban-modal-editor:focus-within focus border rule',
+  );
+  assert.match(
+    css,
+    /\.todo-desc-wrap\s*\{[^}]*flex-direction:\s*column;/,
+    'Expected .todo-desc-wrap to use flex-direction: column',
+  );
+  assert.match(
+    css,
+    /\.todo-desc-row\s*\{[^}]*display:\s*flex;/,
+    'Expected .todo-desc-row horizontal flex rule',
+  );
+  assert.match(css, /\.btn:disabled\s*\{/, 'Expected .btn:disabled rule');
+  assert.match(css, /\.icon-btn:disabled\s*\{/, 'Expected .icon-btn:disabled rule');
+  assert.match(
+    css,
+    /\.kanban-modal-mode-btn\[aria-pressed="true"\]/,
+    'Expected .kanban-modal-mode-btn[aria-pressed="true"] rule',
+  );
+  assert.match(
+    css,
+    /\.todo-inline-mode-btn\[aria-pressed="true"\]/,
+    'Expected .todo-inline-mode-btn[aria-pressed="true"] rule',
+  );
 });

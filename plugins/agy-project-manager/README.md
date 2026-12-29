@@ -68,7 +68,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/agy-project-manager
 
 ## Layout
 
-- `plugin.json`: Plugin manifest (`name`, `displayName`, `suggestedPrompts`, `assets/logo.svg`).
+- `plugin.json`: Plugin manifest (`name`, `displayName`, `suggestedPrompts`, `assets/logo.png`).
 - `mcp_config.json`: Registers the `projects` MCP server (`src/server/index.mjs`).
 - `src/core/`: Path containment (`paths.mjs`), atomic project JSON store (`projects-store.mjs`), git worktree and branch operations (`git-worktree.mjs`), cruft scanner (`cruft-scanner.mjs`), and orchestrated operations (`operations.mjs`).
 - `src/server/`: MCP App server (`server.mjs`) and stdio entrypoint (`index.mjs`).

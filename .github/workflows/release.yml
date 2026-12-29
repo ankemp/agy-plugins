@@ -16,7 +16,6 @@ permissions:
   contents: read
 
 env:
-  NX_NO_CLOUD: 'true'
   AGY_SKIP_CLI_VALIDATE: '1'
 
 concurrency:
@@ -90,9 +89,13 @@ jobs:
           RELEASE_PLUGIN: ${{ steps.meta.outputs.plugin }}
         run: |
           if [ "${RELEASE_MODE}" = "plugin" ]; then
-            pnpm nx run-many -p "${RELEASE_PLUGIN}" -t typecheck,build,test,validate --output-style=stream
+            pnpm --filter "${RELEASE_PLUGIN}" --if-present run typecheck
+            pnpm --filter "${RELEASE_PLUGIN}" --if-present run build
+            pnpm --filter "${RELEASE_PLUGIN}" --if-present run test
+            pnpm --filter "${RELEASE_PLUGIN}" --if-present run validate
+            pnpm run validate:contrast
           else
-            pnpm nx run-many -t typecheck,build,test,validate --output-style=stream
+            pnpm run check:ci
           fi
 
       - name: Package plugin release zip(s) and SHA-256 sums
@@ -118,7 +121,7 @@ jobs:
           node scripts/update-marketplace.mjs --tag "${RELEASE_TAG}" --repo "${RELEASE_REPO}"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-artifacts-${{ steps.meta.outputs.tag }}
           path: dist/releases
@@ -139,13 +142,13 @@ jobs:
           ref: main
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-artifacts-${{ needs.build.outputs.tag }}
           path: dist/releases
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'dist/releases/*.zip'
 

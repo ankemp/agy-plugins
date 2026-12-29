@@ -20,7 +20,7 @@ Capture real rendered views from the user's app following [capture-screens.md](c
 
 ## 5. Extract and upload `DESIGN.md`
 
-If `data.facets.design.hasDesignMd` is `false` or the user wants tokens refreshed from current styles, extract the specification from the codebase following [design-md.md](design-md.md) and write `DESIGN.md`. Upload and bind `DESIGN.md` to the linked project following [../flows/design.md](../flows/design.md) with `stitch upload design DESIGN.md --json`, then re-run `stitch status --flow=design --json` to confirm `data.state` is `READY`.
+If `data.facets.design.hasDesignMd` is `false` or the user wants tokens refreshed from current styles, extract the specification from the codebase following [design-md.md](design-md.md) and write `DESIGN.md`. Upload and bind `DESIGN.md` to the linked project following [../flows/design.md](../flows/design.md) with `stitch upload design DESIGN.md --json`, then re-run `stitch status --flow=design --json` to confirm `data.state` is `READY`. On Canvas projects (the default when `canvas` is enabled), edit the project's `DESIGN.md` file and ask the Stitch agent to apply it instead, following the design system steps in [canvas-projects.md](canvas-projects.md).
 
 ## 6. Report the Canvas URL
 

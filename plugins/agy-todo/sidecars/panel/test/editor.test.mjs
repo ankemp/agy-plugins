@@ -1,12 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 import { ValidationError } from '../store.mjs';
-import { openFileInEditor, resolveEditorInvocation, splitCommandArgs } from '../editor.mjs';
+import {
+  clearEditorResolutionCache,
+  openFileInEditor,
+  resolveEditorInvocation,
+  resolveEditorInvocationAsync,
+  splitCommandArgs,
+} from '../editor.mjs';
 
 test('1. splitCommandArgs parses quoted and unquoted tokens without shell interpolation', () => {
   assert.deepEqual(splitCommandArgs('subl -n'), ['subl', '-n']);
@@ -122,9 +128,17 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
     args: [filePath],
   });
   assert.deepEqual(resolveEditorInvocation(filePath, { editor: 'system', platform: 'win32' }), {
-    command: 'cmd',
-    args: ['/c', 'start', '', filePath],
+    command: 'explorer.exe',
+    args: [filePath],
   });
+  const winSpecialPath = 'C:\\Users\\Demo User\\notes&100%done.txt';
+  assert.deepEqual(
+    resolveEditorInvocation(winSpecialPath, { editor: 'system', platform: 'win32' }),
+    {
+      command: 'explorer.exe',
+      args: [winSpecialPath],
+    },
+  );
 
   // Non-macOS without CLI throws ValidationError
   assert.throws(
@@ -207,4 +221,105 @@ test('3. openFileInEditor spawns resolved command detached without shell and han
       }),
     (err) => err instanceof ValidationError && /ENOENT|nonexistent-editor/i.test(err.message),
   );
+});
+
+test('4. resolveEditorInvocationAsync caches PATH lookups by key, bypasses cache for injected probes, and openFileInEditor evicts+retries once on ENOENT', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-todo-ed-cache-'));
+  const origPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = origPath;
+    clearEditorResolutionCache();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const dir1 = join(root, 'bin1');
+  const dir2 = join(root, 'bin2');
+  mkdirSync(dir1, { recursive: true });
+  mkdirSync(dir2, { recursive: true });
+
+  const bin1 = join(dir1, 'code');
+  const bin2 = join(dir2, 'code');
+  writeFileSync(bin1, '#!/bin/sh\nexit 0\n', 'utf8');
+  writeFileSync(bin2, '#!/bin/sh\nexit 0\n', 'utf8');
+  chmodSync(bin1, 0o755);
+  chmodSync(bin2, 0o755);
+
+  const target = join(root, 'notes.md');
+  writeFileSync(target, '# hello\n', 'utf8');
+
+  clearEditorResolutionCache();
+  process.env.PATH = `${dir1}${delimiter}${dir2}`;
+
+  // First async lookup resolves bin1 and populates cache
+  const first = await resolveEditorInvocationAsync(target, { editor: 'code', platform: 'linux' });
+  assert.deepEqual(first, { command: bin1, args: [target] });
+
+  // Custom whichFn bypasses the cache completely
+  let customCalls = 0;
+  const bypassed = await resolveEditorInvocationAsync(target, {
+    editor: 'code',
+    platform: 'linux',
+    whichFn: () => {
+      customCalls += 1;
+      return '/custom/bin/code';
+    },
+  });
+  assert.equal(customCalls, 1);
+  assert.deepEqual(bypassed, { command: '/custom/bin/code', args: [target] });
+
+  // Remove bin1 from disk: cached lookup still returns bin1 until invalidated
+  rmSync(bin1, { force: true });
+  const fromCache = await resolveEditorInvocationAsync(target, {
+    editor: 'code',
+    platform: 'linux',
+  });
+  assert.deepEqual(fromCache, { command: bin1, args: [target] });
+
+  // Changing PATH changes the cache key and resolves bin2 immediately
+  process.env.PATH = `${dir2}`;
+  const afterPathChange = await resolveEditorInvocationAsync(target, {
+    editor: 'code',
+    platform: 'linux',
+  });
+  assert.deepEqual(afterPathChange, { command: bin2, args: [target] });
+
+  // Restore original PATH (where bin1 is still cached) and verify openFileInEditor
+  // evicts the stale cache entry on ENOENT and retries once with bin2
+  process.env.PATH = `${dir1}${delimiter}${dir2}`;
+  const spawnAttempts = [];
+  const recoverSpawn = (cmd, args) => {
+    spawnAttempts.push({ cmd, args });
+    if (cmd === bin1) {
+      const child = new EventEmitter();
+      child.unref = () => {};
+      queueMicrotask(() => {
+        const err = new Error(`spawn ${cmd} ENOENT`);
+        err.code = 'ENOENT';
+        child.emit('error', err);
+      });
+      return child;
+    }
+    return {
+      unref() {},
+      once() {},
+      removeListener() {},
+    };
+  };
+
+  const recovered = await openFileInEditor(target, {
+    editor: 'code',
+    platform: 'linux',
+    spawnFn: recoverSpawn,
+  });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.command, bin2);
+  assert.deepEqual(recovered.args, [target]);
+  assert.deepEqual(
+    spawnAttempts.map((a) => a.cmd),
+    [bin1, bin2],
+  );
+
+  // Subsequent lookup uses newly cached bin2 without retrying
+  const next = await resolveEditorInvocationAsync(target, { editor: 'code', platform: 'linux' });
+  assert.deepEqual(next, { command: bin2, args: [target] });
 });

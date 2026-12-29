@@ -1,6 +1,8 @@
-# Generate screens
+# Generate screens (legacy / classic projects)
 
-Generate new screens from text or uploaded mockups, explore screen variants, and edit existing screens on the Stitch Canvas.
+> **When `canvas` is enabled (`experiments.canvas: true` in `stitch status --json`), do NOT use this workflow by default.** Follow [canvas-projects.md](canvas-projects.md) to create a Canvas project and drive the Stitch agent instead. Use `stitch generate screen`, `stitch edit screen`, and `stitch generate variants` only when working on an existing legacy/classic project or when `canvas` is disabled.
+
+Generate new screens from text or uploaded mockups, explore screen variants, and edit existing screens on legacy Stitch projects.
 
 ## Choose the right command
 

@@ -4,12 +4,25 @@
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(root);
   } else {
-    root.AGYTodoHelpers = factory();
+    root.AGYTodoHelpers = factory(root);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (root) {
   'use strict';
+
+  const boardSchema = root && root.AGYTodoBoardSchema;
+  if (!boardSchema) {
+    throw new Error('AGYTodoBoardSchema must be loaded before helpers.js');
+  }
+  const {
+    DEFAULT_BOARD_LANES,
+    findDefaultLane,
+    findDoneLane,
+    isPlainObject,
+    getEffectiveBoard,
+    resolveTodoLaneId,
+  } = boardSchema;
 
   const HTML_ESCAPE_MAP = {
     '&': '&amp;',
@@ -51,15 +64,191 @@
   }
 
   /**
+   * Groups todos into a plain object keyed by lane ID, sorted by numeric `order` ascending
+   * and then original array index.
+   * @param {Array} todos
+   * @param {Array<{ id: string, role?: string }>} lanes
+   * @returns {Record<string, Array>}
+   */
+  function groupTodosByLane(todos, lanes) {
+    const laneList = Array.isArray(lanes) && lanes.length > 0 ? lanes : DEFAULT_BOARD_LANES;
+    const buckets = Object.create(null);
+    const laneIds = new Set();
+    for (const lane of laneList) {
+      buckets[lane.id] = [];
+      laneIds.add(lane.id);
+    }
+    const doneLane = findDoneLane(laneList);
+    const doneLaneId = doneLane ? doneLane.id : null;
+    const defaultLaneId = findDefaultLane(laneList).id;
+    const list = Array.isArray(todos) ? todos : [];
+    for (let i = 0; i < list.length; i += 1) {
+      const todo = list[i];
+      if (!todo) {
+        continue;
+      }
+      let laneId;
+      if (typeof todo.laneId === 'string' && laneIds.has(todo.laneId)) {
+        laneId = todo.laneId;
+      } else if (todo.done && doneLaneId !== null) {
+        laneId = doneLaneId;
+      } else {
+        laneId = defaultLaneId;
+      }
+      if (buckets[laneId]) {
+        buckets[laneId].push({ todo, index: i });
+      }
+    }
+    const grouped = {};
+    for (const lane of laneList) {
+      const entries = buckets[lane.id];
+      entries.sort((a, b) => {
+        const aHasOrder = typeof a.todo.order === 'number' && Number.isFinite(a.todo.order);
+        const bHasOrder = typeof b.todo.order === 'number' && Number.isFinite(b.todo.order);
+        if (aHasOrder && bHasOrder && a.todo.order !== b.todo.order) {
+          return a.todo.order - b.todo.order;
+        }
+        if (aHasOrder !== bHasOrder) {
+          return aHasOrder ? -1 : 1;
+        }
+        return a.index - b.index;
+      });
+      Object.defineProperty(grouped, lane.id, {
+        value: entries.map((entry) => entry.todo),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return grouped;
+  }
+
+  function stripInlineLinksAndImages(input) {
+    let out = '';
+    let i = 0;
+    let nextBracket = -1;
+    let nextParen = -1;
+    const len = input.length;
+    while (i < len) {
+      const isImage = input[i] === '!' && i + 1 < len && input[i + 1] === '[';
+      if (isImage || input[i] === '[') {
+        const labelStart = isImage ? i + 2 : i + 1;
+        if (nextBracket < labelStart) {
+          nextBracket = input.indexOf(']', labelStart);
+        }
+        if (nextBracket === -1) {
+          out += input.slice(i);
+          break;
+        }
+        if (nextBracket + 1 < len && input[nextBracket + 1] === '(') {
+          const urlStart = nextBracket + 2;
+          if (nextParen < urlStart) {
+            nextParen = input.indexOf(')', urlStart);
+          }
+          if (nextParen === -1) {
+            out += input.slice(i);
+            break;
+          }
+          if (isImage || nextBracket > labelStart) {
+            out += input.slice(labelStart, nextBracket);
+            i = nextParen + 1;
+            continue;
+          }
+        }
+      }
+      out += input[i];
+      i += 1;
+    }
+    return out;
+  }
+
+  const STRIP_MARKDOWN_CACHE_LIMIT = 1000;
+  const stripMarkdownCache = new Map();
+
+  /**
+   * Strips common Markdown syntax into clean single-line plain text for compact previews.
+   * @param {unknown} markdown
+   * @returns {string}
+   */
+  function stripMarkdownPreview(markdown) {
+    if (typeof markdown !== 'string') {
+      return '';
+    }
+    if (markdown === '') {
+      return '';
+    }
+    const cached = stripMarkdownCache.get(markdown);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const MAX_PREVIEW_INPUT = 4000;
+    const sample =
+      markdown.length > MAX_PREVIEW_INPUT ? markdown.slice(0, MAX_PREVIEW_INPUT) : markdown;
+    const lines = sample.split(/\r?\n/);
+    const cleaned = [];
+    for (const rawLine of lines) {
+      let line = rawLine;
+      if (/^\s*(?:```|~~~)/.test(line)) {
+        continue;
+      }
+      line = line.replace(/^\s*(?:>\s*)+/, '');
+      if (/^\s{0,3}#{1,6}[ \t]+/.test(line)) {
+        line = line.replace(/^\s{0,3}#{1,6}[ \t]+/, '').trimEnd();
+        let end = line.length;
+        while (end > 0 && line[end - 1] === '#') {
+          end -= 1;
+        }
+        if (end < line.length && (end === 0 || line[end - 1] === ' ' || line[end - 1] === '\t')) {
+          line = line.slice(0, end).trimEnd();
+        }
+      }
+      line = line.replace(/^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s+/, '');
+      cleaned.push(line);
+    }
+    let text = stripInlineLinksAndImages(cleaned.join(' '));
+    text = text.replace(/`([^`\n]+)`/g, '$1').replace(/`/g, '');
+    text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, '$1');
+    text = text.replace(/___([^_\n]+)___/g, '$1');
+    text = text.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+    text = text.replace(/__([^_\n]+)__/g, '$1');
+    text = text.replace(/~~([^~\n]+)~~/g, '$1');
+    text = text.replace(/(^|[^\w*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?=[^\w*]|$)/g, '$1$2');
+    text = text.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1$2');
+    const result = text.replace(/\s+/g, ' ').trim();
+    if (stripMarkdownCache.size >= STRIP_MARKDOWN_CACHE_LIMIT) {
+      const oldestKey = stripMarkdownCache.keys().next().value;
+      stripMarkdownCache.delete(oldestKey);
+    }
+    stripMarkdownCache.set(markdown, result);
+    return result;
+  }
+
+  function appendTodoMarkdownLines(lines, todo) {
+    const mark = todo.done ? 'x' : ' ';
+    lines.push(`- [${mark}] ${todo.text}`);
+    if (typeof todo.description === 'string') {
+      const trimmed = todo.description.trim();
+      if (trimmed !== '') {
+        for (const descLine of trimmed.split(/\r?\n/)) {
+          lines.push(descLine === '' ? '' : `  ${descLine}`);
+        }
+      }
+    }
+  }
+
+  /**
    * Formats a scratchpad object into deterministic Markdown for export.
-   * @param {{ displayName?: string, links?: Array, todos?: Array, notes?: string }} scratchpad
+   * Preserves flat checklist output in list mode (or when `board` is absent)
+   * and groups under `### <Lane Title>` subheadings in kanban mode.
+   * @param {{ displayName?: string, board?: object, links?: Array, todos?: Array, notes?: string }} scratchpad
    * @returns {string}
    */
   function formatMarkdown(scratchpad) {
     const name = scratchpad?.displayName || 'Scratchpad';
     const links = Array.isArray(scratchpad?.links) ? scratchpad.links : [];
-    const { open, done } = partitionTodos(scratchpad?.todos);
-    const orderedTodos = [...open, ...done];
+    const todos = Array.isArray(scratchpad?.todos) ? scratchpad.todos : [];
+    const hasBoard = isPlainObject(scratchpad) && isPlainObject(scratchpad.board);
+    const effectiveBoard = hasBoard ? getEffectiveBoard(scratchpad) : null;
     const notes = typeof scratchpad?.notes === 'string' ? scratchpad.notes : '';
 
     const lines = [`# ${name}`, '', '## Links'];
@@ -73,12 +262,32 @@
     }
 
     lines.push('', '## Todos');
-    if (orderedTodos.length === 0) {
-      lines.push('_None_');
+    if (effectiveBoard && effectiveBoard.mode === 'kanban') {
+      const grouped = groupTodosByLane(todos, effectiveBoard.lanes);
+      for (let i = 0; i < effectiveBoard.lanes.length; i += 1) {
+        const lane = effectiveBoard.lanes[i];
+        if (i > 0) {
+          lines.push('');
+        }
+        lines.push(`### ${lane.title}`);
+        const laneTodos = grouped[lane.id] || [];
+        if (laneTodos.length === 0) {
+          lines.push('_Empty_');
+        } else {
+          for (const todo of laneTodos) {
+            appendTodoMarkdownLines(lines, todo);
+          }
+        }
+      }
     } else {
-      for (const todo of orderedTodos) {
-        const mark = todo.done ? 'x' : ' ';
-        lines.push(`- [${mark}] ${todo.text}`);
+      const { open, done } = partitionTodos(todos);
+      const orderedTodos = [...open, ...done];
+      if (orderedTodos.length === 0) {
+        lines.push('_None_');
+      } else {
+        for (const todo of orderedTodos) {
+          appendTodoMarkdownLines(lines, todo);
+        }
       }
     }
 
@@ -352,12 +561,17 @@
       label: link && typeof link.label === 'string' ? link.label : '',
       url: link && typeof link.url === 'string' ? link.url : '',
     }));
+    const board = isPlainObject(scratchpad.board) ? getEffectiveBoard(scratchpad) : null;
     const todos = (Array.isArray(scratchpad.todos) ? scratchpad.todos : []).map((todo) => ({
       id: todo && todo.id != null ? String(todo.id) : '',
       text: todo && typeof todo.text === 'string' ? todo.text : '',
       done: Boolean(todo && todo.done),
+      description: todo && typeof todo.description === 'string' ? todo.description : '',
+      laneId: todo && typeof todo.laneId === 'string' ? todo.laneId : '',
+      order:
+        todo && typeof todo.order === 'number' && Number.isFinite(todo.order) ? todo.order : null,
     }));
-    return JSON.stringify({ displayName, canonicalPath, links, todos });
+    return JSON.stringify({ displayName, canonicalPath, board, links, todos });
   }
 
   /**
@@ -391,9 +605,197 @@
     return 'file:///' + encodedSegments.join('/');
   }
 
+  /**
+   * Collects visible, enabled, keyboard-tabbable descendants inside `container` in DOM order.
+   * Works in both real browser DOMs and lightweight mock DOM trees without relying on
+   * complex CSS selectors.
+   * @param {Element | null | undefined} container
+   * @returns {Array<Element>}
+   */
+  function getFocusableElements(container) {
+    if (!container?.children) {
+      return [];
+    }
+    const view = container.ownerDocument?.defaultView || null;
+    const getComputed =
+      typeof view?.getComputedStyle === 'function'
+        ? (el) => {
+            try {
+              return view.getComputedStyle(el);
+            } catch {
+              return null;
+            }
+          }
+        : null;
+
+    const results = [];
+
+    function getAttr(el, name) {
+      return typeof el.getAttribute === 'function' ? el.getAttribute(name) : null;
+    }
+
+    function hasAttr(el, name) {
+      return typeof el.hasAttribute === 'function'
+        ? el.hasAttribute(name)
+        : getAttr(el, name) !== null;
+    }
+
+    function isSubtreeHiddenOrInert(el) {
+      if (el.hidden === true || hasAttr(el, 'hidden')) {
+        return true;
+      }
+      if (el.inert === true || hasAttr(el, 'inert')) {
+        return true;
+      }
+      if (getAttr(el, 'aria-disabled') === 'true') {
+        return true;
+      }
+      if (el.style?.display === 'none') {
+        return true;
+      }
+      if (getComputed) {
+        const cs = getComputed(el);
+        if (cs?.display === 'none') {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function isElementTabbable(el) {
+      if (el.disabled === true || hasAttr(el, 'disabled')) {
+        return false;
+      }
+      if (el.style?.visibility === 'hidden') {
+        return false;
+      }
+      if (getComputed) {
+        const cs = getComputed(el);
+        if (cs?.visibility === 'hidden') {
+          return false;
+        }
+      }
+
+      const tabIndexAttr = getAttr(el, 'tabindex');
+      if (tabIndexAttr !== null) {
+        const parsed = Number.parseInt(tabIndexAttr, 10);
+        return !Number.isNaN(parsed) && parsed >= 0;
+      }
+
+      const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+      if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') {
+        return true;
+      }
+      if (tag === 'INPUT') {
+        const type = String(el.type || getAttr(el, 'type') || '').toLowerCase();
+        return type !== 'hidden';
+      }
+      if (tag === 'A' || tag === 'AREA') {
+        return hasAttr(el, 'href') || Boolean(el.href);
+      }
+      const contentEditable = getAttr(el, 'contenteditable');
+      if (contentEditable === '' || contentEditable === 'true' || el.isContentEditable === true) {
+        return true;
+      }
+      return false;
+    }
+
+    function walk(node) {
+      const children = node.children;
+      if (!children) {
+        return;
+      }
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (!child || isSubtreeHiddenOrInert(child)) {
+          continue;
+        }
+        if (isElementTabbable(child)) {
+          results.push(child);
+        }
+        walk(child);
+      }
+    }
+
+    walk(container);
+    return results;
+  }
+
+  /**
+   * Handles `Tab` and `Shift+Tab` inside a modal dialog container to keep focus trapped.
+   * When no enabled focusable descendants exist (e.g. while busy), prevents escape and
+   * focuses `container` (which should have `tabindex="-1"`).
+   * @param {Element | null | undefined} container
+   * @param {KeyboardEvent | null | undefined} event
+   * @param {Document | null | undefined} [doc]
+   * @returns {boolean} True when the Tab event was intercepted and handled.
+   */
+  function trapModalFocus(container, event, doc) {
+    if (!container || !event || event.key !== 'Tab') {
+      return false;
+    }
+    const focusables = getFocusableElements(container);
+    const ownerDoc =
+      doc || container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const active = ownerDoc ? ownerDoc.activeElement : null;
+
+    if (focusables.length === 0) {
+      if (typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      if (typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+      }
+      if (typeof container.focus === 'function') {
+        container.focus();
+      }
+      return true;
+    }
+
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const currentIndex = focusables.indexOf(active);
+
+    if (event.shiftKey) {
+      if (currentIndex <= 0) {
+        if (typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        if (typeof event.stopPropagation === 'function') {
+          event.stopPropagation();
+        }
+        if (typeof last.focus === 'function') {
+          last.focus();
+        }
+        return true;
+      }
+      return false;
+    }
+
+    if (currentIndex === -1 || currentIndex === focusables.length - 1) {
+      if (typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      if (typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+      }
+      if (typeof first.focus === 'function') {
+        first.focus();
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   return {
     escapeHtml,
     partitionTodos,
+    DEFAULT_BOARD_LANES,
+    getEffectiveBoard,
+    resolveTodoLaneId,
+    groupTodosByLane,
+    stripMarkdownPreview,
     formatMarkdown,
     createNotesAutosaver,
     extractWorkspaceUrisFromMetadata,
@@ -405,5 +807,7 @@
     haveFilesListChanged,
     scratchpadRenderSignature,
     filePathToUri,
+    getFocusableElements,
+    trapModalFocus,
   };
 });

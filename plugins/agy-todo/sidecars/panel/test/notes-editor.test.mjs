@@ -38,6 +38,7 @@ const REQUIRED_CM6_EXPORTS = [
   'historyKeymap',
   'undo',
   'redo',
+  'ensureSyntaxTree',
   'syntaxTree',
   'HighlightStyle',
   'syntaxHighlighting',
@@ -59,11 +60,15 @@ function loadVendorBundle() {
   return { code, cm: ctx.AGYCodeMirror || ctx.window.AGYCodeMirror };
 }
 
-function loadNotesEditor() {
+function loadNotesEditor(options = {}) {
   const code = readFileSync(join(publicDir, 'notes-editor.js'), 'utf8');
   new vm.Script(code, { filename: 'public/notes-editor.js' });
 
+  const hasNavigator = Object.hasOwn(options, 'navigator');
   const browserCtx = { window: {}, globalThis: null, self: null, console };
+  if (hasNavigator) {
+    browserCtx.navigator = options.navigator;
+  }
   browserCtx.globalThis = browserCtx;
   browserCtx.self = browserCtx;
   vm.runInNewContext(code, browserCtx, { filename: 'public/notes-editor.js' });
@@ -77,6 +82,9 @@ function loadNotesEditor() {
     console,
     URL,
   };
+  if (hasNavigator) {
+    cjsCtx.navigator = options.navigator;
+  }
   vm.runInNewContext(code, cjsCtx, { filename: 'public/notes-editor.js' });
 
   return {
@@ -86,7 +94,7 @@ function loadNotesEditor() {
   };
 }
 
-test('vendor/cm6-bundle.js parses as classic script, has no unsafe HTML sinks, and exposes all 27 CodeMirror 6 + Markdown exports', () => {
+test('vendor/cm6-bundle.js parses as classic script, has no unsafe HTML sinks, and exposes all 28 CodeMirror 6 + Markdown exports', () => {
   const { code, cm } = loadVendorBundle();
   assert.equal(
     UNSAFE_HTML_SINK_RE.test(code),
@@ -121,12 +129,24 @@ test('notes-editor.js parses as classic UMD script without unsafe HTML sinks', (
   );
 });
 
+function ensureFullSyntaxTree(cm, state) {
+  if (state.doc.length > 0 && typeof cm.ensureSyntaxTree === 'function') {
+    assert.ok(
+      cm.ensureSyntaxTree(state, state.doc.length, 5000),
+      `Expected full syntax tree for ${state.doc.length}-char document`,
+    );
+    return state.update().state;
+  }
+  return state;
+}
+
 function createMarkdownState(cm, doc, anchor = 0, head = anchor) {
-  return cm.EditorState.create({
+  const state = cm.EditorState.create({
     doc,
     selection: { anchor, head },
     extensions: [cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] })],
   });
+  return ensureFullSyntaxTree(cm, state);
 }
 
 function loadEditorWithCmInContext() {
@@ -1039,15 +1059,16 @@ test('createNotesKeymap binds all 7 Obsidian chords and prevents Hub forwarding 
 
   const byKey = new Map(capturedBindings.map((b) => [b.key, b]));
   const makeView = (doc, anchor, head = anchor, extraExts = []) => {
+    const state = cm.EditorState.create({
+      doc,
+      selection: { anchor, head },
+      extensions: [
+        cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] }),
+        ...extraExts,
+      ],
+    });
     const view = {
-      state: cm.EditorState.create({
-        doc,
-        selection: { anchor, head },
-        extensions: [
-          cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] }),
-          ...extraExts,
-        ],
-      }),
+      state: ensureFullSyntaxTree(cm, state),
       dispatched: 0,
       dispatch(spec) {
         view.dispatched += 1;
@@ -1150,6 +1171,100 @@ test('createNotesKeymap binds all 7 Obsidian chords and prevents Hub forwarding 
     assert.equal(byKey.get('Enter').run(lockedView), false);
     assert.equal(lockedView.dispatched, 0);
   }
+});
+
+test('isClaimedModShortcut prefers navigator.userAgentData.platform, falls back to navigator.platform, and handles undefined navigator', () => {
+  const { cm } = loadVendorBundle();
+  const makeKeydownHarness = (navigatorOption) => {
+    const { browserGlobal: editor } =
+      navigatorOption === undefined
+        ? loadNotesEditor()
+        : loadNotesEditor({ navigator: navigatorOption });
+    let capturedDomHandlers = null;
+    const spyCm = {
+      ...cm,
+      EditorView: {
+        ...cm.EditorView,
+        domEventHandlers(handlers) {
+          capturedDomHandlers = handlers;
+          return cm.EditorView.domEventHandlers(handlers);
+        },
+      },
+    };
+    editor.createNotesKeymap(spyCm);
+    const view = {
+      state: cm.EditorState.create({
+        doc: 'word',
+        selection: { anchor: 0, head: 4 },
+        extensions: [cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] })],
+      }),
+    };
+    return (overrides) => {
+      const ev = {
+        key: 'b',
+        code: '',
+        metaKey: false,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        ...overrides,
+      };
+      capturedDomHandlers.keydown(ev, view);
+      return ev.defaultPrevented;
+    };
+  };
+
+  // 1. navigator.userAgentData.platform (macOS) takes precedence over legacy navigator.platform
+  const checkMacUad = makeKeydownHarness({
+    userAgentData: { platform: 'macOS' },
+    platform: 'Linux x86_64',
+  });
+  assert.equal(checkMacUad({ metaKey: true }), true);
+  assert.equal(checkMacUad({ ctrlKey: true }), false);
+  assert.equal(checkMacUad({ metaKey: true, ctrlKey: true }), false);
+
+  // 2. navigator.userAgentData.platform (Linux / Windows) requires ctrlKey without metaKey
+  for (const nonMacPlatform of ['Linux', 'Windows']) {
+    const checkNonMacUad = makeKeydownHarness({
+      userAgentData: { platform: nonMacPlatform },
+      platform: 'MacIntel',
+    });
+    assert.equal(checkNonMacUad({ ctrlKey: true }), true);
+    assert.equal(checkNonMacUad({ metaKey: true }), false);
+    assert.equal(checkNonMacUad({ metaKey: true, ctrlKey: true }), false);
+  }
+
+  // 3. Falls back to legacy navigator.platform when userAgentData is absent or empty
+  for (const macFallbackNav of [
+    { platform: 'MacIntel' },
+    { userAgentData: { platform: '' }, platform: 'MacIntel' },
+  ]) {
+    const checkMacFallback = makeKeydownHarness(macFallbackNav);
+    assert.equal(checkMacFallback({ metaKey: true }), true);
+    assert.equal(checkMacFallback({ ctrlKey: true }), false);
+    assert.equal(checkMacFallback({ metaKey: true, ctrlKey: true }), false);
+  }
+
+  for (const nonMacFallbackNav of [
+    { platform: 'Win32' },
+    { userAgentData: { platform: '' }, platform: 'Linux x86_64' },
+  ]) {
+    const checkNonMacFallback = makeKeydownHarness(nonMacFallbackNav);
+    assert.equal(checkNonMacFallback({ ctrlKey: true }), true);
+    assert.equal(checkNonMacFallback({ metaKey: true }), false);
+    assert.equal(checkNonMacFallback({ metaKey: true, ctrlKey: true }), false);
+  }
+
+  // 4. Undefined navigator preserves XOR modifier fallback
+  const checkNoNavigator = makeKeydownHarness(undefined);
+  assert.equal(checkNoNavigator({ metaKey: true }), true);
+  assert.equal(checkNoNavigator({ ctrlKey: true }), true);
+  assert.equal(checkNoNavigator({ metaKey: true, ctrlKey: true }), false);
+  assert.equal(checkNoNavigator({ metaKey: false, ctrlKey: false }), false);
 });
 
 // ============================================================================
@@ -2535,12 +2650,7 @@ test('Live Preview ViewPlugin scopes decorations to view.visibleRanges on mount 
   const doc = ['# Heading One', '- Item A', '  - Nested B', '> Quote C', '## Heading Two'].join(
     '\n',
   );
-  const mdExt = cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] });
-  const state = cm.EditorState.create({
-    doc,
-    selection: { anchor: 0 },
-    extensions: [mdExt],
-  });
+  const state = createMarkdownState(cm, doc, 0);
 
   const collectLineClasses = (decoSet) => {
     const classes = [];

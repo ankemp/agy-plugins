@@ -1,3 +1,4 @@
+import { readSseStream } from '../../../sidecars/review/shared/sse-client';
 import {
   EMPTY_TREE_SHA,
   type AddCommentRequest,
@@ -360,38 +361,6 @@ export interface ReviewStreamHandlers {
   onOpen?: () => void;
 }
 
-function parseSseBlock(
-  block: string,
-): { event: string; data: string } | { keepalive: true } | null {
-  let event = 'message';
-  const dataLines: string[] = [];
-  let sawComment = false;
-
-  for (const rawLine of block.split('\n')) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    if (!line) continue;
-    if (line.startsWith(':')) {
-      sawComment = true;
-      continue;
-    }
-    const colonIdx = line.indexOf(':');
-    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-    let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
-    if (value.startsWith(' ')) value = value.slice(1);
-
-    if (field === 'event') {
-      event = value;
-    } else if (field === 'data') {
-      dataLines.push(value);
-    }
-  }
-
-  if (dataLines.length === 0) {
-    return sawComment ? { keepalive: true } : null;
-  }
-  return { event, data: dataLines.join('\n') };
-}
-
 export async function openReviewStream(
   req: ReviewStreamRequest,
   handlers: ReviewStreamHandlers,
@@ -436,87 +405,31 @@ export async function openReviewStream(
 
   handlers.onOpen?.();
 
-  if (!res.body) {
-    throw new Error('SSE response missing readable body');
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let trailingCr = false;
-
-  const appendChunkText = (chunk: string) => {
-    if (!chunk) return;
-    let normalized = trailingCr ? `\r${chunk}` : chunk;
-    trailingCr = false;
-    if (normalized.endsWith('\r')) {
-      trailingCr = true;
-      normalized = normalized.slice(0, -1);
-    }
-    buffer += normalized.replace(/\r\n/g, '\n');
-  };
-
-  const dispatchBlock = (block: string) => {
-    const parsed = parseSseBlock(block);
-    if (!parsed) return;
-    if ('keepalive' in parsed) {
-      handlers.onKeepalive?.();
-      return;
-    }
-    if (parsed.event === 'snapshot') {
-      handlers.onSnapshot(JSON.parse(parsed.data) as ReviewSnapshotDataResponse);
-    } else if (parsed.event === 'unchanged') {
-      const payload = JSON.parse(parsed.data) as { etag?: string };
-      if (typeof payload.etag === 'string') {
-        handlers.onUnchanged?.(payload.etag);
-      }
-    } else if (parsed.event === 'error') {
-      let message = 'Review stream error';
-      try {
-        const payload = JSON.parse(parsed.data) as { error?: string };
-        if (typeof payload.error === 'string' && payload.error) {
-          message = payload.error;
+  await readSseStream(res, {
+    signal: opts?.signal,
+    onKeepalive: handlers.onKeepalive,
+    onEvent: (parsed) => {
+      if (parsed.event === 'snapshot') {
+        handlers.onSnapshot(JSON.parse(parsed.data) as ReviewSnapshotDataResponse);
+      } else if (parsed.event === 'unchanged') {
+        const payload = JSON.parse(parsed.data) as { etag?: string };
+        if (typeof payload.etag === 'string') {
+          handlers.onUnchanged?.(payload.etag);
         }
-      } catch {
-        if (parsed.data) message = parsed.data;
+      } else if (parsed.event === 'error') {
+        let message = 'Review stream error';
+        try {
+          const payload = JSON.parse(parsed.data) as { error?: string };
+          if (typeof payload.error === 'string' && payload.error) {
+            message = payload.error;
+          }
+        } catch {
+          if (parsed.data) message = parsed.data;
+        }
+        throw new Error(message);
       }
-      throw new Error(message);
-    }
-  };
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      appendChunkText(decoder.decode(value, { stream: true }));
-
-      let sepIdx = buffer.indexOf('\n\n');
-      while (sepIdx !== -1) {
-        const block = buffer.slice(0, sepIdx);
-        buffer = buffer.slice(sepIdx + 2);
-        dispatchBlock(block);
-        sepIdx = buffer.indexOf('\n\n');
-      }
-    }
-
-    appendChunkText(decoder.decode());
-    if (trailingCr) {
-      buffer += '\r';
-      trailingCr = false;
-    }
-    if (buffer.trim().length > 0) {
-      dispatchBlock(buffer);
-    }
-  } catch (err) {
-    await reader.cancel().catch(() => {});
-    throw err;
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore release errors
-    }
-  }
+    },
+  });
 }
 
 export function fetchPlanArtifact(req: PlanArtifactRequest): Promise<PlanArtifactResponse> {

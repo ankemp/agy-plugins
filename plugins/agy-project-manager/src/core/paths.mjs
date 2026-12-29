@@ -47,6 +47,31 @@ export function pathToFileUri(fsPath) {
 }
 
 /**
+ * Resolve realpath if target exists on disk; return null on non-string, empty, or error.
+ * @param {string | null | undefined} targetPath
+ * @returns {Promise<string | null>}
+ */
+export async function tryRealpath(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') {
+    return null;
+  }
+  try {
+    return await fs.promises.realpath(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve realpath if target exists on disk; otherwise fall back to path.resolve(targetPath).
+ * @param {string} targetPath
+ * @returns {Promise<string>}
+ */
+export async function resolveRealOrResolved(targetPath) {
+  return (await tryRealpath(targetPath)) ?? path.resolve(targetPath);
+}
+
+/**
  * Resolve the realpath of targetPath or its deepest existing ancestor.
  * Fails closed (returns null) on dangling symlinks or unresolvable ancestors.
  * @param {string} targetPath
@@ -85,44 +110,177 @@ function resolveTargetRealpath(targetPath) {
 }
 
 /**
+ * Resolve the realpath of targetPath or its deepest existing ancestor asynchronously.
+ * Fails closed (returns null) on dangling symlinks or unresolvable ancestors.
+ * @param {string} targetPath
+ * @returns {Promise<string | null>}
+ */
+async function resolveTargetRealpathAsync(targetPath) {
+  let current = path.resolve(targetPath);
+  const trailing = [];
+
+  while (true) {
+    try {
+      const realAncestor = await fs.promises.realpath(current);
+      return trailing.length > 0 ? path.join(realAncestor, ...trailing) : realAncestor;
+    } catch (err) {
+      // Do not walk past a dangling symlink; fail closed so symlink escapes cannot hide behind ENOENT.
+      try {
+        if ((await fs.promises.lstat(current)).isSymbolicLink()) {
+          return null;
+        }
+      } catch {
+        // Segment does not exist on disk yet.
+      }
+
+      if (err?.code !== 'ENOENT') {
+        return null;
+      }
+
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      trailing.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Check strict containment of resolvedTarget inside resolvedRoot.
+ * @param {string | null} resolvedTarget
+ * @param {string | null} resolvedRoot
+ * @returns {string | null}
+ */
+function checkStrictContainment(resolvedTarget, resolvedRoot) {
+  if (!resolvedTarget || !resolvedRoot || resolvedTarget === resolvedRoot) {
+    return null;
+  }
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+  return resolvedTarget.startsWith(rootPrefix) ? resolvedTarget : null;
+}
+
+/**
+ * Resolve and validate targetPath containment within rootDir synchronously.
+ * @param {string} targetPath
+ * @param {string} rootDir
+ * @param {{ rootRealpath?: string | null }} [options]
+ * @returns {string | null}
+ */
+function resolveContainedPathSync(targetPath, rootDir, options) {
+  if (typeof targetPath !== 'string' || !targetPath) {
+    return null;
+  }
+
+  let resolvedRoot;
+  if (options && Object.hasOwn(options, 'rootRealpath') && options.rootRealpath !== undefined) {
+    if (typeof options.rootRealpath !== 'string' || !options.rootRealpath) {
+      return null;
+    }
+    resolvedRoot = path.resolve(options.rootRealpath);
+  } else {
+    if (typeof rootDir !== 'string' || !rootDir) {
+      return null;
+    }
+    try {
+      resolvedRoot = fs.realpathSync(path.resolve(rootDir));
+    } catch {
+      return null;
+    }
+  }
+
+  const resolvedTarget = resolveTargetRealpath(targetPath);
+  return checkStrictContainment(resolvedTarget, resolvedRoot);
+}
+
+/**
+ * Resolve and validate targetPath containment within rootDir asynchronously.
+ * @param {string} targetPath
+ * @param {string} rootDir
+ * @param {{ rootRealpath?: string | null }} [options]
+ * @returns {Promise<string | null>}
+ */
+async function resolveContainedPathAsync(targetPath, rootDir, options) {
+  if (typeof targetPath !== 'string' || !targetPath) {
+    return null;
+  }
+
+  let resolvedRoot;
+  if (options && Object.hasOwn(options, 'rootRealpath') && options.rootRealpath !== undefined) {
+    if (typeof options.rootRealpath !== 'string' || !options.rootRealpath) {
+      return null;
+    }
+    resolvedRoot = path.resolve(options.rootRealpath);
+  } else {
+    if (typeof rootDir !== 'string' || !rootDir) {
+      return null;
+    }
+    try {
+      resolvedRoot = await fs.promises.realpath(path.resolve(rootDir));
+    } catch {
+      return null;
+    }
+  }
+
+  const resolvedTarget = await resolveTargetRealpathAsync(targetPath);
+  return checkStrictContainment(resolvedTarget, resolvedRoot);
+}
+
+/**
  * Check whether targetPath is strictly contained inside rootDir after realpath resolution.
  * Rejects rootDir itself, prefix collisions (e.g. /worktrees-other), and symlink escapes.
  * @param {string} targetPath
  * @param {string} rootDir
+ * @param {{ rootRealpath?: string | null }} [options]
  * @returns {boolean}
  */
-export function isPathContained(targetPath, rootDir) {
-  if (typeof targetPath !== 'string' || typeof rootDir !== 'string' || !targetPath || !rootDir) {
-    return false;
-  }
-
-  let resolvedRoot;
-  try {
-    resolvedRoot = fs.realpathSync(path.resolve(rootDir));
-  } catch {
-    return false;
-  }
-
-  const resolvedTarget = resolveTargetRealpath(targetPath);
-  if (!resolvedTarget) {
-    return false;
-  }
-
-  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
-  return resolvedTarget.startsWith(rootPrefix);
+export function isPathContained(targetPath, rootDir, options) {
+  return resolveContainedPathSync(targetPath, rootDir, options) !== null;
 }
 
 /**
  * Assert that targetPath is strictly contained within rootDir and return its resolved path.
  * @param {string} targetPath
  * @param {string} rootDir
+ * @param {{ rootRealpath?: string | null }} [options]
  * @returns {string}
  */
-export function assertSafeContainedPath(targetPath, rootDir) {
-  if (!isPathContained(targetPath, rootDir)) {
+export function assertSafeContainedPath(targetPath, rootDir, options) {
+  const resolvedTarget = resolveContainedPathSync(targetPath, rootDir, options);
+  if (!resolvedTarget) {
     const err = new Error(`Path is outside containment root: ${targetPath}`);
     err.code = 'PATH_OUTSIDE_ROOT';
     throw err;
   }
-  return resolveTargetRealpath(targetPath);
+  return resolvedTarget;
+}
+
+/**
+ * Asynchronously check whether targetPath is strictly contained inside rootDir after realpath resolution.
+ * Rejects rootDir itself, prefix collisions (e.g. /worktrees-other), and symlink escapes.
+ * @param {string} targetPath
+ * @param {string} rootDir
+ * @param {{ rootRealpath?: string | null }} [options]
+ * @returns {Promise<boolean>}
+ */
+export async function isPathContainedAsync(targetPath, rootDir, options) {
+  return (await resolveContainedPathAsync(targetPath, rootDir, options)) !== null;
+}
+
+/**
+ * Asynchronously assert that targetPath is strictly contained within rootDir and return its resolved path.
+ * @param {string} targetPath
+ * @param {string} rootDir
+ * @param {{ rootRealpath?: string | null }} [options]
+ * @returns {Promise<string>}
+ */
+export async function assertSafeContainedPathAsync(targetPath, rootDir, options) {
+  const resolvedTarget = await resolveContainedPathAsync(targetPath, rootDir, options);
+  if (!resolvedTarget) {
+    const err = new Error(`Path is outside containment root: ${targetPath}`);
+    err.code = 'PATH_OUTSIDE_ROOT';
+    throw err;
+  }
+  return resolvedTarget;
 }

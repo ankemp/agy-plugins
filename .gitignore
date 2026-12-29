@@ -1,6 +1,5 @@
 node_modules/
 dist/
-.nx/
 .DS_Store
 *.log
 *.tmp

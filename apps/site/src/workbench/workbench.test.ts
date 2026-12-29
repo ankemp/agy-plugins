@@ -70,6 +70,9 @@ describe('interactive hero workbench', () => {
       btn?.click();
       expect(btn?.getAttribute('aria-pressed')).toBe('true');
       seenSummaries.add(summary?.textContent ?? '');
+      if (pivot === 'wave') {
+        expect(summary?.textContent).toContain('(+64 / -13)');
+      }
     }
     expect(seenSummaries.size).toBeGreaterThanOrEqual(5);
     expect(fileList?.textContent).toBe(initialFiles);
@@ -131,6 +134,23 @@ describe('interactive hero workbench', () => {
     expect(afterCounter).not.toBe(beforeCounter);
     expect(afterCounter).toMatch(/\d+ open · \d+ done/);
 
+    const listView = host.querySelector<HTMLElement>('[data-td-list]');
+    const kanbanView = host.querySelector<HTMLElement>('[data-td-kanban]');
+    expect(listView?.hidden).toBe(false);
+    expect(kanbanView?.hidden).toBe(true);
+
+    host.querySelector<HTMLButtonElement>('[data-td-layout="kanban"]')?.click();
+    expect(listView?.hidden).toBe(true);
+    expect(kanbanView?.hidden).toBe(false);
+
+    const beforeKanbanCounter = counter?.textContent ?? '';
+    const moveTodoCard = kanbanView?.querySelector<HTMLButtonElement>('[data-td-advance="1"]');
+    expect(moveTodoCard).not.toBeNull();
+    moveTodoCard?.click(); // todo -> in-progress
+    kanbanView?.querySelector<HTMLButtonElement>('[data-td-advance="1"]')?.click(); // in-progress -> done
+    expect(counter?.textContent).not.toBe(beforeKanbanCounter);
+    expect(sourcePane?.textContent).toContain('### Done');
+
     const fileList = host.querySelector<HTMLElement>('[data-td-file-list]');
     const projectFiles = fileList?.textContent ?? '';
     host.querySelector<HTMLButtonElement>('[data-td-scope="global"]')?.click();
@@ -169,6 +189,7 @@ describe('interactive hero workbench', () => {
 
     const guard = host.querySelector<HTMLElement>('[data-pm-guard]');
     expect(guard?.hidden).toBe(false);
+    expect(document.activeElement).toBe(host.querySelector('[data-pm-guard-cancel]'));
     expect(guard?.textContent?.toLowerCase()).toContain('app');
     expect(guard?.textContent?.toLowerCase()).toContain('read-only');
 
@@ -179,6 +200,15 @@ describe('interactive hero workbench', () => {
     const statusNote = host.querySelector<HTMLElement>('[data-pm-status-note]');
     expect(statusNote?.hidden).toBe(false);
     expect(statusNote?.textContent).toContain('Preview only:');
+
+    const cruftToggle = host.querySelector<HTMLButtonElement>('[data-pm-cruft-toggle]');
+    const cruftPanel = host.querySelector<HTMLElement>('[data-pm-cruft-panel]');
+    expect(cruftToggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(cruftPanel?.hidden).toBe(true);
+    cruftToggle?.click();
+    expect(cruftToggle?.getAttribute('aria-expanded')).toBe('true');
+    expect(cruftPanel?.hidden).toBe(false);
+    expect(cruftPanel?.textContent).toContain('app_get_cruft_details');
 
     const countEl = host.querySelector<HTMLElement>('[data-pm-purge-count]');
     const sizeEl = host.querySelector<HTMLElement>('[data-pm-purge-size]');

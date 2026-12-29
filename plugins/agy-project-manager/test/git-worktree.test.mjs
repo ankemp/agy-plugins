@@ -7,6 +7,9 @@ import { promisify } from 'node:util';
 import { createTestSandbox, createGitRepoWithWorktree } from './helpers.mjs';
 import {
   PROTECTED_BRANCHES,
+  buildStatus,
+  createRepoPathIndex,
+  isRepoPathIndex,
   resolveParentRepo,
   inspectWorktree,
   removeWorktree,
@@ -213,4 +216,172 @@ test('resolveParentRepo handles bare parent repo and rejects non-worktree gitdir
   } finally {
     await sb.cleanup();
   }
+});
+
+test('createRepoPathIndex preserves exact parity with raw projectRepos across symlinks, duplicates, unregistered, and missing worktrees', async () => {
+  const sb = await createTestSandbox();
+  try {
+    const repoMain = await createGitRepoWithWorktree(sb, 'alpha', 'wt_alpha', {
+      withRemote: true,
+    });
+    const repoNullFirst = await createGitRepoWithWorktree(sb, 'beta', 'wt_beta', {
+      withRemote: true,
+    });
+    const repoUnreg = await createGitRepoWithWorktree(sb, 'unreg', 'wt_unreg', {
+      withRemote: true,
+    });
+
+    // Symlink alias pointing to repoMain
+    const repoMainLink = path.join(sb.reposDir, 'alpha-link');
+    await fs.symlink(repoMain.repoPath, repoMainLink);
+
+    // Second directory with the same basename ('alpha') in a different parent to test first-match basename precedence
+    const altParentDir = path.join(sb.reposDir, 'alt');
+    const altAlphaRepo = path.join(altParentDir, 'alpha');
+    await fs.mkdir(altAlphaRepo, { recursive: true });
+
+    // Nonexistent repo path to test missing-worktree basename match when repo is gone on disk
+    const goneRepoPath = path.join(sb.reposDir, 'gone-repo');
+
+    const rawProjectRepos = [
+      // First entry is symlink with custom defaultBranch; second is realpath with different branch
+      { fsPath: repoMainLink, defaultBranch: 'develop' },
+      { fsPath: repoMain.repoPath, defaultBranch: 'main' },
+      // First entry has explicit null defaultBranch; second has 'main' -> first-match null must win
+      { fsPath: repoNullFirst.repoPath, defaultBranch: null },
+      { fsPath: repoNullFirst.repoPath, defaultBranch: 'main' },
+      // Duplicate basename 'alpha' (after repoMain.repoPath) -> repoMain.repoPath must win
+      { fsPath: altAlphaRepo, defaultBranch: 'release' },
+      // Nonexistent repo path -> realpath is null, defaultBranch still preserved on basename match
+      { fsPath: goneRepoPath, defaultBranch: 'trunk' },
+      // Null/invalid entries should be safely ignored
+      { fsPath: null, defaultBranch: 'ignored' },
+    ];
+
+    const index = await createRepoPathIndex(rawProjectRepos);
+    assert.equal(isRepoPathIndex(index), true);
+    assert.equal(isRepoPathIndex(rawProjectRepos), false);
+    assert.equal(Object.isFrozen(index), true);
+    // Idempotent when passed an existing index
+    assert.equal(await createRepoPathIndex(index), index);
+
+    const testWorktreePaths = [
+      repoMain.worktreePath,
+      repoNullFirst.worktreePath,
+      repoUnreg.worktreePath,
+      path.join(sb.worktreesDir, 'alpha', 'missing_wt'),
+      path.join(sb.worktreesDir, 'gone-repo', 'missing_gone'),
+      path.join(sb.worktreesDir, 'unknown-repo', 'missing_unknown'),
+    ];
+
+    for (const wtPath of testWorktreePaths) {
+      const rawResolved = await resolveParentRepo(wtPath, rawProjectRepos);
+      const indexedResolved = await resolveParentRepo(wtPath, index);
+      assert.deepEqual(indexedResolved, rawResolved, `resolveParentRepo mismatch for ${wtPath}`);
+
+      const rawInspected = await inspectWorktree(wtPath, {
+        worktreesDir: sb.worktreesDir,
+        projectRepos: rawProjectRepos,
+      });
+      const indexedInspected = await inspectWorktree(wtPath, {
+        worktreesDir: sb.worktreesDir,
+        projectRepos: rawProjectRepos,
+        repoPathIndex: index,
+      });
+      const directIndexInspected = await inspectWorktree(wtPath, {
+        worktreesDir: sb.worktreesDir,
+        projectRepos: index,
+      });
+      assert.deepEqual(indexedInspected, rawInspected, `inspectWorktree mismatch for ${wtPath}`);
+      assert.deepEqual(
+        directIndexInspected,
+        rawInspected,
+        `inspectWorktree direct index mismatch for ${wtPath}`,
+      );
+    }
+
+    // Verify specific expected semantics
+    assert.equal((await resolveParentRepo(repoMain.worktreePath, index)).defaultBranch, 'develop');
+    assert.equal((await resolveParentRepo(repoNullFirst.worktreePath, index)).defaultBranch, null);
+    assert.equal((await resolveParentRepo(repoUnreg.worktreePath, index)).defaultBranch, null);
+    assert.deepEqual(
+      await resolveParentRepo(path.join(sb.worktreesDir, 'alpha', 'missing_wt'), index),
+      {
+        parentRepoPath: await fs.realpath(repoMain.repoPath),
+        defaultBranch: 'main',
+      },
+    );
+    assert.deepEqual(
+      await resolveParentRepo(path.join(sb.worktreesDir, 'gone-repo', 'missing_gone'), index),
+      {
+        parentRepoPath: null,
+        defaultBranch: 'trunk',
+      },
+    );
+
+    // Verify missing-worktree lookup with prebuilt index performs zero fs.realpath calls
+    let realpathCalls = 0;
+    const origRealpath = fs.realpath;
+    fs.realpath = async function patchedRealpath(...args) {
+      realpathCalls += 1;
+      return origRealpath.apply(this, args);
+    };
+    try {
+      await resolveParentRepo(path.join(sb.worktreesDir, 'alpha', 'missing_wt'), index);
+      assert.equal(realpathCalls, 0);
+
+      // Existing worktree lookup calls fs.realpath only once (for parentCandidate), not R times
+      await resolveParentRepo(repoUnreg.worktreePath, index);
+      assert.equal(realpathCalls, 1);
+    } finally {
+      fs.realpath = origRealpath;
+    }
+  } finally {
+    await sb.cleanup();
+  }
+});
+
+test('buildStatus constructs default WorktreeStatus shape and applies overrides', () => {
+  assert.deepEqual(buildStatus('/tmp/wt', true, 'clean'), {
+    path: '/tmp/wt',
+    exists: true,
+    inContainment: true,
+    state: 'clean',
+    branch: null,
+    isDetached: false,
+    isProtectedBranch: false,
+    modifiedCount: 0,
+    untrackedCount: 0,
+    aheadCount: 0,
+    behindCount: 0,
+    hasUpstream: false,
+    parentRepoPath: null,
+    defaultBranch: null,
+  });
+
+  assert.deepEqual(
+    buildStatus('https://example.invalid/repo', false, 'error', {
+      exists: false,
+      error: 'Invalid or non-file folderUri: https://example.invalid/repo',
+      folderUri: 'https://example.invalid/repo',
+    }),
+    {
+      path: 'https://example.invalid/repo',
+      exists: false,
+      inContainment: false,
+      state: 'error',
+      branch: null,
+      isDetached: false,
+      isProtectedBranch: false,
+      modifiedCount: 0,
+      untrackedCount: 0,
+      aheadCount: 0,
+      behindCount: 0,
+      hasUpstream: false,
+      parentRepoPath: null,
+      defaultBranch: null,
+      error: 'Invalid or non-file folderUri: https://example.invalid/repo',
+      folderUri: 'https://example.invalid/repo',
+    },
+  );
 });

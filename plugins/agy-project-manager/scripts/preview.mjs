@@ -420,7 +420,45 @@ export function createPreviewRpcHandler(initialState = createPreviewFixtureState
       switch (toolName) {
         case 'app_get_state': {
           const snapshot = structuredClone(state);
+          const counts = {
+            unreferencedWorktrees: state.cruft.unreferencedWorktrees.length,
+            backupFiles: state.cruft.backupFiles.length,
+            emptyDirs: state.cruft.emptyDirs.length,
+            total:
+              state.cruft.unreferencedWorktrees.length +
+              state.cruft.backupFiles.length +
+              state.cruft.emptyDirs.length,
+          };
+          snapshot.cruft = {
+            unreferencedWorktrees: [],
+            backupFiles: [],
+            emptyDirs: [],
+            counts,
+            detailsLoaded: false,
+          };
           return makeToolResponse(msg.id, formatSummaryText(snapshot.summary), snapshot);
+        }
+        case 'app_get_cruft_details': {
+          const counts = {
+            unreferencedWorktrees: state.cruft.unreferencedWorktrees.length,
+            backupFiles: state.cruft.backupFiles.length,
+            emptyDirs: state.cruft.emptyDirs.length,
+            total:
+              state.cruft.unreferencedWorktrees.length +
+              state.cruft.backupFiles.length +
+              state.cruft.emptyDirs.length,
+          };
+          const cruft = {
+            unreferencedWorktrees: structuredClone(state.cruft.unreferencedWorktrees),
+            backupFiles: structuredClone(state.cruft.backupFiles),
+            emptyDirs: structuredClone(state.cruft.emptyDirs),
+            counts,
+            detailsLoaded: true,
+          };
+          const text =
+            `Cruft details: ${counts.total} item(s) ` +
+            `(${counts.unreferencedWorktrees} unreferenced worktrees, ${counts.backupFiles} backups, ${counts.emptyDirs} empty dirs).`;
+          return makeToolResponse(msg.id, text, cruft);
         }
         case 'app_delete_environment':
           return handleDeleteEnvironment(msg.id, args);
@@ -505,6 +543,19 @@ function buildMockHostHtml(initialTheme) {
             return;
           }
 
+          if (msg.type === 'tool-cancelled') {
+            const params = {};
+            if (typeof msg.reason === 'string' && msg.reason.length > 0) {
+              params.reason = msg.reason;
+            }
+            frame.contentWindow?.postMessage({
+              jsonrpc: '2.0',
+              method: 'ui/notifications/tool-cancelled',
+              params,
+            }, '*');
+            return;
+          }
+
           if (event.source !== frame.contentWindow || msg.jsonrpc !== '2.0') return;
 
           try {
@@ -547,7 +598,7 @@ export async function startPreview({
 } = {}) {
   if (!fs.existsSync(appHtmlPath)) {
     throw new Error(
-      'agy-project-manager is not built. Run "pnpm nx run agy-project-manager:build" first.',
+      'agy-project-manager is not built. Run "pnpm --filter agy-project-manager build" first.',
     );
   }
 

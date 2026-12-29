@@ -16,6 +16,38 @@ const SERVER_INFO = {
   version: manifest.version,
 };
 
+const FILE_SCOPE_ENUM = Object.freeze(['project', 'global']);
+const FILE_WRITE_SCOPE_PROP = Object.freeze({
+  type: 'string',
+  enum: FILE_SCOPE_ENUM,
+  default: 'project',
+  description:
+    'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
+});
+const FILE_READ_SCOPE_PROP = Object.freeze({
+  type: 'string',
+  enum: FILE_SCOPE_ENUM,
+  default: 'project',
+  description: 'Storage scope.',
+});
+const SCOPED_WORKSPACE_URI_PROP = Object.freeze({
+  type: 'string',
+  description: 'Workspace filesystem path or file:// URI (required when scope is "project").',
+});
+const WORKSPACE_URI_PROP = Object.freeze({
+  type: 'string',
+  description: 'Workspace filesystem path or file:// URI.',
+});
+const TODO_ID_PROP = Object.freeze({
+  type: 'string',
+  description: 'Todo item ID (e.g., tod_...).',
+});
+const FILE_ENCODING_PROP_BASE = Object.freeze({
+  type: 'string',
+  enum: Object.freeze(['utf8', 'base64']),
+  default: 'utf8',
+});
+
 const TOOLS = [
   {
     name: 'save_file',
@@ -32,24 +64,12 @@ const TOOLS = [
           type: 'string',
           description: `File contents (utf8 text or base64 bytes). Maximum decoded size is ${MAX_FILE_BYTES} bytes.`,
         },
-        scope: {
-          type: 'string',
-          enum: ['project', 'global'],
-          default: 'project',
-          description:
-            'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
-        },
-        workspaceUri: {
-          type: 'string',
-          description:
-            'Workspace filesystem path or file:// URI (required when scope is "project").',
-        },
-        encoding: {
-          type: 'string',
-          enum: ['utf8', 'base64'],
-          default: 'utf8',
+        scope: FILE_WRITE_SCOPE_PROP,
+        workspaceUri: SCOPED_WORKSPACE_URI_PROP,
+        encoding: Object.freeze({
+          ...FILE_ENCODING_PROP_BASE,
           description: 'Content encoding.',
-        },
+        }),
         overwrite: {
           type: 'boolean',
           default: false,
@@ -85,18 +105,8 @@ const TOOLS = [
           type: 'string',
           description: 'Replacement text (use an empty string to delete target).',
         },
-        scope: {
-          type: 'string',
-          enum: ['project', 'global'],
-          default: 'project',
-          description:
-            'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
-        },
-        workspaceUri: {
-          type: 'string',
-          description:
-            'Workspace filesystem path or file:// URI (required when scope is "project").',
-        },
+        scope: FILE_WRITE_SCOPE_PROP,
+        workspaceUri: SCOPED_WORKSPACE_URI_PROP,
       },
       required: ['filename', 'target', 'replacement'],
     },
@@ -107,17 +117,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        scope: {
-          type: 'string',
-          enum: ['project', 'global'],
-          default: 'project',
-          description: 'Storage scope.',
-        },
-        workspaceUri: {
-          type: 'string',
-          description:
-            'Workspace filesystem path or file:// URI (required when scope is "project").',
-        },
+        scope: FILE_READ_SCOPE_PROP,
+        workspaceUri: SCOPED_WORKSPACE_URI_PROP,
       },
     },
   },
@@ -131,23 +132,12 @@ const TOOLS = [
           type: 'string',
           description: 'Single-segment file name to read.',
         },
-        scope: {
-          type: 'string',
-          enum: ['project', 'global'],
-          default: 'project',
-          description: 'Storage scope.',
-        },
-        workspaceUri: {
-          type: 'string',
-          description:
-            'Workspace filesystem path or file:// URI (required when scope is "project").',
-        },
-        encoding: {
-          type: 'string',
-          enum: ['utf8', 'base64'],
-          default: 'utf8',
+        scope: FILE_READ_SCOPE_PROP,
+        workspaceUri: SCOPED_WORKSPACE_URI_PROP,
+        encoding: Object.freeze({
+          ...FILE_ENCODING_PROP_BASE,
           description: 'Output content encoding.',
-        },
+        }),
         startLine: {
           type: 'integer',
           minimum: 1,
@@ -173,27 +163,31 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
       },
       required: ['workspaceUri'],
     },
   },
   {
     name: 'add_todo',
-    description: 'Add a todo item to the AGY Todo scratchpad for a project workspace.',
+    description:
+      'Add a todo item (or Kanban card) to the AGY Todo scratchpad for a project workspace.',
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
         text: {
           type: 'string',
-          description: 'Todo item text.',
+          description: 'Todo item or card title text.',
+        },
+        description: {
+          type: 'string',
+          description: 'Optional Markdown description for the todo item or card.',
+        },
+        lane: {
+          type: 'string',
+          description:
+            'Optional lane ID or case-insensitive title (materializes default lanes in list mode if no board exists yet).',
         },
       },
       required: ['workspaceUri', 'text'],
@@ -205,14 +199,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
-        id: {
-          type: 'string',
-          description: 'Todo item ID (e.g., tod_...).',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
+        id: TODO_ID_PROP,
         done: {
           type: 'boolean',
           description: 'Optional target done state; toggles current state if omitted.',
@@ -222,16 +210,148 @@ const TOOLS = [
     },
   },
   {
+    name: 'update_todo',
+    description:
+      'Update a todo item or Kanban card (title, Markdown description, and/or lane) in AGY Todo. Omitted fields are preserved; an empty description clears it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceUri: WORKSPACE_URI_PROP,
+        id: TODO_ID_PROP,
+        text: {
+          type: 'string',
+          description: 'Optional replacement title text (must be non-empty when provided).',
+        },
+        description: {
+          type: 'string',
+          description:
+            'Optional replacement Markdown description (empty or whitespace-only string removes it).',
+        },
+        lane: {
+          type: 'string',
+          description: 'Optional target lane ID or case-insensitive title.',
+        },
+      },
+      required: ['workspaceUri', 'id'],
+    },
+  },
+  {
+    name: 'move_todo',
+    description:
+      'Move a todo item or Kanban card to a target lane and optional zero-based post-removal index in AGY Todo.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceUri: WORKSPACE_URI_PROP,
+        id: TODO_ID_PROP,
+        lane: {
+          type: 'string',
+          description: 'Target lane ID or case-insensitive title.',
+        },
+        index: {
+          type: 'integer',
+          description:
+            'Optional zero-based post-removal target index in the destination lane (clamped to bounds; appends when omitted).',
+        },
+      },
+      required: ['workspaceUri', 'id', 'lane'],
+    },
+  },
+  {
+    name: 'delete_todo',
+    description: 'Delete a todo item or Kanban card from AGY Todo.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceUri: WORKSPACE_URI_PROP,
+        id: TODO_ID_PROP,
+      },
+      required: ['workspaceUri', 'id'],
+    },
+  },
+  {
+    name: 'configure_board',
+    description:
+      'Configure the per-project AGY Todo board view mode (list/kanban) and lanes. Only invoke when the user explicitly asks to switch view mode or customize lanes. Incremental operations execute atomically in order: addLane -> renameLane -> setDoneLane -> reorderLanes -> deleteLane. Cannot combine lanes with incremental operations.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceUri: WORKSPACE_URI_PROP,
+        mode: {
+          type: 'string',
+          enum: ['list', 'kanban'],
+          description: 'Optional board view mode.',
+        },
+        addLane: {
+          type: 'string',
+          description: 'Title for a new lane (inserted before the Done lane when present).',
+        },
+        renameLane: {
+          type: 'object',
+          properties: {
+            lane: {
+              type: 'string',
+              description: 'Existing lane ID or case-insensitive title.',
+            },
+            title: {
+              type: 'string',
+              description: 'New lane title.',
+            },
+          },
+          required: ['lane', 'title'],
+          description: 'Rename an existing lane.',
+        },
+        reorderLanes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Complete permutation of all existing lane IDs or titles.',
+        },
+        deleteLane: {
+          type: 'string',
+          description:
+            'Lane ID or case-insensitive title to delete (migrates cards to the first surviving lane; cannot delete the final lane).',
+        },
+        setDoneLane: {
+          type: ['string', 'null'],
+          description:
+            'Lane ID or case-insensitive title to designate as the Done lane, or null to clear the Done lane designation.',
+        },
+        lanes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                description: 'Optional lane ID (auto-generated when omitted).',
+              },
+              title: {
+                type: 'string',
+                description: 'Lane title.',
+              },
+              role: {
+                type: 'string',
+                enum: ['default', 'active', 'done'],
+                description: 'Optional lane role (at most one "default" and one "done").',
+              },
+            },
+            required: ['title'],
+          },
+          description:
+            'Full replacement lane list. Cannot be combined with addLane, renameLane, reorderLanes, deleteLane, or setDoneLane.',
+        },
+      },
+      required: ['workspaceUri'],
+    },
+  },
+  {
     name: 'append_notes',
     description:
       'Append to or replace the Markdown scratchpad notes in AGY Todo for a project workspace.',
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
         text: {
           type: 'string',
           description: 'Markdown note text.',
@@ -254,10 +374,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceUri: {
-          type: 'string',
-          description: 'Workspace filesystem path or file:// URI.',
-        },
+        workspaceUri: WORKSPACE_URI_PROP,
         label: {
           type: 'string',
           default: '',
@@ -388,11 +505,64 @@ export function createMcpServer({ dataDir, store, fileStore } = {}) {
     },
 
     async add_todo(args) {
-      return resolvedStore.addTodo(args.workspaceUri, args.text);
+      const opts = {};
+      if (args.description !== undefined) {
+        opts.description = args.description;
+      }
+      if (args.lane !== undefined) {
+        opts.lane = args.lane;
+      }
+      return Object.keys(opts).length > 0
+        ? resolvedStore.addTodo(args.workspaceUri, args.text, opts)
+        : resolvedStore.addTodo(args.workspaceUri, args.text);
     },
 
     async toggle_todo(args) {
       return resolvedStore.toggleTodo(args.workspaceUri, args.id, args.done);
+    },
+
+    async update_todo(args) {
+      const patch = {};
+      if (args.text !== undefined) {
+        patch.text = args.text;
+      }
+      if (args.description !== undefined) {
+        patch.description = args.description;
+      }
+      if (args.lane !== undefined) {
+        patch.lane = args.lane;
+      }
+      return resolvedStore.updateTodo(args.workspaceUri, args.id, patch);
+    },
+
+    async move_todo(args) {
+      return resolvedStore.moveTodo(args.workspaceUri, args.id, args.lane, args.index);
+    },
+
+    async delete_todo(args) {
+      return resolvedStore.deleteTodo(args.workspaceUri, args.id);
+    },
+
+    async configure_board(args) {
+      const config = {};
+      for (const key of [
+        'mode',
+        'addLane',
+        'renameLane',
+        'reorderLanes',
+        'deleteLane',
+        'setDoneLane',
+        'lanes',
+      ]) {
+        if (args[key] !== undefined) {
+          config[key] = args[key];
+        }
+      }
+      const { scratchpad, migratedCount } = await resolvedStore.configureBoard(
+        args.workspaceUri,
+        config,
+      );
+      return migratedCount > 0 ? { ...scratchpad, migratedCount } : scratchpad;
     },
 
     async append_notes(args) {
@@ -406,13 +576,7 @@ export function createMcpServer({ dataDir, store, fileStore } = {}) {
       if (mode === 'replace') {
         return resolvedStore.saveNotes(args.workspaceUri, args.text);
       }
-      const pad = await resolvedStore.getScratchpad(args.workspaceUri);
-      const existing = pad.notes || '';
-      const nextNotes =
-        existing.length > 0 && args.text.length > 0
-          ? `${existing}\n\n${args.text}`
-          : existing || args.text;
-      return resolvedStore.saveNotes(args.workspaceUri, nextNotes);
+      return resolvedStore.appendNotes(args.workspaceUri, args.text);
     },
 
     async add_link(args) {

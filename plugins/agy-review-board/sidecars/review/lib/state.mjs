@@ -1,24 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomic, writeTextAtomic } from '@agy/plugin-utils';
+import { compareStrings, renderRoundMarkdown } from '../shared/round-markdown.mjs';
 import { normalizeRepoKey } from './env.mjs';
+import { lruSet } from './lru.mjs';
+
+export { renderRoundMarkdown };
 
 const RESULT_FILE_RE = /^round-(\d+)-result\.json$/;
 const OPEN_MODES = new Set(['quick-fix', 'plan']);
 const MAX_STATE_CACHE = 64;
 const OPEN_ROUND_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
-
-function lruSet(map, key, value, maxSize) {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= maxSize) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) {
-      map.delete(oldest);
-    }
-  }
-  map.set(key, value);
-}
 
 function fileStatKey(filePath) {
   try {
@@ -97,21 +89,6 @@ function normalizeShaList(shas) {
   return out;
 }
 
-function compareStrings(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function buildCodeFence(text) {
-  const matches = text.match(/`+/g);
-  let maxLen = 2;
-  if (matches) {
-    for (const run of matches) {
-      if (run.length > maxLen) maxLen = run.length;
-    }
-  }
-  return '`'.repeat(maxLen + 1);
-}
-
 function createNotFoundError(message) {
   const err = new Error(message);
   err.code = 'ENOENT';
@@ -165,108 +142,6 @@ function normalizeBranchState(raw, repoRoot, branch) {
         ? { ...raw.viewed }
         : {},
   };
-}
-
-/**
- * Renders a deterministic Markdown summary of a review round for agent handoff or clipboard copy.
- * Groups general, file-level, and line/range comments with fence-safe quote blocks.
- *
- * @param {{
- *   round: { roundId: string, index: number, createdAt: string, mode: string, preReviewSha: string | null },
- *   repoRoot: string,
- *   branch: string,
- *   comments: Array<{ id?: string, filePath?: string, side?: string, lineNumber?: number, endLineNumber?: number, quote?: string, body?: string }>,
- *   generalNote?: string,
- * }} params
- * @returns {string}
- */
-export function renderRoundMarkdown({ round, repoRoot, branch, comments = [], generalNote = '' }) {
-  const lines = [
-    `# Review Round ${round.index} (\`${round.roundId}\`)`,
-    '',
-    `- **Repository:** ${repoRoot}`,
-    `- **Branch:** ${branch}`,
-    `- **Mode:** ${round.mode}`,
-    `- **Pre-review SHA:** ${round.preReviewSha ?? 'none'}`,
-    `- **Comments:** ${comments.length}`,
-  ];
-
-  const trimmedNote = typeof generalNote === 'string' ? generalNote.trim() : '';
-  if (trimmedNote) {
-    lines.push('', '## General Note', '', trimmedNote);
-  }
-
-  const generalComments = [];
-  const fileComments = [];
-  const lineComments = [];
-
-  for (const comment of comments) {
-    const filePath = typeof comment?.filePath === 'string' ? comment.filePath : '';
-    const lineNumber = Number.isInteger(comment?.lineNumber) ? comment.lineNumber : 0;
-    if (!filePath) {
-      generalComments.push(comment);
-    } else if (lineNumber <= 0) {
-      fileComments.push(comment);
-    } else {
-      lineComments.push(comment);
-    }
-  }
-
-  generalComments.sort((a, b) => compareStrings(String(a?.id ?? ''), String(b?.id ?? '')));
-  fileComments.sort(
-    (a, b) =>
-      compareStrings(String(a?.filePath ?? ''), String(b?.filePath ?? '')) ||
-      compareStrings(String(a?.id ?? ''), String(b?.id ?? '')),
-  );
-  lineComments.sort(
-    (a, b) =>
-      compareStrings(String(a?.filePath ?? ''), String(b?.filePath ?? '')) ||
-      (a?.lineNumber ?? 0) - (b?.lineNumber ?? 0) ||
-      (a?.endLineNumber ?? a?.lineNumber ?? 0) - (b?.endLineNumber ?? b?.lineNumber ?? 0) ||
-      compareStrings(String(a?.side ?? ''), String(b?.side ?? '')) ||
-      compareStrings(String(a?.id ?? ''), String(b?.id ?? '')),
-  );
-
-  if (generalComments.length > 0) {
-    lines.push('', '## General Comments', '');
-    for (const comment of generalComments) {
-      lines.push(`- ${String(comment?.body ?? '').trim()}`);
-    }
-  }
-
-  if (fileComments.length > 0) {
-    lines.push('', '## File-Level Comments');
-    let currentFile = null;
-    for (const comment of fileComments) {
-      if (comment.filePath !== currentFile) {
-        currentFile = comment.filePath;
-        lines.push('', `### \`${currentFile}\``, '');
-      }
-      lines.push(`- ${String(comment?.body ?? '').trim()}`);
-    }
-  }
-
-  if (lineComments.length > 0) {
-    lines.push('', '## Line Comments');
-    for (const comment of lineComments) {
-      const side = comment.side === 'deletions' ? 'deletions' : 'additions';
-      const endLine =
-        typeof comment.endLineNumber === 'number' && comment.endLineNumber > comment.lineNumber
-          ? comment.endLineNumber
-          : null;
-      const rangeLabel = endLine ? `${comment.lineNumber}-${endLine}` : `${comment.lineNumber}`;
-      lines.push('', `### ${comment.filePath}:${rangeLabel} (${side})`, '');
-
-      const quote = typeof comment.quote === 'string' ? comment.quote : '';
-      if (quote.length > 0) {
-        const fence = buildCodeFence(quote);
-        lines.push(fence, quote, fence, '');
-      }
-      lines.push(String(comment?.body ?? '').trim());
-    }
-  }
-
-  return `${lines.join('\n')}\n`;
 }
 
 /**

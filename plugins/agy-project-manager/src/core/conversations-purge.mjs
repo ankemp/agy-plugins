@@ -1,14 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { assertSafeContainedPath } from './paths.mjs';
+import { assertSafeContainedPathAsync, tryRealpath } from './paths.mjs';
+import { mapPool } from './async-utils.mjs';
 import {
   buildConversationArtifactPaths,
   safeLstat,
   measureArtifactBytes,
   loadProjectConversations,
   computeConversationDiskBytes,
+  measureConversationSetDiskBytes,
   isSafeConversationId,
-  mapPool,
 } from './conversations-store.mjs';
 
 const DAY_MS = 86_400_000;
@@ -114,7 +115,7 @@ export async function deleteConversationViaService(conversationId, opts = {}) {
  * if any prior artifact deletion for that conversation fails.
  * @param {string} antigravityDir
  * @param {string[]} conversationIds
- * @param {{ rmImpl?: typeof fs.rm, preMeasuredBytes?: number }} [opts]
+ * @param {{ rmImpl?: typeof fs.rm, preMeasuredBytes?: number, rootRealpath?: string | null }} [opts]
  * @returns {Promise<{ deletedPaths: string[], freedBytes: number, errors: Array<{ path: string, message: string }> }>}
  */
 export async function deleteConversationFiles(antigravityDir, conversationIds, opts = {}) {
@@ -156,18 +157,26 @@ export async function deleteConversationFiles(antigravityDir, conversationIds, o
     validIds.push(id);
   }
 
+  const antigravityRootRealpath =
+    validIds.length > 0
+      ? opts && Object.hasOwn(opts, 'rootRealpath') && opts.rootRealpath !== undefined
+        ? opts.rootRealpath
+        : await tryRealpath(antigravityDir)
+      : null;
+  const containmentOpts = { rootRealpath: antigravityRootRealpath };
+
   const deleteSingleArtifact = async (candidate) => {
     const lexicalStat = await safeLstat(candidate);
     if (!lexicalStat || lexicalStat.isSymbolicLink()) {
       return;
     }
-    const safePath = assertSafeContainedPath(candidate, antigravityDir);
+    const safePath = await assertSafeContainedPathAsync(candidate, antigravityDir, containmentOpts);
     const isDir = lexicalStat.isDirectory();
     let bytes = 0;
     if (lexicalStat.isFile()) {
       bytes = lexicalStat.size;
     } else if (isDir && !hasPreMeasuredBytes) {
-      bytes = await measureArtifactBytes(candidate, antigravityDir);
+      bytes = await measureArtifactBytes(candidate, antigravityDir, containmentOpts);
     }
     await rmImpl(safePath, { recursive: true, force: true });
     deletedPaths.push(safePath);
@@ -217,7 +226,7 @@ export async function deleteConversationFiles(antigravityDir, conversationIds, o
     } else {
       let remainingBytes = 0;
       for (const candidate of undeletedCandidates) {
-        remainingBytes += await measureArtifactBytes(candidate, antigravityDir);
+        remainingBytes += await measureArtifactBytes(candidate, antigravityDir, containmentOpts);
       }
       freedBytes = Math.max(
         deletedMeasuredBytes,
@@ -302,7 +311,8 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
 
   const conversationMap = await loadProjectConversations(antigravityDir, {
     projectId,
-    includeBrainBytes: true,
+    includeBrainBytes: false,
+    measureDiskBytes: false,
   });
   const projectSummary = conversationMap.get(projectId);
   if (!projectSummary) {
@@ -323,7 +333,10 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
   }
 
   const matchedCount = toPurge.length;
-  const matchedBytes = toPurge.reduce((sum, conv) => sum + (conv.diskBytes || 0), 0);
+  const matchedBytes =
+    matchedCount > 0
+      ? await measureConversationSetDiskBytes(antigravityDir, toPurge, { includeBrainBytes: true })
+      : 0;
 
   if (dryRun || matchedCount === 0) {
     return buildPurgeResult({
@@ -344,6 +357,8 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
   let freedBytes = 0;
   const errors = [];
 
+  const antigravityRootRealpath = await tryRealpath(antigravityDir);
+
   const purgeSingleConversation = async (conv) => {
     const idsToDelete = [conv.id, ...(Array.isArray(conv.descendantIds) ? conv.descendantIds : [])];
     const safeIds = idsToDelete.filter((id) => isSafeConversationId(id));
@@ -353,7 +368,9 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
     if (!lsCircuitOpen) {
       const preMeasuredBytes = hasNumericDiskBytes
         ? conv.diskBytes
-        : await computeConversationDiskBytes(antigravityDir, safeIds);
+        : await computeConversationDiskBytes(antigravityDir, safeIds, {
+            rootRealpath: antigravityRootRealpath,
+          });
 
       const svcRes = await deleteConversationViaService(conv.id, {
         lsAddress,
@@ -384,6 +401,7 @@ export async function purgeArchivedConversations(config = {}, params = {}) {
     const diskRes = await deleteConversationFiles(antigravityDir, idsToDelete, {
       rmImpl,
       preMeasuredBytes: hasNumericDiskBytes ? conv.diskBytes : undefined,
+      rootRealpath: antigravityRootRealpath,
     });
     freedBytes += diskRes.freedBytes;
     if (diskRes.errors.length === 0) {

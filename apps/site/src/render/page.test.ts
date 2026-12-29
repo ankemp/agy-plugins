@@ -16,13 +16,8 @@ function makePlugin(
     zipUrl,
     sha256,
     archiveName,
-    installCommand: [
-      `curl -fLO ${zipUrl}`,
-      `echo "${sha256}  ${archiveName}" | shasum -a 256 -c -`,
-      `unzip -q ${archiveName} -d ./${overrides.name}`,
-      `agy plugin install ./${overrides.name}`,
-    ].join('\n'),
-    logoDataUri: `data:image/svg+xml;charset=utf-8,%3Csvg%20data-name%3D%22${overrides.name}%22%3E%3C%2Fsvg%3E`,
+    installCommand: `curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- ${overrides.name}`,
+    logoUrl: `/agy-plugins/assets/${overrides.name}-logo.png`,
     author: 'ankemp',
     suggestedPrompts: ['Open workspace'],
     ...overrides,
@@ -35,11 +30,15 @@ const sampleCatalog: AgyCatalog = {
   repositoryUrl: 'https://github.com/ankemp/agy-plugins',
   releasesUrl: 'https://github.com/ankemp/agy-plugins/releases',
   marketplaceRawUrl: 'https://raw.githubusercontent.com/ankemp/agy-plugins/main/marketplace.json',
+  installerUrls: {
+    unix: 'https://ankemp.github.io/agy-plugins/install.sh',
+    windows: 'https://ankemp.github.io/agy-plugins/install.ps1',
+  },
   plugins: [
     makePlugin({
       name: 'agy-project-manager',
       displayName: 'AGY Project Manager',
-      version: '0.2.1',
+      version: '0.3.0',
       sha256: '81a478930b24eda43d6db4fc65750bd43774000fe2f243a8e376e32403ae714b',
       description:
         'Inspect Antigravity projects and cleanly delete environments, git worktrees, local branches, orphans, and disk cruft.',
@@ -47,7 +46,7 @@ const sampleCatalog: AgyCatalog = {
     makePlugin({
       name: 'agy-todo',
       displayName: 'AGY Todo',
-      version: '1.0.0',
+      version: '1.1.0',
       sha256: '904cdc80bd8126d3076bb568f1cdf521240c37ee0f32cad5d9cfe4d7858c21a9',
       description:
         'Personal per-project scratchpad sidecar for quick links, todo lists, and notes.',
@@ -55,7 +54,7 @@ const sampleCatalog: AgyCatalog = {
     makePlugin({
       name: 'agy-review-board',
       displayName: 'AGY Review Board',
-      version: '0.4.0',
+      version: '0.5.0',
       sha256: '9fd87effc55862b57bec8de81cea7a01eeb36c532148f07aadde5830d47ec3a0',
       description:
         'Plan- and Swarm-aware local code review board with a compact AUX_PANE launcher and a full-width browser diff workspace.',
@@ -93,6 +92,7 @@ describe('renderPage', () => {
     const themeToggle = header?.querySelector<HTMLButtonElement>('[data-theme-toggle]');
     expect(themeToggle).not.toBeNull();
     expect(themeToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(themeToggle?.getAttribute('aria-label')).toBe('Dark theme');
   });
 
   it('renders centered hero with concise supporting copy, single primary CTA, interactive workbench, and zero stat strip', () => {
@@ -125,27 +125,27 @@ describe('renderPage', () => {
       {
         id: 'review-board',
         name: 'agy-review-board',
-        version: '0.4.0',
+        version: '0.5.0',
         sha256: '9fd87effc55862b57bec8de81cea7a01eeb36c532148f07aadde5830d47ec3a0',
-        archive: 'agy-review-board-v0.4.0.zip',
+        archive: 'agy-review-board-v0.5.0.zip',
         width: '1280',
         height: '800',
       },
       {
         id: 'todo',
         name: 'agy-todo',
-        version: '1.0.0',
+        version: '1.1.0',
         sha256: '904cdc80bd8126d3076bb568f1cdf521240c37ee0f32cad5d9cfe4d7858c21a9',
-        archive: 'agy-todo-v1.0.0.zip',
+        archive: 'agy-todo-v1.1.0.zip',
         width: '900',
         height: '800',
       },
       {
         id: 'project-manager',
         name: 'agy-project-manager',
-        version: '0.2.1',
+        version: '0.3.0',
         sha256: '81a478930b24eda43d6db4fc65750bd43774000fe2f243a8e376e32403ae714b',
-        archive: 'agy-project-manager-v0.2.1.zip',
+        archive: 'agy-project-manager-v0.3.0.zip',
         width: '1280',
         height: '800',
       },
@@ -157,7 +157,7 @@ describe('renderPage', () => {
 
       const plugin = sampleCatalog.plugins.find((entry) => entry.name === item.name)!;
       const logoImg = section?.querySelector<HTMLImageElement>('img.plugin-logo');
-      expect(logoImg?.getAttribute('src')).toBe(plugin.logoDataUri);
+      expect(logoImg?.getAttribute('src')).toBe(plugin.logoUrl);
 
       const screenshot = section?.querySelector<HTMLImageElement>('img[data-screenshot-plugin]');
       expect(screenshot?.getAttribute('data-screenshot-plugin')).toBe(item.name);
@@ -180,14 +180,15 @@ describe('renderPage', () => {
       expect(zipLink).not.toBeNull();
 
       const codeText = section?.querySelector('pre code')?.textContent ?? '';
-      expect(codeText).toContain(`unzip -q ${item.archive} -d ./${item.name}`);
-      expect(codeText).toContain(`agy plugin install ./${item.name}`);
-      expect(codeText).toContain(item.sha256);
+      expect(codeText).toBe(plugin.installCommand);
 
-      const copyBtn = Array.from(
-        section?.querySelectorAll<HTMLButtonElement>('[data-copy-text]') ?? [],
-      ).find((button) => button.getAttribute('data-copy-text') === plugin.installCommand);
-      expect(copyBtn).toBeDefined();
+      const osButtons = section?.querySelectorAll('[data-installer-platform]');
+      expect(osButtons?.length).toBe(2);
+
+      const copyBtn = section?.querySelector<HTMLButtonElement>(
+        `[data-plugin-copy="${item.name}"]`,
+      );
+      expect(copyBtn?.getAttribute('data-copy-text')).toBe(plugin.installCommand);
     }
   });
 
@@ -201,13 +202,16 @@ describe('renderPage', () => {
 
     const todoText = doc.getElementById('todo')?.textContent ?? '';
     expect(todoText).toContain('CodeMirror 6');
-    expect(todoText).toContain('9 MCP tools');
+    expect(todoText).toContain('13 MCP tools');
+    expect(todoText).toContain('Kanban');
     expect(todoText).toContain('/todo');
-    expect(todoText.toLowerCase()).toContain('worktree unification');
+    expect(todoText.toLowerCase()).toContain('worktrees');
 
     const pmText = doc.getElementById('project-manager')?.textContent ?? '';
     expect(pmText.toLowerCase()).toContain('read-only');
-    expect(pmText).toContain('7');
+    expect(pmText).toContain('8-tool');
+    expect(pmText).toContain('7 environment states');
+    expect(pmText).toContain('app_get_cruft_details');
     expect(pmText.toLowerCase()).toContain('archived conversation');
   });
 
@@ -225,6 +229,31 @@ describe('renderPage', () => {
     const installSection = doc.getElementById('install')!;
     expect(installSection.textContent).toContain('agy');
     expect(installSection.textContent).toContain('>=22.20.0');
+    expect(installSection.textContent).toContain('install.sh');
+    expect(installSection.textContent).toContain('install.ps1');
+
+    const mainCmd = installSection.querySelector('[data-installer-command]')?.textContent;
+    expect(mainCmd).toBe('curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash');
+    expect(
+      installSection.querySelector('[data-installer-copy]')?.getAttribute('data-copy-text'),
+    ).toBe(mainCmd);
+    const sourceLink = installSection.querySelector('[data-installer-source]');
+    expect(sourceLink?.getAttribute('href')).toBe(
+      'https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.sh',
+    );
+    expect(sourceLink?.textContent).toBe('View install.sh');
+
+    const selectAll = installSection.querySelector<HTMLInputElement>(
+      'thead input[type="checkbox"][data-installer-select-all]',
+    );
+    expect(selectAll).not.toBeNull();
+    expect(installSection.querySelector<HTMLButtonElement>('[data-installer-clear]')?.hidden).toBe(
+      true,
+    );
+
+    const tableScroll = installSection.querySelector('.table-scroll');
+    expect(tableScroll?.getAttribute('tabindex')).toBe('0');
+    expect(tableScroll?.getAttribute('role')).toBe('region');
 
     const rows = Array.from(installSection.querySelectorAll('tbody tr'));
     expect(rows.length).toBe(3);
@@ -238,12 +267,28 @@ describe('renderPage', () => {
       const plugin = [sampleCatalog.plugins[2], sampleCatalog.plugins[1], sampleCatalog.plugins[0]][
         index
       ];
+      expect(row.querySelector(`input[data-plugin-select="${plugin.name}"]`)).not.toBeNull();
       expect(row.textContent).toContain(plugin.displayName);
       expect(row.textContent).toContain(`v${plugin.version}`);
       expect(row.querySelector(`a[href="${plugin.zipUrl}"]`)).not.toBeNull();
       expect(row.querySelector(`[data-copy-text="${plugin.sha256}"]`)).not.toBeNull();
       expect(row.querySelector(`a[href="${targets[index]}"]`)).not.toBeNull();
     });
+
+    const manualDetails = installSection.querySelector('details.manual-install');
+    expect(manualDetails).not.toBeNull();
+    expect(
+      manualDetails?.querySelector(
+        'a[href="https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.sh"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      manualDetails?.querySelector(
+        'a[href="https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.ps1"]',
+      ),
+    ).not.toBeNull();
+    expect(manualDetails?.textContent).toContain('gh attestation verify');
+    expect(manualDetails?.textContent).toContain('plugin.json');
   });
 
   it('renders shared screen-reader copy live region exactly once and keeps copy hygiene clean', () => {
@@ -266,6 +311,7 @@ describe('renderPage', () => {
     const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins/', 'dark'));
     const toggle = doc.querySelector<HTMLButtonElement>('[data-theme-toggle]');
     expect(toggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle?.getAttribute('aria-label')).toBe('Dark theme');
 
     const screenshots = Array.from(
       doc.querySelectorAll<HTMLImageElement>('img[data-screenshot-plugin]'),
@@ -273,6 +319,81 @@ describe('renderPage', () => {
     expect(screenshots.length).toBe(3);
     for (const img of screenshots) {
       expect(img.getAttribute('src')).toBe(img.getAttribute('data-dark-src'));
+    }
+  });
+
+  it('pre-selects Windows tabs and PowerShell commands when initialPlatform is windows', () => {
+    const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins/', 'light', 'windows'));
+
+    const winButtons = Array.from(
+      doc.querySelectorAll<HTMLButtonElement>('[data-installer-platform="windows"]'),
+    );
+    expect(winButtons.length).toBe(4);
+    for (const btn of winButtons) {
+      expect(btn.getAttribute('aria-pressed')).toBe('true');
+    }
+
+    const unixButtons = Array.from(
+      doc.querySelectorAll<HTMLButtonElement>('[data-installer-platform="unix"]'),
+    );
+    for (const btn of unixButtons) {
+      expect(btn.getAttribute('aria-pressed')).toBe('false');
+    }
+
+    const installSection = doc.getElementById('install');
+    expect(installSection?.querySelector('[data-installer-command]')?.textContent).toBe(
+      'irm https://ankemp.github.io/agy-plugins/install.ps1 | iex',
+    );
+    const sourceLink = installSection?.querySelector('[data-installer-source]');
+    expect(sourceLink?.getAttribute('href')).toBe(
+      'https://github.com/ankemp/agy-plugins/blob/main/apps/site/public/install.ps1',
+    );
+    expect(sourceLink?.textContent).toBe('View install.ps1');
+
+    for (const plugin of sampleCatalog.plugins) {
+      expect(doc.querySelector(`[data-plugin-command="${plugin.name}"]`)?.textContent).toBe(
+        `& ([scriptblock]::Create((irm https://ankemp.github.io/agy-plugins/install.ps1))) ${plugin.name}`,
+      );
+    }
+  });
+
+  it('normalizes missing trailing slash on baseUrl for hero and brand assets', () => {
+    const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins', 'light'));
+    const brandMark = doc.querySelector<HTMLImageElement>('.brand-mark');
+    expect(brandMark?.getAttribute('src')).toBe('/agy-plugins/brand/astro-plug.webp');
+
+    const farLayer = doc.querySelector<HTMLImageElement>('.parallax-far');
+    expect(farLayer?.getAttribute('src')).toBe('/agy-plugins/parallax/hero-bay-far.webp');
+
+    const mascot = doc.querySelector<HTMLImageElement>('.orbit-mascot img');
+    expect(mascot?.getAttribute('src')).toBe('/agy-plugins/brand/astro-plug.webp');
+
+    const nearLayer = doc.querySelector<HTMLImageElement>('.parallax-near');
+    expect(nearLayer?.getAttribute('src')).toBe('/agy-plugins/parallax/hero-bay-near.webp');
+  });
+
+  it('renders accessible hero-kit group and calibrated parallax attributes', () => {
+    const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins/', 'light'));
+
+    const heroKit = doc.querySelector('.hero-kit');
+    expect(heroKit?.getAttribute('role')).toBe('group');
+    expect(heroKit?.getAttribute('aria-label')).toBe('Included plugins');
+
+    const farLayer = doc.querySelector('.parallax-far');
+    expect(farLayer?.getAttribute('data-parallax-scale')).toBe('1.14');
+    expect(farLayer?.getAttribute('data-parallax-scroll')).toBe('0.06');
+
+    const nearLayer = doc.querySelector('.parallax-near');
+    expect(nearLayer?.getAttribute('width')).toBe('3840');
+    expect(nearLayer?.getAttribute('height')).toBe('2160');
+    expect(nearLayer?.getAttribute('data-parallax-scroll')).toBe('-0.22');
+
+    const nearScroll = Number(nearLayer?.getAttribute('data-parallax-scroll'));
+    const orbitLayers = Array.from(doc.querySelectorAll('.hero-kit [data-parallax-layer]'));
+    expect(orbitLayers.length).toBe(4);
+    for (const el of orbitLayers) {
+      const scroll = Number(el.getAttribute('data-parallax-scroll'));
+      expect(Math.abs(nearScroll)).toBeGreaterThan(Math.abs(scroll));
     }
   });
 });

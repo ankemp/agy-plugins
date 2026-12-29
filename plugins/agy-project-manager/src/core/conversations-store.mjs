@@ -1,9 +1,14 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { assertSafeContainedPath } from './paths.mjs';
+import { assertSafeContainedPathAsync, tryRealpath } from './paths.mjs';
+import { mapPool } from './async-utils.mjs';
+
+export { mapPool };
 
 const SAFE_CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/;
+const DEFAULT_FS_CONCURRENCY = 24;
+const SQLITE_IN_CHUNK_SIZE = 500;
 
 /**
  * Validate that a conversation ID is safe for path construction (no separators or traversal).
@@ -140,63 +145,55 @@ export async function safeLstat(targetPath) {
   }
 }
 
-/**
- * Run an async worker function over items with bounded concurrency.
- * @template T
- * @param {T[]} items
- * @param {number} limit
- * @param {(item: T, index: number) => Promise<void>} fn
- * @returns {Promise<void>}
- */
-export async function mapPool(items, limit, fn) {
-  if (items.length === 0) {
-    return;
-  }
-  const normalizedLimit = Number.isInteger(limit) && limit > 0 ? limit : 1;
-  const workerCount = Math.min(normalizedLimit, items.length);
-  let nextIdx = 0;
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
-        const idx = nextIdx++;
-        await fn(items[idx], idx);
-      }
-    }),
-  );
-}
-
-async function sumDirectoryBytes(safeDir) {
-  let entries;
-  try {
-    entries = await fs.readdir(safeDir, { withFileTypes: true });
-  } catch (err) {
-    if (isIgnoredArtifactError(err)) {
-      return 0;
-    }
-    throw err;
-  }
-
+async function sumDirectoryBytes(safeDir, concurrency = DEFAULT_FS_CONCURRENCY) {
   let total = 0;
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) {
-      continue;
-    }
-    const childPath = path.join(safeDir, entry.name);
-    if (entry.isDirectory()) {
-      total += await sumDirectoryBytes(childPath);
-    } else if (entry.isFile()) {
+  let dirsToVisit = [safeDir];
+
+  while (dirsToVisit.length > 0) {
+    const currentDirs = dirsToVisit;
+    dirsToVisit = [];
+    const filesToStat = [];
+
+    await mapPool(currentDirs, concurrency, async (dir) => {
+      let entries;
       try {
-        const stat = await safeLstat(childPath);
-        if (stat && !stat.isSymbolicLink() && stat.isFile()) {
-          total += stat.size;
-        }
+        entries = await fs.readdir(dir, { withFileTypes: true });
       } catch (err) {
-        if (!isIgnoredArtifactError(err)) {
-          throw err;
+        if (isIgnoredArtifactError(err)) {
+          return;
+        }
+        throw err;
+      }
+
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) {
+          continue;
+        }
+        const childPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          dirsToVisit.push(childPath);
+        } else if (entry.isFile()) {
+          filesToStat.push(childPath);
         }
       }
+    });
+
+    if (filesToStat.length > 0) {
+      await mapPool(filesToStat, concurrency, async (filePath) => {
+        try {
+          const stat = await safeLstat(filePath);
+          if (stat && !stat.isSymbolicLink() && stat.isFile()) {
+            total += stat.size;
+          }
+        } catch (err) {
+          if (!isIgnoredArtifactError(err)) {
+            throw err;
+          }
+        }
+      });
     }
   }
+
   return total;
 }
 
@@ -204,9 +201,10 @@ async function sumDirectoryBytes(safeDir) {
  * Measure on-disk byte size for a candidate artifact inside antigravityDir without following symlinks.
  * @param {string} candidatePath
  * @param {string} antigravityDir
+ * @param {{ rootRealpath?: string | null }} [options]
  * @returns {Promise<number>}
  */
-export async function measureArtifactBytes(candidatePath, antigravityDir) {
+export async function measureArtifactBytes(candidatePath, antigravityDir, options) {
   let lexicalStat;
   try {
     lexicalStat = await safeLstat(candidatePath);
@@ -222,7 +220,7 @@ export async function measureArtifactBytes(candidatePath, antigravityDir) {
   }
 
   try {
-    const safePath = assertSafeContainedPath(candidatePath, antigravityDir);
+    const safePath = await assertSafeContainedPathAsync(candidatePath, antigravityDir, options);
     if (lexicalStat.isFile()) {
       return lexicalStat.size;
     }
@@ -242,9 +240,10 @@ export async function measureArtifactBytes(candidatePath, antigravityDir) {
  * Compute total on-disk byte size across conversations, annotations, presence locks, and brain dirs.
  * @param {string} antigravityDir
  * @param {string[]} conversationIds
+ * @param {{ rootRealpath?: string | null }} [options]
  * @returns {Promise<number>}
  */
-export async function computeConversationDiskBytes(antigravityDir, conversationIds) {
+export async function computeConversationDiskBytes(antigravityDir, conversationIds, options) {
   if (!Array.isArray(conversationIds) || conversationIds.length === 0) {
     return 0;
   }
@@ -272,44 +271,202 @@ export async function computeConversationDiskBytes(antigravityDir, conversationI
     return 0;
   }
 
+  const antigravityRootRealpath =
+    options && Object.hasOwn(options, 'rootRealpath') && options.rootRealpath !== undefined
+      ? options.rootRealpath
+      : await tryRealpath(antigravityDir);
+  const containmentOpts = { rootRealpath: antigravityRootRealpath };
+
   let totalBytes = 0;
   for (const id of uniqueIds) {
     for (const candidate of buildConversationArtifactPaths(antigravityDir, id)) {
-      totalBytes += await measureArtifactBytes(candidate, antigravityDir);
+      totalBytes += await measureArtifactBytes(candidate, antigravityDir, containmentOpts);
     }
   }
 
   return totalBytes;
 }
 
-function readConversationDbRows(antigravityDir) {
+const SUMMARY_SELECT_COLUMNS = `
+  conversation_id,
+  project_id,
+  parent_conversation_id,
+  title,
+  last_modified_time,
+  last_user_input_time,
+  status,
+  not_fully_idle
+`;
+
+function queryInChunks(db, values, buildSql) {
+  const rows = [];
+  for (let i = 0; i < values.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = values.slice(i, i + SQLITE_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const chunkRows = db.prepare(buildSql(placeholders, chunk.length)).all(...chunk);
+    for (const row of chunkRows) {
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+function resolveTargetProjectIds(filterProjectId, filterProjectIds) {
+  const hasSingle = typeof filterProjectId === 'string' && filterProjectId.length > 0;
+  const hasMultiple = filterProjectIds !== null && filterProjectIds !== undefined;
+
+  if (!hasSingle && !hasMultiple) {
+    return null;
+  }
+
+  if (hasMultiple) {
+    const multipleSet =
+      filterProjectIds instanceof Set ? filterProjectIds : new Set(filterProjectIds);
+    if (hasSingle) {
+      return multipleSet.has(filterProjectId) ? [filterProjectId] : [];
+    }
+    return [...multipleSet].filter((id) => typeof id === 'string' && id.length > 0);
+  }
+
+  return [filterProjectId];
+}
+
+function readConversationDbRows(antigravityDir, targetProjectIds = null) {
   const dbPath = path.join(antigravityDir, 'conversation_summaries.db');
   let db;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
-    const summaryRows = db
-      .prepare(
-        `SELECT
-          conversation_id,
-          project_id,
-          parent_conversation_id,
-          title,
-          last_modified_time,
-          last_user_input_time,
-          status,
-          not_fully_idle
-        FROM conversation_summaries`,
-      )
-      .all();
 
-    let parentRows = [];
-    try {
-      parentRows = db.prepare('SELECT conversation_id, parent_id FROM conversation_parents').all();
-    } catch {
-      parentRows = [];
+    if (targetProjectIds === null) {
+      const summaryRows = db
+        .prepare(`SELECT ${SUMMARY_SELECT_COLUMNS} FROM conversation_summaries`)
+        .all();
+
+      let parentRows = [];
+      try {
+        parentRows = db
+          .prepare('SELECT conversation_id, parent_id FROM conversation_parents')
+          .all();
+      } catch {
+        parentRows = [];
+      }
+
+      return { summaryRows, parentRows };
     }
 
-    return { summaryRows, parentRows };
+    const initialRows =
+      targetProjectIds.length === 1
+        ? db
+            .prepare(
+              `SELECT ${SUMMARY_SELECT_COLUMNS} FROM conversation_summaries WHERE project_id = ?`,
+            )
+            .all(targetProjectIds[0])
+        : queryInChunks(
+            db,
+            targetProjectIds,
+            (placeholders) =>
+              `SELECT ${SUMMARY_SELECT_COLUMNS} FROM conversation_summaries WHERE project_id IN (${placeholders})`,
+          );
+
+    if (initialRows.length === 0) {
+      return { summaryRows: [], parentRows: [] };
+    }
+
+    const summaryById = new Map();
+    const visitedParents = new Set();
+    let frontier = [];
+
+    for (const row of initialRows) {
+      const id = typeof row.conversation_id === 'string' ? row.conversation_id : '';
+      if (!id) {
+        continue;
+      }
+      if (!summaryById.has(id)) {
+        summaryById.set(id, row);
+        frontier.push(id);
+      }
+    }
+
+    const parentRows = [];
+    let hasParentsTable = true;
+
+    while (frontier.length > 0) {
+      const currentFrontier = [];
+      for (const id of frontier) {
+        if (!visitedParents.has(id)) {
+          visitedParents.add(id);
+          currentFrontier.push(id);
+        }
+      }
+      if (currentFrontier.length === 0) {
+        break;
+      }
+
+      const nextFrontierSet = new Set();
+      const missingSummaryIds = new Set();
+
+      const childSummaryRows = queryInChunks(db, currentFrontier, (placeholders, len) =>
+        len === 1
+          ? `SELECT ${SUMMARY_SELECT_COLUMNS} FROM conversation_summaries WHERE parent_conversation_id = ?`
+          : `SELECT ${SUMMARY_SELECT_COLUMNS} FROM conversation_summaries WHERE parent_conversation_id != '' AND parent_conversation_id IN (${placeholders})`,
+      );
+
+      for (const row of childSummaryRows) {
+        const childId = typeof row.conversation_id === 'string' ? row.conversation_id : '';
+        if (!childId) {
+          continue;
+        }
+        if (!summaryById.has(childId)) {
+          summaryById.set(childId, row);
+        }
+        if (!visitedParents.has(childId)) {
+          nextFrontierSet.add(childId);
+        }
+      }
+
+      if (hasParentsTable) {
+        try {
+          const edgeRows = queryInChunks(db, currentFrontier, (placeholders, len) =>
+            len === 1
+              ? 'SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id = ?'
+              : `SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id IN (${placeholders})`,
+          );
+          for (const edge of edgeRows) {
+            parentRows.push(edge);
+            const childId = typeof edge.conversation_id === 'string' ? edge.conversation_id : '';
+            if (!childId) {
+              continue;
+            }
+            if (!summaryById.has(childId)) {
+              missingSummaryIds.add(childId);
+            }
+            if (!visitedParents.has(childId)) {
+              nextFrontierSet.add(childId);
+            }
+          }
+        } catch {
+          hasParentsTable = false;
+        }
+      }
+
+      if (missingSummaryIds.size > 0) {
+        const fetchedMissing = queryInChunks(db, [...missingSummaryIds], (placeholders, len) =>
+          len === 1
+            ? `SELECT ${SUMMARY_SELECT_COLUMNS} FROM conversation_summaries WHERE conversation_id = ?`
+            : `SELECT ${SUMMARY_SELECT_COLUMNS} FROM conversation_summaries WHERE conversation_id IN (${placeholders})`,
+        );
+        for (const row of fetchedMissing) {
+          const id = typeof row.conversation_id === 'string' ? row.conversation_id : '';
+          if (id && !summaryById.has(id)) {
+            summaryById.set(id, row);
+          }
+        }
+      }
+
+      frontier = [...nextFrontierSet];
+    }
+
+    return { summaryRows: [...summaryById.values()], parentRows };
   } catch {
     return null;
   } finally {
@@ -377,31 +534,47 @@ function maxTimestamp(current, candidate) {
   return Math.max(current, candidate);
 }
 
+/**
+ * Create an empty project conversation summary object.
+ * @returns {{
+ *   totalCount: number,
+ *   activeCount: number,
+ *   archivedCount: number,
+ *   archivedBytes: number,
+ *   lastUpdatedMs: number | null,
+ *   lastPromptedMs: number | null,
+ *   archivedConversations: Array<Record<string, unknown>>,
+ * }}
+ */
+export function createEmptyProjectConversationSummary() {
+  return {
+    totalCount: 0,
+    activeCount: 0,
+    archivedCount: 0,
+    archivedBytes: 0,
+    lastUpdatedMs: null,
+    lastPromptedMs: null,
+    archivedConversations: [],
+  };
+}
+
 function getOrCreateProjectSummary(map, projectId) {
   let summary = map.get(projectId);
   if (!summary) {
-    summary = {
-      totalCount: 0,
-      activeCount: 0,
-      archivedCount: 0,
-      archivedBytes: 0,
-      lastUpdatedMs: null,
-      lastPromptedMs: null,
-      archivedConversations: [],
-    };
+    summary = createEmptyProjectConversationSummary();
     map.set(projectId, summary);
   }
   return summary;
 }
 
-async function indexSubdir(antigravityDir, subName) {
+async function indexSubdir(antigravityDir, subName, options) {
   const candidate = path.join(antigravityDir, subName);
   try {
     const stat = await safeLstat(candidate);
     if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
       return { dirPath: null, files: new Set(), entries: new Set() };
     }
-    const safeDir = assertSafeContainedPath(candidate, antigravityDir);
+    const safeDir = await assertSafeContainedPathAsync(candidate, antigravityDir, options);
     const dirents = await fs.readdir(safeDir, { withFileTypes: true });
     const files = new Set();
     const entries = new Set();
@@ -424,11 +597,13 @@ async function indexSubdir(antigravityDir, subName) {
 }
 
 async function prepareArtifactIndex(antigravityDir) {
+  const rootRealpath = await tryRealpath(antigravityDir);
+  const containmentOpts = { rootRealpath };
   const [conversations, annotations, brain, presence] = await Promise.all([
-    indexSubdir(antigravityDir, 'conversations'),
-    indexSubdir(antigravityDir, 'annotations'),
-    indexSubdir(antigravityDir, 'brain'),
-    indexSubdir(antigravityDir, 'presence'),
+    indexSubdir(antigravityDir, 'conversations', containmentOpts),
+    indexSubdir(antigravityDir, 'annotations', containmentOpts),
+    indexSubdir(antigravityDir, 'brain', containmentOpts),
+    indexSubdir(antigravityDir, 'presence', containmentOpts),
   ]);
   return { conversations, annotations, brain, presence };
 }
@@ -451,36 +626,60 @@ async function statFileBytesFast(dirPath, fileName) {
   }
 }
 
-async function measureIndexedConversationBytes(index, safeIds, includeBrainBytes) {
-  let total = 0;
+async function measureIndexedConversationBytes(
+  index,
+  safeIds,
+  includeBrainBytes,
+  concurrency = DEFAULT_FS_CONCURRENCY,
+) {
+  const fileTasks = [];
+  const brainPaths = [];
+
   for (const id of safeIds) {
     const dbName = `${id}.db`;
     if (index.conversations.files.has(dbName)) {
-      total += await statFileBytesFast(index.conversations.dirPath, dbName);
+      fileTasks.push({ dirPath: index.conversations.dirPath, fileName: dbName });
     }
     const shmName = `${id}.db-shm`;
     if (index.conversations.files.has(shmName)) {
-      total += await statFileBytesFast(index.conversations.dirPath, shmName);
+      fileTasks.push({ dirPath: index.conversations.dirPath, fileName: shmName });
     }
     const walName = `${id}.db-wal`;
     if (index.conversations.files.has(walName)) {
-      total += await statFileBytesFast(index.conversations.dirPath, walName);
+      fileTasks.push({ dirPath: index.conversations.dirPath, fileName: walName });
     }
     const lockName = `${id}.lock`;
     if (index.presence.files.has(lockName)) {
-      total += await statFileBytesFast(index.presence.dirPath, lockName);
+      fileTasks.push({ dirPath: index.presence.dirPath, fileName: lockName });
     }
     const annName = `${id}.pbtxt`;
     if (index.annotations.files.has(annName)) {
-      total += await statFileBytesFast(index.annotations.dirPath, annName);
+      fileTasks.push({ dirPath: index.annotations.dirPath, fileName: annName });
     }
     if (includeBrainBytes && index.brain.entries.has(id) && index.brain.dirPath) {
-      const brainPath = path.join(index.brain.dirPath, id);
+      brainPaths.push(path.join(index.brain.dirPath, id));
+    }
+  }
+
+  let total = 0;
+
+  if (fileTasks.length > 0) {
+    await mapPool(fileTasks, concurrency, async ({ dirPath, fileName }) => {
+      const bytes = await statFileBytesFast(dirPath, fileName);
+      total += bytes;
+    });
+  }
+
+  if (brainPaths.length > 0) {
+    const brainOuterLimit = Math.min(4, brainPaths.length);
+    const brainInnerLimit = Math.max(4, Math.floor(concurrency / brainOuterLimit));
+    await mapPool(brainPaths, brainOuterLimit, async (brainPath) => {
       try {
         const stat = await safeLstat(brainPath);
         if (stat && !stat.isSymbolicLink()) {
           if (stat.isDirectory()) {
-            total += await sumDirectoryBytes(brainPath);
+            const dirBytes = await sumDirectoryBytes(brainPath, brainInnerLimit);
+            total += dirBytes;
           } else if (stat.isFile()) {
             total += stat.size;
           }
@@ -490,15 +689,50 @@ async function measureIndexedConversationBytes(index, safeIds, includeBrainBytes
           throw err;
         }
       }
-    }
+    });
   }
+
   return total;
+}
+
+/**
+ * Measure on-disk bytes for a selected list of conversations (and their safe descendants)
+ * using a single prepared artifact index and bounded filesystem concurrency.
+ * @param {string} antigravityDir
+ * @param {Array<{ id: string, descendantIds?: string[], diskBytes?: number }>} conversations
+ * @param {{ includeBrainBytes?: boolean }} [options]
+ * @returns {Promise<number>}
+ */
+export async function measureConversationSetDiskBytes(antigravityDir, conversations, options = {}) {
+  if (!antigravityDir || !Array.isArray(conversations) || conversations.length === 0) {
+    return 0;
+  }
+  const { includeBrainBytes = true } = options || {};
+  const artifactIndex = await prepareArtifactIndex(antigravityDir);
+  const outerConcurrency = Math.min(4, conversations.length);
+  const innerConcurrency = Math.max(4, Math.floor(DEFAULT_FS_CONCURRENCY / outerConcurrency));
+  let totalBytes = 0;
+
+  await mapPool(conversations, outerConcurrency, async (conv) => {
+    const ids = [conv.id, ...(Array.isArray(conv.descendantIds) ? conv.descendantIds : [])];
+    const safeIds = ids.filter((id) => isSafeConversationId(id));
+    const diskBytes = await measureIndexedConversationBytes(
+      artifactIndex,
+      safeIds,
+      includeBrainBytes,
+      innerConcurrency,
+    );
+    conv.diskBytes = diskBytes;
+    totalBytes += diskBytes;
+  });
+
+  return totalBytes;
 }
 
 /**
  * Load read-only conversation inventory grouped by projectId from Antigravity's SQLite DB and annotations.
  * @param {string} antigravityDir
- * @param {{ includeBrainBytes?: boolean, projectId?: string | null, projectIds?: Set<string> | null }} [options]
+ * @param {{ includeBrainBytes?: boolean, measureDiskBytes?: boolean, projectId?: string | null, projectIds?: Set<string> | null }} [options]
  * @returns {Promise<Map<string, {
  *   totalCount: number,
  *   activeCount: number,
@@ -526,11 +760,17 @@ export async function loadProjectConversations(antigravityDir, options = {}) {
 
   const {
     includeBrainBytes = true,
+    measureDiskBytes = true,
     projectId: filterProjectId = null,
     projectIds: filterProjectIds = null,
   } = options || {};
 
-  const dbData = readConversationDbRows(antigravityDir);
+  const targetProjectIds = resolveTargetProjectIds(filterProjectId, filterProjectIds);
+  if (targetProjectIds !== null && targetProjectIds.length === 0) {
+    return result;
+  }
+
+  const dbData = readConversationDbRows(antigravityDir, targetProjectIds);
   if (!dbData) {
     return result;
   }
@@ -644,15 +884,22 @@ export async function loadProjectConversations(antigravityDir, options = {}) {
     }
   }
 
-  await mapPool(archivedWork, 64, async ({ summary, entry, safeIds }) => {
-    const diskBytes = await measureIndexedConversationBytes(
-      artifactIndex,
-      safeIds,
-      includeBrainBytes,
-    );
-    entry.diskBytes = diskBytes;
-    summary.archivedBytes += diskBytes;
-  });
+  if (measureDiskBytes && archivedWork.length > 0) {
+    const outerConcurrency = includeBrainBytes ? Math.min(4, archivedWork.length) : 16;
+    const innerConcurrency = includeBrainBytes
+      ? Math.max(4, Math.floor(DEFAULT_FS_CONCURRENCY / outerConcurrency))
+      : 4;
+    await mapPool(archivedWork, outerConcurrency, async ({ summary, entry, safeIds }) => {
+      const diskBytes = await measureIndexedConversationBytes(
+        artifactIndex,
+        safeIds,
+        includeBrainBytes,
+        innerConcurrency,
+      );
+      entry.diskBytes = diskBytes;
+      summary.archivedBytes += diskBytes;
+    });
+  }
 
   return result;
 }

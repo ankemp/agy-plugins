@@ -7,9 +7,14 @@ interface CatalogPlugin {
   sha256: string;
   archiveName: string;
   installCommand: string;
-  logoDataUri: string;
+  logoUrl: string;
   author: string;
   suggestedPrompts: string[];
+}
+
+interface InstallerUrls {
+  unix: string;
+  windows: string;
 }
 
 interface AgyCatalog {
@@ -18,11 +23,12 @@ interface AgyCatalog {
   repositoryUrl: string;
   releasesUrl: string;
   marketplaceRawUrl: string;
+  installerUrls: InstallerUrls;
   plugins: CatalogPlugin[];
 }
 
 declare module 'virtual:agy-catalog' {
   const catalog: AgyCatalog;
-  export type { AgyCatalog, CatalogPlugin };
+  export type { AgyCatalog, CatalogPlugin, InstallerUrls };
   export default catalog;
 }

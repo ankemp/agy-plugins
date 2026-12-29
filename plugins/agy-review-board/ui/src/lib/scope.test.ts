@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { renderRoundMarkdown } from '../../../sidecars/review/shared/round-markdown';
 import type {
   CommitInfo,
   DiffFileSummary,
@@ -82,8 +83,6 @@ function makeSnapshot(
       designSpec: false,
       walkthrough: false,
     },
-    latestSeq: 0,
-    deltaEntries: [],
     ...overrides,
   };
 }
@@ -513,5 +512,149 @@ describe('format helpers', () => {
     expect(md).toContain('## General Note\n\nPlease check');
     expect(md).toContain('## General Comments\n\n- General note comment');
     expect(md).toContain('## File-Level Comments\n\n### `file.ts`\n\n- File note');
+  });
+
+  it('ignores createdAt for tie-breaking and matches renderRoundMarkdown body output', () => {
+    const comments: ReviewComment[] = [
+      {
+        id: 'gen-2',
+        filePath: '',
+        side: 'additions',
+        lineNumber: 0,
+        quote: '',
+        anchor: { before: [], after: [] },
+        body: 'General 2',
+        createdAt: '2026-01-01T00:00:01Z',
+        resolved: false,
+        roundId: null,
+      },
+      {
+        id: 'gen-1',
+        filePath: '',
+        side: 'additions',
+        lineNumber: 0,
+        quote: '',
+        anchor: { before: [], after: [] },
+        body: 'General 1',
+        createdAt: '2026-01-01T00:00:09Z',
+        resolved: false,
+        roundId: null,
+      },
+      {
+        id: 'file-2',
+        filePath: 'src/shared.ts',
+        side: 'additions',
+        lineNumber: 0,
+        quote: '',
+        anchor: { before: [], after: [] },
+        body: 'File 2',
+        createdAt: '2026-01-01T00:00:01Z',
+        resolved: false,
+        roundId: null,
+      },
+      {
+        id: 'file-1',
+        filePath: 'src/shared.ts',
+        side: 'additions',
+        lineNumber: 0,
+        quote: '',
+        anchor: { before: [], after: [] },
+        body: 'File 1',
+        createdAt: '2026-01-01T00:00:08Z',
+        resolved: false,
+        roundId: null,
+      },
+      {
+        id: 'line-range',
+        filePath: 'src/shared.ts',
+        side: 'additions',
+        lineNumber: 12,
+        endLineNumber: 15,
+        quote: 'range()',
+        anchor: { before: [], after: [] },
+        body: 'Line range 12-15',
+        createdAt: '2026-01-01T00:00:01Z',
+        resolved: false,
+        roundId: null,
+      },
+      {
+        id: 'line-del',
+        filePath: 'src/shared.ts',
+        side: 'deletions',
+        lineNumber: 12,
+        quote: 'removed()',
+        anchor: { before: [], after: [] },
+        body: 'Line 12 deletions',
+        createdAt: '2026-01-01T00:00:02Z',
+        resolved: false,
+        roundId: null,
+      },
+      {
+        id: 'line-add-2',
+        filePath: 'src/shared.ts',
+        side: 'additions',
+        lineNumber: 12,
+        quote: 'added2()',
+        anchor: { before: [], after: [] },
+        body: 'Line 12 additions 2',
+        createdAt: '2026-01-01T00:00:03Z',
+        resolved: false,
+        roundId: null,
+      },
+      {
+        id: 'line-add-1',
+        filePath: 'src/shared.ts',
+        side: 'additions',
+        lineNumber: 12,
+        quote: 'added1()',
+        anchor: { before: [], after: [] },
+        body: 'Line 12 additions 1',
+        createdAt: '2026-01-01T00:00:09Z',
+        resolved: false,
+        roundId: null,
+      },
+    ];
+
+    const generalNote = 'Check parity across UI and sidecar.';
+    const preview = buildRoundMarkdownPreview({ comments, generalNote });
+    const full = renderRoundMarkdown({
+      round: {
+        roundId: 'round-1',
+        index: 1,
+        createdAt: '2026-01-01T00:00:10Z',
+        mode: 'quick-fix',
+        preReviewSha: 'abc1234',
+      },
+      repoRoot: '/repo',
+      branch: 'feat/test',
+      comments,
+      generalNote,
+    });
+
+    expect(preview.startsWith('# Review Feedback Preview\n\n- **Comments:** 8')).toBe(true);
+    expect(preview.endsWith('\n')).toBe(false);
+    expect(full.endsWith('\n')).toBe(true);
+
+    const bodyMarker = `- **Comments:** ${comments.length}`;
+    expect(full.slice(full.indexOf(bodyMarker))).toBe(
+      `${preview.slice(preview.indexOf(bodyMarker))}\n`,
+    );
+
+    const orderedSnippets = [
+      '- General 1',
+      '- General 2',
+      '- File 1',
+      '- File 2',
+      'Line 12 additions 1',
+      'Line 12 additions 2',
+      'Line 12 deletions',
+      'Line range 12-15',
+    ];
+    let lastPos = -1;
+    for (const snippet of orderedSnippets) {
+      const pos = preview.indexOf(snippet);
+      expect(pos).toBeGreaterThan(lastPos);
+      lastPos = pos;
+    }
   });
 });

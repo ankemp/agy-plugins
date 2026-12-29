@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { bundleBrowserEntry, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
-import { CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
+import { BASE_CSS_PATH, CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(import.meta.dirname, '..');
 const repoRoot = path.resolve(pluginRoot, '../..');
@@ -46,24 +46,34 @@ export async function build() {
       minify: true,
       banner: '/* Built @agy/sidecar-ui client bundle for AGY Review Board launcher. */',
     }),
+    bundleBrowserEntry({
+      entryPoint: path.join(pluginRoot, 'sidecars/review/launcher/launcher.js'),
+      outfile: path.join(outDir, 'sidecars/review/launcher/launcher.js'),
+      format: 'iife',
+      target: ['es2020'],
+      minify: true,
+      banner: '/* Built AGY Review Board AUX_PANE launcher bundle. */',
+    }),
   ]);
 
   // Run Vite after cleaning outDir (it outputs directly into dist/plugins/agy-review-board/sidecars/review/dist)
   buildUi();
 
-  // Copy launcher files and prepend canonical @agy/sidecar-ui host tokens ahead of launcher.css
+  // Copy launcher files and prepend canonical @agy/sidecar-ui host tokens and base styles ahead of launcher.css
   copyFiltered(
     path.join(pluginRoot, 'sidecars/review/launcher'),
     path.join(outDir, 'sidecars/review/launcher'),
+    { exclude: ['.DS_Store', '__pycache__', 'launcher.js'] },
   );
   const tokensCss = fs.readFileSync(TOKENS_CSS_PATH, 'utf8');
+  const baseCss = fs.readFileSync(BASE_CSS_PATH, 'utf8');
   const launcherCss = fs.readFileSync(
     path.join(pluginRoot, 'sidecars/review/launcher/launcher.css'),
     'utf8',
   );
   fs.writeFileSync(
     path.join(outDir, 'sidecars/review/launcher/launcher.css'),
-    `${tokensCss}\n/* --- agy-review-board launcher styles --- */\n${launcherCss}`,
+    `${tokensCss}\n${baseCss}\n/* --- agy-review-board launcher styles --- */\n${launcherCss}`,
     'utf8',
   );
 

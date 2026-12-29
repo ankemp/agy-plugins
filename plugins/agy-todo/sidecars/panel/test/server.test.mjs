@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { gunzipSync } from 'node:zlib';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
-import { startServer } from '../main.mjs';
+import { createApiRoutes, startServer } from '../main.mjs';
 
 function makeTempDir(prefix = 'agy-todo-server-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -179,9 +180,19 @@ test('standalone mode serves static assets and /preload.js with accurate MIME ty
       snippet: 'AGYCodeMirror',
     },
     {
+      path: '/vendor/board-schema.js',
+      contentType: 'application/javascript; charset=utf-8',
+      snippet: 'AGYTodoBoardSchema',
+    },
+    {
       path: '/notes-editor.js',
       contentType: 'application/javascript; charset=utf-8',
       snippet: 'AGYNotesEditor',
+    },
+    {
+      path: '/board.js',
+      contentType: 'application/javascript; charset=utf-8',
+      snippet: 'AGYTodoBoard',
     },
     { path: '/preload.js', contentType: 'application/javascript', snippet: 'window.sidecar' },
   ];
@@ -196,7 +207,7 @@ test('standalone mode serves static assets and /preload.js with accurate MIME ty
   }
 });
 
-test('standalone /preload.js supports conversationId, ?theme= presets, theme-change postMessage, and omits window.sidecar.ui', async (t) => {
+test('standalone /preload.js supports conversationId, ?theme= presets, theme-change postMessage, window.sidecar.ui.openExternal, and X-Sidecar-Token', async (t) => {
   const root = makeTempDir('agy-todo-preload-');
   const dataDir = join(root, 'data');
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -246,10 +257,18 @@ test('standalone /preload.js supports conversationId, ?theme= presets, theme-cha
     return { sidecar: mockWindow.sidecar, cssProps, eventHandlers };
   }
 
-  // Dark preset + conversationId + workspace + absent ui
-  const darkRun = runPreload('?theme=dark&conversationId=conv-123&workspace=file:///tmp/proj');
+  // Dark preset + conversationId + workspace + ui.openExternal + ?token= header forwarding
+  const darkRun = runPreload(
+    '?theme=dark&conversationId=conv-123&workspace=file:///tmp/proj&token=url-tok-1',
+  );
   assert.equal(darkRun.sidecar.conversationId, 'conv-123');
-  assert.equal(darkRun.sidecar.ui, undefined);
+  assert.equal(typeof darkRun.sidecar.ui?.openExternal, 'function');
+  const forwarded = await darkRun.sidecar.fetch('/api/todos/add', {
+    method: 'POST',
+    body: '{}',
+  });
+  assert.equal(forwarded.opts.headers.get('X-Sidecar-Token'), 'url-tok-1');
+  assert.equal(forwarded.opts.headers.get('Content-Type'), 'application/json');
   assert.deepEqual(Array.from(await darkRun.sidecar.getWorkspaceUris()), ['file:///tmp/proj']);
   for (const token of [
     '--background',
@@ -275,7 +294,7 @@ test('standalone /preload.js supports conversationId, ?theme= presets, theme-cha
   // Light preset applies distinct light background/foreground
   const lightRun = runPreload('?theme=light');
   assert.equal(lightRun.sidecar.conversationId, '');
-  assert.equal(lightRun.sidecar.ui, undefined);
+  assert.equal(typeof lightRun.sidecar.ui?.openExternal, 'function');
   for (const token of [
     '--background',
     '--foreground',
@@ -824,4 +843,505 @@ test('SidecarApp mode supports file storage, editor open, settings routes, and e
     filename: 'missing.md',
   });
   assert.equal(missing.status, 404);
+});
+
+test('standalone mode enforces uiToken on non-GET routes and bakes token into /preload.js', async (t) => {
+  const root = makeTempDir('agy-todo-token-');
+  const workspaceDir = join(root, 'token-proj');
+  const dataDir = join(root, 'data');
+  mkdirSync(workspaceDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const workspaceUri = pathToFileURL(workspaceDir).href;
+  const handle = await startServer({ port: 0, dataDir, uiToken: 'secret-tok' });
+  t.after(() => handle.close());
+  const baseUrl = `http://127.0.0.1:${handle.port}`;
+
+  // GET routes remain accessible without token
+  const indexRes = await fetch(`${baseUrl}/`);
+  assert.equal(indexRes.status, 200);
+
+  const preloadRes = await fetch(`${baseUrl}/preload.js`);
+  assert.equal(preloadRes.status, 200);
+  assert.equal(preloadRes.headers.get('cache-control'), 'no-store');
+  const preloadCode = await preloadRes.text();
+
+  // Verify baked uiToken is attached by sidecar.fetch even when ?token= is absent
+  const mockWindow = {
+    location: { search: '' },
+    addEventListener() {},
+    fetch: async (url, opts) => ({ url, opts }),
+  };
+  vm.runInNewContext(preloadCode, {
+    window: mockWindow,
+    document: { documentElement: { style: { setProperty() {} } } },
+    URLSearchParams,
+    Headers,
+    console,
+  });
+  const bakedCall = await mockWindow.sidecar.fetch('/api/todos/add', {
+    method: 'POST',
+    body: '{}',
+  });
+  assert.equal(bakedCall.opts.headers.get('X-Sidecar-Token'), 'secret-tok');
+
+  // Missing token -> 401
+  const noTok = await postJson(baseUrl, '/api/todos/add', { workspaceUri, text: 'Blocked' });
+  assert.equal(noTok.status, 401);
+  assert.deepEqual(noTok.data, { error: 'Unauthorized' });
+
+  // Wrong token -> 401
+  const badTok = await fetchJson(baseUrl, '/api/todos/add', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'wrong-tok' },
+    body: JSON.stringify({ workspaceUri, text: 'Blocked' }),
+  });
+  assert.equal(badTok.status, 401);
+  assert.deepEqual(badTok.data, { error: 'Unauthorized' });
+
+  // Valid header token -> 200
+  const okHeader = await fetchJson(baseUrl, '/api/todos/add', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'secret-tok' },
+    body: JSON.stringify({ workspaceUri, text: 'Allowed header' }),
+  });
+  assert.equal(okHeader.status, 200);
+  assert.equal(okHeader.data.todos.length, 1);
+
+  // Valid ?token= query param -> 200
+  const okQuery = await postJson(baseUrl, '/api/todos/add?token=secret-tok', {
+    workspaceUri,
+    text: 'Allowed query',
+  });
+  assert.equal(okQuery.status, 200);
+  assert.equal(okQuery.data.todos.length, 2);
+
+  // Non-GET on static route returns 401 without token and 405 with valid token
+  const staticUnauth = await fetch(`${baseUrl}/styles.css`, { method: 'POST' });
+  assert.equal(staticUnauth.status, 401);
+  const staticMethod = await fetch(`${baseUrl}/styles.css`, {
+    method: 'POST',
+    headers: { 'X-Sidecar-Token': 'secret-tok' },
+  });
+  assert.equal(staticMethod.status, 405);
+});
+
+test('standalone mode compresses large responses with gzip and sets Vary: Accept-Encoding', async (t) => {
+  const root = makeTempDir('agy-todo-gzip-');
+  const dataDir = join(root, 'data');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const handle = await startServer({ port: 0, dataDir });
+  t.after(() => handle.close());
+
+  const { statusCode, headers, rawBody } = await new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port: handle.port,
+        path: '/app.js',
+        method: 'GET',
+        headers: { 'Accept-Encoding': 'gzip' },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () =>
+          resolve({
+            statusCode: res.statusCode,
+            headers: res.headers,
+            rawBody: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+
+  assert.equal(statusCode, 200);
+  assert.equal(headers['content-encoding'], 'gzip');
+  assert.match(String(headers.vary || ''), /accept-encoding/i);
+  const decompressed = gunzipSync(rawBody).toString('utf8');
+  assert.ok(decompressed.includes('/api/scratchpad'));
+
+  // Verify every static route returns gzip + Vary: Accept-Encoding and identical uncompressed bytes
+  const staticPaths = [
+    '/',
+    '/styles.css',
+    '/app.js',
+    '/helpers.js',
+    '/notes-editor.js',
+    '/board.js',
+    '/vendor/sidecar-ui.js',
+    '/vendor/cm6-bundle.js',
+  ];
+  const rawGet = (path, reqHeaders = {}) =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest(
+        { hostname: '127.0.0.1', port: handle.port, path, method: 'GET', headers: reqHeaders },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () =>
+            resolve({
+              statusCode: res.statusCode,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            }),
+          );
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  for (const staticPath of staticPaths) {
+    const [plain, compressed] = await Promise.all([
+      rawGet(staticPath, { 'Accept-Encoding': 'identity' }),
+      rawGet(staticPath, { 'Accept-Encoding': 'gzip' }),
+    ]);
+    assert.equal(plain.statusCode, 200, `Expected 200 for plain ${staticPath}`);
+    assert.equal(plain.headers['content-encoding'], undefined);
+    assert.equal(compressed.statusCode, 200, `Expected 200 for gzip ${staticPath}`);
+    assert.equal(compressed.headers['content-encoding'], 'gzip');
+    assert.match(String(compressed.headers.vary || ''), /accept-encoding/i);
+    assert.deepEqual(
+      gunzipSync(compressed.body),
+      plain.body,
+      `Expected gzipped body to match plain bytes for ${staticPath}`,
+    );
+  }
+});
+
+for (const mode of ['standalone', 'sidecar_sdk']) {
+  test(`${mode} mode supports board/card HTTP routes, partial patches, move indexing, and error mapping`, async (t) => {
+    const root = makeTempDir(`agy-todo-board-${mode}-`);
+    const workspaceDir = join(root, 'board-proj');
+    const dataDir = join(root, 'data');
+    mkdirSync(workspaceDir, { recursive: true });
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+
+    const workspaceUri = pathToFileURL(workspaceDir).href;
+    const handle =
+      mode === 'sidecar_sdk'
+        ? await startServer({
+            dataDir,
+            sidecarSdk: createMockSidecarSdk(),
+            forceSidecarSdk: true,
+          })
+        : await startServer({ port: 0, dataDir });
+    t.after(() => handle.close());
+    assert.equal(handle.mode, mode);
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+
+    // Add card with description and laneId (keeps mode: 'list' until explicitly switched)
+    const addA = await postJson(baseUrl, '/api/todos/add', {
+      workspaceUri,
+      text: 'Card A',
+      description: 'First details',
+      laneId: 'lane_review',
+    });
+    assert.equal(addA.status, 200);
+    assert.equal(addA.data.board.mode, 'list');
+    assert.equal(addA.data.todos[0].description, 'First details');
+    assert.equal(addA.data.todos[0].laneId, 'lane_review');
+    const idA = addA.data.todos[0].id;
+
+    // Add card via lane title alias
+    const addB = await postJson(baseUrl, '/api/todos/add', {
+      workspaceUri,
+      text: 'Card B',
+      lane: 'In Progress',
+    });
+    assert.equal(addB.status, 200);
+    const cardB = addB.data.todos.find((item) => item.text === 'Card B');
+    assert.equal(cardB.laneId, 'lane_in_progress');
+    const idB = cardB.id;
+
+    // Partial update: updating text omits undefined description/laneId without wiping them
+    const patchText = await postJson(baseUrl, '/api/todos/update', {
+      workspaceUri,
+      id: idA,
+      text: 'Card A renamed',
+    });
+    assert.equal(patchText.status, 200);
+    const cardAAfterText = patchText.data.todos.find((item) => item.id === idA);
+    assert.equal(cardAAfterText.text, 'Card A renamed');
+    assert.equal(cardAAfterText.description, 'First details');
+    assert.equal(cardAAfterText.laneId, 'lane_review');
+
+    // Partial update: updating description & laneId preserves text
+    const patchDescLane = await postJson(baseUrl, '/api/todos/update', {
+      workspaceUri,
+      id: idA,
+      description: 'Updated **Markdown**',
+      laneId: 'lane_in_progress',
+    });
+    assert.equal(patchDescLane.status, 200);
+    const cardAAfterPatch = patchDescLane.data.todos.find((item) => item.id === idA);
+    assert.equal(cardAAfterPatch.text, 'Card A renamed');
+    assert.equal(cardAAfterPatch.description, 'Updated **Markdown**');
+    assert.equal(cardAAfterPatch.laneId, 'lane_in_progress');
+
+    // Move card intra-lane to index 0 (Card B before Card A)
+    const movedIntra = await postJson(baseUrl, '/api/todos/move', {
+      workspaceUri,
+      id: idA,
+      laneId: 'lane_in_progress',
+      index: 0,
+    });
+    assert.equal(movedIntra.status, 200);
+    const mA = movedIntra.data.todos.find((item) => item.id === idA);
+    const mB = movedIntra.data.todos.find((item) => item.id === idB);
+    assert.equal(mA.order, 0);
+    assert.equal(mB.order, 1);
+
+    // Move card to Done lane syncs done: true
+    const movedDone = await postJson(baseUrl, '/api/todos/move', {
+      workspaceUri,
+      id: idB,
+      laneId: 'lane_done',
+    });
+    assert.equal(movedDone.status, 200);
+    const dB = movedDone.data.todos.find((item) => item.id === idB);
+    assert.equal(dB.laneId, 'lane_done');
+    assert.equal(dB.done, true);
+    assert.ok(dB.doneAt);
+
+    // Move card with invalid non-integer index -> 400
+    const badIndex = await postJson(baseUrl, '/api/todos/move', {
+      workspaceUri,
+      id: idA,
+      laneId: 'lane_todo',
+      index: 1.5,
+    });
+    assert.equal(badIndex.status, 400);
+    assert.ok(badIndex.data?.error);
+
+    // Explicit null laneId (with or without lane fallback) -> 400 on add, update, move
+    for (const [route, body] of [
+      ['/api/todos/add', { workspaceUri, text: 'Null Lane', laneId: null }],
+      ['/api/todos/add', { workspaceUri, text: 'Null Lane', laneId: null, lane: 'To Do' }],
+      ['/api/todos/update', { workspaceUri, id: idA, text: 'B', laneId: null }],
+      ['/api/todos/update', { workspaceUri, id: idA, laneId: null, lane: 'To Do' }],
+      ['/api/todos/move', { workspaceUri, id: idA, laneId: null }],
+      ['/api/todos/move', { workspaceUri, id: idA, laneId: null, lane: 'To Do' }],
+    ]) {
+      const badNull = await postJson(baseUrl, route, body);
+      assert.equal(badNull.status, 400, `Expected 400 for ${route} ${JSON.stringify(body)}`);
+      assert.ok(badNull.data?.error);
+    }
+
+    // Forbidden lane id '__proto__' -> 400 on board configure
+    const badProto = await postJson(baseUrl, '/api/board/configure', {
+      workspaceUri,
+      lanes: JSON.parse('[{"id":"__proto__","title":"Proto","role":"default"}]'),
+    });
+    assert.equal(badProto.status, 400);
+    assert.ok(badProto.data?.error);
+
+    // Configure board: switch to kanban, add, rename, reorder, delete non-empty lane (migratedCount)
+    const cfgKanban = await postJson(baseUrl, '/api/board/configure', {
+      workspaceUri,
+      mode: 'kanban',
+      addLane: 'QA',
+    });
+    assert.equal(cfgKanban.status, 200);
+    assert.equal(cfgKanban.data.board.mode, 'kanban');
+    assert.equal(cfgKanban.data.migratedCount, undefined);
+    assert.ok(cfgKanban.data.board.lanes.some((lane) => lane.title === 'QA'));
+
+    const delNonEmpty = await postJson(baseUrl, '/api/board/configure', {
+      workspaceUri,
+      deleteLane: 'lane_in_progress',
+    });
+    assert.equal(delNonEmpty.status, 200);
+    assert.equal(delNonEmpty.data.migratedCount, 1);
+    assert.equal(
+      delNonEmpty.data.todos.find((item) => item.id === idA).laneId,
+      delNonEmpty.data.board.lanes[0].id,
+    );
+
+    // Deleting down to the final remaining lane -> 400
+    for (const lane of delNonEmpty.data.board.lanes.slice(0, -1)) {
+      const delRes = await postJson(baseUrl, '/api/board/configure', {
+        workspaceUri,
+        deleteLane: lane.id,
+      });
+      assert.equal(delRes.status, 200);
+    }
+    const afterLast = await fetchJson(
+      baseUrl,
+      `/api/scratchpad?workspaceUri=${encodeURIComponent(workspaceUri)}`,
+    );
+    assert.equal(afterLast.data.board.lanes.length, 1);
+    const failLast = await postJson(baseUrl, '/api/board/configure', {
+      workspaceUri,
+      deleteLane: afterLast.data.board.lanes[0].id,
+    });
+    assert.equal(failLast.status, 400);
+    assert.ok(failLast.data?.error);
+
+    // 1-lane board setDoneLane -> 400
+    const failSoloDone = await postJson(baseUrl, '/api/board/configure', {
+      workspaceUri,
+      setDoneLane: afterLast.data.board.lanes[0].id,
+    });
+    assert.equal(failSoloDone.status, 400);
+    assert.ok(failSoloDone.data?.error);
+
+    // Method mismatch (405), malformed JSON (400), non-object JSON (400) in standalone mode
+    if (mode === 'standalone') {
+      const methodMismatch = await fetchJson(baseUrl, '/api/todos/move', { method: 'GET' });
+      assert.equal(methodMismatch.status, 405);
+
+      const badJson = await fetchJson(baseUrl, '/api/board/configure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{not-json',
+      });
+      assert.equal(badJson.status, 400);
+
+      const arrayJson = await fetchJson(baseUrl, '/api/board/configure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '[]',
+      });
+      assert.equal(arrayJson.status, 400);
+    }
+  });
+}
+
+test('GET /api/files runs listFiles() and getSettings() concurrently and returns the same JSON shape', async () => {
+  let listStarted = false;
+  let settingsStarted = false;
+  let releaseBoth;
+  const bothStarted = new Promise((resolve) => {
+    releaseBoth = resolve;
+  });
+  const checkBarrier = () => {
+    if (listStarted && settingsStarted) {
+      releaseBoth();
+    }
+  };
+
+  const mockFileStore = {
+    async listFiles(scope, _workspaceUri) {
+      listStarted = true;
+      checkBarrier();
+      await Promise.race([
+        bothStarted,
+        new Promise((_, reject) =>
+          setTimeout(
+            () => reject(new Error('GET /api/files waited for listFiles before getSettings')),
+            500,
+          ),
+        ),
+      ]);
+      return {
+        scope,
+        projectKey: 'abc123',
+        directory: '/tmp/files',
+        files: [
+          {
+            name: 'a.md',
+            size: 1,
+            updatedAt: '2026-01-01T00:00:00.000Z',
+            path: '/tmp/a.md',
+            scope,
+          },
+        ],
+      };
+    },
+    async getSettings() {
+      settingsStarted = true;
+      checkBarrier();
+      await Promise.race([
+        bothStarted,
+        new Promise((_, reject) =>
+          setTimeout(
+            () => reject(new Error('GET /api/files did not start getSettings concurrently')),
+            500,
+          ),
+        ),
+      ]);
+      return { defaultEditor: 'code', customEditorCommand: '' };
+    },
+  };
+
+  const routes = createApiRoutes({}, null, mockFileStore);
+  const getFilesRoute = routes.find((r) => r.method === 'GET' && r.path === '/api/files');
+  assert.ok(getFilesRoute);
+
+  const response = await getFilesRoute.handler({
+    scope: 'project',
+    workspaceUri: 'file:///repo',
+  });
+  assert.equal(response.status, 200);
+  const payload = JSON.parse(response.body);
+  assert.deepEqual(payload, {
+    scope: 'project',
+    projectKey: 'abc123',
+    directory: '/tmp/files',
+    files: [
+      {
+        name: 'a.md',
+        size: 1,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        path: '/tmp/a.md',
+        scope: 'project',
+      },
+    ],
+    settings: { defaultEditor: 'code', customEditorCommand: '' },
+  });
+});
+
+test('POST /api/files/save forwards includeListing and preserves default files array when omitted', async (t) => {
+  const root = makeTempDir('agy-todo-save-include-');
+  const dataDir = join(root, 'data');
+  const wsDir = join(root, 'repo');
+  mkdirSync(wsDir, { recursive: true });
+  const workspaceUri = pathToFileURL(wsDir).href;
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const handle = await startServer({ port: 0, dataDir });
+  t.after(() => handle.close());
+  const baseUrl = `http://127.0.0.1:${handle.port}`;
+
+  // Omitted includeListing defaults to true -> returns full files array
+  const resDefault = await postJson(baseUrl, '/api/files/save', {
+    scope: 'project',
+    workspaceUri,
+    filename: 'first.txt',
+    content: 'hello',
+    encoding: 'utf8',
+  });
+  assert.equal(resDefault.status, 200);
+  assert.equal(Array.isArray(resDefault.data.files), true);
+  assert.equal(resDefault.data.files.length, 1);
+
+  // includeListing: false omits files from response
+  const resSkipped = await postJson(baseUrl, '/api/files/save', {
+    scope: 'project',
+    workspaceUri,
+    filename: 'second.txt',
+    content: 'world',
+    encoding: 'utf8',
+    includeListing: false,
+  });
+  assert.equal(resSkipped.status, 200);
+  assert.equal(Object.hasOwn(resSkipped.data, 'files'), false);
+  assert.equal(resSkipped.data.savedFile.name, 'second.txt');
+
+  // Non-boolean includeListing returns 400
+  const resInvalid = await postJson(baseUrl, '/api/files/save', {
+    scope: 'project',
+    workspaceUri,
+    filename: 'third.txt',
+    content: 'bad',
+    encoding: 'utf8',
+    includeListing: 'no',
+  });
+  assert.equal(resInvalid.status, 400);
 });

@@ -1,6 +1,6 @@
 {
   "name": "agy-todo",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Personal per-project scratchpad sidecar and MCP server for quick links, todo lists, files, and notes.",
@@ -8,14 +8,12 @@
     "node": ">=22.20.0"
   },
   "scripts": {
-    "lint": "biome lint .",
-    "format:check": "biome format .",
     "build": "node scripts/build.mjs",
     "test": "node --test sidecars/panel/test/*.test.mjs",
     "validate": "node scripts/validate.mjs",
     "release": "node ../../scripts/release-plugin.mjs",
     "dev": "node scripts/build.mjs --watch",
-    "preview": "node scripts/preview.mjs"
+    "preview": "node scripts/build.mjs && node scripts/preview.mjs"
   },
   "devDependencies": {
     "@agy/plugin-build": "workspace:*",
@@ -29,10 +27,5 @@
     "@codemirror/view": "6.44.0",
     "@lezer/highlight": "1.2.5",
     "@lezer/markdown": "1.8.2"
-  },
-  "nx": {
-    "tags": [
-      "type:plugin"
-    ]
   }
 }
