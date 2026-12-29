@@ -112,8 +112,8 @@ export function getMimeType(filePath) {
 
 /**
  * Constant-time check for `X-Sidecar-Token` header (and optionally `?token=` query param).
- * By default, `?token=` query authentication is only accepted on `GET` requests so
- * state-changing `POST` endpoints require the `X-Sidecar-Token` header.
+ * Pass `{ allowQuery: false }` on state-changing `POST` endpoints to require the
+ * `X-Sidecar-Token` header.
  * Fails closed and returns `false` if `expectedToken` is missing, empty, or not a string.
  * @param {import('node:http').IncomingMessage} req
  * @param {URL} url
@@ -121,12 +121,7 @@ export function getMimeType(filePath) {
  * @param {{ allowQuery?: boolean }} [options]
  * @returns {boolean}
  */
-export function isTokenValid(
-  req,
-  url,
-  expectedToken,
-  { allowQuery = (req?.method || 'GET').toUpperCase() === 'GET' } = {},
-) {
+export function isTokenValid(req, url, expectedToken, { allowQuery = true } = {}) {
   if (typeof expectedToken !== 'string' || expectedToken.length === 0) {
     return false;
   }
@@ -388,11 +383,23 @@ export function createMockPreloadScript({
         new URLSearchParams(window.location.search).get('token') || DEFAULT_TOKEN;
       let isSameOrigin = false;
       try {
-        const rawUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : url?.url;
+        const rawUrl =
+          typeof url === 'string'
+            ? url
+            : typeof URL === 'function' && url instanceof URL
+              ? url.href
+              : url?.url;
         if (typeof rawUrl === 'string') {
-          const pageOrigin = window.location.origin || new URL(window.location.href).origin;
-          const resolved = new URL(rawUrl, window.location.href);
-          isSameOrigin = pageOrigin !== 'null' && resolved.origin === pageOrigin;
+          const baseHref = window.location?.href;
+          const rawOrigin = window.location?.origin;
+          if (rawOrigin || baseHref) {
+            const pageOrigin = rawOrigin || new URL(baseHref).origin;
+            const resolved = new URL(rawUrl, baseHref || rawOrigin);
+            isSameOrigin = pageOrigin !== 'null' && resolved.origin === pageOrigin;
+          } else {
+            isSameOrigin =
+              rawUrl.startsWith('/') && !rawUrl.startsWith('//') && !rawUrl.startsWith('/\\\\');
+          }
         }
       } catch {
         isSameOrigin = false;

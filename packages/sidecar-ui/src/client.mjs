@@ -489,13 +489,6 @@ export function createSidecarClient() {
         return sidecar.fetch.call(sidecar, url, options);
       }
       const headers = new Headers(options.headers || {});
-      if (
-        typeof options.body === 'string' &&
-        options.body.length > 0 &&
-        !headers.has('Content-Type')
-      ) {
-        headers.set('Content-Type', 'application/json');
-      }
       const token = new URLSearchParams(window.location.search).get('token');
       if (token && !headers.has('X-Sidecar-Token')) {
         headers.set('X-Sidecar-Token', token);

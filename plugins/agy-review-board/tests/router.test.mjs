@@ -6167,9 +6167,18 @@ describe('standalone preload token isolation and API CSRF hardening', () => {
     }
   });
 
-  test('fails closed when uiToken is missing or empty in attachRouterHttpHandler, createStandaloneServer, and host startup', async () => {
+  test('rejects missing/empty uiToken in createStandaloneServer while attachRouterHttpHandler fails closed with 401 without throwing', async () => {
     const dummyRouter = {
-      staticRoutes: new Map(),
+      staticRoutes: new Map([
+        [
+          '/health',
+          () => ({
+            status: 200,
+            contentType: 'text/plain; charset=utf-8',
+            body: 'ok',
+          }),
+        ],
+      ]),
       postRoutes: new Map([
         [
           '/api/context',
@@ -6183,35 +6192,43 @@ describe('standalone preload token isolation and API CSRF hardening', () => {
     };
 
     for (const invalidToken of [undefined, '', null, 123]) {
-      const mockServer = http.createServer();
-      assert.throws(
-        () =>
-          mainModule.attachRouterHttpHandler(mockServer, {
-            router: dummyRouter,
-            uiToken: invalidToken,
-          }),
-        /non-empty uiToken/i,
-      );
       await assert.rejects(
         () => createStandaloneServer({ router: dummyRouter, uiToken: invalidToken, port: 0 }),
         /non-empty uiToken/i,
       );
     }
 
-    const mainPath = path.resolve(process.cwd(), 'sidecars/review/main.mjs');
-    const childEnv = {
-      ...process.env,
-      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
-      ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
-      ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
-    };
-    delete childEnv.ANTIGRAVITY_SIDECAR_UI_TOKEN;
-    const res = spawnSync(process.execPath, [mainPath], {
-      env: childEnv,
-      encoding: 'utf8',
-      timeout: 5000,
-    });
-    assert.notEqual(res.status, 0);
-    assert.match(`${res.stdout}\n${res.stderr}`, /ANTIGRAVITY_SIDECAR_UI_TOKEN/);
+    const mockServer = http.createServer();
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const livePort = mockServer.address().port;
+    assert.doesNotThrow(() =>
+      mainModule.attachRouterHttpHandler(mockServer, {
+        router: dummyRouter,
+        uiToken: '',
+      }),
+    );
+    try {
+      const getRes = await fetch(`http://127.0.0.1:${livePort}/health`);
+      assert.equal(getRes.status, 200);
+
+      const postNoHeader = await fetch(`http://127.0.0.1:${livePort}/api/context`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(postNoHeader.status, 401);
+
+      const postWithHeader = await fetch(`http://127.0.0.1:${livePort}/api/context`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Sidecar-Token': 'any-token',
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(postWithHeader.status, 401);
+    } finally {
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
   });
 });

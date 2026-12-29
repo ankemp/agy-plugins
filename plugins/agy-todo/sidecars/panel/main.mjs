@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
@@ -477,6 +478,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
       resolveServer({
         mode: 'standalone',
         port: addr && typeof addr === 'object' ? addr.port : port,
+        uiToken,
         server,
         close: () =>
           new Promise((resolveClose) => {
@@ -536,16 +538,21 @@ export async function startServer(options = {}) {
     (process.env.PORT !== undefined && process.env.PORT !== ''
       ? Number(process.env.PORT)
       : DEFAULT_STANDALONE_PORT);
-  const uiToken = options.uiToken ?? '';
+  const uiToken =
+    (typeof options.uiToken === 'string' && options.uiToken.length > 0 ? options.uiToken : '') ||
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+    randomBytes(16).toString('hex');
 
   return startStandaloneServer(store, port, fileStore, editorRunner, staticAssets, uiToken);
 }
 
 if (isDirectExecution(import.meta.url)) {
-  startServer({ uiToken: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '' })
-    .then(({ mode, port }) => {
+  startServer({ uiToken: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || undefined })
+    .then(({ mode, port, uiToken }) => {
       if (mode === 'standalone') {
-        console.log(`[agy-todo] standalone server listening on http://${BIND_HOST}:${port}`);
+        console.log(
+          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}/?token=${encodeURIComponent(uiToken)}`,
+        );
       }
     })
     .catch((err) => {
