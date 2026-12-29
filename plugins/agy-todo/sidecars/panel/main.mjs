@@ -50,6 +50,11 @@ const STATIC_ROUTES = [
     file: 'vendor/cm6-bundle.js',
     contentType: 'application/javascript; charset=utf-8',
   },
+  {
+    path: '/vendor/board-schema.js',
+    file: 'vendor/board-schema.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
 ];
 
 function pickDefined(source, keys) {

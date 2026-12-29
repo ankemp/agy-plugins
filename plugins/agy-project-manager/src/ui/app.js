@@ -22,6 +22,7 @@ const state = {
   refreshing: false,
   busyKey: null,
   error: null,
+  cancelledNotice: null,
   data: null,
   filterText: '',
   userEditedFilter: false,
@@ -43,6 +44,7 @@ const state = {
 
 let toastTimer = null;
 let toastSeq = 0;
+let fetchSeq = 0;
 let filterRenderFrameId = null;
 let lastSummaryKey = null;
 let activeInlineConfirmEl = null;
@@ -126,6 +128,7 @@ const initialHydration = createInitialHydrationController({
     cruftLoader.invalidate();
     state.data = initialState;
     state.error = null;
+    state.cancelledNotice = null;
     state.loading = false;
     state.refreshing = false;
     if (state.data?.cruft?.detailsLoaded || getCruftCounts(state.data?.cruft).total === 0) {
@@ -437,6 +440,7 @@ function syncCruftSelections(cruft) {
 }
 
 async function fetchState({ silent = false, preserveError = false } = {}) {
+  const capturedFetchSeq = ++fetchSeq;
   initialHydration.markFetched();
   if (!state.data && !silent) {
     state.loading = true;
@@ -444,11 +448,16 @@ async function fetchState({ silent = false, preserveError = false } = {}) {
     state.refreshing = true;
   }
   if (!preserveError) state.error = null;
+  state.cancelledNotice = null;
   renderHeaderControls();
+  renderBanners();
   if (!state.data) renderContent();
 
   try {
     const res = await app.callServerTool({ name: 'app_get_state', arguments: {} });
+    if (capturedFetchSeq !== fetchSeq) {
+      return;
+    }
     if (res?.isError) {
       throw new Error(res?.content?.[0]?.text || 'Failed to load project state');
     }
@@ -465,13 +474,18 @@ async function fetchState({ silent = false, preserveError = false } = {}) {
       await cruftLoader.load({ force: true });
     }
   } catch (err) {
+    if (capturedFetchSeq !== fetchSeq) {
+      return;
+    }
     if (!preserveError || !state.error) {
       state.error = err?.message || 'Failed to fetch AGY project state';
     }
   } finally {
-    state.loading = false;
-    state.refreshing = false;
-    render();
+    if (capturedFetchSeq === fetchSeq) {
+      state.loading = false;
+      state.refreshing = false;
+      render();
+    }
   }
 }
 
@@ -719,6 +733,71 @@ function renderInlineConfirm({
   ]);
 }
 
+function createRowDeleteControls({
+  isConfirming,
+  requiresForce,
+  busy,
+  anyBusy,
+  actionFocusKey,
+  worktrees,
+  focusKeyPrefix,
+  getRowEl,
+  modalData,
+  inlineConfirmData,
+  onConfirm,
+  actionBtn: customActionBtn = null,
+}) {
+  const buildConfirmEl = () =>
+    renderInlineConfirm({
+      worktrees,
+      deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
+      busy,
+      focusKeyPrefix,
+      onToggleBranch: (checked) => {
+        if (state.inlineConfirm) state.inlineConfirm.deleteBranch = checked;
+      },
+      onCancel: () => {
+        clearInlineConfirm({ restoreFocus: true });
+      },
+      onConfirm: (e) =>
+        onConfirm({
+          deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
+          triggerEl: e?.currentTarget || null,
+        }),
+    });
+
+  const actionBtn =
+    customActionBtn ||
+    el('button', {
+      type: 'button',
+      className: requiresForce ? 'btn btn-danger btn-xs' : 'btn btn-secondary btn-xs',
+      disabled: anyBusy,
+      'data-focus-key': actionFocusKey,
+      textContent: busy ? 'Working...' : 'Delete',
+      onClick: (e) => {
+        if (requiresForce) {
+          openModal({ ...modalData, deleteBranch: false }, e.currentTarget);
+        } else {
+          openInlineConfirm(
+            { ...inlineConfirmData, deleteBranch: false },
+            getRowEl(),
+            e.currentTarget,
+            buildConfirmEl,
+          );
+        }
+      },
+    });
+
+  let confirmEl = null;
+  if (isConfirming) {
+    confirmEl = buildConfirmEl();
+    activeInlineConfirmEl = confirmEl;
+    activeInlineConfirmTriggerEl = actionBtn;
+  }
+
+  return { actionBtn, confirmEl };
+}
+
 function renderEnvironmentRow(project, env) {
   const isConfirming =
     state.inlineConfirm?.kind === 'env' &&
@@ -737,86 +816,54 @@ function renderEnvironmentRow(project, env) {
     env.worktrees.length > 0 && env.worktrees.every((w) => w.exists && !w.inContainment);
 
   let rowEl;
-  const buildConfirmEl = () =>
-    renderInlineConfirm({
+  const pruneBtn =
+    env.state === 'missing'
+      ? el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-xs',
+          disabled: anyBusy,
+          'data-focus-key': actionFocusKey,
+          textContent: busy ? 'Pruning...' : 'Prune',
+          title: 'Remove stale missing-path environment reference from project JSON',
+          onClick: () => handlePruneMissingEnv(project, env),
+        })
+      : null;
+
+  const { actionBtn, confirmEl } = createRowDeleteControls({
+    isConfirming,
+    requiresForce: env.requiresForce,
+    busy,
+    anyBusy,
+    actionFocusKey,
+    worktrees: env.worktrees,
+    focusKeyPrefix: `inline-env:${project.id}:${env.id}`,
+    getRowEl: () => rowEl,
+    modalData: {
+      kind: 'env',
+      projectId: project.id,
+      envId: env.id,
+      projectName: project.name,
+      envName: env.name,
+      expectedMtimeMs: project.mtimeMs,
       worktrees: env.worktrees,
-      deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
-      busy,
-      focusKeyPrefix: `inline-env:${project.id}:${env.id}`,
-      onToggleBranch: (checked) => {
-        if (state.inlineConfirm) state.inlineConfirm.deleteBranch = checked;
-      },
-      onCancel: () => {
-        clearInlineConfirm({ restoreFocus: true });
-      },
-      onConfirm: (e) =>
-        submitDeleteEnvironment({
-          projectId: project.id,
-          envId: env.id,
-          envName: env.name,
-          expectedMtimeMs: project.mtimeMs,
-          force: false,
-          deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
-          triggerEl: e?.currentTarget || null,
-        }),
-    });
-
-  let actionBtn;
-  if (env.state === 'missing') {
-    actionBtn = el('button', {
-      type: 'button',
-      className: 'btn btn-secondary btn-xs',
-      disabled: anyBusy,
-      'data-focus-key': actionFocusKey,
-      textContent: busy ? 'Pruning...' : 'Prune',
-      title: 'Remove stale missing-path environment reference from project JSON',
-      onClick: () => handlePruneMissingEnv(project, env),
-    });
-  } else {
-    actionBtn = el('button', {
-      type: 'button',
-      className: env.requiresForce ? 'btn btn-danger btn-xs' : 'btn btn-secondary btn-xs',
-      disabled: anyBusy,
-      'data-focus-key': actionFocusKey,
-      textContent: busy ? 'Working...' : 'Delete',
-      onClick: (e) => {
-        if (env.requiresForce) {
-          openModal(
-            {
-              kind: 'env',
-              projectId: project.id,
-              envId: env.id,
-              projectName: project.name,
-              envName: env.name,
-              expectedMtimeMs: project.mtimeMs,
-              worktrees: env.worktrees,
-              deleteBranch: false,
-            },
-            e.currentTarget,
-          );
-        } else {
-          openInlineConfirm(
-            {
-              kind: 'env',
-              projectId: project.id,
-              envId: env.id,
-              deleteBranch: false,
-            },
-            rowEl,
-            e.currentTarget,
-            buildConfirmEl,
-          );
-        }
-      },
-    });
-  }
-
-  let confirmEl = null;
-  if (isConfirming) {
-    confirmEl = buildConfirmEl();
-    activeInlineConfirmEl = confirmEl;
-    activeInlineConfirmTriggerEl = actionBtn;
-  }
+    },
+    inlineConfirmData: {
+      kind: 'env',
+      projectId: project.id,
+      envId: env.id,
+    },
+    onConfirm: ({ deleteBranch, triggerEl }) =>
+      submitDeleteEnvironment({
+        projectId: project.id,
+        envId: env.id,
+        envName: env.name,
+        expectedMtimeMs: project.mtimeMs,
+        force: false,
+        deleteBranch,
+        triggerEl,
+      }),
+    actionBtn: pruneBtn,
+  });
 
   rowEl = el('div', { className: 'env-row' }, [
     el('div', { className: 'env-main' }, [
@@ -996,64 +1043,31 @@ function renderUnreferencedWorktreeRow(wt) {
   const actionFocusKey = `unref-action:${wt.path}`;
 
   let rowEl;
-  const buildConfirmEl = () =>
-    renderInlineConfirm({
-      worktrees: [wt],
-      deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
-      busy,
-      focusKeyPrefix: `inline-unref:${wt.path}`,
-      onToggleBranch: (checked) => {
-        if (state.inlineConfirm) state.inlineConfirm.deleteBranch = checked;
-      },
-      onCancel: () => {
-        clearInlineConfirm({ restoreFocus: true });
-      },
-      onConfirm: (e) =>
-        submitDeleteUnreferencedWorktree({
-          worktree: wt,
-          force: false,
-          deleteBranch: state.inlineConfirm?.deleteBranch ?? false,
-          triggerEl: e?.currentTarget || null,
-        }),
-    });
-
-  const actionBtn = el('button', {
-    type: 'button',
-    className: needsForce ? 'btn btn-danger btn-xs' : 'btn btn-secondary btn-xs',
-    disabled: anyBusy,
-    'data-focus-key': actionFocusKey,
-    textContent: busy ? 'Working...' : 'Delete',
-    onClick: (e) => {
-      if (needsForce) {
-        openModal(
-          {
-            kind: 'unreferenced',
-            worktree: wt,
-            deleteBranch: false,
-          },
-          e.currentTarget,
-        );
-      } else {
-        openInlineConfirm(
-          {
-            kind: 'unreferenced',
-            worktreePath: wt.path,
-            deleteBranch: false,
-          },
-          rowEl,
-          e.currentTarget,
-          buildConfirmEl,
-        );
-      }
+  const { actionBtn, confirmEl } = createRowDeleteControls({
+    isConfirming,
+    requiresForce: needsForce,
+    busy,
+    anyBusy,
+    actionFocusKey,
+    worktrees: [wt],
+    focusKeyPrefix: `inline-unref:${wt.path}`,
+    getRowEl: () => rowEl,
+    modalData: {
+      kind: 'unreferenced',
+      worktree: wt,
     },
+    inlineConfirmData: {
+      kind: 'unreferenced',
+      worktreePath: wt.path,
+    },
+    onConfirm: ({ deleteBranch, triggerEl }) =>
+      submitDeleteUnreferencedWorktree({
+        worktree: wt,
+        force: false,
+        deleteBranch,
+        triggerEl,
+      }),
   });
-
-  let confirmEl = null;
-  if (isConfirming) {
-    confirmEl = buildConfirmEl();
-    activeInlineConfirmEl = confirmEl;
-    activeInlineConfirmTriggerEl = actionBtn;
-  }
 
   rowEl = el('div', { className: 'cruft-row' }, [
     el('div', { className: 'env-main' }, [
@@ -1493,6 +1507,39 @@ function renderHeaderControls() {
 function renderBanners() {
   const banners = [];
 
+  if (state.cancelledNotice) {
+    banners.push(
+      el(
+        'div',
+        { className: 'banner banner-info', role: 'status', 'data-banner': 'tool-cancelled' },
+        [
+          el('div', { className: 'banner-head' }, [
+            el('span', { className: 'banner-title', textContent: 'Request Cancelled' }),
+            el('div', { className: 'banner-actions' }, [
+              el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-xs',
+                disabled: state.loading || state.refreshing || Boolean(state.busyKey),
+                textContent: 'Retry Refresh',
+                onClick: () => fetchState({ silent: true }),
+              }),
+              el('button', {
+                type: 'button',
+                className: 'btn btn-ghost btn-xs',
+                textContent: 'Dismiss',
+                onClick: () => {
+                  state.cancelledNotice = null;
+                  renderBanners();
+                },
+              }),
+            ]),
+          ]),
+          el('div', { className: 'banner-body', textContent: state.cancelledNotice }),
+        ],
+      ),
+    );
+  }
+
   if (state.error) {
     banners.push(
       el('div', { className: 'banner banner-danger', role: 'alert' }, [
@@ -1655,12 +1702,18 @@ function renderContent({ fallbackFocusKey = null } = {}) {
   }
 
   if (!state.data) {
+    const emptyTitle =
+      state.cancelledNotice && !state.error ? 'Request cancelled' : 'Unable to load projects';
+    const emptyHint =
+      state.cancelledNotice && !state.error
+        ? 'Click Retry Refresh above to load projects.'
+        : 'Check the error banner above and click Retry Refresh.';
     dom.contentRegion.replaceChildren(
       el('div', { className: 'empty-state' }, [
-        el('div', { className: 'empty-state-title', textContent: 'Unable to load projects' }),
+        el('div', { className: 'empty-state-title', textContent: emptyTitle }),
         el('p', {
           className: 'hint-text',
-          textContent: 'Check the error banner above and click Retry Refresh.',
+          textContent: emptyHint,
         }),
       ]),
     );
@@ -1728,6 +1781,34 @@ function renderContent({ fallbackFocusKey = null } = {}) {
   nodes.push(renderCruftSection(state.data.cruft, needle));
   dom.contentRegion.replaceChildren(...nodes);
   restoreContentFocus();
+}
+
+function renderModalHeader(title, busy) {
+  return el('div', { className: 'modal-header' }, [
+    el('h2', { id: 'modal-title', className: 'modal-title', textContent: title }),
+    el('button', {
+      type: 'button',
+      className: 'btn btn-ghost btn-xs',
+      disabled: busy,
+      'aria-label': 'Close dialog',
+      textContent: 'Esc',
+      onClick: closeActiveOverlay,
+    }),
+  ]);
+}
+
+function renderModalFooter(submitBtn, busy) {
+  return el('div', { className: 'modal-footer' }, [
+    el('button', {
+      id: 'modal-cancel-btn',
+      type: 'button',
+      className: 'btn btn-secondary btn-sm',
+      disabled: busy,
+      textContent: 'Cancel',
+      onClick: closeActiveOverlay,
+    }),
+    submitBtn,
+  ]);
 }
 
 function renderPurgeArchivedModal(modal) {
@@ -1841,21 +1922,7 @@ function renderPurgeArchivedModal(modal) {
   syncPurgeUi();
 
   dom.modalPanel.replaceChildren(
-    el('div', { className: 'modal-header' }, [
-      el('h2', {
-        id: 'modal-title',
-        className: 'modal-title',
-        textContent: `Purge archived conversations — ${project.name}`,
-      }),
-      el('button', {
-        type: 'button',
-        className: 'btn btn-ghost btn-xs',
-        disabled: busy,
-        'aria-label': 'Close dialog',
-        textContent: 'Esc',
-        onClick: closeActiveOverlay,
-      }),
-    ]),
+    renderModalHeader(`Purge archived conversations — ${project.name}`, busy),
     el(
       'div',
       {
@@ -1888,17 +1955,7 @@ function renderPurgeArchivedModal(modal) {
         textContent: 'Active conversations are never affected. Deletion is permanent.',
       }),
     ]),
-    el('div', { className: 'modal-footer' }, [
-      el('button', {
-        id: 'modal-cancel-btn',
-        type: 'button',
-        className: 'btn btn-secondary btn-sm',
-        disabled: busy,
-        textContent: 'Cancel',
-        onClick: closeActiveOverlay,
-      }),
-      submitBtn,
-    ]),
+    renderModalFooter(submitBtn, busy),
   );
 }
 
@@ -1935,17 +1992,7 @@ function renderModal() {
       : 'This unreferenced worktree has uncommitted, unpushed, or non-git changes that will be permanently lost.';
 
   dom.modalPanel.replaceChildren(
-    el('div', { className: 'modal-header' }, [
-      el('h2', { id: 'modal-title', className: 'modal-title', textContent: title }),
-      el('button', {
-        type: 'button',
-        className: 'btn btn-ghost btn-xs',
-        disabled: busy,
-        'aria-label': 'Close dialog',
-        textContent: 'Esc',
-        onClick: closeActiveOverlay,
-      }),
-    ]),
+    renderModalHeader(title, busy),
     el('div', { className: 'hint-text', textContent: description }),
     el(
       'div',
@@ -1998,15 +2045,7 @@ function renderModal() {
       },
       busy,
     ),
-    el('div', { className: 'modal-footer' }, [
-      el('button', {
-        id: 'modal-cancel-btn',
-        type: 'button',
-        className: 'btn btn-secondary btn-sm',
-        disabled: busy,
-        textContent: 'Cancel',
-        onClick: closeActiveOverlay,
-      }),
+    renderModalFooter(
       el('button', {
         type: 'button',
         className: 'btn btn-danger btn-sm',
@@ -2031,7 +2070,8 @@ function renderModal() {
           }
         },
       }),
-    ]),
+      busy,
+    ),
   );
 }
 
@@ -2178,6 +2218,18 @@ async function init() {
     if (!hydrated && filterChanged) {
       render();
     }
+  };
+
+  app.ontoolcancelled = (params) => {
+    fetchSeq += 1;
+    initialHydration.markFetched();
+    cruftLoader.invalidate();
+    state.loading = false;
+    state.refreshing = false;
+    state.busyKey = null;
+    const reason = typeof params?.reason === 'string' ? params.reason.trim() : '';
+    state.cancelledNotice = reason || 'The host cancelled the in-progress tool request.';
+    render();
   };
 
   app.onhostcontextchanged = (ctx) => {

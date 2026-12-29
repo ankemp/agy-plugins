@@ -180,6 +180,11 @@ test('standalone mode serves static assets and /preload.js with accurate MIME ty
       snippet: 'AGYCodeMirror',
     },
     {
+      path: '/vendor/board-schema.js',
+      contentType: 'application/javascript; charset=utf-8',
+      snippet: 'AGYTodoBoardSchema',
+    },
+    {
       path: '/notes-editor.js',
       contentType: 'application/javascript; charset=utf-8',
       snippet: 'AGYNotesEditor',

@@ -59,6 +59,15 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
     assert.match(sidecarUiRes.headers.get('content-type') || '', /javascript/i);
     assert.ok((await sidecarUiRes.text()).trim().length > 0, 'sidecar-ui.js should be non-empty');
 
+    const boardSchemaRes = await fetch(`${preview.url}/vendor/board-schema.js`);
+    assert.equal(boardSchemaRes.status, 200);
+    assert.match(boardSchemaRes.headers.get('content-type') || '', /javascript/i);
+    const boardSchemaJs = await boardSchemaRes.text();
+    assert.ok(
+      boardSchemaJs.includes('AGYTodoBoardSchema'),
+      'board-schema.js should expose AGYTodoBoardSchema',
+    );
+
     const boardRes = await fetch(`${preview.url}/board.js`);
     assert.equal(boardRes.status, 200);
     assert.match(boardRes.headers.get('content-type') || '', /javascript/i);
@@ -118,17 +127,20 @@ test('startPreview seeds sample data, serves built assets, and cleans up temp di
   assert.equal(fs.existsSync(preview.dataDir), false, 'temp dataDir should be removed on close');
 });
 
-test('assertBuiltBundle requires cm6-bundle.js, sidecar-ui.js, and board.js', () => {
+test('assertBuiltBundle requires cm6-bundle.js, sidecar-ui.js, board-schema.js, and board.js', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-todo-bundle-check-'));
   try {
     const vendorDir = path.join(tmpDir, 'vendor');
     fs.mkdirSync(vendorDir, { recursive: true });
     fs.writeFileSync(path.join(vendorDir, 'cm6-bundle.js'), '// cm6');
 
-    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+    assert.throws(() => assertBuiltBundle(tmpDir), /pnpm --filter agy-todo build/i);
 
     fs.writeFileSync(path.join(vendorDir, 'sidecar-ui.js'), '// sidecar-ui');
-    assert.throws(() => assertBuiltBundle(tmpDir), /agy-todo:build/i);
+    assert.throws(() => assertBuiltBundle(tmpDir), /pnpm --filter agy-todo build/i);
+
+    fs.writeFileSync(path.join(vendorDir, 'board-schema.js'), '// board-schema');
+    assert.throws(() => assertBuiltBundle(tmpDir), /pnpm --filter agy-todo build/i);
 
     fs.writeFileSync(path.join(tmpDir, 'board.js'), '// board');
     assert.doesNotThrow(() => assertBuiltBundle(tmpDir));

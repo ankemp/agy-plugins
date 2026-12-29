@@ -14,6 +14,7 @@ assertValidPluginBundle(outDir, {
     'sidecars/panel/public/board.js',
     'sidecars/panel/public/vendor/sidecar-ui.js',
     'sidecars/panel/public/vendor/cm6-bundle.js',
+    'sidecars/panel/public/vendor/board-schema.js',
     'mcp/server.mjs',
     'skills/todo/SKILL.md',
   ],

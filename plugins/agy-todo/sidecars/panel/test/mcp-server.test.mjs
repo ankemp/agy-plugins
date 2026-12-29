@@ -220,6 +220,92 @@ test('MCP server handles initialize, ping, tools/list, files, scratchpad, and er
     assert.equal(typeof tool.description, 'string');
     assert.equal(tool.inputSchema?.type, 'object');
   }
+  const toolsByName = new Map(listToolsResp.result.tools.map((tool) => [tool.name, tool]));
+  const expectedWriteScope = {
+    type: 'string',
+    enum: ['project', 'global'],
+    default: 'project',
+    description:
+      'Storage scope ("project" requires workspaceUri; "global" is shared across projects).',
+  };
+  const expectedReadScope = {
+    type: 'string',
+    enum: ['project', 'global'],
+    default: 'project',
+    description: 'Storage scope.',
+  };
+  const expectedScopedWorkspaceUri = {
+    type: 'string',
+    description: 'Workspace filesystem path or file:// URI (required when scope is "project").',
+  };
+  const expectedWorkspaceUri = {
+    type: 'string',
+    description: 'Workspace filesystem path or file:// URI.',
+  };
+  const expectedTodoId = {
+    type: 'string',
+    description: 'Todo item ID (e.g., tod_...).',
+  };
+
+  for (const name of ['save_file', 'edit_file']) {
+    const props = toolsByName.get(name).inputSchema.properties;
+    assert.deepEqual(props.scope, expectedWriteScope);
+    assert.deepEqual(props.workspaceUri, expectedScopedWorkspaceUri);
+  }
+  for (const name of ['list_files', 'read_file']) {
+    const props = toolsByName.get(name).inputSchema.properties;
+    assert.deepEqual(props.scope, expectedReadScope);
+    assert.deepEqual(props.workspaceUri, expectedScopedWorkspaceUri);
+  }
+  for (const [name, description] of [
+    ['save_file', 'Content encoding.'],
+    ['read_file', 'Output content encoding.'],
+  ]) {
+    const encoding = toolsByName.get(name).inputSchema.properties.encoding;
+    assert.deepEqual(encoding, {
+      type: 'string',
+      enum: ['utf8', 'base64'],
+      default: 'utf8',
+      description,
+    });
+    assert.deepEqual(Object.keys(encoding), ['type', 'enum', 'default', 'description']);
+  }
+  for (const name of [
+    'get_scratchpad',
+    'add_todo',
+    'toggle_todo',
+    'update_todo',
+    'move_todo',
+    'delete_todo',
+    'configure_board',
+    'append_notes',
+    'add_link',
+  ]) {
+    const props = toolsByName.get(name).inputSchema.properties;
+    assert.deepEqual(props.workspaceUri, expectedWorkspaceUri);
+  }
+  for (const name of ['toggle_todo', 'update_todo', 'move_todo', 'delete_todo']) {
+    const props = toolsByName.get(name).inputSchema.properties;
+    assert.deepEqual(props.id, expectedTodoId);
+  }
+
+  // Shared schema property constants are frozen against runtime mutation
+  const inProcessTools = new Map(
+    createMcpServer({ dataDir }).tools.map((tool) => [tool.name, tool]),
+  );
+  for (const prop of [
+    inProcessTools.get('save_file').inputSchema.properties.scope,
+    inProcessTools.get('save_file').inputSchema.properties.scope.enum,
+    inProcessTools.get('list_files').inputSchema.properties.scope,
+    inProcessTools.get('save_file').inputSchema.properties.workspaceUri,
+    inProcessTools.get('save_file').inputSchema.properties.encoding,
+    inProcessTools.get('save_file').inputSchema.properties.encoding.enum,
+    inProcessTools.get('read_file').inputSchema.properties.encoding,
+    inProcessTools.get('get_scratchpad').inputSchema.properties.workspaceUri,
+    inProcessTools.get('toggle_todo').inputSchema.properties.id,
+  ]) {
+    assert.equal(Object.isFrozen(prop), true);
+  }
 
   // 3. save_file defaults extensionless non-dotfiles to .md, auto-renames, supports overwrite, keeps projectDir clean
   const save1 = parseToolResult(

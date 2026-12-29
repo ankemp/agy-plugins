@@ -102,7 +102,7 @@ describe('static AUX_PANE launcher', () => {
     assert.match(html, /Open Review in Browser/);
   });
 
-  test('launcher.css defines host tokens via @agy/sidecar-ui, dark theme, !important body overrides, and reduced motion', async () => {
+  test('launcher.css defines host tokens and base styles via @agy/sidecar-ui, dark theme, !important body overrides, and reduced motion', async () => {
     const res = await fetch(`${baseUrl}/launcher.css`);
     assert.equal(res.status, 200);
     const css = await res.text();
@@ -114,6 +114,34 @@ describe('static AUX_PANE launcher', () => {
       /:root\[data-theme="dark"\]/,
       'source launcher.css must not redefine :root[data-theme="dark"]',
     );
+    assert.doesNotMatch(sourceCss, /--pad-x\s*:/, 'source launcher.css must not redefine --pad-x');
+    assert.doesNotMatch(sourceCss, /--col\s*:/, 'source launcher.css must not redefine --col');
+    assert.doesNotMatch(
+      sourceCss,
+      /::-webkit-scrollbar/,
+      'source launcher.css must not duplicate scrollbar rules',
+    );
+    assert.doesNotMatch(
+      sourceCss,
+      /@keyframes\s+(ping|rise|shimmer)\b/,
+      'source launcher.css must not duplicate shared keyframes',
+    );
+    assert.doesNotMatch(
+      sourceCss,
+      /^\.skel\s*\{/m,
+      'source launcher.css must not duplicate .skel primitive',
+    );
+    assert.doesNotMatch(
+      sourceCss,
+      /\.select::after/,
+      'source launcher.css must not duplicate .select::after chevron',
+    );
+
+    const tokensIdx = css.indexOf('--ui-bg:');
+    const baseIdx = css.indexOf('--pad-x:');
+    const launcherIdx = css.indexOf('/* --- agy-review-board launcher styles --- */');
+    assert.ok(tokensIdx !== -1 && baseIdx !== -1 && launcherIdx !== -1);
+    assert.ok(tokensIdx < baseIdx && baseIdx < launcherIdx, 'expected tokens -> base -> launcher');
 
     assert.match(css, /--ui-bg\s*:\s*var\(--background/);
     assert.match(css, /--ui-error\s*:\s*var\(--error/);

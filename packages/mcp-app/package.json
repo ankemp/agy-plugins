@@ -5,14 +5,5 @@
   "type": "module",
   "exports": {
     ".": "./src/index.mjs"
-  },
-  "scripts": {
-    "lint": "biome lint .",
-    "format:check": "biome format ."
-  },
-  "nx": {
-    "tags": [
-      "type:lib"
-    ]
   }
 }

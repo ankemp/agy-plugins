@@ -6,6 +6,7 @@ on:
     paths:
       - 'apps/site/**'
       - 'marketplace.json'
+      - 'plugins/*/plugin.json'
       - 'plugins/*/assets/**'
       - '.github/workflows/pages.yml'
       - 'package.json'
@@ -25,7 +26,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NX_NO_CLOUD: 'true'
   AGY_SKIP_CLI_VALIDATE: '1'
 
 jobs:
@@ -49,7 +49,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Verify and build @agy/site
-        run: pnpm nx run-many -p @agy/site -t typecheck,build,test,validate --output-style=stream
+        run: |
+          pnpm --filter @agy/site run typecheck
+          pnpm --filter @agy/site run build
+          pnpm --filter @agy/site run test
+          pnpm --filter @agy/site run validate
 
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 

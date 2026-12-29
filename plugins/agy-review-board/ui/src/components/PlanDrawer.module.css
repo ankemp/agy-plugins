@@ -103,14 +103,14 @@
 }
 
 .errorText {
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .markdown {
   font-size: var(--text-sm);
   line-height: 1.6;
   color: var(--ui-fg);
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .markdown h1,

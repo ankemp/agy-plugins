@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { computeThemeFromColor } from '@agy/sidecar-ui';
 
 import vm from 'node:vm';
+import * as boardSchema from '../board-schema.mjs';
 
 const panelDir = join(import.meta.dirname, '..');
 const publicDir = join(panelDir, 'public');
@@ -28,7 +29,7 @@ const loadHelpers = vm.runInThisContext(
   `(function (window, globalThis) {\n${readFileSync(join(publicDir, 'helpers.js'), 'utf8')}\nreturn window.AGYTodoHelpers;\n})`,
   { filename: 'public/helpers.js' },
 );
-const helpersTarget = {};
+const helpersTarget = { AGYTodoBoardSchema: boardSchema };
 const {
   escapeHtml,
   partitionTodos,
@@ -171,6 +172,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/styles\.css"\s*\/?>/);
   assert.match(html, /<script\s+src="\/vendor\/sidecar-ui\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/vendor\/cm6-bundle\.js"><\/script>/);
+  assert.match(html, /<script\s+src="\/vendor\/board-schema\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/helpers\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/notes-editor\.js"><\/script>/);
   assert.match(html, /<script\s+src="\/app\.js"><\/script>/);
@@ -179,6 +181,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   const preloadIdx = html.indexOf('<script src="/preload.js"></script>');
   const sidecarUiIdx = html.indexOf('<script src="/vendor/sidecar-ui.js"></script>');
   const cmIdx = html.indexOf('<script src="/vendor/cm6-bundle.js"></script>');
+  const boardSchemaIdx = html.indexOf('<script src="/vendor/board-schema.js"></script>');
   const helpersIdx = html.indexOf('<script src="/helpers.js"></script>');
   const notesEdIdx = html.indexOf('<script src="/notes-editor.js"></script>');
   const appIdx = html.indexOf('<script src="/app.js"></script>');
@@ -186,6 +189,7 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
     preloadIdx !== -1 &&
       sidecarUiIdx !== -1 &&
       cmIdx !== -1 &&
+      boardSchemaIdx !== -1 &&
       helpersIdx !== -1 &&
       notesEdIdx !== -1 &&
       appIdx !== -1,
@@ -193,7 +197,8 @@ test('public/index.html loads preload, styles, classic helpers/app scripts, and 
   assert.ok(
     preloadIdx < sidecarUiIdx &&
       sidecarUiIdx < cmIdx &&
-      cmIdx < helpersIdx &&
+      cmIdx < boardSchemaIdx &&
+      boardSchemaIdx < helpersIdx &&
       helpersIdx < notesEdIdx &&
       notesEdIdx < appIdx,
     'Classic scripts must load in dependency order after preload.js and before app.js',
@@ -694,21 +699,26 @@ function createMockDomSandbox({
     constructor() {
       this._listeners = new Map();
     }
-    addEventListener(type, fn) {
-      if (!this._listeners.has(type)) this._listeners.set(type, []);
-      this._listeners.get(type).push(fn);
+    _phaseKey(type, options) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      return `${type}:${capture ? 'cap' : 'bub'}`;
     }
-    removeEventListener(type, fn) {
-      const list = this._listeners.get(type);
+    addEventListener(type, fn, options = false) {
+      const key = this._phaseKey(type, options);
+      if (!this._listeners.has(key)) this._listeners.set(key, []);
+      this._listeners.get(key).push(fn);
+    }
+    removeEventListener(type, fn, options = false) {
+      const key = this._phaseKey(type, options);
+      const list = this._listeners.get(key);
       if (!list) return;
       this._listeners.set(
-        type,
+        key,
         list.filter((entry) => entry !== fn),
       );
     }
     dispatchEvent(event) {
       if (!event.target) event.target = this;
-      event.currentTarget = this;
       if (typeof event.preventDefault !== 'function') {
         event.preventDefault = () => {
           event.defaultPrevented = true;
@@ -719,17 +729,37 @@ function createMockDomSandbox({
           event.propagationStopped = true;
         };
       }
-      const list = this._listeners.get(event.type) || [];
-      for (const fn of [...list]) {
-        fn.call(this, event);
+      const path = [];
+      let cur = this;
+      while (cur) {
+        path.push(cur);
+        cur = cur.parentNode || null;
       }
-      if (
-        !event.propagationStopped &&
-        this.parentNode &&
-        typeof this.parentNode.dispatchEvent === 'function'
-      ) {
-        this.parentNode.dispatchEvent(event);
+      // Capture phase (root -> target)
+      for (let i = path.length - 1; i >= 0; i -= 1) {
+        const node = path[i];
+        const list = node._listeners?.get(`${event.type}:cap`);
+        if (list) {
+          event.currentTarget = node;
+          for (const fn of [...list]) {
+            fn.call(node, event);
+          }
+        }
+        if (event.propagationStopped) return event;
       }
+      // Bubble phase (target -> root)
+      for (let i = 0; i < path.length; i += 1) {
+        const node = path[i];
+        const list = node._listeners?.get(`${event.type}:bub`);
+        if (list) {
+          event.currentTarget = node;
+          for (const fn of [...list]) {
+            fn.call(node, event);
+          }
+        }
+        if (event.propagationStopped) return event;
+      }
+      return event;
     }
   }
 
@@ -1157,6 +1187,7 @@ function createMockDomSandbox({
   };
   win.window = win;
   sandbox.globalThis = sandbox;
+  win.AGYTodoBoardSchema = boardSchema;
   win.AGYTodoHelpers = loadHelpers(win, win);
 
   const context = vm.createContext(sandbox);
@@ -2261,14 +2292,50 @@ test('app.js falls back to hidden textarea execCommand copy and opens sandbox-sa
     assert.equal(dom.createdBlobUrls.length, 1);
     assert.equal(popupLinks[0].download, 'Sandbox-Export-scratchpad.md');
     assert.equal(popupLinks[0].href, dom.createdBlobUrls[0].url);
+    assert.equal(dom.document.getElementById('toast').textContent, 'Opened download in a new tab');
     assert.equal(dom.revokedBlobUrls.length, 0);
     assert.equal(typeof popupListeners.get('pagehide'), 'function');
     popupListeners.get('pagehide')();
     assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url]);
 
-    // Popup blocked -> shows toast fallback
+    // Popup blocked -> falls back to document anchor download and revokes on window pagehide
     returnPopup = false;
-    downloadBtn.click();
+    const origCreateElement = dom.document.createElement;
+    const anchorLinks = [];
+    let anchorClicked = 0;
+    dom.document.createElement = (tag) => {
+      const el = origCreateElement(tag);
+      if (tag === 'a') {
+        anchorLinks.push(el);
+        const origClick = el.click.bind(el);
+        el.click = () => {
+          anchorClicked += 1;
+          origClick();
+        };
+      }
+      return el;
+    };
+    try {
+      downloadBtn.click();
+    } finally {
+      dom.document.createElement = origCreateElement;
+    }
+    assert.equal(anchorLinks.length, 1);
+    assert.equal(anchorClicked, 1);
+    assert.equal(anchorLinks[0].download, 'Sandbox-Export-scratchpad.md');
+    assert.equal(anchorLinks[0].href, dom.createdBlobUrls[1].url);
+    assert.equal(anchorLinks[0].parentNode, null);
+    assert.equal(dom.document.getElementById('toast').textContent, 'Download started');
+    dom.window.dispatchEvent({ type: 'pagehide' });
+    assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url, dom.createdBlobUrls[1].url]);
+
+    // Both popup and anchor unavailable ({ method: 'none', ok: false }) -> shows copy-from-dialog toast
+    dom.document.createElement = undefined;
+    try {
+      downloadBtn.click();
+    } finally {
+      dom.document.createElement = origCreateElement;
+    }
     assert.match(dom.document.getElementById('toast').textContent, /copy/i);
 
     // Escape closes modal and restores focus to #export-btn
@@ -2636,7 +2703,7 @@ test('app.js 0x0 resize transition without hidden rAF flush sets wasHidden synch
   assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
 });
 
-test('app.js closes export modal & desc wrap on workspace switch/clear and defers revoke in !triggered fallback', async (t) => {
+test('app.js closes export modal & desc wrap on workspace switch/clear and revokes fallback popup on pagehide', async (t) => {
   const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
   let workspaceChangeCb = null;
   const popupListeners = new Map();
@@ -2683,7 +2750,7 @@ test('app.js closes export modal & desc wrap on workspace switch/clear and defer
 
   await flush();
 
-  // Open details wrap + export modal, verify !triggered fallback does NOT bind pagehide revoke
+  // Open details wrap + export modal, verify location fallback binds pagehide revoke via downloadBlobSafe
   dom.document.getElementById('todo-details-toggle').click();
   assert.equal(dom.document.getElementById('todo-desc-wrap').hidden, false);
   dom.document.getElementById('export-btn').click();
@@ -2695,12 +2762,12 @@ test('app.js closes export modal & desc wrap on workspace switch/clear and defer
     .find((btn) => btn.textContent === 'Download .md');
   downloadBtn.click();
   assert.equal(fakeFallbackPopup.location.href, dom.createdBlobUrls[0].url);
-  assert.equal(
-    popupListeners.has('pagehide'),
-    false,
-    '!triggered fallback must not bind pagehide revoke on about:blank',
-  );
+  assert.equal(dom.document.getElementById('toast').textContent, 'Opened download in a new tab');
+  assert.equal(typeof popupListeners.get('pagehide'), 'function');
   assert.equal(dom.revokedBlobUrls.length, 0);
+  popupListeners.get('pagehide')();
+  dom.window.dispatchEvent({ type: 'pagehide' });
+  assert.deepEqual(dom.revokedBlobUrls, [dom.createdBlobUrls[0].url]);
 
   // switchWorkspace closes export modal and collapses #todo-desc-wrap
   const wsSelect = dom.document.getElementById('workspace-select');
@@ -3517,4 +3584,308 @@ test('app.js pauses hidden runPollTick requests, sends conditional tokens, and s
   await flush();
   assert.equal(requests.length, 2);
   assert.equal(lastSetValue, 'External MCP update');
+});
+
+test('public/index.html declares role="tabpanel" and aria-labelledby on todo and file panels', () => {
+  const html = readFileSync(join(publicDir, 'index.html'), 'utf8');
+  assert.match(
+    html,
+    /<ul id="todos-list"[^>]*role="tabpanel"[^>]*aria-labelledby="todos-mode-list"/,
+  );
+  assert.match(
+    html,
+    /<div id="todos-board-wrap"[^>]*role="tabpanel"[^>]*aria-labelledby="todos-mode-kanban"/,
+  );
+  assert.match(
+    html,
+    /<ul id="files-list"[^>]*role="tabpanel"[^>]*aria-labelledby="files-tab-project"/,
+  );
+});
+
+test('app.js restores inline form focus, focuses editor settings select, updates files tabpanel aria-labelledby, and avoids stealing focus on programmatic closes', async (t) => {
+  const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const scratchpad = {
+    displayName: 'Focus WS',
+    canonicalPath: '/ws-focus',
+    links: [],
+    todos: [],
+    notes: '',
+  };
+  let workspaces = ['file:///ws-focus'];
+  let onWsChange = null;
+
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => workspaces,
+      onWorkspaceChange: (cb) => {
+        onWsChange = cb;
+      },
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(scratchpad) };
+        }
+        if (url === '/api/links/add') {
+          return { ok: true, status: 200, text: async () => JSON.stringify(scratchpad) };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: { defaultEditor: 'system' } }),
+          };
+        }
+        if (url === '/api/files/save' || url === '/api/files/import') {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ files: [] }) };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // 1. renderFilesTabs updates #files-list aria-labelledby
+  const filesListEl = dom.document.getElementById('files-list');
+  assert.equal(filesListEl.getAttribute('aria-labelledby'), 'files-tab-project');
+  dom.document.getElementById('files-tab-global').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(filesListEl.getAttribute('aria-labelledby'), 'files-tab-global');
+  dom.document.getElementById('files-tab-project').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(filesListEl.getAttribute('aria-labelledby'), 'files-tab-project');
+
+  // 2. Link form: Escape (with stopPropagation), Cancel, and submit restore focus to toggle button
+  const toggleLinkBtn = dom.document.getElementById('toggle-link-form-btn');
+  const linkForm = dom.document.getElementById('link-form');
+  const linkUrlInput = dom.document.getElementById('link-url-input');
+  const linkCancelBtn = dom.document.getElementById('link-cancel-btn');
+
+  toggleLinkBtn.dispatchEvent({ type: 'click' });
+  assert.equal(linkForm.hidden, false);
+  const linkEscEvent = { type: 'keydown', key: 'Escape' };
+  linkForm.dispatchEvent(linkEscEvent);
+  assert.equal(linkEscEvent.defaultPrevented, true);
+  assert.equal(linkEscEvent.propagationStopped, true);
+  assert.equal(linkForm.hidden, true);
+  assert.equal(dom.document.activeElement, toggleLinkBtn);
+
+  toggleLinkBtn.dispatchEvent({ type: 'click' });
+  linkCancelBtn.dispatchEvent({ type: 'click' });
+  assert.equal(dom.document.activeElement, toggleLinkBtn);
+
+  toggleLinkBtn.dispatchEvent({ type: 'click' });
+  linkUrlInput.value = 'https://example.com';
+  await linkForm.dispatchEvent({ type: 'submit' });
+  await flush();
+  assert.equal(linkForm.hidden, true);
+  assert.equal(dom.document.activeElement, toggleLinkBtn);
+
+  // 3. New file form: Escape (with stopPropagation), Cancel, and submit restore focus
+  const fileNewBtn = dom.document.getElementById('file-new-btn');
+  const fileNewForm = dom.document.getElementById('file-new-form');
+  const fileNewName = dom.document.getElementById('file-new-name-input');
+  const fileNewCancel = dom.document.getElementById('file-new-cancel-btn');
+
+  fileNewBtn.dispatchEvent({ type: 'click' });
+  const newFileEsc = { type: 'keydown', key: 'Escape' };
+  fileNewForm.dispatchEvent(newFileEsc);
+  assert.equal(newFileEsc.defaultPrevented, true);
+  assert.equal(newFileEsc.propagationStopped, true);
+  assert.equal(dom.document.activeElement, fileNewBtn);
+
+  fileNewBtn.dispatchEvent({ type: 'click' });
+  fileNewCancel.dispatchEvent({ type: 'click' });
+  assert.equal(dom.document.activeElement, fileNewBtn);
+
+  fileNewBtn.dispatchEvent({ type: 'click' });
+  fileNewName.value = 'plan.md';
+  await fileNewForm.dispatchEvent({ type: 'submit' });
+  await flush();
+  assert.equal(dom.document.activeElement, fileNewBtn);
+
+  // 4. Path import form: Escape (with stopPropagation), Cancel, and submit restore focus
+  const filePathBtn = dom.document.getElementById('file-path-btn');
+  const filePathForm = dom.document.getElementById('file-path-form');
+  const filePathInput = dom.document.getElementById('file-path-input');
+  const filePathCancel = dom.document.getElementById('file-path-cancel-btn');
+
+  filePathBtn.dispatchEvent({ type: 'click' });
+  const pathEsc = { type: 'keydown', key: 'Escape' };
+  filePathForm.dispatchEvent(pathEsc);
+  assert.equal(pathEsc.defaultPrevented, true);
+  assert.equal(pathEsc.propagationStopped, true);
+  assert.equal(dom.document.activeElement, filePathBtn);
+
+  filePathBtn.dispatchEvent({ type: 'click' });
+  filePathCancel.dispatchEvent({ type: 'click' });
+  assert.equal(dom.document.activeElement, filePathBtn);
+
+  filePathBtn.dispatchEvent({ type: 'click' });
+  filePathInput.value = '/tmp/notes.md';
+  await filePathForm.dispatchEvent({ type: 'submit' });
+  await flush();
+  assert.equal(dom.document.activeElement, filePathBtn);
+
+  // 5. Editor settings panel: initial focus on #editor-default-select & Escape restores focus
+  const editorSettingsBtn = dom.document.getElementById('editor-settings-btn');
+  const editorSettingsPanel = dom.document.getElementById('editor-settings-panel');
+  const editorDefaultSelect = dom.document.getElementById('editor-default-select');
+
+  editorSettingsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(editorSettingsPanel.hidden, false);
+  assert.equal(dom.document.activeElement, editorDefaultSelect);
+
+  const editorEsc = { type: 'keydown', key: 'Escape' };
+  editorSettingsPanel.dispatchEvent(editorEsc);
+  assert.equal(editorEsc.defaultPrevented, true);
+  assert.equal(editorEsc.propagationStopped, true);
+  assert.equal(editorSettingsPanel.hidden, true);
+  assert.equal(dom.document.activeElement, editorSettingsBtn);
+
+  // 6. Programmatic closes do NOT steal focus from newly opened forms or workspace clears
+  fileNewBtn.dispatchEvent({ type: 'click' });
+  assert.equal(dom.document.activeElement, fileNewName);
+  filePathBtn.dispatchEvent({ type: 'click' });
+  assert.equal(fileNewForm.hidden, true);
+  assert.equal(dom.document.activeElement, filePathInput);
+
+  editorSettingsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(filePathForm.hidden, true);
+  assert.equal(dom.document.activeElement, editorDefaultSelect);
+
+  // Clear workspaces while link form and editor settings are open
+  toggleLinkBtn.dispatchEvent({ type: 'click' });
+  const otherTarget = dom.document.getElementById('todo-input');
+  otherTarget.focus();
+  workspaces = [];
+  assert.ok(typeof onWsChange === 'function', 'Expected onWorkspaceChange listener');
+  onWsChange([]);
+  await flush(50);
+  assert.equal(linkForm.hidden, true);
+  assert.equal(editorSettingsPanel.hidden, true);
+  assert.equal(dom.document.activeElement, otherTarget);
+});
+
+test('app.js traps Tab/Shift+Tab in export modal and handles file menu Escape in capture phase with stopPropagation', async (t) => {
+  const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const dom = createMockDomSandbox({
+    execCommand: () => false,
+    clipboardWrite: async () => {
+      throw new Error('Blocked');
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-trap'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Trap WS',
+                canonicalPath: '/ws-trap',
+                links: [],
+                todos: [{ id: 't1', text: 'Ship fix', done: false }],
+                notes: 'Notes body',
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                files: [
+                  {
+                    name: 'guide.md',
+                    size: 120,
+                    updatedAt: '2026-01-01T00:00:00.000Z',
+                    path: '/ws-trap/guide.md',
+                  },
+                ],
+                settings: { defaultEditor: 'system' },
+              }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // 1. Export modal focus trap
+  const exportBtn = dom.document.getElementById('export-btn');
+  exportBtn.focus();
+  await exportBtn.dispatchEvent({ type: 'click' });
+  await flush();
+
+  const modalEl = dom.document.querySelector('.export-modal');
+  assert.ok(modalEl, 'Expected export modal to open');
+  assert.equal(modalEl.getAttribute('tabindex'), '-1');
+
+  const buttons = modalEl.querySelectorAll('button');
+  const firstBtn = buttons[0];
+  const lastBtn = buttons[buttons.length - 1];
+
+  lastBtn.focus();
+  const tabWrap = dom.document.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false });
+  assert.equal(tabWrap.defaultPrevented, true);
+  assert.equal(tabWrap.propagationStopped, true);
+  assert.equal(dom.document.activeElement, firstBtn);
+
+  firstBtn.focus();
+  const shiftTabWrap = dom.document.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true });
+  assert.equal(shiftTabWrap.defaultPrevented, true);
+  assert.equal(shiftTabWrap.propagationStopped, true);
+  assert.equal(dom.document.activeElement, lastBtn);
+
+  // Close export modal via Escape
+  const exportEsc = dom.document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(exportEsc.defaultPrevented, true);
+  assert.equal(exportEsc.propagationStopped, true);
+  assert.equal(dom.document.querySelector('.export-modal'), null);
+  assert.equal(dom.document.activeElement, exportBtn);
+
+  // 2. File menu arrow key stopPropagation and capture-phase Escape
+  const filesListEl = dom.document.getElementById('files-list');
+  const menuToggleBtn = filesListEl.querySelector('.open-split-toggle');
+  assert.ok(menuToggleBtn, 'Expected file open menu toggle button');
+  menuToggleBtn.dispatchEvent({ type: 'click' });
+  await flush();
+
+  const menuEl = filesListEl.querySelector('[role="menu"]');
+  assert.ok(menuEl, 'Expected file menu to render');
+  const menuItems = menuEl.querySelectorAll('[role="menuitem"]');
+  assert.ok(menuItems.length >= 2);
+  assert.equal(dom.document.activeElement, menuItems[0]);
+
+  const arrowDownEvent = { type: 'keydown', key: 'ArrowDown' };
+  menuEl.dispatchEvent(arrowDownEvent);
+  assert.equal(arrowDownEvent.defaultPrevented, true);
+  assert.equal(arrowDownEvent.propagationStopped, true);
+  assert.equal(dom.document.activeElement, menuItems[1]);
+
+  // Attach a bubbling Escape listener on the focused menu item; capture listener on document must run first and stopPropagation
+  let bubbleReached = false;
+  menuItems[1].addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      bubbleReached = true;
+    }
+  });
+  const menuEscEvent = { type: 'keydown', key: 'Escape' };
+  menuItems[1].dispatchEvent(menuEscEvent);
+  assert.equal(menuEscEvent.defaultPrevented, true);
+  assert.equal(menuEscEvent.propagationStopped, true);
+  assert.equal(
+    bubbleReached,
+    false,
+    'Capture-phase Escape listener should stop propagation before bubbling',
+  );
+  assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+  const restoredToggleBtn = filesListEl.querySelector('.open-split-toggle');
+  assert.equal(dom.document.activeElement, restoredToggleBtn);
 });

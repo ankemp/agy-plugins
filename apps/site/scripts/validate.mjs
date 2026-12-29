@@ -126,6 +126,47 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
 
   assertNonEmptyFile(path.join(distRoot, 'favicon.svg'), 'dist/site/favicon.svg');
 
+  const expectedStaticWebps = [
+    { relPath: path.join('brand', 'astro-plug.webp'), width: 512, height: 512 },
+    { relPath: path.join('parallax', 'hero-bay-far.webp'), width: 1920, height: 1080 },
+    { relPath: path.join('parallax', 'hero-bay-near.webp'), width: 3840, height: 2160 },
+  ];
+  for (const asset of expectedStaticWebps) {
+    const assetPath = path.join(distRoot, asset.relPath);
+    if (assertNonEmptyFile(assetPath, `dist/site/${asset.relPath.replaceAll('\\', '/')}`)) {
+      const actualDims = readWebpDimensions(assetPath);
+      if (!actualDims) {
+        fail(`Could not parse WebP dimensions for ${path.relative(repoRoot, assetPath)}`);
+      } else if (actualDims.width !== asset.width || actualDims.height !== asset.height) {
+        fail(
+          `Unexpected dimensions for ${asset.relPath.replaceAll('\\', '/')}: got ${actualDims.width}x${actualDims.height}, expected ${asset.width}x${asset.height}`,
+        );
+      }
+    }
+  }
+
+  const unixInstallerPath = path.join(distRoot, 'install.sh');
+  if (assertNonEmptyFile(unixInstallerPath, 'dist/site/install.sh')) {
+    const unixScript = fs.readFileSync(unixInstallerPath, 'utf8');
+    if (!unixScript.startsWith('#!/usr/bin/env bash\n')) {
+      fail('dist/site/install.sh must begin with #!/usr/bin/env bash');
+    }
+  }
+
+  const windowsInstallerPath = path.join(distRoot, 'install.ps1');
+  if (assertNonEmptyFile(windowsInstallerPath, 'dist/site/install.ps1')) {
+    const windowsBytes = fs.readFileSync(windowsInstallerPath);
+    if (!windowsBytes.every((byte) => byte <= 0x7f)) {
+      fail('dist/site/install.ps1 must contain only ASCII characters for PowerShell 5.1 safety');
+    }
+    const windowsScript = windowsBytes.toString('ascii');
+    for (const marker of ['param(', 'Get-FileHash', 'Expand-Archive']) {
+      if (!windowsScript.includes(marker)) {
+        fail(`dist/site/install.ps1 is missing required token "${marker}"`);
+      }
+    }
+  }
+
   const requiredPlugins = ['agy-review-board', 'agy-todo', 'agy-project-manager'];
   for (const pluginName of requiredPlugins) {
     const expectedDims = EXPECTED_SCREENSHOT_DIMENSIONS[pluginName];
@@ -155,9 +196,12 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
     const content = fs.readFileSync(jsFile, 'utf8');
     combinedHtmlAndJs += `\n${content}`;
 
-    if (/["'`]\/(?:screenshots|assets)\//.test(content)) {
+    if (base !== '/' && /["'`]\/(?:screenshots|assets|brand|parallax)\//.test(content)) {
+      fail(`Unprefixed root-absolute asset literal found in ${path.relative(repoRoot, jsFile)}`);
+    }
+    if (content.includes('data:image/png;base64,')) {
       fail(
-        `Unprefixed root-absolute /screenshots/ or /assets/ literal found in ${path.relative(repoRoot, jsFile)}`,
+        `Inlined base64 PNG data URI found in ${path.relative(repoRoot, jsFile)} (plugin logos must be emitted as hashed assets)`,
       );
     }
   }
@@ -176,10 +220,12 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
     if (!combinedHtmlAndJs.includes(plugin.sha256)) {
       fail(`Built bundle missing sha256 "${plugin.sha256}" for ${plugin.name}`);
     }
-    const expectedUnzip = `unzip -q ${plugin.archiveName} -d ./${plugin.name}`;
-    if (!combinedHtmlAndJs.includes(expectedUnzip)) {
-      fail(`Built bundle missing CLI extract command "${expectedUnzip}" for ${plugin.name}`);
+    if (!combinedHtmlAndJs.includes(plugin.installCommand)) {
+      fail(`Built bundle missing installer command "${plugin.installCommand}" for ${plugin.name}`);
     }
+  }
+  if (!combinedHtmlAndJs.includes('install.ps1')) {
+    fail('Built bundle missing Windows installer reference "install.ps1"');
   }
 
   let hasReducedMotion = false;
