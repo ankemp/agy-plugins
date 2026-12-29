@@ -9,11 +9,11 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
   createTestSandbox,
   createGitRepoWithWorktree,
+  pathToFileUri,
   writeProjectJson,
   createConversationDb,
   writeAnnotationPbtxt,
 } from './helpers.mjs';
-import { pathToFileUri } from '../src/core/paths.mjs';
 import {
   createMcpServer,
   handlePurgeArchivedConversationsTool,

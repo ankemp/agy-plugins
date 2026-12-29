@@ -6,8 +6,12 @@ import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createTestSandbox, createGitRepoWithWorktree, writeProjectJson } from './helpers.mjs';
-import { pathToFileUri } from '../src/core/paths.mjs';
+import {
+  createTestSandbox,
+  createGitRepoWithWorktree,
+  pathToFileUri,
+  writeProjectJson,
+} from './helpers.mjs';
 import {
   loadProjectsAndReferencedPaths,
   listUserProjects,
