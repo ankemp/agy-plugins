@@ -23,6 +23,12 @@ const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
 const __dirname = import.meta.dirname;
 
+function assertNonEmptyUiToken(uiToken, caller) {
+  if (typeof uiToken !== 'string' || uiToken.length === 0) {
+    throw new Error(`${caller} requires a non-empty uiToken`);
+  }
+}
+
 function sendDescriptor(res, desc, req) {
   sendGzippableResponse(req, res, {
     statusCode: desc.status || 200,
@@ -214,12 +220,13 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
  *   },
- *   uiToken?: string,
+ *   uiToken: string,
  *   port?: number,
  * }} options
  * @returns {Promise<import('node:http').Server>}
  */
-export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
+export async function createStandaloneServer({ router, uiToken, port = 0 }) {
+  assertNonEmptyUiToken(uiToken, 'createStandaloneServer');
   const mockPreloadJs = createMockPreloadScript({
     token: uiToken,
     includeUi: true,
@@ -290,6 +297,11 @@ async function startMain() {
     const { SidecarApp } = await import('sidecar_sdk');
     const app = new SidecarApp();
     const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
+    if (!uiToken) {
+      console.warn(
+        '[review-sidecar] ANTIGRAVITY_SIDECAR_UI_TOKEN is unset or empty; non-GET API routes will fail closed with 401',
+      );
+    }
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
     let boundPort = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
 

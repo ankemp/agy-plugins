@@ -571,7 +571,9 @@ export async function startServer(options = {}) {
       ? Number(process.env.PORT)
       : DEFAULT_STANDALONE_PORT);
   const uiToken =
-    options.uiToken || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
+    (typeof options.uiToken === 'string' && options.uiToken.length > 0 ? options.uiToken : '') ||
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+    randomBytes(16).toString('hex');
 
   return startStandaloneServer(store, port, fileStore, editorRunner, staticAssets, uiToken);
 }
@@ -581,7 +583,7 @@ if (isDirectExecution(import.meta.url)) {
     .then(({ mode, port, uiToken }) => {
       if (mode === 'standalone') {
         console.log(
-          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}/?token=${uiToken}`,
+          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}/?token=${encodeURIComponent(uiToken)}`,
         );
       }
     })

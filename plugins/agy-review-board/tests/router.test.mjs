@@ -328,6 +328,73 @@ describe('review router and standalone server', () => {
     assert.equal(getRes.status, 405);
   });
 
+  test('fails closed when uiToken is missing or empty in createStandaloneServer and attachRouterHttpHandler', async () => {
+    const dummyRouter = {
+      staticRoutes: new Map([
+        [
+          '/',
+          () => ({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: '<html>ok</html>',
+          }),
+        ],
+      ]),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+
+    for (const invalidToken of [undefined, '', null, 123]) {
+      await assert.rejects(
+        () => createStandaloneServer({ router: dummyRouter, uiToken: invalidToken, port: 0 }),
+        /non-empty uiToken/i,
+      );
+    }
+
+    await assert.rejects(
+      () => createStandaloneServer({ router: dummyRouter, port: 0 }),
+      /non-empty uiToken/i,
+    );
+
+    // attachRouterHttpHandler does not throw on empty/missing uiToken (host-mode safe),
+    // serves static GET routes, and fails closed with 401 on non-GET API routes.
+    const hostServer = http.createServer();
+    mainModule.attachRouterHttpHandler(hostServer, {
+      router: dummyRouter,
+      uiToken: '',
+    });
+    await new Promise((resolve) => hostServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const hostBaseUrl = `http://127.0.0.1:${hostServer.address().port}`;
+      const getRes = await fetch(`${hostBaseUrl}/`);
+      assert.equal(getRes.status, 200);
+
+      const postNoTok = await fetch(`${hostBaseUrl}/api/context`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(postNoTok.status, 401);
+
+      const postWithTok = await fetch(`${hostBaseUrl}/api/context`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'anything' },
+        body: '{}',
+      });
+      assert.equal(postWithTok.status, 401);
+    } finally {
+      await new Promise((resolve) => hostServer.close(resolve));
+    }
+  });
+
   test('registers context, returns summary, and generates open-url with live ephemeral port', async () => {
     const ctxRes = await postJson(
       baseUrl,
