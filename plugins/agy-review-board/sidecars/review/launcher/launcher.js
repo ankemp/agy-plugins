@@ -686,22 +686,18 @@ async function boot() {
   wireControls();
 
   let initialUris = [];
-  if (typeof window.sidecar?.getWorkspaceUris === 'function') {
-    try {
-      initialUris = await window.sidecar.getWorkspaceUris();
-    } catch {
-      initialUris = [];
-    }
+  try {
+    initialUris = await sidecarClient.getWorkspaceUris();
+  } catch {
+    initialUris = [];
   }
 
   await syncContext(initialUris);
   state.booted = true;
 
-  if (typeof window.sidecar?.onWorkspaceChange === 'function') {
-    window.sidecar.onWorkspaceChange((uris) => {
-      void syncContext(uris);
-    });
-  }
+  sidecarClient.onWorkspaceChange((uris) => {
+    void syncContext(uris);
+  });
 
   if (!isPaneHidden()) {
     startConvCheckTimer();

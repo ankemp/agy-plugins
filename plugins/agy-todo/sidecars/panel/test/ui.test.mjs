@@ -597,6 +597,20 @@ test('public/app.js wires @agy/sidecar-ui theme sync, diffed polling, native fil
     appJs.includes('createSidecarClient'),
     'Expected app.js to delegate fetch to createSidecarClient()',
   );
+  assert.ok(
+    appJs.includes('copyTextSafe'),
+    'Expected app.js to delegate clipboard writes to sidecarUi.copyTextSafe()',
+  );
+  assert.doesNotMatch(
+    appJs,
+    /\bexecCommand\b/,
+    'app.js must not retain an inline document.execCommand clipboard fallback',
+  );
+  assert.doesNotMatch(
+    appJs,
+    /\bnavigator\.clipboard\b/,
+    'app.js must not retain an inline navigator.clipboard fallback',
+  );
   assert.doesNotMatch(appJs, /function\s+syncScheme\b/, 'app.js must not define local syncScheme');
   assert.doesNotMatch(
     appJs,
