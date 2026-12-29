@@ -327,14 +327,14 @@ async function startMain() {
   const hasSidecarEnv = hasHostSidecarEnv(process.env);
 
   if (hasSidecarEnv) {
+    const { SidecarApp } = await import('sidecar_sdk');
+    const app = new SidecarApp();
     const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
     if (!uiToken) {
       console.warn(
         '[review-sidecar] ANTIGRAVITY_SIDECAR_UI_TOKEN is unset or empty; non-GET API routes will fail closed with 401',
       );
     }
-    const { SidecarApp } = await import('sidecar_sdk');
-    const app = new SidecarApp();
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
     let boundPort = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
 

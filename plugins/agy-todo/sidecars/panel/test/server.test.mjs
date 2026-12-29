@@ -408,6 +408,8 @@ test('standalone mode supports full scratchpad CRUD lifecycle and error status m
   const workspaceUri = pathToFileURL(workspaceDir).href;
   const handle = await startServer({ port: 0, dataDir });
   t.after(() => handle.close());
+  assert.equal(typeof handle.uiToken, 'string');
+  assert.ok(handle.uiToken.length > 0);
   const baseUrl = `http://127.0.0.1:${handle.port}`;
   const token = handle.uiToken;
 
@@ -1324,6 +1326,25 @@ test('standalone mode enforces uiToken on non-GET routes and bakes token into /p
     headers: { 'X-Sidecar-Token': 'secret-tok' },
   });
   assert.equal(staticMethod.status, 405);
+
+  // Omitted or empty uiToken in standalone mode auto-generates a non-empty token and fails closed on unauthenticated POSTs
+  const autoHandle = await startServer({ port: 0, dataDir, uiToken: '' });
+  t.after(() => autoHandle.close());
+  assert.equal(typeof autoHandle.uiToken, 'string');
+  assert.ok(autoHandle.uiToken.length > 0);
+  const autoBaseUrl = `http://127.0.0.1:${autoHandle.port}`;
+  const autoUnauth = await postJson(autoBaseUrl, '/api/todos/add', {
+    workspaceUri,
+    text: 'Blocked without generated token',
+  });
+  assert.equal(autoUnauth.status, 401);
+  const autoAuthed = await postJson(
+    autoBaseUrl,
+    '/api/todos/add',
+    { workspaceUri, text: 'Allowed with generated token' },
+    autoHandle.uiToken,
+  );
+  assert.equal(autoAuthed.status, 200);
 });
 
 test('standalone mode compresses large responses with gzip and sets Vary: Accept-Encoding', async (t) => {

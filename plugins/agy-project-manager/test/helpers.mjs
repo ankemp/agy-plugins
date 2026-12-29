@@ -4,9 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile as execFileCb } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFile = promisify(execFileCb);
+
+export function pathToFileUri(fsPath) {
+  return pathToFileURL(path.resolve(fsPath)).href;
+}
 
 export async function createTestSandbox() {
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-pm-test-'));

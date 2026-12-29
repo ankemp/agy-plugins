@@ -10,7 +10,6 @@ import {
   type ReviewSnapshotDataResponse,
 } from '../api/types';
 import {
-  getAllSnapshotFiles,
   getSelectedPatchKey,
   isPatchKeyActiveInSnapshot,
   pruneCacheByKey,
@@ -689,13 +688,6 @@ describe('snapshot key index helpers', () => {
       explicitWtPatchKey,
     );
     expect(getSelectedPatchKey(snapshot, 'repo:src/missing.ts')).toBeNull();
-
-    // getAllSnapshotFiles continues to return the flattened file list with worktreePath populated.
-    expect(getAllSnapshotFiles(snapshot)).toEqual([
-      mainFile,
-      { ...inheritedWtFile, worktreePath: '/wt/worker-a' },
-      explicitWtFile,
-    ]);
   });
 
   it('preserves first-match behavior in getSelectedPatchKey when duplicate selection keys exist', () => {

@@ -18,7 +18,7 @@ Excluded by design: `agy-atlassian` (internal/proprietary), `agy-plan-exec` (pur
 - `@agy/plugin-utils` — atomic file/JSON writes, advisory file locks, `file://` URI decoding, git repo root canonicalization, SHA-256 keys, and path containment checks.
 - `@agy/sidecar-server` — `sidecar_sdk` env detection, ESM direct-execution guard, bounded body reader, MIME lookup, constant-time token check, mock `/preload.js`, gzip responses, HTTP router attachment, and SSE stream helpers.
 - `@agy/sidecar-ui` — canonical 20-token `--ui-*` Hub CSS (`tokens.css`), luminance-based `syncScheme()` / `observeHostTheme()`, and `createSidecarClient()`.
-- `@agy/mcp-app` — `APP_MIME_TYPE`, `APP_ONLY_META`, `createEntrypointMeta()`, `registerSingleFileUiResource()`, and `connectInMemoryMcpPair()`.
+- `@agy/mcp-app` — `APP_MIME_TYPE`, `APP_ONLY_META`, `createEntrypointMeta()`, and `registerSingleFileUiResource()`.
 
 ## Build Outputs
 

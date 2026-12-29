@@ -67,7 +67,7 @@ describe('createMockPreloadScript', () => {
 });
 
 describe('isTokenValid', () => {
-  it('rejects requests when expected token is empty', () => {
+  it('fails closed when expected token is empty', () => {
     const req = { headers: {} };
     const url = new URL('http://127.0.0.1:4810/api/state');
     assert.equal(isTokenValid(req, url, ''), false);

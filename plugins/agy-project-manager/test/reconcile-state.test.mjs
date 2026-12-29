@@ -19,10 +19,10 @@ import {
   cleanupCruft,
   purgeArchivedConversations,
 } from '../src/core/operations.mjs';
-import { pathToFileUri } from '../src/core/paths.mjs';
 import {
   createTestSandbox,
   createGitRepoWithWorktree,
+  pathToFileUri,
   writeProjectJson,
   createConversationDb,
   writeAnnotationPbtxt,

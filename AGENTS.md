@@ -15,7 +15,7 @@ All code is Node ESM (`"type": "module"`, Node `>=22.20.0`). `pnpm` workspaces o
   - `@agy/plugin-utils` — atomic file/JSON writes, advisory locks, `file://` URI decoding, git repo root canonicalization, SHA-256 keys, and path containment checks.
   - `@agy/sidecar-server` — `sidecar_sdk` env detection, direct-execution guard, bounded body reader, MIME lookup, constant-time token check, mock `/preload.js`, gzip responses, HTTP router attachment, and SSE helpers.
   - `@agy/sidecar-ui` — canonical 20-token `--ui-*` Hub CSS ([`packages/sidecar-ui/src/tokens.css`](packages/sidecar-ui/src/tokens.css)), luminance-based `syncScheme()` / `observeHostTheme()`, and `createSidecarClient()` ([`packages/sidecar-ui/src/client.mjs`](packages/sidecar-ui/src/client.mjs)).
-  - `@agy/mcp-app` — `APP_MIME_TYPE`, `APP_ONLY_META`, `createEntrypointMeta()`, `registerSingleFileUiResource()`, and `connectInMemoryMcpPair()`.
+  - `@agy/mcp-app` — `APP_MIME_TYPE`, `APP_ONLY_META`, `createEntrypointMeta()`, and `registerSingleFileUiResource()`.
 - **`plugins/*` (shippable plugins & UI surfaces):**
   - `agy-todo` — `AUX_PANE` sidecar + stdio MCP server + `/todo` skill.
   - `agy-review-board` — `AUX_PANE` launcher + standalone full-width React/Vite diff SPA (`/review`) + `Stop` hook.

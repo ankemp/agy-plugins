@@ -3,14 +3,11 @@ import assert from 'node:assert/strict';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createTestSandbox, writeProjectJson } from './helpers.mjs';
+import { createTestSandbox, pathToFileUri, writeProjectJson } from './helpers.mjs';
 import {
   fileUriToPath,
-  pathToFileUri,
   tryRealpath,
   resolveRealOrResolved,
-  isPathContained,
-  assertSafeContainedPath,
   isPathContainedAsync,
   assertSafeContainedPathAsync,
 } from '../src/core/paths.mjs';
@@ -23,33 +20,6 @@ import {
   listAllReferencedWorktreePaths,
   atomicUpdateProjectEnvironments,
 } from '../src/core/projects-store.mjs';
-
-test('assertSafeContainedPath allows nested path and rejects traversal, root itself, and symlink escape', async () => {
-  const sb = await createTestSandbox();
-  try {
-    const inside = path.join(sb.worktreesDir, 'repo', 'env1');
-    await fs.mkdir(inside, { recursive: true });
-    assert.equal(isPathContained(inside, sb.worktreesDir), true);
-    assert.throws(() => assertSafeContainedPath(sb.worktreesDir, sb.worktreesDir), {
-      code: 'PATH_OUTSIDE_ROOT',
-    });
-    assert.throws(
-      () => assertSafeContainedPath(path.join(sb.worktreesDir, '..', 'repos'), sb.worktreesDir),
-      { code: 'PATH_OUTSIDE_ROOT' },
-    );
-
-    const outside = path.join(sb.rootDir, 'outside-secret');
-    await fs.mkdir(outside, { recursive: true });
-    const escapeLink = path.join(sb.worktreesDir, 'escape-link');
-    await fs.symlink(outside, escapeLink);
-    assert.equal(isPathContained(escapeLink, sb.worktreesDir), false);
-    assert.throws(() => assertSafeContainedPath(escapeLink, sb.worktreesDir), {
-      code: 'PATH_OUTSIDE_ROOT',
-    });
-  } finally {
-    await sb.cleanup();
-  }
-});
 
 test('listUserProjects excludes sidecar, default-cli-project, outside-of-project, and .bak files; parses multi-repo & non-git resources', async () => {
   const sb = await createTestSandbox();
@@ -211,7 +181,7 @@ test('tryRealpath and resolveRealOrResolved resolve symlinks and handle missing/
   }
 });
 
-test('sync and async containment helpers enforce identical security invariants and rootRealpath semantics', async () => {
+test('async containment helpers enforce security invariants and rootRealpath semantics', async () => {
   const sb = await createTestSandbox();
   try {
     const worktreesReal = await fs.realpath(sb.worktreesDir);
@@ -221,18 +191,11 @@ test('sync and async containment helpers enforce identical security invariants a
     await fs.mkdir(inside, { recursive: true });
     const insideReal = await fs.realpath(inside);
 
-    assert.equal(isPathContained(inside, sb.worktreesDir), true);
-    assert.equal(assertSafeContainedPath(inside, sb.worktreesDir), insideReal);
     assert.equal(await isPathContainedAsync(inside, sb.worktreesDir), true);
     assert.equal(await assertSafeContainedPathAsync(inside, sb.worktreesDir), insideReal);
 
     // 2. Root-self rejection
-    assert.equal(isPathContained(sb.worktreesDir, sb.worktreesDir), false);
     assert.equal(await isPathContainedAsync(sb.worktreesDir, sb.worktreesDir), false);
-    assert.throws(() => assertSafeContainedPath(sb.worktreesDir, sb.worktreesDir), {
-      code: 'PATH_OUTSIDE_ROOT',
-      message: `Path is outside containment root: ${sb.worktreesDir}`,
-    });
     await assert.rejects(() => assertSafeContainedPathAsync(sb.worktreesDir, sb.worktreesDir), {
       code: 'PATH_OUTSIDE_ROOT',
       message: `Path is outside containment root: ${sb.worktreesDir}`,
@@ -240,12 +203,7 @@ test('sync and async containment helpers enforce identical security invariants a
 
     // 3. Traversal rejection
     const traversal = path.join(sb.worktreesDir, '..', 'repos');
-    assert.equal(isPathContained(traversal, sb.worktreesDir), false);
     assert.equal(await isPathContainedAsync(traversal, sb.worktreesDir), false);
-    assert.throws(() => assertSafeContainedPath(traversal, sb.worktreesDir), {
-      code: 'PATH_OUTSIDE_ROOT',
-      message: `Path is outside containment root: ${traversal}`,
-    });
     await assert.rejects(() => assertSafeContainedPathAsync(traversal, sb.worktreesDir), {
       code: 'PATH_OUTSIDE_ROOT',
       message: `Path is outside containment root: ${traversal}`,
@@ -255,11 +213,7 @@ test('sync and async containment helpers enforce identical security invariants a
     const siblingRoot = `${sb.worktreesDir}-other`;
     const siblingChild = path.join(siblingRoot, 'repo', 'env1');
     await fs.mkdir(siblingChild, { recursive: true });
-    assert.equal(isPathContained(siblingChild, sb.worktreesDir), false);
     assert.equal(await isPathContainedAsync(siblingChild, sb.worktreesDir), false);
-    assert.throws(() => assertSafeContainedPath(siblingChild, sb.worktreesDir), {
-      code: 'PATH_OUTSIDE_ROOT',
-    });
     await assert.rejects(() => assertSafeContainedPathAsync(siblingChild, sb.worktreesDir), {
       code: 'PATH_OUTSIDE_ROOT',
     });
@@ -271,9 +225,7 @@ test('sync and async containment helpers enforce identical security invariants a
     await fs.symlink(outside, escapeLink);
     const escapeNested = path.join(escapeLink, 'missing-child');
 
-    assert.equal(isPathContained(escapeLink, sb.worktreesDir), false);
     assert.equal(await isPathContainedAsync(escapeLink, sb.worktreesDir), false);
-    assert.equal(isPathContained(escapeNested, sb.worktreesDir), false);
     assert.equal(await isPathContainedAsync(escapeNested, sb.worktreesDir), false);
     await assert.rejects(() => assertSafeContainedPathAsync(escapeLink, sb.worktreesDir), {
       code: 'PATH_OUTSIDE_ROOT',
@@ -287,13 +239,8 @@ test('sync and async containment helpers enforce identical security invariants a
     await fs.symlink(path.join(outside, 'does-not-exist'), danglingLink);
     const underDangling = path.join(danglingLink, 'leaf');
 
-    assert.equal(isPathContained(danglingLink, sb.worktreesDir), false);
     assert.equal(await isPathContainedAsync(danglingLink, sb.worktreesDir), false);
-    assert.equal(isPathContained(underDangling, sb.worktreesDir), false);
     assert.equal(await isPathContainedAsync(underDangling, sb.worktreesDir), false);
-    assert.throws(() => assertSafeContainedPath(danglingLink, sb.worktreesDir), {
-      code: 'PATH_OUTSIDE_ROOT',
-    });
     await assert.rejects(() => assertSafeContainedPathAsync(danglingLink, sb.worktreesDir), {
       code: 'PATH_OUTSIDE_ROOT',
     });
@@ -304,8 +251,6 @@ test('sync and async containment helpers enforce identical security invariants a
     // 7. Missing-ancestor containment (deep non-existent leaf under existing contained dir)
     const missingLeaf = path.join(inside, 'future-a', 'future-b');
     const expectedMissingLeaf = path.join(insideReal, 'future-a', 'future-b');
-    assert.equal(isPathContained(missingLeaf, sb.worktreesDir), true);
-    assert.equal(assertSafeContainedPath(missingLeaf, sb.worktreesDir), expectedMissingLeaf);
     assert.equal(await isPathContainedAsync(missingLeaf, sb.worktreesDir), true);
     assert.equal(
       await assertSafeContainedPathAsync(missingLeaf, sb.worktreesDir),
@@ -315,18 +260,12 @@ test('sync and async containment helpers enforce identical security invariants a
     // 8. Missing root fails closed
     const missingRoot = path.join(sb.rootDir, 'missing-root');
     const underMissingRoot = path.join(missingRoot, 'child');
-    assert.equal(isPathContained(underMissingRoot, missingRoot), false);
     assert.equal(await isPathContainedAsync(underMissingRoot, missingRoot), false);
     await assert.rejects(() => assertSafeContainedPathAsync(underMissingRoot, missingRoot), {
       code: 'PATH_OUTSIDE_ROOT',
     });
 
     // 9. Pre-resolved rootRealpath handling (valid, trailing slash, and null/empty fail-closed)
-    assert.equal(isPathContained(inside, sb.worktreesDir, { rootRealpath: worktreesReal }), true);
-    assert.equal(
-      assertSafeContainedPath(inside, sb.worktreesDir, { rootRealpath: worktreesReal }),
-      insideReal,
-    );
     assert.equal(
       await isPathContainedAsync(inside, sb.worktreesDir, { rootRealpath: worktreesReal }),
       true,
@@ -349,7 +288,7 @@ test('sync and async containment helpers enforce identical security invariants a
       await isPathContainedAsync(inside, sb.worktreesDir, { rootRealpath: null }),
       false,
     );
-    assert.equal(isPathContained(inside, sb.worktreesDir, { rootRealpath: '' }), false);
+    assert.equal(await isPathContainedAsync(inside, sb.worktreesDir, { rootRealpath: '' }), false);
     await assert.rejects(
       () => assertSafeContainedPathAsync(inside, sb.worktreesDir, { rootRealpath: null }),
       { code: 'PATH_OUTSIDE_ROOT' },
@@ -359,14 +298,13 @@ test('sync and async containment helpers enforce identical security invariants a
   }
 });
 
-test('assertSafeContainedPath resolves targetPath once and async callers trigger zero realpathSync/lstatSync calls', async (t) => {
+test('assertSafeContainedPathAsync resolves targetPath once and async callers trigger zero realpathSync/lstatSync calls', async (t) => {
   const sb = await createTestSandbox();
   try {
     const worktreesReal = await fs.realpath(sb.worktreesDir);
     const wtDir = path.join(sb.worktreesDir, 'repo', 'env1');
     await fs.mkdir(wtDir, { recursive: true });
 
-    // Verify sync assertSafeContainedPath resolves target only once when rootRealpath is supplied
     let realpathSyncCalls = 0;
     let lstatSyncCalls = 0;
     const origRealpathSync = fsSync.realpathSync;
@@ -383,10 +321,6 @@ test('assertSafeContainedPath resolves targetPath once and async callers trigger
       lstatSyncCalls += 1;
       return origLstatSync.apply(this, args);
     };
-
-    assertSafeContainedPath(wtDir, sb.worktreesDir, { rootRealpath: worktreesReal });
-    assert.equal(realpathSyncCalls, 1, 'sync assertSafeContainedPath should resolve target once');
-    assert.equal(lstatSyncCalls, 0);
 
     // Verify async assertSafeContainedPathAsync resolves target only once when rootRealpath is supplied
     let realpathAsyncCalls = 0;
