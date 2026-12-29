@@ -25,11 +25,11 @@
     {
       "name": "agy-review-board",
       "source": {
-        "url": "https://github.com/ankemp/agy-plugins/releases/download/agy-review-board-v0.5.0/agy-review-board-v0.5.0.zip",
-        "sha256": "c8ed96b677d2561c05fec61bcee0193646a557b0061fa50f8328e64493dd7fd7"
+        "url": "https://github.com/ankemp/agy-plugins/releases/download/agy-review-board-v0.5.1/agy-review-board-v0.5.1.zip",
+        "sha256": "a5e25397902c809116c198387d8c765aa7141480a072433fe09fdf493aea2855"
       },
       "description": "Plan- and Swarm-aware local code review board with a compact AUX_PANE launcher and a full-width browser diff workspace.",
-      "version": "0.5.0"
+      "version": "0.5.1"
     }
   ]
 }
