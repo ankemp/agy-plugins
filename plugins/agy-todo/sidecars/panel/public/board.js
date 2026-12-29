@@ -547,6 +547,7 @@
       modalEl.setAttribute('role', 'dialog');
       modalEl.setAttribute('aria-modal', 'true');
       modalEl.setAttribute('aria-labelledby', titleId);
+      modalEl.setAttribute('tabindex', '-1');
 
       // Header
       const headerEl = makeEl(doc, 'div', 'kanban-modal-header');
@@ -649,6 +650,13 @@
       }
 
       function onKeyDown(event) {
+        if (event && event.key === 'Tab') {
+          const modalHelpers = getHelpers();
+          if (modalHelpers && typeof modalHelpers.trapModalFocus === 'function') {
+            modalHelpers.trapModalFocus(modalEl, event, doc);
+          }
+          return;
+        }
         if (event && event.key === 'Escape') {
           if (saving) {
             return;
@@ -761,6 +769,10 @@
           editor = null;
           fallbackEl.hidden = false;
         }
+      }
+
+      if (typeof titleInput.focus === 'function') {
+        titleInput.focus();
       }
     }
 

@@ -16,6 +16,7 @@
     haveFilesListChanged,
     scratchpadRenderSignature,
     filePathToUri,
+    trapModalFocus,
   } = window.AGYTodoHelpers;
 
   const sidecarUi = window.AGYSidecarUI;
@@ -1044,6 +1045,7 @@
     modalEl.setAttribute('role', 'dialog');
     modalEl.setAttribute('aria-modal', 'true');
     modalEl.setAttribute('aria-labelledby', 'export-modal-title');
+    modalEl.setAttribute('tabindex', '-1');
 
     const headerEl = document.createElement('div');
     headerEl.className = 'kanban-modal-header';
@@ -1097,6 +1099,12 @@
 
     let closed = false;
     function onKeyDown(event) {
+      if (event && event.key === 'Tab') {
+        if (typeof trapModalFocus === 'function') {
+          trapModalFocus(modalEl, event, document);
+        }
+        return;
+      }
       if (event && event.key === 'Escape') {
         if (typeof event.preventDefault === 'function') {
           event.preventDefault();
@@ -1191,6 +1199,12 @@
     filesTabGlobalEl.classList.toggle('is-active', !isProject);
     filesTabGlobalEl.setAttribute('aria-selected', isProject ? 'false' : 'true');
     filesTabGlobalEl.setAttribute('tabindex', isProject ? '-1' : '0');
+    if (filesListEl) {
+      filesListEl.setAttribute(
+        'aria-labelledby',
+        isProject ? 'files-tab-project' : 'files-tab-global',
+      );
+    }
   }
 
   function selectFilesScope(scope, { moveFocus = false } = {}) {
@@ -1469,6 +1483,7 @@
           }
           if (nextIndex !== null) {
             event.preventDefault();
+            event.stopPropagation();
             items[nextIndex].focus();
           }
         });
@@ -1514,13 +1529,21 @@
     renderNotes({ resetHistory });
   }
 
-  function closeLinkForm() {
+  function closeLinkForm({ restoreFocus = false } = {}) {
     linkFormEl.hidden = true;
     toggleLinkFormBtnEl.setAttribute('aria-expanded', 'false');
     linkLabelInputEl.value = '';
     linkUrlInputEl.value = '';
     linkErrorEl.textContent = '';
     linkErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      toggleLinkFormBtnEl &&
+      toggleLinkFormBtnEl.isConnected !== false &&
+      typeof toggleLinkFormBtnEl.focus === 'function'
+    ) {
+      toggleLinkFormBtnEl.focus();
+    }
   }
 
   function openLinkForm() {
@@ -1531,13 +1554,21 @@
     linkLabelInputEl.focus();
   }
 
-  function closeNewFileForm() {
+  function closeNewFileForm({ restoreFocus = false } = {}) {
     fileNewFormEl.hidden = true;
     fileNewBtnEl.setAttribute('aria-expanded', 'false');
     fileNewNameInputEl.value = '';
     fileNewContentInputEl.value = '';
     fileNewErrorEl.textContent = '';
     fileNewErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      fileNewBtnEl &&
+      fileNewBtnEl.isConnected !== false &&
+      typeof fileNewBtnEl.focus === 'function'
+    ) {
+      fileNewBtnEl.focus();
+    }
   }
 
   function openNewFileForm() {
@@ -1550,12 +1581,20 @@
     fileNewNameInputEl.focus();
   }
 
-  function closePathImportForm() {
+  function closePathImportForm({ restoreFocus = false } = {}) {
     filePathFormEl.hidden = true;
     filePathBtnEl.setAttribute('aria-expanded', 'false');
     filePathInputEl.value = '';
     filePathErrorEl.textContent = '';
     filePathErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      filePathBtnEl &&
+      filePathBtnEl.isConnected !== false &&
+      typeof filePathBtnEl.focus === 'function'
+    ) {
+      filePathBtnEl.focus();
+    }
   }
 
   function openPathImportForm() {
@@ -1568,11 +1607,19 @@
     filePathInputEl.focus();
   }
 
-  function closeEditorSettingsPanel() {
+  function closeEditorSettingsPanel({ restoreFocus = false } = {}) {
     editorSettingsPanelEl.hidden = true;
     editorSettingsBtnEl.setAttribute('aria-expanded', 'false');
     editorSettingsErrorEl.textContent = '';
     editorSettingsErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      editorSettingsBtnEl &&
+      editorSettingsBtnEl.isConnected !== false &&
+      typeof editorSettingsBtnEl.focus === 'function'
+    ) {
+      editorSettingsBtnEl.focus();
+    }
   }
 
   function openEditorSettingsPanel() {
@@ -1583,6 +1630,9 @@
     editorSettingsBtnEl.setAttribute('aria-expanded', 'true');
     editorSettingsErrorEl.textContent = '';
     editorSettingsErrorEl.hidden = true;
+    if (editorDefaultSelectEl && typeof editorDefaultSelectEl.focus === 'function') {
+      editorDefaultSelectEl.focus();
+    }
   }
 
   function closeAllFilePanels() {
@@ -2085,13 +2135,14 @@
   });
 
   linkCancelBtnEl.addEventListener('click', () => {
-    closeLinkForm();
+    closeLinkForm({ restoreFocus: true });
   });
 
   linkFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeLinkForm();
+      event.stopPropagation();
+      closeLinkForm({ restoreFocus: true });
     }
   });
 
@@ -2108,7 +2159,7 @@
 
     try {
       await applyMutation((uri) => postJson('/api/links/add', { workspaceUri: uri, label, url }));
-      closeLinkForm();
+      closeLinkForm({ restoreFocus: true });
     } catch (err) {
       linkErrorEl.textContent = err.message || 'Invalid link URL';
       linkErrorEl.hidden = false;
@@ -2326,13 +2377,14 @@
   });
 
   fileNewCancelBtnEl.addEventListener('click', () => {
-    closeNewFileForm();
+    closeNewFileForm({ restoreFocus: true });
   });
 
   fileNewFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeNewFileForm();
+      event.stopPropagation();
+      closeNewFileForm({ restoreFocus: true });
     }
   });
 
@@ -2367,7 +2419,7 @@
         filesList = Array.isArray(res?.files) ? res.files : filesList;
         renderFiles();
       }
-      closeNewFileForm();
+      closeNewFileForm({ restoreFocus: true });
     } catch (err) {
       fileNewErrorEl.textContent = err.message || 'Failed to save file';
       fileNewErrorEl.hidden = false;
@@ -2393,13 +2445,14 @@
   });
 
   filePathCancelBtnEl.addEventListener('click', () => {
-    closePathImportForm();
+    closePathImportForm({ restoreFocus: true });
   });
 
   filePathFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closePathImportForm();
+      event.stopPropagation();
+      closePathImportForm({ restoreFocus: true });
     }
   });
 
@@ -2431,7 +2484,7 @@
         filesList = Array.isArray(res?.files) ? res.files : filesList;
         renderFiles();
       }
-      closePathImportForm();
+      closePathImportForm({ restoreFocus: true });
     } catch (err) {
       filePathErrorEl.textContent = err.message || 'Failed to import file';
       filePathErrorEl.hidden = false;
@@ -2449,7 +2502,8 @@
   editorSettingsPanelEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeEditorSettingsPanel();
+      event.stopPropagation();
+      closeEditorSettingsPanel({ restoreFocus: true });
     }
   });
 
@@ -2532,15 +2586,20 @@
     renderFiles();
   });
 
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && openMenuForFile !== null) {
-      event.preventDefault();
-      const targetFile = openMenuForFile;
-      openMenuForFile = null;
-      renderFiles();
-      restoreOpenMenuFocus(targetFile);
-    }
-  });
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.key === 'Escape' && openMenuForFile !== null) {
+        event.preventDefault();
+        event.stopPropagation();
+        const targetFile = openMenuForFile;
+        openMenuForFile = null;
+        renderFiles();
+        restoreOpenMenuFocus(targetFile);
+      }
+    },
+    true,
+  );
 
   filesListEl.addEventListener('scroll', () => {
     if (openMenuForFile !== null) {

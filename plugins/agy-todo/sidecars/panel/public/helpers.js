@@ -570,6 +570,189 @@
     return 'file:///' + encodedSegments.join('/');
   }
 
+  /**
+   * Collects visible, enabled, keyboard-tabbable descendants inside `container` in DOM order.
+   * Works in both real browser DOMs and lightweight mock DOM trees without relying on
+   * complex CSS selectors.
+   * @param {Element | null | undefined} container
+   * @returns {Array<Element>}
+   */
+  function getFocusableElements(container) {
+    if (!container?.children) {
+      return [];
+    }
+    const view = container.ownerDocument?.defaultView || null;
+    const getComputed =
+      typeof view?.getComputedStyle === 'function'
+        ? (el) => {
+            try {
+              return view.getComputedStyle(el);
+            } catch {
+              return null;
+            }
+          }
+        : null;
+
+    const results = [];
+
+    function getAttr(el, name) {
+      return typeof el.getAttribute === 'function' ? el.getAttribute(name) : null;
+    }
+
+    function hasAttr(el, name) {
+      return typeof el.hasAttribute === 'function'
+        ? el.hasAttribute(name)
+        : getAttr(el, name) !== null;
+    }
+
+    function isSubtreeHiddenOrInert(el) {
+      if (el.hidden === true || hasAttr(el, 'hidden')) {
+        return true;
+      }
+      if (el.inert === true || hasAttr(el, 'inert')) {
+        return true;
+      }
+      if (getAttr(el, 'aria-disabled') === 'true') {
+        return true;
+      }
+      if (el.style?.display === 'none') {
+        return true;
+      }
+      if (getComputed) {
+        const cs = getComputed(el);
+        if (cs?.display === 'none') {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function isElementTabbable(el) {
+      if (el.disabled === true || hasAttr(el, 'disabled')) {
+        return false;
+      }
+      if (el.style?.visibility === 'hidden') {
+        return false;
+      }
+      if (getComputed) {
+        const cs = getComputed(el);
+        if (cs?.visibility === 'hidden') {
+          return false;
+        }
+      }
+
+      const tabIndexAttr = getAttr(el, 'tabindex');
+      if (tabIndexAttr !== null) {
+        const parsed = Number.parseInt(tabIndexAttr, 10);
+        return !Number.isNaN(parsed) && parsed >= 0;
+      }
+
+      const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+      if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') {
+        return true;
+      }
+      if (tag === 'INPUT') {
+        const type = String(el.type || getAttr(el, 'type') || '').toLowerCase();
+        return type !== 'hidden';
+      }
+      if (tag === 'A' || tag === 'AREA') {
+        return hasAttr(el, 'href') || Boolean(el.href);
+      }
+      const contentEditable = getAttr(el, 'contenteditable');
+      if (contentEditable === '' || contentEditable === 'true' || el.isContentEditable === true) {
+        return true;
+      }
+      return false;
+    }
+
+    function walk(node) {
+      const children = node.children;
+      if (!children) {
+        return;
+      }
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (!child || isSubtreeHiddenOrInert(child)) {
+          continue;
+        }
+        if (isElementTabbable(child)) {
+          results.push(child);
+        }
+        walk(child);
+      }
+    }
+
+    walk(container);
+    return results;
+  }
+
+  /**
+   * Handles `Tab` and `Shift+Tab` inside a modal dialog container to keep focus trapped.
+   * When no enabled focusable descendants exist (e.g. while busy), prevents escape and
+   * focuses `container` (which should have `tabindex="-1"`).
+   * @param {Element | null | undefined} container
+   * @param {KeyboardEvent | null | undefined} event
+   * @param {Document | null | undefined} [doc]
+   * @returns {boolean} True when the Tab event was intercepted and handled.
+   */
+  function trapModalFocus(container, event, doc) {
+    if (!container || !event || event.key !== 'Tab') {
+      return false;
+    }
+    const focusables = getFocusableElements(container);
+    const ownerDoc =
+      doc || container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const active = ownerDoc ? ownerDoc.activeElement : null;
+
+    if (focusables.length === 0) {
+      if (typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      if (typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+      }
+      if (typeof container.focus === 'function') {
+        container.focus();
+      }
+      return true;
+    }
+
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const currentIndex = focusables.indexOf(active);
+
+    if (event.shiftKey) {
+      if (currentIndex <= 0) {
+        if (typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        if (typeof event.stopPropagation === 'function') {
+          event.stopPropagation();
+        }
+        if (typeof last.focus === 'function') {
+          last.focus();
+        }
+        return true;
+      }
+      return false;
+    }
+
+    if (currentIndex === -1 || currentIndex === focusables.length - 1) {
+      if (typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      if (typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+      }
+      if (typeof first.focus === 'function') {
+        first.focus();
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   return {
     escapeHtml,
     partitionTodos,
@@ -589,5 +772,7 @@
     haveFilesListChanged,
     scratchpadRenderSignature,
     filePathToUri,
+    getFocusableElements,
+    trapModalFocus,
   };
 });
