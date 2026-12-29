@@ -155,7 +155,7 @@
   height: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.22);
+  background: var(--ui-primary-badge-bg);
   color: var(--ui-primary-fg);
   font-size: var(--text-2xs);
   font-weight: 600;
