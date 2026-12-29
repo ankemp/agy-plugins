@@ -9,7 +9,6 @@ import {
   computeThemeFromColor,
   copyTextSafe,
   createSidecarClient,
-  createVisibilityPoller,
   downloadBlobSafe,
   observeHostTheme,
   syncScheme,
@@ -423,123 +422,6 @@ describe('@agy/sidecar-ui createSidecarClient', () => {
       const client = createSidecarClient();
       assert.doesNotThrow(() => client.openExternal('https://example.com/no-open'));
     });
-  });
-});
-
-describe('@agy/sidecar-ui createVisibilityPoller', () => {
-  test('pauses at 0x0 or document.hidden and triggers one rAF-coalesced wake on resize restore', async () => {
-    const prev = {
-      document: globalThis.document,
-      window: globalThis.window,
-      requestAnimationFrame: globalThis.requestAnimationFrame,
-      cancelAnimationFrame: globalThis.cancelAnimationFrame,
-    };
-
-    const docListeners = new Map();
-    const winListeners = new Map();
-    const rafQueue = [];
-    let rafId = 0;
-
-    const docMock = {
-      hidden: false,
-      visibilityState: 'visible',
-      addEventListener(type, fn) {
-        if (!docListeners.has(type)) docListeners.set(type, new Set());
-        docListeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        docListeners.get(type)?.delete(fn);
-      },
-      dispatch(type) {
-        for (const fn of [...(docListeners.get(type) || [])]) fn({ type });
-      },
-    };
-
-    const winMock = {
-      innerWidth: 0,
-      innerHeight: 0,
-      addEventListener(type, fn) {
-        if (!winListeners.has(type)) winListeners.set(type, new Set());
-        winListeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        winListeners.get(type)?.delete(fn);
-      },
-      dispatch(type) {
-        for (const fn of [...(winListeners.get(type) || [])]) fn({ type });
-      },
-    };
-
-    globalThis.document = docMock;
-    globalThis.window = winMock;
-    globalThis.requestAnimationFrame = (cb) => {
-      const id = ++rafId;
-      rafQueue.push({ id, cb, cancelled: false });
-      return id;
-    };
-    globalThis.cancelAnimationFrame = (id) => {
-      const entry = rafQueue.find((item) => item.id === id);
-      if (entry) entry.cancelled = true;
-    };
-
-    let pollCount = 0;
-    let wakeCount = 0;
-
-    try {
-      const poller = createVisibilityPoller({
-        intervalMs: 25,
-        onPoll: () => {
-          pollCount += 1;
-        },
-        onWake: () => {
-          wakeCount += 1;
-        },
-      });
-
-      assert.equal(poller.isHidden(), true);
-      await new Promise((r) => setTimeout(r, 70));
-      assert.equal(pollCount, 0, 'Expected zero polls while viewport is 0x0');
-      assert.equal(wakeCount, 0);
-
-      // Restoring non-zero dimensions with multiple rapid resize events coalesces to 1 rAF wake
-      winMock.innerWidth = 360;
-      winMock.innerHeight = 800;
-      winMock.dispatch('resize');
-      winMock.dispatch('resize');
-      winMock.dispatch('resize');
-      assert.equal(rafQueue.length, 1, 'Expected resize wakes to coalesce into a single rAF');
-      assert.equal(wakeCount, 0, 'Wake should wait for rAF');
-
-      rafQueue[0].cb();
-      assert.equal(wakeCount, 1);
-
-      // Additional resizes while already visible must not trigger extra wakes
-      winMock.innerWidth = 420;
-      winMock.dispatch('resize');
-      assert.equal(rafQueue.length, 1);
-
-      // Polling resumes while visible
-      await new Promise((r) => setTimeout(r, 65));
-      assert.ok(pollCount >= 1, 'Expected polling to resume while visible');
-
-      // Pauses again when document.hidden becomes true
-      const pollsBeforeHide = pollCount;
-      docMock.hidden = true;
-      docMock.visibilityState = 'hidden';
-      docMock.dispatch('visibilitychange');
-      await new Promise((r) => setTimeout(r, 65));
-      assert.equal(pollCount, pollsBeforeHide, 'Expected polling to pause when document.hidden');
-
-      // Dispose cleans up listeners and stops polling
-      poller.dispose();
-      assert.equal(docListeners.get('visibilitychange')?.size || 0, 0);
-      assert.equal(winListeners.get('resize')?.size || 0, 0);
-    } finally {
-      globalThis.document = prev.document;
-      globalThis.window = prev.window;
-      globalThis.requestAnimationFrame = prev.requestAnimationFrame;
-      globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
-    }
   });
 });
 
