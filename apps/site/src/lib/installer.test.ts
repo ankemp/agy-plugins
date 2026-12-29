@@ -33,7 +33,7 @@ const sampleCatalog: AgyCatalog = {
       archiveName: 'agy-review-board-v0.5.0.zip',
       installCommand:
         'curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- agy-review-board',
-      logoDataUri: 'data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E',
+      logoUrl: '/agy-plugins/assets/logo.png',
       author: 'ankemp',
       suggestedPrompts: [],
     },
@@ -48,7 +48,7 @@ const sampleCatalog: AgyCatalog = {
       archiveName: 'agy-todo-v1.1.0.zip',
       installCommand:
         'curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- agy-todo',
-      logoDataUri: 'data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E',
+      logoUrl: '/agy-plugins/assets/logo.png',
       author: 'ankemp',
       suggestedPrompts: [],
     },
@@ -63,7 +63,7 @@ const sampleCatalog: AgyCatalog = {
       archiveName: 'agy-project-manager-v0.3.0.zip',
       installCommand:
         'curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- agy-project-manager',
-      logoDataUri: 'data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E',
+      logoUrl: '/agy-plugins/assets/logo.png',
       author: 'ankemp',
       suggestedPrompts: [],
     },

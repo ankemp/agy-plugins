@@ -17,7 +17,7 @@ function makePlugin(
     sha256,
     archiveName,
     installCommand: `curl -fsSL https://ankemp.github.io/agy-plugins/install.sh | bash -s -- ${overrides.name}`,
-    logoDataUri: `data:image/svg+xml;charset=utf-8,%3Csvg%20data-name%3D%22${overrides.name}%22%3E%3C%2Fsvg%3E`,
+    logoUrl: `/agy-plugins/assets/${overrides.name}-logo.png`,
     author: 'ankemp',
     suggestedPrompts: ['Open workspace'],
     ...overrides,
@@ -157,7 +157,7 @@ describe('renderPage', () => {
 
       const plugin = sampleCatalog.plugins.find((entry) => entry.name === item.name)!;
       const logoImg = section?.querySelector<HTMLImageElement>('img.plugin-logo');
-      expect(logoImg?.getAttribute('src')).toBe(plugin.logoDataUri);
+      expect(logoImg?.getAttribute('src')).toBe(plugin.logoUrl);
 
       const screenshot = section?.querySelector<HTMLImageElement>('img[data-screenshot-plugin]');
       expect(screenshot?.getAttribute('data-screenshot-plugin')).toBe(item.name);

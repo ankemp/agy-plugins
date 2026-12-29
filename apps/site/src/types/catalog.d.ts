@@ -7,7 +7,7 @@ interface CatalogPlugin {
   sha256: string;
   archiveName: string;
   installCommand: string;
-  logoDataUri: string;
+  logoUrl: string;
   author: string;
   suggestedPrompts: string[];
 }

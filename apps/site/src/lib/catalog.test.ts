@@ -21,7 +21,7 @@ function makePlugin(name: string, overrides: Partial<CatalogPlugin> = {}): Catal
     sha256: SAMPLE_SHA,
     archiveName: `${name}-v1.1.0.zip`,
     installCommand: `precomputed ${name}`,
-    logoDataUri: 'data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E',
+    logoUrl: `/agy-plugins/assets/${name}-logo.png`,
     author: 'ankemp',
     suggestedPrompts: [],
     ...overrides,

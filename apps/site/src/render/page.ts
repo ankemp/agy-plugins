@@ -188,7 +188,7 @@ function renderPluginSection(
             <div class="plugin-heading-lockup">
               <img
                 class="plugin-logo"
-                src="${escapeHtml(plugin.logoDataUri)}"
+                src="${escapeHtml(plugin.logoUrl)}"
                 width="56"
                 height="56"
                 alt=""
@@ -296,7 +296,7 @@ function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): strin
             <div class="table-plugin-cell">
               <img
                 class="table-logo"
-                src="${escapeHtml(plugin.logoDataUri)}"
+                src="${escapeHtml(plugin.logoUrl)}"
                 width="28"
                 height="28"
                 alt=""
@@ -362,6 +362,10 @@ export function renderPage(
   const installRowsHtml = renderInstallTableRows(orderedPlugins);
 
   const brandBase = escapeHtml(baseUrl);
+  const logoUrlByName = new Map(orderedPlugins.map((plugin) => [plugin.name, plugin.logoUrl]));
+  const reviewBoardLogoUrl = escapeHtml(logoUrlByName.get('agy-review-board') ?? '');
+  const todoLogoUrl = escapeHtml(logoUrlByName.get('agy-todo') ?? '');
+  const projectManagerLogoUrl = escapeHtml(logoUrlByName.get('agy-project-manager') ?? '');
 
   return `
     <div class="site-shell">
@@ -456,7 +460,7 @@ export function renderPage(
                   data-parallax-pointer="12"
                 >
                   <img
-                    src="${brandBase}brand/agy-review-board.webp"
+                    src="${reviewBoardLogoUrl}"
                     width="512"
                     height="512"
                     alt="AGY Review Board dual-screen diff slate"
@@ -486,7 +490,7 @@ export function renderPage(
                   data-parallax-pointer="17"
                 >
                   <img
-                    src="${brandBase}brand/agy-todo.webp"
+                    src="${todoLogoUrl}"
                     width="512"
                     height="512"
                     alt="AGY Todo floating mission clipboard"
@@ -502,7 +506,7 @@ export function renderPage(
                   data-parallax-pointer="19"
                 >
                   <img
-                    src="${brandBase}brand/agy-project-manager.webp"
+                    src="${projectManagerLogoUrl}"
                     width="512"
                     height="512"
                     alt="AGY Project Manager folder cargo pod"
