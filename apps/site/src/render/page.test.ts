@@ -356,4 +356,44 @@ describe('renderPage', () => {
       );
     }
   });
+
+  it('normalizes missing trailing slash on baseUrl for hero and brand assets', () => {
+    const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins', 'light'));
+    const brandMark = doc.querySelector<HTMLImageElement>('.brand-mark');
+    expect(brandMark?.getAttribute('src')).toBe('/agy-plugins/brand/astro-plug.webp');
+
+    const farLayer = doc.querySelector<HTMLImageElement>('.parallax-far');
+    expect(farLayer?.getAttribute('src')).toBe('/agy-plugins/parallax/hero-bay-far.webp');
+
+    const mascot = doc.querySelector<HTMLImageElement>('.orbit-mascot img');
+    expect(mascot?.getAttribute('src')).toBe('/agy-plugins/brand/astro-plug.webp');
+
+    const nearLayer = doc.querySelector<HTMLImageElement>('.parallax-near');
+    expect(nearLayer?.getAttribute('src')).toBe('/agy-plugins/parallax/hero-bay-near.webp');
+  });
+
+  it('renders accessible hero-kit group and calibrated parallax attributes', () => {
+    const doc = parseHtml(renderPage(sampleCatalog, '/agy-plugins/', 'light'));
+
+    const heroKit = doc.querySelector('.hero-kit');
+    expect(heroKit?.getAttribute('role')).toBe('group');
+    expect(heroKit?.getAttribute('aria-label')).toBe('Included plugins');
+
+    const farLayer = doc.querySelector('.parallax-far');
+    expect(farLayer?.getAttribute('data-parallax-scale')).toBe('1.14');
+    expect(farLayer?.getAttribute('data-parallax-scroll')).toBe('0.06');
+
+    const nearLayer = doc.querySelector('.parallax-near');
+    expect(nearLayer?.getAttribute('width')).toBe('3840');
+    expect(nearLayer?.getAttribute('height')).toBe('2160');
+    expect(nearLayer?.getAttribute('data-parallax-scroll')).toBe('-0.22');
+
+    const nearScroll = Number(nearLayer?.getAttribute('data-parallax-scroll'));
+    const orbitLayers = Array.from(doc.querySelectorAll('.hero-kit [data-parallax-layer]'));
+    expect(orbitLayers.length).toBe(4);
+    for (const el of orbitLayers) {
+      const scroll = Number(el.getAttribute('data-parallax-scroll'));
+      expect(Math.abs(nearScroll)).toBeGreaterThan(Math.abs(scroll));
+    }
+  });
 });

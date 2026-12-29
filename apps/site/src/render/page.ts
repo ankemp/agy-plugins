@@ -333,6 +333,66 @@ function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): strin
     .join('');
 }
 
+interface HeroGadgetConfig {
+  pluginName: string;
+  className: string;
+  href: string;
+  ariaLabel: string;
+  alt: string;
+  scroll: string;
+  pointer: string;
+}
+
+const HERO_GADGET_CONFIG: Record<string, HeroGadgetConfig> = {
+  'agy-review-board': {
+    pluginName: 'agy-review-board',
+    className: 'orbit-review-board',
+    href: '#review-board',
+    ariaLabel: 'Jump to AGY Review Board',
+    alt: 'AGY Review Board dual-screen diff slate',
+    scroll: '-0.09',
+    pointer: '11',
+  },
+  'agy-todo': {
+    pluginName: 'agy-todo',
+    className: 'orbit-todo',
+    href: '#todo',
+    ariaLabel: 'Jump to AGY Todo',
+    alt: 'AGY Todo floating mission clipboard',
+    scroll: '-0.13',
+    pointer: '16',
+  },
+  'agy-project-manager': {
+    pluginName: 'agy-project-manager',
+    className: 'orbit-project-manager',
+    href: '#project-manager',
+    ariaLabel: 'Jump to AGY Project Manager',
+    alt: 'AGY Project Manager folder cargo pod',
+    scroll: '-0.15',
+    pointer: '18',
+  },
+};
+
+function renderHeroGadget(plugin: CatalogPlugin | undefined, config: HeroGadgetConfig): string {
+  const logoUrl = escapeHtml(plugin?.logoUrl ?? '');
+  return `
+                <a
+                  class="orbit-gadget ${config.className}"
+                  href="${config.href}"
+                  aria-label="${config.ariaLabel}"
+                  data-parallax-layer
+                  data-parallax-scroll="${config.scroll}"
+                  data-parallax-pointer="${config.pointer}"
+                >
+                  <img
+                    src="${logoUrl}"
+                    width="512"
+                    height="512"
+                    alt="${config.alt}"
+                  />
+                </a>`;
+}
+
 export function renderPage(
   catalog: AgyCatalog,
   baseUrl: string,
@@ -361,11 +421,18 @@ export function renderPage(
     .join('');
   const installRowsHtml = renderInstallTableRows(orderedPlugins);
 
-  const brandBase = escapeHtml(baseUrl);
-  const logoUrlByName = new Map(orderedPlugins.map((plugin) => [plugin.name, plugin.logoUrl]));
-  const reviewBoardLogoUrl = escapeHtml(logoUrlByName.get('agy-review-board') ?? '');
-  const todoLogoUrl = escapeHtml(logoUrlByName.get('agy-todo') ?? '');
-  const projectManagerLogoUrl = escapeHtml(logoUrlByName.get('agy-project-manager') ?? '');
+  const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+  const brandBase = escapeHtml(normalizedBase);
+  const pluginByName = new Map(orderedPlugins.map((plugin) => [plugin.name, plugin]));
+  const reviewBoardGadget = renderHeroGadget(
+    pluginByName.get('agy-review-board'),
+    HERO_GADGET_CONFIG['agy-review-board'],
+  );
+  const todoGadget = renderHeroGadget(pluginByName.get('agy-todo'), HERO_GADGET_CONFIG['agy-todo']);
+  const projectManagerGadget = renderHeroGadget(
+    pluginByName.get('agy-project-manager'),
+    HERO_GADGET_CONFIG['agy-project-manager'],
+  );
 
   return `
     <div class="site-shell">
@@ -428,9 +495,9 @@ export function renderPage(
               alt=""
               aria-hidden="true"
               data-parallax-layer
-              data-parallax-scroll="0.14"
+              data-parallax-scroll="0.06"
               data-parallax-pointer="-6"
-              data-parallax-scale="1.08"
+              data-parallax-scale="1.14"
             />
             <div class="hero-horizon-fade" aria-hidden="true"></div>
 
@@ -450,28 +517,14 @@ export function renderPage(
                 </div>
               </div>
 
-              <div class="hero-kit" aria-label="Included plugins">
-                <a
-                  class="orbit-gadget orbit-review-board"
-                  href="#review-board"
-                  aria-label="Jump to AGY Review Board"
-                  data-parallax-layer
-                  data-parallax-scroll="-0.08"
-                  data-parallax-pointer="12"
-                >
-                  <img
-                    src="${reviewBoardLogoUrl}"
-                    width="512"
-                    height="512"
-                    alt="AGY Review Board dual-screen diff slate"
-                  />
-                </a>
+              <div class="hero-kit" role="group" aria-label="Included plugins">
+                ${reviewBoardGadget}
 
                 <div
                   class="orbit-mascot"
                   data-parallax-layer
-                  data-parallax-scroll="-0.1"
-                  data-parallax-pointer="15"
+                  data-parallax-scroll="-0.11"
+                  data-parallax-pointer="14"
                 >
                   <img
                     src="${brandBase}brand/astro-plug.webp"
@@ -481,50 +534,22 @@ export function renderPage(
                   />
                 </div>
 
-                <a
-                  class="orbit-gadget orbit-todo"
-                  href="#todo"
-                  aria-label="Jump to AGY Todo"
-                  data-parallax-layer
-                  data-parallax-scroll="-0.14"
-                  data-parallax-pointer="17"
-                >
-                  <img
-                    src="${todoLogoUrl}"
-                    width="512"
-                    height="512"
-                    alt="AGY Todo floating mission clipboard"
-                  />
-                </a>
+                ${todoGadget}
 
-                <a
-                  class="orbit-gadget orbit-project-manager"
-                  href="#project-manager"
-                  aria-label="Jump to AGY Project Manager"
-                  data-parallax-layer
-                  data-parallax-scroll="-0.18"
-                  data-parallax-pointer="19"
-                >
-                  <img
-                    src="${projectManagerLogoUrl}"
-                    width="512"
-                    height="512"
-                    alt="AGY Project Manager folder cargo pod"
-                  />
-                </a>
+                ${projectManagerGadget}
               </div>
             </div>
 
             <img
               class="parallax-layer parallax-near"
               src="${brandBase}parallax/hero-bay-near.webp"
-              width="1920"
-              height="1080"
+              width="3840"
+              height="2160"
               alt=""
               aria-hidden="true"
               data-parallax-layer
-              data-parallax-scroll="-0.14"
-              data-parallax-pointer="20"
+              data-parallax-scroll="-0.22"
+              data-parallax-pointer="24"
               data-parallax-scale="1.14"
             />
           </div>
