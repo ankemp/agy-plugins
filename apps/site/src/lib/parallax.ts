@@ -3,12 +3,15 @@ const COARSE_POINTER_QUERY = '(pointer: coarse)';
 const DEFAULT_SCROLL_FACTOR = -0.2;
 const DEFAULT_POINTER_FACTOR = 0;
 const DEFAULT_BASE_SCALE = 1;
+const MOBILE_HERO_BREAKPOINT = 820;
+const IMAGE_READY_TIMEOUT_MS = 5000;
 
 interface ParallaxLayerEntry {
   element: HTMLElement;
   scrollFactor: number;
   pointerFactor: number;
   baseScale: number;
+  inHeroKit: boolean;
 }
 
 function parseNumericAttr(value: string | undefined, fallback: number): number {
@@ -48,9 +51,9 @@ function isCoarsePointer(win: Window): boolean {
   return win.matchMedia(COARSE_POINTER_QUERY).matches;
 }
 
-function getForcedProgress(win: Window): number | null {
+export function getForcedProgress(win: Window = window): number | null {
   const raw = readQueryParam(win, 'p');
-  if (raw === null) {
+  if (raw === null || raw.trim() === '') {
     return null;
   }
   const parsed = Number.parseFloat(raw);
@@ -60,13 +63,63 @@ function getForcedProgress(win: Window): number | null {
   return clamp(parsed, 0, 1);
 }
 
+function waitForImage(img: HTMLImageElement, win: Window): Promise<void> {
+  if (img.complete) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      win.clearTimeout(timerId);
+      img.removeEventListener('load', finish);
+      img.removeEventListener('error', finish);
+      resolve();
+    };
+    const timerId = win.setTimeout(finish, IMAGE_READY_TIMEOUT_MS);
+    img.addEventListener('load', finish, { once: true });
+    img.addEventListener('error', finish, { once: true });
+  });
+}
+
+export async function markScreenshotReady(doc: Document, win: Window = window): Promise<void> {
+  if (doc.fonts?.ready) {
+    await doc.fonts.ready;
+  }
+
+  const eagerImages = Array.from(doc.querySelectorAll('img')).filter(
+    (img) => img.getAttribute('loading') !== 'lazy',
+  );
+  if (eagerImages.length > 0) {
+    await Promise.all(eagerImages.map((img) => waitForImage(img, win)));
+  }
+
+  await new Promise<void>((resolve) => {
+    win.requestAnimationFrame(() => {
+      win.requestAnimationFrame(() => resolve());
+    });
+  });
+
+  if (doc.body) {
+    doc.body.id = 'screenshot-ready';
+  }
+}
+
 function applyLayerTransform(
   entry: ParallaxLayerEntry,
   progress: number,
   pointerX: number,
   pointerY: number,
   stageHeight: number,
+  isMobileHero: boolean,
 ): void {
+  if (isMobileHero && entry.inHeroKit) {
+    entry.element.style.transform = '';
+    return;
+  }
   const yScroll = progress * stageHeight * entry.scrollFactor;
   const xPointer = pointerX * entry.pointerFactor;
   const yPointer = pointerY * entry.pointerFactor * 0.65;
@@ -88,7 +141,17 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
     scrollFactor: parseNumericAttr(element.dataset.parallaxScroll, DEFAULT_SCROLL_FACTOR),
     pointerFactor: parseNumericAttr(element.dataset.parallaxPointer, DEFAULT_POINTER_FACTOR),
     baseScale: parseNumericAttr(element.dataset.parallaxScale, DEFAULT_BASE_SCALE),
+    inHeroKit: element.closest('.hero-kit') !== null,
   }));
+
+  let rafId = 0;
+  let pointerTargetX = 0;
+  let pointerTargetY = 0;
+  let pointerCurrentX = 0;
+  let pointerCurrentY = 0;
+  let scrollDirty = true;
+  let lastHeroProgress = -1;
+  let destroyed = false;
 
   const clearTransforms = (): void => {
     for (const layer of layers) {
@@ -97,6 +160,7 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
     for (const el of floatEls) {
       el.style.transform = '';
     }
+    lastHeroProgress = -1;
   };
 
   let reducedMotion = isReducedMotionActive(win);
@@ -104,17 +168,7 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
   const forcedProgress = getForcedProgress(win);
   const disableSmoothing = readQueryParam(win, 'screenshot') === '1' || forcedProgress !== null;
 
-  if (reducedMotion) {
-    clearTransforms();
-    return () => {};
-  }
-
-  let rafId = 0;
-  let pointerTargetX = 0;
-  let pointerTargetY = 0;
-  let pointerCurrentX = 0;
-  let pointerCurrentY = 0;
-  let destroyed = false;
+  const getStageHeight = (): number => Math.max(stage?.offsetHeight || win.innerHeight || 720, 1);
 
   const getProgress = (): number => {
     if (forcedProgress !== null) {
@@ -123,8 +177,7 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
     if (!stage) {
       return 0;
     }
-    const stageHeight = Math.max(stage.offsetHeight || win.innerHeight || 720, 1);
-    return clamp(win.scrollY / stageHeight, 0, 1.25);
+    return clamp(win.scrollY / getStageHeight(), 0, 1.25);
   };
 
   const renderFrame = (): void => {
@@ -138,25 +191,48 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
     pointerCurrentX += (pointerTargetX - pointerCurrentX) * lerp;
     pointerCurrentY += (pointerTargetY - pointerCurrentY) * lerp;
 
-    const progress = getProgress();
-    const stageHeight = Math.max(stage?.offsetHeight || win.innerHeight || 720, 1);
-
-    for (const layer of layers) {
-      applyLayerTransform(layer, progress, pointerCurrentX, pointerCurrentY, stageHeight);
-    }
-
-    const viewportHeight = Math.max(win.innerHeight || 720, 1);
-    for (const el of floatEls) {
-      const rect = el.getBoundingClientRect();
-      const centerOffset = (rect.top + rect.height * 0.5 - viewportHeight * 0.5) / viewportHeight;
-      const shiftY = clamp(centerOffset * -10, -8, 8);
-      el.style.transform = `translate3d(0, ${shiftY.toFixed(2)}px, 0)`;
-    }
-
     const needsMoreLerp =
       !disableSmoothing &&
       (Math.abs(pointerTargetX - pointerCurrentX) > 0.002 ||
         Math.abs(pointerTargetY - pointerCurrentY) > 0.002);
+
+    if (!needsMoreLerp) {
+      pointerCurrentX = pointerTargetX;
+      pointerCurrentY = pointerTargetY;
+    }
+
+    const progress = getProgress();
+    const skipHeroLayers = progress >= 1.25 && lastHeroProgress >= 1.25;
+    if (!skipHeroLayers) {
+      const stageHeight = getStageHeight();
+      const isMobileHero = win.innerWidth <= MOBILE_HERO_BREAKPOINT;
+      for (const layer of layers) {
+        applyLayerTransform(
+          layer,
+          progress,
+          pointerCurrentX,
+          pointerCurrentY,
+          stageHeight,
+          isMobileHero,
+        );
+      }
+      lastHeroProgress = progress;
+    }
+
+    if (scrollDirty) {
+      const viewportHeight = Math.max(win.innerHeight || 720, 1);
+      // Read pass: measure untransformed parent bounds before any transform writes.
+      const shifts = floatEls.map((el) => {
+        const rect = (el.parentElement ?? el).getBoundingClientRect();
+        const centerOffset = (rect.top + rect.height * 0.5 - viewportHeight * 0.5) / viewportHeight;
+        return clamp(centerOffset * -10, -8, 8);
+      });
+      // Write pass: apply all float transforms together.
+      for (let i = 0; i < floatEls.length; i += 1) {
+        floatEls[i].style.transform = `translate3d(0, ${shifts[i].toFixed(2)}px, 0)`;
+      }
+      scrollDirty = false;
+    }
 
     if (needsMoreLerp) {
       rafId = win.requestAnimationFrame(renderFrame);
@@ -175,6 +251,7 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
   };
 
   const onScroll = (): void => {
+    scrollDirty = true;
     schedule();
   };
 
@@ -184,6 +261,8 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
       pointerTargetX = 0;
       pointerTargetY = 0;
     }
+    scrollDirty = true;
+    lastHeroProgress = -1;
     schedule();
   };
 
@@ -204,6 +283,18 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
     schedule();
   };
 
+  const onPageShow = (event: Event): void => {
+    if ((event as PageTransitionEvent).persisted) {
+      pointerTargetX = 0;
+      pointerTargetY = 0;
+      pointerCurrentX = 0;
+      pointerCurrentY = 0;
+      scrollDirty = true;
+      lastHeroProgress = -1;
+      schedule();
+    }
+  };
+
   const motionQuery =
     typeof win.matchMedia === 'function' ? win.matchMedia(REDUCED_MOTION_QUERY) : null;
   const onMotionChange = (event: MediaQueryListEvent): void => {
@@ -215,14 +306,19 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
       }
       clearTransforms();
     } else {
+      scrollDirty = true;
+      lastHeroProgress = -1;
       schedule();
     }
   };
 
+  const docEl = win.document.documentElement;
   win.addEventListener('scroll', onScroll, { passive: true });
   win.addEventListener('resize', onResize, { passive: true });
   win.addEventListener('pointermove', onPointerMove, { passive: true });
-  win.document.addEventListener('pointerleave', onPointerLeave, { passive: true });
+  docEl.addEventListener('pointerleave', onPointerLeave, { passive: true });
+  win.addEventListener('blur', onPointerLeave);
+  win.addEventListener('pageshow', onPageShow);
   if (motionQuery && typeof motionQuery.addEventListener === 'function') {
     motionQuery.addEventListener('change', onMotionChange);
   }
@@ -238,7 +334,9 @@ export function initParallax(root: ParentNode, win: Window = window): () => void
     win.removeEventListener('scroll', onScroll);
     win.removeEventListener('resize', onResize);
     win.removeEventListener('pointermove', onPointerMove);
-    win.document.removeEventListener('pointerleave', onPointerLeave);
+    docEl.removeEventListener('pointerleave', onPointerLeave);
+    win.removeEventListener('blur', onPointerLeave);
+    win.removeEventListener('pageshow', onPageShow);
     if (motionQuery && typeof motionQuery.removeEventListener === 'function') {
       motionQuery.removeEventListener('change', onMotionChange);
     }
