@@ -343,13 +343,13 @@ html.launcher-unfocused .live-dot::after {
   font-size: var(--text-sm);
   font-weight: 600;
   transition:
-    filter 0.12s ease,
+    background-color 0.12s ease,
     opacity 0.12s ease,
     transform 0.08s ease;
 }
 
 .btn-primary:not(:disabled):hover {
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--ui-primary) 90%, #000 10%);
 }
 
 .btn-primary:not(:disabled):active {
