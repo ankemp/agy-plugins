@@ -7,10 +7,13 @@ import { gzip } from 'node:zlib';
 import {
   attachHttpRouter,
   createMockPreloadScript,
+  hasJsonContentType,
   hasSidecarEnv,
+  isAllowedLoopbackRequest,
   isDirectExecution,
   isTokenValid,
   readRequestBody,
+  resolveServerPort,
   sendGzippableResponse,
 } from '@agy/sidecar-server';
 
@@ -281,8 +284,10 @@ export function createApiRoutes(
         if (d.editor !== undefined && typeof d.editor !== 'string') {
           throw new ValidationError('editor must be a string');
         }
-        if (d.customCommand !== undefined && typeof d.customCommand !== 'string') {
-          throw new ValidationError('customCommand must be a string');
+        if (d.customCommand !== undefined) {
+          throw new ValidationError(
+            'customCommand override is not allowed; configure customEditorCommand in settings',
+          );
         }
 
         const filePath = await fileStore.resolveManagedFilePath({
@@ -292,14 +297,14 @@ export function createApiRoutes(
         });
 
         let editor = typeof d.editor === 'string' ? d.editor.trim() : '';
-        let customCommand = typeof d.customCommand === 'string' ? d.customCommand : '';
+        let customCommand = '';
 
-        if (!editor || (editor === 'custom' && !customCommand)) {
+        if (!editor || editor === 'custom') {
           const settings = await fileStore.getSettings();
           if (!editor) {
             editor = settings.defaultEditor;
           }
-          if (!customCommand) {
+          if (editor === 'custom') {
             customCommand = settings.customEditorCommand;
           }
         }
@@ -347,8 +352,10 @@ function sendJson(req, res, statusCode, payload) {
 }
 
 function startStandaloneServer(store, port, fileStore, editorRunner, staticAssets, uiToken = '') {
+  const sessionToken =
+    uiToken || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
   const mockPreloadJs = createMockPreloadScript({
-    token: uiToken,
+    token: sessionToken,
     includeUi: true,
     includeAuth: true,
   });
@@ -364,7 +371,9 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
   const server = createServer();
   attachHttpRouter(server, {
     fallbackHandler: (req, res) => {
-      const url = new URL(req.url || '/', `http://${BIND_HOST}`);
+      const addr = server.address();
+      const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+      const url = new URL(req.url || '/', `http://${BIND_HOST}:${boundPort}`);
       const method = (req.method || 'GET').toUpperCase();
       if (method === 'GET' && url.pathname === '/preload.js') {
         sendGzippableResponse(req, res, {
@@ -372,6 +381,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
           headers: {
             'Content-Type': 'application/javascript; charset=utf-8',
             'Cache-Control': 'no-store',
+            'Cross-Origin-Resource-Policy': 'same-origin',
           },
           body: mockPreloadJs,
         });
@@ -381,10 +391,21 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
     },
     handler: async (req, res, resolvedFallback) => {
       try {
-        const url = new URL(req.url || '/', `http://${BIND_HOST}`);
+        const boundPort = resolveServerPort(server, req, port);
+        const url = new URL(req.url || '/', `http://${BIND_HOST}:${boundPort}`);
         const method = (req.method || 'GET').toUpperCase();
 
-        if (method !== 'GET' && !isTokenValid(req, url, uiToken)) {
+        if (url.pathname.startsWith('/api/')) {
+          if (!isAllowedLoopbackRequest(req, boundPort, { requireHost: true })) {
+            sendJson(req, res, 403, { error: 'Forbidden' });
+            return;
+          }
+
+          if (!isTokenValid(req, url, sessionToken)) {
+            sendJson(req, res, 401, { error: 'Unauthorized' });
+            return;
+          }
+        } else if (method !== 'GET' && !isTokenValid(req, url, sessionToken)) {
           sendJson(req, res, 401, { error: 'Unauthorized' });
           return;
         }
@@ -411,6 +432,13 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
             return;
           }
 
+          const contentLength = Number(req.headers['content-length']);
+          const hasDeclaredBody = Number.isFinite(contentLength) && contentLength > 0;
+          if (method === 'POST' && hasDeclaredBody && !hasJsonContentType(req)) {
+            sendJson(req, res, 415, { error: 'Unsupported Media Type' });
+            return;
+          }
+
           const data = {};
           if (method === 'GET' || url.searchParams.size > 0) {
             for (const [key, value] of url.searchParams.entries()) {
@@ -431,6 +459,10 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
             throw err;
           }
           if (rawBody.trim() !== '') {
+            if (method === 'POST' && !hasJsonContentType(req)) {
+              sendJson(req, res, 415, { error: 'Unsupported Media Type' });
+              return;
+            }
             let parsed;
             try {
               parsed = JSON.parse(rawBody);
@@ -478,7 +510,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
       resolveServer({
         mode: 'standalone',
         port: addr && typeof addr === 'object' ? addr.port : port,
-        uiToken,
+        uiToken: sessionToken,
         server,
         close: () =>
           new Promise((resolveClose) => {
@@ -539,19 +571,17 @@ export async function startServer(options = {}) {
       ? Number(process.env.PORT)
       : DEFAULT_STANDALONE_PORT);
   const uiToken =
-    (typeof options.uiToken === 'string' && options.uiToken.length > 0 ? options.uiToken : '') ||
-    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
-    randomBytes(16).toString('hex');
+    options.uiToken || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
 
   return startStandaloneServer(store, port, fileStore, editorRunner, staticAssets, uiToken);
 }
 
 if (isDirectExecution(import.meta.url)) {
-  startServer({ uiToken: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || undefined })
+  startServer()
     .then(({ mode, port, uiToken }) => {
       if (mode === 'standalone') {
         console.log(
-          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}/?token=${encodeURIComponent(uiToken)}`,
+          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}/?token=${uiToken}`,
         );
       }
     })

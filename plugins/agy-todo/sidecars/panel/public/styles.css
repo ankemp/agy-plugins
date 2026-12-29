@@ -594,6 +594,12 @@
   padding: 12px var(--pad-x);
 }
 
+.todos-section.is-kanban .todos-header {
+  width: 100%;
+  max-width: var(--col);
+  margin-inline: auto;
+}
+
 .todos-header {
   flex-wrap: wrap;
   row-gap: 6px;
@@ -945,6 +951,7 @@
 .kanban-jump-pills {
   display: flex;
   align-items: center;
+  justify-content: safe center;
   gap: 6px;
   overflow-x: auto;
   overscroll-behavior-x: contain;
@@ -989,6 +996,9 @@
 }
 
 .kanban-lanes-drawer {
+  width: 100%;
+  max-width: var(--col);
+  margin-inline: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1072,6 +1082,7 @@
 .todos-board-track {
   display: flex;
   align-items: flex-start;
+  justify-content: safe center;
   gap: 10px;
   min-width: 0;
   overflow-x: auto;
