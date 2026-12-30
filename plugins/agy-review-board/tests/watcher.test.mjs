@@ -853,5 +853,92 @@ describe('watcher.mjs', () => {
         degradedSub?.unsubscribe();
       }
     });
+
+    it('detects turns.json written in an existing stateDir with state scope', async () => {
+      const dataDir = trackDir(makeTempDir());
+      const stateDir = path.join(dataDir, 'state', 'repo-hash', 'main-abc123');
+      fs.mkdirSync(stateDir, { recursive: true });
+
+      const events = [];
+      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
+      const sub = hub.subscribe({ dataDir, stateDir }, (ev) => events.push(ev));
+      assert.equal(sub.hasPendingPromotion(), false);
+
+      await delay(100);
+      events.length = 0;
+      fs.writeFileSync(path.join(stateDir, 'turns.json'), JSON.stringify({ turns: [] }));
+
+      await waitFor(() => events.length >= 1, { label: 'stateDir turns.json state event' });
+      assert.ok(events[0].scopes.includes('state'));
+      assert.equal(events[0].degraded, false);
+
+      sub.unsubscribe();
+    });
+
+    it('sets hasPendingPromotion when stateDir is missing, emits state event on create, and promotes on updateTargets', async () => {
+      const dataDir = trackDir(makeTempDir());
+      const stateDir = path.join(dataDir, 'state', 'repo-hash', 'feat-new');
+
+      const events = [];
+      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
+      const sub = hub.subscribe({ dataDir, stateDir }, (ev) => events.push(ev));
+      assert.equal(sub.hasPendingPromotion(), true);
+
+      await delay(100);
+      events.length = 0;
+
+      // Creating stateDir triggers ancestor watcher state event
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.writeFileSync(path.join(stateDir, 'turns.json'), JSON.stringify({ version: 1 }));
+      await waitFor(() => events.some((e) => e.scopes.includes('state')), {
+        label: 'ancestor state event when stateDir is created',
+      });
+
+      // Promote watch to exact stateDir
+      sub.updateTargets({ stateDir });
+      assert.equal(sub.hasPendingPromotion(), false);
+
+      await delay(100);
+      events.length = 0;
+      fs.writeFileSync(path.join(stateDir, 'turns.json'), JSON.stringify({ version: 1, n: 2 }));
+      await waitFor(() => events.some((e) => e.scopes.includes('state')), {
+        label: 'promoted stateDir turns.json state event',
+      });
+
+      sub.unsubscribe();
+    });
+
+    it('updates watched targets when stateDir changes rather than short-circuiting in sameWatchTargets', async () => {
+      const dataDir = trackDir(makeTempDir());
+      const stateDirA = path.join(dataDir, 'state', 'repo-hash', 'main-111111');
+      const stateDirB = path.join(dataDir, 'state', 'repo-hash', 'feat-222222');
+      fs.mkdirSync(stateDirA, { recursive: true });
+      fs.mkdirSync(stateDirB, { recursive: true });
+
+      const events = [];
+      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
+      const sub = hub.subscribe({ dataDir, stateDir: stateDirA }, (ev) => events.push(ev));
+      assert.equal(sub.hasPendingPromotion(), false);
+
+      // Switch branch stateDir
+      sub.updateTargets({ stateDir: stateDirB });
+      assert.equal(sub.hasPendingPromotion(), false);
+
+      await delay(150);
+      events.length = 0;
+
+      // Old stateDirA must no longer trigger state events
+      fs.writeFileSync(path.join(stateDirA, 'turns.json'), JSON.stringify({ branch: 'main' }));
+      await delay(140);
+      assert.equal(events.length, 0);
+
+      // New stateDirB must trigger state events
+      fs.writeFileSync(path.join(stateDirB, 'turns.json'), JSON.stringify({ branch: 'feat' }));
+      await waitFor(() => events.some((e) => e.scopes.includes('state')), {
+        label: 'switched stateDirB turns.json state event',
+      });
+
+      sub.unsubscribe();
+    });
   });
 });

@@ -2,12 +2,18 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { isDirectExecution, runPreviewCli } from '@agy/sidecar-server';
 
 import { createStandaloneServer } from '../sidecars/review/main.mjs';
 import { createReviewRouter } from '../sidecars/review/lib/router.mjs';
 import { createStateStore } from '../sidecars/review/lib/state.mjs';
 import { createSwarmWatcher } from '../sidecars/review/lib/swarm.mjs';
+import {
+  captureRepoState,
+  createTurnStore,
+  reconcileSnapshotDiff,
+} from '../sidecars/review/lib/turns.mjs';
 import * as env from '../sidecars/review/lib/env.mjs';
 import * as git from '../sidecars/review/lib/git.mjs';
 
@@ -28,6 +34,74 @@ const GIT_IDENTITY_ARGS = [
   '-c',
   'commit.gpgsign=false',
 ];
+
+const PREVIEW_CONVERSATION_ID = 'preview-conv-1';
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buffer.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBytes = Buffer.from(type, 'ascii');
+  const lenBytes = Buffer.alloc(4);
+  lenBytes.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([typeBytes, data]);
+  const crcBytes = Buffer.alloc(4);
+  crcBytes.writeUInt32BE(crc32(crcInput), 0);
+  return Buffer.concat([lenBytes, typeBytes, data, crcBytes]);
+}
+
+function createSamplePng(fillRgba, borderRgba, size = 4) {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type RGBA
+  ihdr[10] = 0; // compression
+  ihdr[11] = 0; // filter
+  ihdr[12] = 0; // interlace
+
+  const rowStride = 1 + size * 4;
+  const raw = Buffer.alloc(rowStride * size);
+  for (let y = 0; y < size; y += 1) {
+    const rowStart = y * rowStride;
+    raw[rowStart] = 0; // filter type: None
+    for (let x = 0; x < size; x += 1) {
+      const isBorder = x === 0 || y === 0 || x === size - 1 || y === size - 1;
+      const rgba = isBorder ? borderRgba : fillRgba;
+      const offset = rowStart + 1 + x * 4;
+      raw[offset] = rgba[0];
+      raw[offset + 1] = rgba[1];
+      raw[offset + 2] = rgba[2];
+      raw[offset + 3] = rgba[3];
+    }
+  }
+
+  const idat = deflateSync(raw);
+  return Buffer.concat([
+    signature,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
 
 function assertBuiltBundle() {
   if (
@@ -130,6 +204,25 @@ function seedSampleRepo(repoDir) {
   runGit(repoDir, ['add', '-A']);
   runGit(repoDir, ['commit', '-m', 'feat: add token helpers and drop legacy helper']);
 
+  const headSha = runGit(repoDir, ['rev-parse', 'HEAD']);
+  const canonicalRepoDir = fs.realpathSync(repoDir);
+  return { headSha, canonicalRepoDir };
+}
+
+async function seedPreviewTurns({ dataDir, canonicalRepoDir }) {
+  const turnStore = createTurnStore(dataDir);
+  const srcDir = path.join(canonicalRepoDir, 'src');
+  const assetsDir = path.join(canonicalRepoDir, 'assets');
+  const emblemPath = path.join(assetsDir, 'boss-emblem.png');
+
+  const emblemV1 = createSamplePng([99, 102, 241, 255], [165, 180, 252, 255], 4);
+  const emblemV2 = createSamplePng([14, 165, 233, 255], [15, 23, 42, 255], 4);
+
+  const now = Date.now();
+  const isoAgo = (minutes) => new Date(now - minutes * 60 * 1000).toISOString();
+
+  // Turn 1: uncommitted edit on src/panel.css + initial untracked PNG assets/boss-emblem.png (v1)
+  const t1Before = await captureRepoState(canonicalRepoDir, dataDir);
   fs.writeFileSync(
     path.join(srcDir, 'panel.css'),
     [
@@ -144,10 +237,104 @@ function seedSampleRepo(repoDir) {
     ].join('\n'),
     'utf8',
   );
+  fs.mkdirSync(assetsDir, { recursive: true });
+  fs.writeFileSync(emblemPath, emblemV1);
+  const t1After = await captureRepoState(canonicalRepoDir, dataDir);
+  const t1Diff = await reconcileSnapshotDiff(canonicalRepoDir, t1Before.state, t1After.state);
+  await turnStore.appendTurn(
+    canonicalRepoDir,
+    BRANCH_NAME,
+    {
+      conversationId: PREVIEW_CONVERSATION_ID,
+      prompt: 'Polish panel spacing and add initial boss emblem sprite',
+      startedAt: isoAgo(19),
+      endedAt: isoAgo(18),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: t1Before.state,
+      afterState: t1After.state,
+      files: t1Diff.files,
+    },
+    { nowMs: now },
+  );
 
-  const headSha = runGit(repoDir, ['rev-parse', 'HEAD']);
-  const canonicalRepoDir = fs.realpathSync(repoDir);
-  return { headSha, canonicalRepoDir };
+  // Turn 2: overwrite untracked assets/boss-emblem.png v1 -> v2 (status: 'M', hasImages: true)
+  const t2Before = t1After;
+  fs.writeFileSync(emblemPath, emblemV2);
+  const t2After = await captureRepoState(canonicalRepoDir, dataDir);
+  const t2Diff = await reconcileSnapshotDiff(canonicalRepoDir, t2Before.state, t2After.state);
+  await turnStore.appendTurn(
+    canonicalRepoDir,
+    BRANCH_NAME,
+    {
+      conversationId: PREVIEW_CONVERSATION_ID,
+      prompt: 'Regenerate boss emblem sprite with sharper outline',
+      startedAt: isoAgo(13),
+      endedAt: isoAgo(12),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: t2Before.state,
+      afterState: t2After.state,
+      files: t2Diff.files,
+    },
+    { nowMs: now },
+  );
+
+  // Turn 3: 0-file no-edit turn
+  const t3Before = t2After;
+  const t3After = t2After;
+  const t3Diff = await reconcileSnapshotDiff(canonicalRepoDir, t3Before.state, t3After.state);
+  await turnStore.appendTurn(
+    canonicalRepoDir,
+    BRANCH_NAME,
+    {
+      conversationId: PREVIEW_CONVERSATION_ID,
+      prompt: 'Investigate existing token naming conventions',
+      startedAt: isoAgo(7),
+      endedAt: isoAgo(6),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: t3Before.state,
+      afterState: t3After.state,
+      files: t3Diff.files,
+    },
+    { nowMs: now },
+  );
+
+  // Turn 4: follow-up edit linked to review round-1
+  const t4Before = t3After;
+  fs.writeFileSync(
+    path.join(srcDir, 'theme.ts'),
+    [
+      'export const theme = {',
+      '  background: "var(--background, #18181b)",',
+      '  surface: "var(--card, #232326)",',
+      '  foreground: "var(--foreground, #f4f4f5)",',
+      '  border: "var(--border, #3f3f46)",',
+      '  ring: "var(--ring, #6366f1)",',
+      '};',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  const t4After = await captureRepoState(canonicalRepoDir, dataDir);
+  const t4Diff = await reconcileSnapshotDiff(canonicalRepoDir, t4Before.state, t4After.state);
+  await turnStore.appendTurn(
+    canonicalRepoDir,
+    BRANCH_NAME,
+    {
+      conversationId: PREVIEW_CONVERSATION_ID,
+      prompt: 'Apply review feedback on theme fallback',
+      startedAt: isoAgo(3),
+      endedAt: isoAgo(2),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: 'round-1',
+      beforeState: t4Before.state,
+      afterState: t4After.state,
+      files: t4Diff.files,
+    },
+    { nowMs: now },
+  );
 }
 
 function seedPreviewState({ dataDir, canonicalRepoDir, headSha }) {
@@ -258,6 +445,7 @@ export async function startPreview({
   try {
     const { headSha, canonicalRepoDir } = seedSampleRepo(repoDir);
     const state = seedPreviewState({ dataDir, canonicalRepoDir, headSha });
+    await seedPreviewTurns({ dataDir, canonicalRepoDir });
 
     let boundPort = port;
     router = createReviewRouter({

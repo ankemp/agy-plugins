@@ -8,6 +8,7 @@ const outDir = path.join(repoRoot, 'dist', 'plugins', 'agy-review-board');
 assertValidPluginBundle(outDir, {
   requiredFiles: [
     'hooks.json',
+    'hooks/record-turn-start.mjs',
     'hooks/record-round.mjs',
     'sidecars/review/main.mjs',
     'sidecars/review/sidecar.json',

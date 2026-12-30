@@ -25,6 +25,9 @@ import {
   type SetBaseRefResponse,
   type SetFileViewedRequest,
   type SetFileViewedResponse,
+  type TurnCompareMode,
+  type TurnFilesRequest,
+  type TurnFilesResponse,
   type UpdateCommentRequest,
   type UpdateCommentResponse,
   type UpdateReviewRoundRequest,
@@ -226,17 +229,22 @@ export function revokeImageDiffUrls(diff: FileImageDiffState | undefined): void 
 export async function fetchFileImageDiff(
   params: {
     repoRoot: string;
+    branch?: string;
     conversationId?: string | null;
     baseSha: string | null;
     headRef?: string;
     includeUncommitted?: boolean;
+    turnId?: string | null;
+    turnMode?: TurnCompareMode;
     file: DiffFileSummary;
   },
   opts?: ApiRequestOptions,
 ): Promise<FileImageDiffState> {
   const { file, baseSha } = params;
   const hasBase = Boolean(baseSha && baseSha !== EMPTY_TREE_SHA);
-  const shouldFetchOld = file.status !== 'A' && file.status !== 'U' && hasBase;
+  const shouldFetchOld = params.turnId
+    ? file.status !== 'A'
+    : file.status !== 'A' && file.status !== 'U' && hasBase;
   const shouldFetchNew = file.status !== 'D';
 
   type RawImageSideState =
@@ -249,12 +257,15 @@ export async function fetchFileImageDiff(
       filePath: file.path,
       status: file.status,
       side,
+      ...(params.branch !== undefined ? { branch: params.branch } : {}),
       ...(file.worktreePath !== undefined ? { worktreePath: file.worktreePath } : {}),
       ...(params.conversationId ? { conversationId: params.conversationId } : {}),
       ...(params.headRef !== undefined ? { headRef: params.headRef } : {}),
       ...(params.includeUncommitted !== undefined
         ? { includeUncommitted: params.includeUncommitted }
         : {}),
+      ...(params.turnId !== undefined ? { turnId: params.turnId } : {}),
+      ...(params.turnMode !== undefined ? { turnMode: params.turnMode } : {}),
       ...((file.status === 'R' || file.status === 'C') && file.oldPath !== undefined
         ? { oldPath: file.oldPath }
         : {}),
@@ -273,6 +284,9 @@ export async function fetchFileImageDiff(
         }
         if (err.code === 'BLOB_MISSING' || err.status === 404) {
           return { status: 'missing' };
+        }
+        if (err.code === 'BLOB_EXPIRED' || err.status === 410) {
+          return { status: 'expired', message: err.message };
         }
         if (err.code === 'BLOB_TOO_LARGE' || err.status === 413) {
           const byteLength =
@@ -341,6 +355,13 @@ export function fetchSnapshot(
   opts?: ApiRequestOptions,
 ): Promise<ReviewSnapshotResponse> {
   return apiPost<ReviewSnapshotRequest, ReviewSnapshotResponse>('/api/review/snapshot', req, opts);
+}
+
+export function fetchTurnFiles(
+  req: TurnFilesRequest,
+  opts?: ApiRequestOptions,
+): Promise<TurnFilesResponse> {
+  return apiPost<TurnFilesRequest, TurnFilesResponse>('/api/review/turn-files', req, opts);
 }
 
 export function fetchFileDiffs(

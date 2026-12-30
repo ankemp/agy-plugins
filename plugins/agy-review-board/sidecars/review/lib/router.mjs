@@ -6,6 +6,7 @@ import { isWithinRoot, writeJsonAtomic } from '@agy/plugin-utils';
 import { MIME_TYPES, getMimeType, initSseStream } from '@agy/sidecar-server';
 
 import { lruGet, lruSet } from './lru.mjs';
+import { createTurnStore, getBranchStateDir } from './turns.mjs';
 import { createChangeHub } from './watcher.mjs';
 
 const ALLOWED_PLAN_ARTIFACTS = new Set([
@@ -528,6 +529,8 @@ export function createReviewRouter({
   // Cache appDataDir once at router initialization.
   const cachedAppDataDir =
     typeof env.resolveAppDataDir === 'function' ? env.resolveAppDataDir() : null;
+  const turnStore =
+    typeof dataDir === 'string' && dataDir.length > 0 ? createTurnStore(dataDir) : null;
   const inFlight = new Map();
   const worktreeCache = new Map();
   const worktreeChangesCache = new Map();
@@ -615,6 +618,85 @@ export function createReviewRouter({
     if (!dataDir || !activeRepo?.repoRoot || !activeRepo?.branch) return null;
     const { repoHash, branchSlug } = env.normalizeRepoKey(activeRepo.repoRoot, activeRepo.branch);
     return path.join(dataDir, 'reviews', repoHash, branchSlug);
+  }
+
+  function resolveStateDir(activeRepo) {
+    if (!dataDir || !activeRepo?.repoRoot || !activeRepo?.branch) return null;
+    return getBranchStateDir(dataDir, activeRepo.repoRoot, activeRepo.branch);
+  }
+
+  function summarizeTurns(turns) {
+    if (!Array.isArray(turns) || turns.length === 0) return [];
+    return turns.map((t) => ({
+      turnId: t.turnId,
+      index: t.index,
+      conversationId: t.conversationId,
+      prompt: t.prompt,
+      startedAt: t.startedAt,
+      endedAt: t.endedAt,
+      terminationReason: t.terminationReason ?? null,
+      roundId: t.roundId ?? null,
+      changedFileCount:
+        typeof t.changedFileCount === 'number'
+          ? t.changedFileCount
+          : Array.isArray(t.files)
+            ? t.files.length
+            : 0,
+      hasImages:
+        typeof t.hasImages === 'boolean'
+          ? t.hasImages
+          : Array.isArray(t.files)
+            ? t.files.some((f) => Boolean(f?.isImage))
+            : false,
+    }));
+  }
+
+  function hasTurnId(data) {
+    return typeof data?.turnId === 'string' && data.turnId.trim().length > 0;
+  }
+
+  async function resolveTurnContext(
+    realRepoRoot,
+    data,
+    { modeField = 'turnMode', requireMode = false } = {},
+  ) {
+    if (!turnStore) {
+      throw new HttpError(404, 'Turn history store is not configured');
+    }
+    const turnId = requireNonEmptyString(data.turnId, 'turnId');
+    const rawMode = data[modeField];
+    let mode;
+    if (rawMode === undefined || rawMode === null || rawMode === '') {
+      if (requireMode) {
+        throw new HttpError(400, `${modeField} must be 'turn' or 'since'`);
+      }
+      mode = 'turn';
+    } else if (rawMode === 'turn' || rawMode === 'since') {
+      mode = rawMode;
+    } else {
+      throw new HttpError(400, `${modeField} must be 'turn' or 'since'`);
+    }
+
+    let branch = null;
+    if (typeof data.branch === 'string' && data.branch.trim().length > 0) {
+      branch = data.branch.trim();
+    } else {
+      const detected = await git.detectGitRoots([realRepoRoot]);
+      const active = detected.find((r) => r.repoRoot === realRepoRoot) ?? detected[0] ?? null;
+      branch = active?.branch ?? null;
+    }
+    if (!branch) {
+      throw new HttpError(404, 'Unable to resolve active branch for repository');
+    }
+
+    const turn = turnStore.loadTurnById(realRepoRoot, branch, turnId);
+    if (!turn) {
+      throw new HttpError(404, `Turn not found: ${turnId}`);
+    }
+
+    const beforeState = mode === 'since' ? turn.afterState : turn.beforeState;
+    const afterState = mode === 'since' ? null : turn.afterState;
+    return { turn, branch, mode, beforeState, afterState };
   }
 
   function resolveBrainDir(conversationId) {
@@ -1308,6 +1390,10 @@ export function createReviewRouter({
       };
     });
 
+    const turns = turnStore
+      ? summarizeTurns(turnStore.loadTurns(activeRepo.repoRoot, activeRepo.branch))
+      : [];
+
     return {
       activeRepo,
       etag,
@@ -1331,6 +1417,7 @@ export function createReviewRouter({
         rounds: branchState.rounds,
         openRound,
         viewed: branchState.viewed,
+        turns,
         artifacts,
       },
     };
@@ -1496,6 +1583,7 @@ export function createReviewRouter({
               rounds: [],
               openRound: null,
               viewed: {},
+              turns: [],
               artifacts,
             },
       };
@@ -1811,11 +1899,140 @@ export function createReviewRouter({
     return { baseSha, headRef, includeUncommitted };
   }
 
+  // 4b. POST /api/review/turn-files
+  registerPost('/api/review/turn-files', async (data, reqCtx) => {
+    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
+    const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
+    const turnCtx = await resolveTurnContext(realRepoRoot, data, {
+      modeField: 'mode',
+      requireMode: true,
+    });
+    const summary = await git.getSnapshotDiffSummary(
+      realRepoRoot,
+      dataDir,
+      turnCtx.beforeState,
+      turnCtx.afterState,
+      { signal: reqCtx.signal },
+    );
+    return {
+      turnId: turnCtx.turn.turnId,
+      mode: turnCtx.mode,
+      files: summary.files,
+      totalAdditions: summary.totalAdditions,
+      totalDeletions: summary.totalDeletions,
+      isLiveRightSide: turnCtx.mode === 'since',
+      expiredHead: summary.expiredHead,
+    };
+  });
+
+  function rejectTurnWorktreePath(item) {
+    if (typeof item?.worktreePath === 'string' && item.worktreePath.trim().length > 0) {
+      throw new HttpError(400, 'worktreePath is not supported for turn-scoped requests');
+    }
+  }
+
+  async function validateBatchFileDiffItems(
+    realRepoRoot,
+    conversationId,
+    files,
+    { rejectWorktreePath = false } = {},
+  ) {
+    const sharedContext = {};
+    const seenKeys = new Set();
+    const diffs = {};
+    const validatedItems = [];
+
+    const validationOutcomes = await Promise.all(
+      files.map(async (rawItem) => {
+        if (!rawItem || typeof rawItem !== 'object') {
+          return {
+            ok: false,
+            rawItem,
+            err: new HttpError(400, 'Each file entry must be an object'),
+          };
+        }
+        try {
+          if (rejectWorktreePath) {
+            rejectTurnWorktreePath(rawItem);
+          }
+          const validated = await resolveValidatedFileDiffItem(
+            realRepoRoot,
+            conversationId,
+            rawItem,
+            sharedContext,
+          );
+          return { ok: true, rawItem, validated };
+        } catch (err) {
+          return { ok: false, rawItem, err };
+        }
+      }),
+    );
+
+    for (const outcome of validationOutcomes) {
+      if (!outcome.ok) {
+        const { rawItem, err } = outcome;
+        if (err instanceof HttpError && err.status === 404) {
+          const fallbackFilePath =
+            typeof rawItem.filePath === 'string' ? rawItem.filePath.trim() : '';
+          const fallbackKey =
+            typeof rawItem.key === 'string' && rawItem.key.length > 0
+              ? rawItem.key
+              : fallbackFilePath;
+          if (seenKeys.has(fallbackKey)) {
+            throw new HttpError(400, `Duplicate file diff key: ${fallbackKey}`);
+          }
+          seenKeys.add(fallbackKey);
+          diffs[fallbackKey] = {
+            path: fallbackFilePath,
+            worktreePath: null,
+            patch: '',
+            isBinary: false,
+            truncated: false,
+          };
+          continue;
+        }
+        throw err;
+      }
+
+      const { validated } = outcome;
+      if (seenKeys.has(validated.key)) {
+        throw new HttpError(400, `Duplicate file diff key: ${validated.key}`);
+      }
+      seenKeys.add(validated.key);
+      validatedItems.push(validated);
+    }
+
+    return { validatedItems, diffs };
+  }
+
   // 5. POST /api/review/file-diff
   registerPost('/api/review/file-diff', async (data, reqCtx) => {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
+    if (hasTurnId(data)) {
+      rejectTurnWorktreePath(data);
+    }
     const validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, data);
+
+    if (hasTurnId(data)) {
+      const turnCtx = await resolveTurnContext(realRepoRoot, data, { modeField: 'turnMode' });
+      const patchRes = await git.getSnapshotFilePatch(
+        realRepoRoot,
+        dataDir,
+        turnCtx.beforeState,
+        turnCtx.afterState,
+        validated.filePath,
+        { signal: reqCtx.signal },
+      );
+      return {
+        path: patchRes.path,
+        worktreePath: null,
+        patch: patchRes.patch,
+        isBinary: patchRes.isBinary,
+        truncated: patchRes.truncated,
+        ...(patchRes.notice ? { notice: patchRes.notice } : {}),
+      };
+    }
 
     const { baseSha, headRef, includeUncommitted } = parseDiffOptions(data);
 
@@ -1851,7 +2068,11 @@ export function createReviewRouter({
       throw new HttpError(400, "side must be 'old' or 'new'");
     }
     const side = data.side;
-    const { baseSha, headRef, includeUncommitted } = parseDiffOptions(data, { validateRefs: true });
+    const isTurnScoped = hasTurnId(data);
+    if (isTurnScoped) {
+      rejectTurnWorktreePath(data);
+    }
+    const diffOptions = isTurnScoped ? null : parseDiffOptions(data, { validateRefs: true });
 
     let validated;
     try {
@@ -1873,27 +2094,46 @@ export function createReviewRouter({
     }
 
     let blobRes;
-    try {
-      blobRes = await git.readFileBlob(validated.targetRoot, baseSha, headRef, validated.filePath, {
-        side,
-        oldPath: validated.oldPath ?? null,
-        status: validated.status,
-        includeUncommitted,
+    if (isTurnScoped) {
+      const turnCtx = await resolveTurnContext(realRepoRoot, data, { modeField: 'turnMode' });
+      const targetState = side === 'old' ? turnCtx.beforeState : turnCtx.afterState;
+      blobRes = await git.readSnapshotFileBlob(realRepoRoot, dataDir, targetState, targetPath, {
         maxBytes: git.MAX_IMAGE_BLOB_BYTES,
         signal: reqCtx.signal,
       });
-    } catch (err) {
-      if (
-        validated.verifiedWorktreePath &&
-        git.isVanishedError(err, validated.verifiedWorktreePath)
-      ) {
-        throw new HttpError(404, 'Worktree vanished while reading image blob', {
-          code: 'BLOB_MISSING',
-        });
+    } else {
+      const { baseSha, headRef, includeUncommitted } = diffOptions;
+      try {
+        blobRes = await git.readFileBlob(
+          validated.targetRoot,
+          baseSha,
+          headRef,
+          validated.filePath,
+          {
+            side,
+            oldPath: validated.oldPath ?? null,
+            status: validated.status,
+            includeUncommitted,
+            maxBytes: git.MAX_IMAGE_BLOB_BYTES,
+            signal: reqCtx.signal,
+          },
+        );
+      } catch (err) {
+        if (
+          validated.verifiedWorktreePath &&
+          git.isVanishedError(err, validated.verifiedWorktreePath)
+        ) {
+          throw new HttpError(404, 'Worktree vanished while reading image blob', {
+            code: 'BLOB_MISSING',
+          });
+        }
+        throw err;
       }
-      throw err;
     }
 
+    if (blobRes.status === 'expired') {
+      throw new HttpError(410, 'Image snapshot blob has expired', { code: 'BLOB_EXPIRED' });
+    }
     if (blobRes.status === 'missing') {
       throw new HttpError(404, 'Image blob not found', { code: 'BLOB_MISSING' });
     }
@@ -1954,68 +2194,54 @@ export function createReviewRouter({
       return { diffs: {} };
     }
 
-    const { baseSha, headRef, includeUncommitted } = parseDiffOptions(data);
+    if (hasTurnId(data)) {
+      const turnCtx = await resolveTurnContext(realRepoRoot, data, { modeField: 'turnMode' });
+      const { validatedItems, diffs } = await validateBatchFileDiffItems(
+        realRepoRoot,
+        conversationId,
+        data.files,
+        { rejectWorktreePath: true },
+      );
+      const items = validatedItems.map((validated) => ({
+        key: validated.key,
+        filePath: validated.filePath,
+      }));
 
-    const sharedContext = {};
-    const groups = new Map();
-    const seenKeys = new Set();
-    const diffs = {};
-
-    const validationOutcomes = await Promise.all(
-      data.files.map(async (rawItem) => {
-        if (!rawItem || typeof rawItem !== 'object') {
-          return {
-            ok: false,
-            rawItem,
-            err: new HttpError(400, 'Each file entry must be an object'),
-          };
-        }
-        try {
-          const validated = await resolveValidatedFileDiffItem(
-            realRepoRoot,
-            conversationId,
-            rawItem,
-            sharedContext,
-          );
-          return { ok: true, rawItem, validated };
-        } catch (err) {
-          return { ok: false, rawItem, err };
-        }
-      }),
-    );
-
-    for (const outcome of validationOutcomes) {
-      if (!outcome.ok) {
-        const { rawItem, err } = outcome;
-        if (err instanceof HttpError && err.status === 404) {
-          const fallbackFilePath =
-            typeof rawItem.filePath === 'string' ? rawItem.filePath.trim() : '';
-          const fallbackKey =
-            typeof rawItem.key === 'string' && rawItem.key.length > 0
-              ? rawItem.key
-              : fallbackFilePath;
-          if (seenKeys.has(fallbackKey)) {
-            throw new HttpError(400, `Duplicate file diff key: ${fallbackKey}`);
-          }
-          seenKeys.add(fallbackKey);
-          diffs[fallbackKey] = {
-            path: fallbackFilePath,
+      if (items.length > 0) {
+        const batchRes = await git.getSnapshotFilePatchesBatch(
+          realRepoRoot,
+          dataDir,
+          turnCtx.beforeState,
+          turnCtx.afterState,
+          items,
+          { signal: reqCtx.signal },
+        );
+        for (const item of items) {
+          const entry = batchRes[item.key];
+          if (!entry) continue;
+          diffs[item.key] = {
+            path: entry.path,
             worktreePath: null,
-            patch: '',
-            isBinary: false,
-            truncated: false,
+            patch: entry.patch,
+            isBinary: entry.isBinary,
+            truncated: entry.truncated,
+            ...(entry.notice ? { notice: entry.notice } : {}),
           };
-          continue;
         }
-        throw err;
       }
 
-      const { validated } = outcome;
-      if (seenKeys.has(validated.key)) {
-        throw new HttpError(400, `Duplicate file diff key: ${validated.key}`);
-      }
-      seenKeys.add(validated.key);
+      return { diffs };
+    }
 
+    const { baseSha, headRef, includeUncommitted } = parseDiffOptions(data);
+    const { validatedItems, diffs } = await validateBatchFileDiffItems(
+      realRepoRoot,
+      conversationId,
+      data.files,
+    );
+    const groups = new Map();
+
+    for (const validated of validatedItems) {
       const groupKey = `${validated.targetRoot}\0${baseSha ?? ''}\0${headRef}\0${includeUncommitted ? 1 : 0}`;
       let group = groups.get(groupKey);
       if (!group) {
@@ -2539,6 +2765,7 @@ export function createReviewRouter({
               sub.updateTargets({
                 repoRoot: meta.repoRoot,
                 reviewDir: meta.reviewDir,
+                stateDir: meta.stateDir,
                 brainDir: meta.brainDir,
                 worktreePaths: meta.worktreePaths,
               });
@@ -2576,6 +2803,7 @@ export function createReviewRouter({
           conversationId,
           dataDir,
           reviewDir: null,
+          stateDir: null,
           brainDir: resolveBrainDir(conversationId),
           worktreePaths: [],
         },
@@ -2639,6 +2867,7 @@ export function createReviewRouter({
       sub.updateTargets({
         repoRoot: initMeta.repoRoot,
         reviewDir: initMeta.reviewDir,
+        stateDir: initMeta.stateDir,
         brainDir: initMeta.brainDir,
         worktreePaths: initMeta.worktreePaths,
       });
@@ -2678,6 +2907,7 @@ export function createReviewRouter({
     extractMeta: (result, conversationId) => ({
       repoRoot: result.activeRepo?.repoRoot ?? null,
       reviewDir: resolveReviewDir(result.activeRepo),
+      stateDir: resolveStateDir(result.activeRepo),
       brainDir: resolveBrainDir(conversationId),
       worktreePaths: result.worktreePaths ?? [],
     }),
@@ -2691,6 +2921,7 @@ export function createReviewRouter({
     extractMeta: (result, conversationId) => ({
       repoRoot: result.activeRepo?.repoRoot ?? null,
       reviewDir: resolveReviewDir(result.activeRepo),
+      stateDir: resolveStateDir(result.activeRepo),
       brainDir: resolveBrainDir(conversationId),
       worktreePaths: [],
     }),

@@ -141,12 +141,6 @@
   box-shadow: var(--shadow-sm);
 }
 
-.roundControls {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .countBadge {
   display: inline-flex;
   align-items: center;
@@ -186,4 +180,10 @@
   height: 6px;
   border-radius: 999px;
   background: var(--ui-warning);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pivotTab {
+    transition: none;
+  }
 }

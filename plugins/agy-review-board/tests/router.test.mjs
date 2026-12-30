@@ -11,6 +11,12 @@ import * as env from '../sidecars/review/lib/env.mjs';
 import * as git from '../sidecars/review/lib/git.mjs';
 import { createSwarmWatcher } from '../sidecars/review/lib/swarm.mjs';
 import { createStateStore } from '../sidecars/review/lib/state.mjs';
+import {
+  captureRepoState,
+  createTurnStore,
+  getBranchStateDir,
+  reconcileSnapshotDiff,
+} from '../sidecars/review/lib/turns.mjs';
 import { createChangeHub } from '../sidecars/review/lib/watcher.mjs';
 import {
   createReviewRouter,
@@ -6407,6 +6413,619 @@ describe('standalone preload token isolation and API CSRF hardening', () => {
       assert.equal(textPlainRes.status, 415);
     } finally {
       await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+});
+
+describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
+  const UI_TOKEN = 'test-turn-ui-token-12345';
+  const CONV_ID = '11111111-2222-3333-4444-555555555555';
+  const tmpRoots = [];
+  let appDataDir;
+
+  before(() => {
+    appDataDir = makeTempDir('agy-router-turns-appdata-');
+    tmpRoots.push(appDataDir);
+  });
+
+  after(() => {
+    for (const dir of tmpRoots) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Task 6: snapshot returns turns[] summaries without overlays and turns: [] when dataDir is omitted', async () => {
+    const nowIso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
+    const turnDataDir = makeTempDir('agy-router-turns-nodir-');
+    const turnRepoDir = makeTempDir('agy-router-turns-repo-');
+    tmpRoots.push(turnDataDir, turnRepoDir);
+    const realTurnRepo = fs.realpathSync(turnRepoDir);
+    initFixtureRepo(realTurnRepo);
+
+    const turnStore = createTurnStore(turnDataDir);
+    const beforeCap = await captureRepoState(realTurnRepo, turnDataDir);
+    fs.writeFileSync(path.join(realTurnRepo, 'turn-note.txt'), 'turn 1 content\n', 'utf8');
+    const afterCap = await captureRepoState(realTurnRepo, turnDataDir);
+    const diff = await reconcileSnapshotDiff(realTurnRepo, beforeCap.state, afterCap.state);
+    await turnStore.appendTurn(realTurnRepo, afterCap.branch, {
+      conversationId: CONV_ID,
+      prompt: 'Add turn note',
+      startedAt: nowIso(-5_000),
+      endedAt: nowIso(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: beforeCap.state,
+      afterState: afterCap.state,
+      files: diff.files,
+    });
+
+    const swarm = createSwarmWatcher({ appDataDir });
+    const withDataState = createStateStore(turnDataDir);
+    const routerWithData = createReviewRouter({
+      env,
+      git,
+      swarm,
+      state: withDataState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: turnDataDir,
+    });
+    const srvWithData = await createStandaloneServer({
+      router: routerWithData,
+      uiToken: UI_TOKEN,
+      port: 0,
+    });
+    const urlWithData = `http://127.0.0.1:${srvWithData.address().port}`;
+
+    const routerNoData = createReviewRouter({
+      env,
+      git,
+      swarm,
+      state: withDataState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+    });
+    const srvNoData = await createStandaloneServer({
+      router: routerNoData,
+      uiToken: UI_TOKEN,
+      port: 0,
+    });
+    const urlNoData = `http://127.0.0.1:${srvNoData.address().port}`;
+
+    try {
+      await postJson(
+        urlWithData,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realTurnRepo}`] },
+        UI_TOKEN,
+      );
+      const snap = await postJson(
+        urlWithData,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap.status, 200);
+      assert.equal(Array.isArray(snap.json.turns), true);
+      assert.equal(snap.json.turns.length, 1);
+      assert.equal(snap.json.turns[0].turnId, 'turn-1');
+      assert.equal(snap.json.turns[0].prompt, 'Add turn note');
+      assert.equal(snap.json.turns[0].changedFileCount, 1);
+      assert.equal(snap.json.turns[0].hasImages, false);
+      assert.equal(Object.hasOwn(snap.json.turns[0], 'beforeState'), false);
+      assert.equal(Object.hasOwn(snap.json.turns[0], 'afterState'), false);
+
+      await postJson(
+        urlNoData,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realTurnRepo}`] },
+        UI_TOKEN,
+      );
+      const snapNoData = await postJson(
+        urlNoData,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snapNoData.status, 200);
+      assert.deepEqual(snapNoData.json.turns, []);
+
+      const missingTurnFiles = await postJson(
+        urlNoData,
+        '/api/review/turn-files',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo, turnId: 'turn-1', mode: 'turn' },
+        UI_TOKEN,
+      );
+      assert.equal(missingTurnFiles.status, 404);
+    } finally {
+      routerWithData.close();
+      routerNoData.close();
+      await new Promise((resolve) => srvWithData.close(resolve));
+      await new Promise((resolve) => srvNoData.close(resolve));
+    }
+  });
+
+  test('Task 6: /api/review/turn-files returns reconciled turn/since files, expiredHead, 400 and 404', async () => {
+    const turnDataDir = makeTempDir('agy-router-turnfiles-data-');
+    const turnRepoDir = makeTempDir('agy-router-turnfiles-repo-');
+    tmpRoots.push(turnDataDir, turnRepoDir);
+    const realTurnRepo = fs.realpathSync(turnRepoDir);
+    initFixtureRepo(realTurnRepo);
+
+    const turnStore = createTurnStore(turnDataDir);
+    const beforeCap = await captureRepoState(realTurnRepo, turnDataDir);
+    fs.writeFileSync(path.join(realTurnRepo, 'feature.txt'), 'line 1\nline 2\n', 'utf8');
+    const afterCap = await captureRepoState(realTurnRepo, turnDataDir);
+    const diff = await reconcileSnapshotDiff(realTurnRepo, beforeCap.state, afterCap.state);
+    await turnStore.appendTurn(realTurnRepo, afterCap.branch, {
+      conversationId: CONV_ID,
+      prompt: 'Create feature.txt',
+      startedAt: new Date(Date.now() - 4_000).toISOString(),
+      endedAt: new Date().toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: beforeCap.state,
+      afterState: afterCap.state,
+      files: diff.files,
+    });
+
+    // Also append a turn with a pruned/nonexistent headSha to verify expiredHead reporting.
+    await turnStore.appendTurn(realTurnRepo, afterCap.branch, {
+      conversationId: CONV_ID,
+      prompt: 'Expired head turn',
+      startedAt: new Date(Date.now() - 2_000).toISOString(),
+      endedAt: new Date().toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: { headSha: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', overlays: {} },
+      afterState: afterCap.state,
+      files: [],
+    });
+
+    // Edit working tree AFTER turn-1 for mode: 'since'.
+    fs.writeFileSync(path.join(realTurnRepo, 'since-extra.txt'), 'after turn\n', 'utf8');
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(turnDataDir),
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: turnDataDir,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realTurnRepo}`] },
+        UI_TOKEN,
+      );
+
+      const turnModeRes = await postJson(
+        url,
+        '/api/review/turn-files',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo, turnId: 'turn-1', mode: 'turn' },
+        UI_TOKEN,
+      );
+      assert.equal(turnModeRes.status, 200);
+      assert.equal(turnModeRes.json.turnId, 'turn-1');
+      assert.equal(turnModeRes.json.mode, 'turn');
+      assert.equal(turnModeRes.json.isLiveRightSide, false);
+      assert.equal(turnModeRes.json.expiredHead, false);
+      assert.equal(turnModeRes.json.totalAdditions, 2);
+      assert.equal(turnModeRes.json.totalDeletions, 0);
+      assert.deepEqual(
+        turnModeRes.json.files.map((f) => f.path),
+        ['feature.txt'],
+      );
+
+      const sinceModeRes = await postJson(
+        url,
+        '/api/review/turn-files',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo, turnId: 'turn-1', mode: 'since' },
+        UI_TOKEN,
+      );
+      assert.equal(sinceModeRes.status, 200);
+      assert.equal(sinceModeRes.json.mode, 'since');
+      assert.equal(sinceModeRes.json.isLiveRightSide, true);
+      assert.equal(sinceModeRes.json.expiredHead, false);
+      assert.deepEqual(
+        sinceModeRes.json.files.map((f) => f.path),
+        ['since-extra.txt'],
+      );
+
+      const expiredRes = await postJson(
+        url,
+        '/api/review/turn-files',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo, turnId: 'turn-2', mode: 'turn' },
+        UI_TOKEN,
+      );
+      assert.equal(expiredRes.status, 200);
+      assert.equal(expiredRes.json.expiredHead, true);
+
+      const badMode = await postJson(
+        url,
+        '/api/review/turn-files',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo, turnId: 'turn-1', mode: 'bogus' },
+        UI_TOKEN,
+      );
+      assert.equal(badMode.status, 400);
+
+      const missingTurn = await postJson(
+        url,
+        '/api/review/turn-files',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo, turnId: 'turn-999', mode: 'turn' },
+        UI_TOKEN,
+      );
+      assert.equal(missingTurn.status, 404);
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('Task 6: file-diff, file-diffs, and file-blob serve historical turn patches and untracked PNG blobs with baseSha: null', async () => {
+    const turnDataDir = makeTempDir('agy-router-turnblob-data-');
+    const turnRepoDir = makeTempDir('agy-router-turnblob-repo-');
+    tmpRoots.push(turnDataDir, turnRepoDir);
+    const realTurnRepo = fs.realpathSync(turnRepoDir);
+    initFixtureRepo(realTurnRepo);
+
+    const pngV1 = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
+    const pngV2 = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c63f80f00000101010018dd8db40000000049454e44ae426082',
+      'hex',
+    );
+
+    const imgPath = path.join(realTurnRepo, 'preview.png');
+    fs.writeFileSync(imgPath, pngV1);
+    fs.writeFileSync(path.join(realTurnRepo, 'notes.txt'), 'v1\n', 'utf8');
+
+    const turnStore = createTurnStore(turnDataDir);
+    const beforeCap = await captureRepoState(realTurnRepo, turnDataDir);
+
+    fs.writeFileSync(imgPath, pngV2);
+    fs.writeFileSync(path.join(realTurnRepo, 'notes.txt'), 'v2\n', 'utf8');
+    const afterCap = await captureRepoState(realTurnRepo, turnDataDir);
+    const diff = await reconcileSnapshotDiff(realTurnRepo, beforeCap.state, afterCap.state);
+    await turnStore.appendTurn(realTurnRepo, afterCap.branch, {
+      conversationId: CONV_ID,
+      prompt: 'Update preview.png and notes.txt',
+      startedAt: new Date(Date.now() - 3_000).toISOString(),
+      endedAt: new Date().toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: beforeCap.state,
+      afterState: afterCap.state,
+      files: diff.files,
+    });
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(turnDataDir),
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: turnDataDir,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realTurnRepo}`] },
+        UI_TOKEN,
+      );
+
+      // Single file-diff without explicit branch
+      const singleDiff = await postJson(
+        url,
+        '/api/review/file-diff',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'notes.txt',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(singleDiff.status, 200);
+      assert.match(singleDiff.json.patch, /-v1/);
+      assert.match(singleDiff.json.patch, /\+v2/);
+      assert.equal(singleDiff.json.worktreePath, null);
+
+      // Batch file-diffs with explicit branch
+      const batchDiff = await postJson(
+        url,
+        '/api/review/file-diffs',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          branch: 'feat/review',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+          files: [{ key: 'notes', filePath: 'notes.txt' }],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(batchDiff.status, 200);
+      assert.match(batchDiff.json.diffs.notes.patch, /-v1/);
+      assert.match(batchDiff.json.diffs.notes.patch, /\+v2/);
+
+      // Untracked PNG blob: old (v1) and new (v2) with explicit branch and without branch
+      const oldBlobRes = await fetch(`${url}/api/review/file-blob`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          branch: 'feat/review',
+          filePath: 'preview.png',
+          side: 'old',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        }),
+      });
+      assert.equal(oldBlobRes.status, 200);
+      assert.equal(oldBlobRes.headers.get('content-type'), 'image/png');
+      assert.deepEqual(Buffer.from(await oldBlobRes.arrayBuffer()), pngV1);
+
+      const newBlobRes = await fetch(`${url}/api/review/file-blob`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'preview.png',
+          side: 'new',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        }),
+      });
+      assert.equal(newBlobRes.status, 200);
+      assert.equal(newBlobRes.headers.get('content-type'), 'image/png');
+      assert.deepEqual(Buffer.from(await newBlobRes.arrayBuffer()), pngV2);
+
+      // Reject non-empty worktreePath with HTTP 400 on all turn-scoped endpoints
+      const wtSingleRes = await postJson(
+        url,
+        '/api/review/file-diff',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'notes.txt',
+          worktreePath: '/tmp/some-worktree',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(wtSingleRes.status, 400);
+
+      const wtBatchRes = await postJson(
+        url,
+        '/api/review/file-diffs',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+          files: [{ key: 'notes', filePath: 'notes.txt', worktreePath: '/tmp/some-worktree' }],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(wtBatchRes.status, 400);
+
+      const wtBlobRes = await fetch(`${url}/api/review/file-blob`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'preview.png',
+          worktreePath: '/tmp/some-worktree',
+          side: 'new',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        }),
+      });
+      assert.equal(wtBlobRes.status, 400);
+
+      // Pruned overlay blob returns 410 BLOB_EXPIRED
+      const prunedBlobHash = afterCap.state.overlays['preview.png'].sha256;
+      const prunedBlobFile = path.join(
+        turnDataDir,
+        'blobs',
+        prunedBlobHash.slice(0, 2),
+        prunedBlobHash,
+      );
+      fs.rmSync(prunedBlobFile, { force: true });
+      const expiredBlobRes = await fetch(`${url}/api/review/file-blob`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'preview.png',
+          side: 'new',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        }),
+      });
+      assert.equal(expiredBlobRes.status, 410);
+      const expiredBlobJson = await expiredBlobRes.json();
+      assert.equal(expiredBlobJson.code, 'BLOB_EXPIRED');
+
+      // Pruned headSha returns 410 BLOB_EXPIRED
+      await turnStore.appendTurn(realTurnRepo, afterCap.branch, {
+        conversationId: CONV_ID,
+        prompt: 'Turn with pruned headSha',
+        startedAt: new Date(Date.now() - 2_000).toISOString(),
+        endedAt: new Date().toISOString(),
+        terminationReason: 'NO_TOOL_CALL',
+        roundId: null,
+        beforeState: { headSha: 'f'.repeat(40), overlays: {} },
+        afterState: { headSha: 'f'.repeat(40), overlays: {} },
+        files: [],
+      });
+      const expiredHeadRes = await fetch(`${url}/api/review/file-blob`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'preview.png',
+          side: 'old',
+          baseSha: null,
+          turnId: 'turn-2',
+          turnMode: 'turn',
+        }),
+      });
+      assert.equal(expiredHeadRes.status, 410);
+      const expiredHeadJson = await expiredHeadRes.json();
+      assert.equal(expiredHeadJson.code, 'BLOB_EXPIRED');
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('Task 6: /api/review/stream pushes updated snapshot when turns.json is written into stateDir', async () => {
+    const turnDataDir = makeTempDir('agy-router-turns-sse-data-');
+    const turnRepoDir = makeTempDir('agy-router-turns-sse-repo-');
+    tmpRoots.push(turnDataDir, turnRepoDir);
+    const realTurnRepo = fs.realpathSync(turnRepoDir);
+    initFixtureRepo(realTurnRepo);
+
+    const expectedStateDir = getBranchStateDir(turnDataDir, realTurnRepo, 'feat/review');
+    let recordedStateDir = null;
+    const realHub = createChangeHub();
+    const wrappedHub = {
+      ...realHub,
+      subscribe(targets, onEvent) {
+        recordedStateDir = targets.stateDir ?? null;
+        const inner = realHub.subscribe(targets, onEvent);
+        return {
+          ...inner,
+          updateTargets(patch) {
+            if (Object.hasOwn(patch, 'stateDir')) {
+              recordedStateDir = patch.stateDir;
+            }
+            return inner.updateTargets(patch);
+          },
+        };
+      },
+    };
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(turnDataDir),
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: turnDataDir,
+      changeHub: wrappedHub,
+      sseKeepaliveMs: 60_000,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    const abortCtrl = new AbortController();
+
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realTurnRepo}`] },
+        UI_TOKEN,
+      );
+
+      const streamRes = await fetch(`${url}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: CONV_ID, repoRoot: realTurnRepo }),
+        signal: abortCtrl.signal,
+      });
+      assert.equal(streamRes.status, 200);
+
+      const reader = streamRes.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const nextSnapshotEvent = async () => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const splitIdx = buffer.indexOf('\n\n');
+          if (splitIdx !== -1) {
+            const chunk = buffer.slice(0, splitIdx);
+            buffer = buffer.slice(splitIdx + 2);
+            const lines = chunk.split('\n');
+            const eventLine = lines.find((l) => l.startsWith('event: '));
+            const dataLine = lines.find((l) => l.startsWith('data: '));
+            if (eventLine?.slice(7).trim() === 'snapshot' && dataLine) {
+              return JSON.parse(dataLine.slice(6));
+            }
+            continue;
+          }
+          const { value, done } = await reader.read();
+          if (done) throw new Error('SSE stream ended unexpectedly');
+          buffer += decoder.decode(value, { stream: true });
+        }
+        throw new Error('Timed out waiting for SSE snapshot event');
+      };
+
+      const first = await nextSnapshotEvent();
+      assert.deepEqual(first.turns, []);
+      assert.equal(recordedStateDir, expectedStateDir);
+
+      // Write turns.json into stateDir (which did not exist before stream subscribed).
+      const turnStore = createTurnStore(turnDataDir);
+      const beforeCap = await captureRepoState(realTurnRepo, turnDataDir);
+      fs.writeFileSync(path.join(realTurnRepo, 'sse-turn.txt'), 'live sse\n', 'utf8');
+      const afterCap = await captureRepoState(realTurnRepo, turnDataDir);
+      const diff = await reconcileSnapshotDiff(realTurnRepo, beforeCap.state, afterCap.state);
+      await turnStore.appendTurn(realTurnRepo, afterCap.branch, {
+        conversationId: CONV_ID,
+        prompt: 'Live SSE turn',
+        startedAt: new Date(Date.now() - 2_000).toISOString(),
+        endedAt: new Date().toISOString(),
+        terminationReason: 'NO_TOOL_CALL',
+        roundId: null,
+        beforeState: beforeCap.state,
+        afterState: afterCap.state,
+        files: diff.files,
+      });
+
+      const second = await nextSnapshotEvent();
+      assert.equal(second.turns.length, 1);
+      assert.equal(second.turns[0].turnId, 'turn-1');
+      assert.equal(second.turns[0].prompt, 'Live SSE turn');
+    } finally {
+      abortCtrl.abort();
+      router.close();
+      realHub.close();
+      await new Promise((resolve) => srv.close(resolve));
     }
   });
 });

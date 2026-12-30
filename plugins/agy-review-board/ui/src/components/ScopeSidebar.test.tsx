@@ -6,6 +6,7 @@ import type {
   DiffFileSummary,
   ReviewRound,
   ReviewSnapshotDataResponse,
+  TurnSummary,
 } from '../api/types';
 import { ScopeSidebar, type ScopeSidebarProps } from './ScopeSidebar';
 
@@ -41,10 +42,10 @@ function makeCommit(sha: string, overrides: Partial<CommitInfo> = {}): CommitInf
   };
 }
 
-function makeRound(roundId: string): ReviewRound {
+function makeRound(roundId: string, index = 1): ReviewRound {
   return {
     roundId,
-    index: 1,
+    index,
     createdAt: '2026-12-23T20:00:00Z',
     mode: 'quick-fix',
     preReviewSha: '1111111111111111111111111111111111111111',
@@ -56,7 +57,26 @@ function makeRound(roundId: string): ReviewRound {
   };
 }
 
-function makeSnapshot(files: DiffFileSummary[]): ReviewSnapshotDataResponse {
+function makeTurn(overrides: Partial<TurnSummary> = {}): TurnSummary {
+  const index = overrides.index ?? 1;
+  return {
+    turnId: overrides.turnId ?? `turn-${index}`,
+    index,
+    conversationId: overrides.conversationId ?? 'conv-1',
+    prompt: overrides.prompt ?? `Update file for turn ${index}`,
+    startedAt: overrides.startedAt ?? '2026-12-29T19:00:00Z',
+    endedAt: overrides.endedAt ?? '2026-12-29T19:01:00Z',
+    terminationReason: overrides.terminationReason ?? 'NO_TOOL_CALL',
+    roundId: overrides.roundId ?? null,
+    changedFileCount: overrides.changedFileCount ?? 2,
+    hasImages: overrides.hasImages ?? false,
+  };
+}
+
+function makeSnapshot(
+  files: DiffFileSummary[],
+  overrides: Partial<ReviewSnapshotDataResponse> = {},
+): ReviewSnapshotDataResponse {
   return {
     unchanged: false,
     conversationId: 'conv-1',
@@ -87,19 +107,22 @@ function makeSnapshot(files: DiffFileSummary[]): ReviewSnapshotDataResponse {
     commits: [makeCommit('2222222222222222222222222222222222222222')],
     worktrees: [],
     swarm: null,
+    turns: [],
     comments: [],
     viewed: {},
-    rounds: [makeRound('round-1')],
+    rounds: [makeRound('round-1', 1)],
     openRound: null,
     artifacts: { implementationPlan: true, designSpec: false, walkthrough: false },
+    ...overrides,
   };
 }
 
 function makeProps(
   files: DiffFileSummary[],
   overrides: Partial<ScopeSidebarProps> = {},
+  snapshotOverrides: Partial<ReviewSnapshotDataResponse> = {},
 ): ScopeSidebarProps {
-  const snapshot = makeSnapshot(files);
+  const snapshot = makeSnapshot(files, snapshotOverrides);
   return {
     pivot: 'all',
     snapshot,
@@ -119,7 +142,7 @@ function makeProps(
   };
 }
 
-describe('ScopeSidebar accessibility', () => {
+describe('ScopeSidebar accessibility & turns', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -203,7 +226,7 @@ describe('ScopeSidebar accessibility', () => {
     expect(document.activeElement).toBe(fileButtons[0]);
   });
 
-  it('exposes aria-pressed on wave, worker, provenance, and round filter buttons', async () => {
+  it('exposes aria-pressed on wave and worker filter buttons', async () => {
     const files = [makeFile('src/a.ts')];
 
     // Wave pivot
@@ -237,45 +260,219 @@ describe('ScopeSidebar accessibility', () => {
       (b) => b.textContent?.includes('worker-1'),
     )!;
     expect(workerBtn.getAttribute('aria-pressed')).toBe('false');
+  });
 
-    // Provenance pivot
+  it('renders turns newest-first with Review #N badge, img indicator, and aria-pressed selection', async () => {
+    const files = [makeFile('src/a.ts')];
+    const onSelectScope = vi.fn();
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, prompt: 'Initial sprite pass', hasImages: true, changedFileCount: 1 }),
+      makeTurn({
+        index: 2,
+        prompt: 'Apply review feedback',
+        roundId: 'round-1',
+        changedFileCount: 3,
+      }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-2', mode: 'turn' },
+              onSelectScope,
+            },
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    const turnButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[aria-pressed]'),
+    );
+    expect(turnButtons).toHaveLength(2);
+    expect(turnButtons[0].textContent).toContain('#2');
+    expect(turnButtons[0].textContent).toContain('Review #1');
+    expect(turnButtons[0].getAttribute('aria-pressed')).toBe('true');
+
+    expect(turnButtons[1].textContent).toContain('#1');
+    expect(turnButtons[1].textContent).toContain('img');
+    expect(turnButtons[1].getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      turnButtons[1].click();
+    });
+    expect(onSelectScope).toHaveBeenCalledWith({
+      kind: 'turn',
+      turnId: 'turn-1',
+      mode: 'turn',
+    });
+  });
+
+  it('supports This chat / All chats and Show no-edit turns toggles and renders empty state', async () => {
+    const files = [makeFile('src/a.ts')];
+    const onToggleScopeAllChats = vi.fn();
+    const onToggleShowNoEditTurns = vi.fn();
+
+    // Empty state
     await act(async () => {
       root.render(
         <ScopeSidebar
           {...makeProps(files, {
-            pivot: 'provenance',
-            selectedScope: { kind: 'provenance', bucket: 'plan' },
+            pivot: 'turns',
+            selectedScope: { kind: 'all' },
           })}
         />,
       );
     });
-    const provBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.includes('Plan'),
-    )!;
-    expect(provBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(container.textContent).toContain('No turns recorded yet');
 
-    // Round pivot
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, conversationId: 'conv-1', prompt: 'Chat 1 edit', changedFileCount: 1 }),
+      makeTurn({ index: 2, conversationId: 'conv-1', prompt: 'Chat 1 recon', changedFileCount: 0 }),
+      makeTurn({
+        index: 3,
+        conversationId: 'conv-2',
+        prompt: 'Other chat edit',
+        changedFileCount: 2,
+      }),
+    ];
+
     await act(async () => {
       root.render(
         <ScopeSidebar
-          {...makeProps(files, {
-            pivot: 'round',
-            selectedScope: { kind: 'round', roundId: 'round-1', point: 'post' },
-          })}
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+              turnsFilter: {
+                activeConversationId: 'conv-1',
+                scopeAllChats: false,
+                onToggleScopeAllChats,
+                showNoEditTurns: false,
+                onToggleShowNoEditTurns,
+              },
+            },
+            { turns },
+          )}
         />,
       );
     });
-    const roundBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.includes('round-1'),
+
+    // Only conv-1 edit turn shown by default.
+    expect(container.textContent).toContain('Chat 1 edit');
+    expect(container.textContent).not.toContain('Chat 1 recon');
+    expect(container.textContent).not.toContain('Other chat edit');
+
+    const chatToggleBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('All chats'),
     )!;
-    const postBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent?.trim() === 'post',
+    const noEditBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('Show 1 no-edit turn'),
     )!;
-    const preBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent?.trim() === 'pre',
-    )!;
-    expect(roundBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(postBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(preBtn.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      chatToggleBtn.click();
+      noEditBtn.click();
+    });
+    expect(onToggleScopeAllChats).toHaveBeenCalledTimes(1);
+    expect(onToggleShowNoEditTurns).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides viewed checkboxes when canToggleViewed is false', async () => {
+    const files = [makeFile('src/a.ts'), makeFile('src/b.ts')];
+    await act(async () => {
+      root.render(<ScopeSidebar {...makeProps(files, { canToggleViewed: false })} />);
+    });
+
+    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+  });
+
+  it('displays scoped visibleFiles line totals in .summary instead of whole-branch totals', async () => {
+    const scopedFiles = [makeFile('src/only.ts', { additions: 2, deletions: 1 })];
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            scopedFiles,
+            { canToggleViewed: false },
+            { totalAdditions: 999, totalDeletions: 555 },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('1 file');
+    expect(container.textContent).toContain('+2');
+    expect(container.textContent).toContain('-1');
+    expect(container.textContent).not.toContain('+999');
+    expect(container.textContent).not.toContain('-555');
+  });
+
+  it('hides "This chat" toggle when active conversation has 0 turns and another chat has turns', async () => {
+    const files = [makeFile('src/a.ts')];
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, conversationId: 'conv-other', prompt: 'Other chat edit' }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+              turnsFilter: {
+                activeConversationId: 'conv-empty',
+                scopeAllChats: false,
+                onToggleScopeAllChats: vi.fn(),
+                showNoEditTurns: false,
+                onToggleShowNoEditTurns: vi.fn(),
+              },
+            },
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    const toggleBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('This chat') || b.textContent?.includes('All chats'),
+    );
+    expect(toggleBtn).toBeUndefined();
+  });
+
+  it('renders cached +X -Y stats on turn cards when turnStatsById is provided', async () => {
+    const files = [makeFile('src/a.ts')];
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, turnId: 'turn-1', prompt: 'Cached turn', changedFileCount: 2 }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+              turnStatsById: {
+                'turn-1': { fileCount: 2, totalAdditions: 14, totalDeletions: 5 },
+              },
+            } as Partial<ScopeSidebarProps>,
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('+14');
+    expect(container.textContent).toContain('-5');
   });
 });

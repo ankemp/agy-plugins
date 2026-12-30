@@ -6,6 +6,7 @@ import {
   type PivotMode,
   type ReviewSnapshotDataResponse,
   type ScopeSelection,
+  type TurnSummary,
 } from '../api/types';
 
 export interface WaveGroup {
@@ -25,11 +26,18 @@ export interface WorkerGroup {
   wave: string | null;
 }
 
-export interface ProvenanceGroup {
-  id: 'plan' | 'review-followup' | 'one-off' | 'uncommitted';
-  label: string;
-  commitCount: number;
-  files: DiffFileSummary[];
+export interface TurnFilterOptions {
+  activeConversationId: string | null;
+  scopeAllChats: boolean;
+  showNoEditTurns: boolean;
+}
+
+export interface TurnFilterResult {
+  visibleTurns: TurnSummary[];
+  hiddenNoEditCount: number;
+  hasOtherConversations: boolean;
+  effectiveAllChats: boolean;
+  canToggleChatScope: boolean;
 }
 
 export interface ScopedViewResult {
@@ -215,38 +223,51 @@ export function buildWorkerGroups(snapshot: ReviewSnapshotDataResponse): WorkerG
   return Array.from(map.values());
 }
 
-export function buildProvenanceGroups(snapshot: ReviewSnapshotDataResponse): ProvenanceGroup[] {
-  const planCommits = snapshot.commits.filter((c) => c.provenance.kind === 'plan');
-  const followupCommits = snapshot.commits.filter((c) => c.provenance.kind === 'review-followup');
-  const oneOffCommits = snapshot.commits.filter((c) => c.provenance.kind === 'one-off');
-  const uncommittedFiles = snapshot.files.filter((f) => f.hasUncommitted);
+export function hasSwarmContext(snapshot: ReviewSnapshotDataResponse): boolean {
+  return Boolean(
+    snapshot.swarm?.active ||
+      (snapshot.swarm?.threads.length ?? 0) > 0 ||
+      snapshot.worktrees.length > 0 ||
+      snapshot.commits.some((c) => Boolean(c.provenance.wave || c.provenance.task)),
+  );
+}
 
-  return [
-    {
-      id: 'plan',
-      label: 'Plan',
-      commitCount: planCommits.length,
-      files: filterFilesByCommits(snapshot.files, planCommits),
-    },
-    {
-      id: 'review-followup',
-      label: 'Review Follow-up',
-      commitCount: followupCommits.length,
-      files: filterFilesByCommits(snapshot.files, followupCommits),
-    },
-    {
-      id: 'one-off',
-      label: 'One-off / Unplanned',
-      commitCount: oneOffCommits.length,
-      files: filterFilesByCommits(snapshot.files, oneOffCommits),
-    },
-    {
-      id: 'uncommitted',
-      label: 'Uncommitted',
-      commitCount: 0,
-      files: uncommittedFiles,
-    },
-  ];
+export function getAvailablePivots(snapshot: ReviewSnapshotDataResponse | null): PivotMode[] {
+  if (!snapshot || !hasSwarmContext(snapshot)) {
+    return ['all', 'turns'];
+  }
+  return ['all', 'turns', 'wave', 'worker'];
+}
+
+export function filterTurnsForScope(
+  turns: TurnSummary[],
+  opts: TurnFilterOptions,
+): TurnFilterResult {
+  const sorted = [...turns].sort((a, b) => b.index - a.index);
+  const { activeConversationId, scopeAllChats, showNoEditTurns } = opts;
+  const hasOtherConversations = Boolean(
+    activeConversationId && sorted.some((t) => t.conversationId !== activeConversationId),
+  );
+  const activeChatTurns = activeConversationId
+    ? sorted.filter((t) => t.conversationId === activeConversationId)
+    : sorted;
+  const effectiveAllChats = scopeAllChats || !activeConversationId || activeChatTurns.length === 0;
+  const canToggleChatScope = hasOtherConversations && activeChatTurns.length > 0;
+  const scopedTurns = effectiveAllChats ? sorted : activeChatTurns;
+  const hiddenNoEditCount = showNoEditTurns
+    ? 0
+    : scopedTurns.filter((t) => t.changedFileCount === 0).length;
+  const visibleTurns = showNoEditTurns
+    ? scopedTurns
+    : scopedTurns.filter((t) => t.changedFileCount > 0);
+
+  return {
+    visibleTurns,
+    hiddenNoEditCount,
+    hasOtherConversations,
+    effectiveAllChats,
+    canToggleChatScope,
+  };
 }
 
 export function isSameScope(a: ScopeSelection, b: ScopeSelection): boolean {
@@ -254,16 +275,14 @@ export function isSameScope(a: ScopeSelection, b: ScopeSelection): boolean {
   switch (a.kind) {
     case 'all':
       return true;
+    case 'turn': {
+      const other = b as Extract<ScopeSelection, { kind: 'turn' }>;
+      return a.turnId === other.turnId && a.mode === other.mode;
+    }
     case 'wave':
       return a.waveId === (b as Extract<ScopeSelection, { kind: 'wave' }>).waveId;
     case 'worker':
       return a.workerName === (b as Extract<ScopeSelection, { kind: 'worker' }>).workerName;
-    case 'provenance':
-      return a.bucket === (b as Extract<ScopeSelection, { kind: 'provenance' }>).bucket;
-    case 'round': {
-      const other = b as Extract<ScopeSelection, { kind: 'round' }>;
-      return a.roundId === other.roundId && a.point === other.point;
-    }
   }
 }
 
@@ -278,24 +297,26 @@ export function resolveScopedView(
   snapshot: ReviewSnapshotDataResponse,
   pivot: PivotMode,
   selection: ScopeSelection,
+  turnFiles?: DiffFileSummary[],
 ): ScopedViewResult {
-  if (pivot === 'all' || selection.kind === 'all') {
+  if (pivot === 'turns') {
+    if (selection.kind !== 'turn') {
+      return {
+        files: [],
+        contributingCommits: [],
+        activeBrief: null,
+        isValid: true,
+      };
+    }
     return {
-      files: snapshot.files,
-      contributingCommits: snapshot.commits,
+      files: turnFiles ?? [],
+      contributingCommits: [],
       activeBrief: null,
-      isValid: true,
+      isValid: snapshot.turns.some((t) => t.turnId === selection.turnId),
     };
   }
 
-  if (pivot === 'round') {
-    if (selection.kind !== 'round') {
-      return INVALID_SCOPE_RESULT;
-    }
-    const exists = snapshot.rounds.some((r) => r.roundId === selection.roundId);
-    if (!exists) {
-      return INVALID_SCOPE_RESULT;
-    }
+  if (pivot === 'all' || selection.kind === 'all') {
     return {
       files: snapshot.files,
       contributingCommits: snapshot.commits,
@@ -320,46 +341,26 @@ export function resolveScopedView(
     };
   }
 
-  if (pivot === 'worker') {
-    if (selection.kind !== 'worker') {
-      return INVALID_SCOPE_RESULT;
-    }
-    const group = buildWorkerGroups(snapshot).find((g) => g.rosterName === selection.workerName);
-    if (!group) {
-      return INVALID_SCOPE_RESULT;
-    }
-    const brief = snapshot.swarm?.briefs?.[selection.workerName];
-    return {
-      files: group.files,
-      contributingCommits: group.commits,
-      activeBrief: brief
-        ? {
-            workerName: selection.workerName,
-            text: brief.text,
-            seq: brief.seq,
-            time: brief.time,
-          }
-        : null,
-      isValid: true,
-    };
-  }
-
-  // pivot === 'provenance'
-  if (selection.kind !== 'provenance') {
+  // pivot === 'worker'
+  if (selection.kind !== 'worker') {
     return INVALID_SCOPE_RESULT;
   }
-  const group = buildProvenanceGroups(snapshot).find((g) => g.id === selection.bucket);
+  const group = buildWorkerGroups(snapshot).find((g) => g.rosterName === selection.workerName);
   if (!group) {
     return INVALID_SCOPE_RESULT;
   }
-  const contributingCommits =
-    selection.bucket === 'uncommitted'
-      ? []
-      : snapshot.commits.filter((c) => c.provenance.kind === selection.bucket);
+  const brief = snapshot.swarm?.briefs?.[selection.workerName];
   return {
     files: group.files,
-    contributingCommits,
-    activeBrief: null,
+    contributingCommits: group.commits,
+    activeBrief: brief
+      ? {
+          workerName: selection.workerName,
+          text: brief.text,
+          seq: brief.seq,
+          time: brief.time,
+        }
+      : null,
     isValid: true,
   };
 }
