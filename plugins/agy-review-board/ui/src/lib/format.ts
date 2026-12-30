@@ -60,3 +60,15 @@ export function formatCommentLocation(
       : `${comment.lineNumber}`;
   return `${comment.filePath}:${range} (${comment.side})`;
 }
+
+export const EMPTY_TURN_PROMPT_LABEL = '(Automated / subagent turn)';
+
+export function formatTurnPrompt(
+  prompt: string | null | undefined,
+  opts?: { preserveWhitespace?: boolean },
+): string {
+  const raw = typeof prompt === 'string' ? prompt : '';
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return EMPTY_TURN_PROMPT_LABEL;
+  return opts?.preserveWhitespace ? raw : trimmed;
+}

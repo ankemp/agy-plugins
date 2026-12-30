@@ -2532,4 +2532,102 @@ describe('git.mjs', () => {
       assert.equal(entry.deletions, 3);
     });
   });
+
+  describe('color.ui / color.diff suppression', () => {
+    it('strips ANSI color escapes when color.ui=always and color.diff=always', async () => {
+      const colorRepo = path.join(tmpRoot, 'color-always-repo');
+      const colorDataDir = path.join(tmpRoot, 'color-always-data');
+      initRepo(colorRepo, 'main');
+      gitSync(colorRepo, ['config', 'color.ui', 'always']);
+      gitSync(colorRepo, ['config', 'color.diff', 'always']);
+
+      const baseSha = commitFile(colorRepo, 'tracked.txt', 'line1\nline2\n', 'base');
+      const beforeCap = await captureRepoState(colorRepo, colorDataDir);
+
+      // Modify tracked.txt (committed)
+      fs.writeFileSync(path.join(colorRepo, 'tracked.txt'), 'line1\nline2-committed\n', 'utf8');
+      gitSync(colorRepo, ['add', 'tracked.txt']);
+      execFileSync('git', ['commit', '-m', 'modify tracked'], { cwd: colorRepo, encoding: 'utf8' });
+
+      // Modify tracked.txt (uncommitted) and add untracked.txt
+      fs.writeFileSync(path.join(colorRepo, 'tracked.txt'), 'line1\nline2-uncommitted\n', 'utf8');
+      fs.writeFileSync(path.join(colorRepo, 'untracked.txt'), 'hello untracked\n', 'utf8');
+      const afterCap = await captureRepoState(colorRepo, colorDataDir);
+
+      const ansiRe = new RegExp(`${String.fromCharCode(0x1b)}\\[`);
+
+      // 1. getFilePatch with includeUncommitted: true
+      const single = await getFilePatch(colorRepo, baseSha, 'HEAD', 'tracked.txt', {
+        includeUncommitted: true,
+      });
+      assert.equal(
+        ansiRe.test(single.patch),
+        false,
+        `expected no ANSI escapes in:\n${single.patch}`,
+      );
+      assert.ok(
+        single.patch.startsWith('diff --git a/tracked.txt b/tracked.txt'),
+        `unexpected header in:\n${single.patch}`,
+      );
+
+      // 2. getFilePatchesBatch with diff.noprefix=true (proves runGitDiffBatch matched directly)
+      gitSync(colorRepo, ['config', 'diff.noprefix', 'true']);
+      try {
+        const batch = await getFilePatchesBatch(
+          colorRepo,
+          baseSha,
+          'HEAD',
+          [{ key: 'tracked.txt', filePath: 'tracked.txt', status: 'M' }],
+          { includeUncommitted: true },
+        );
+        assert.equal(
+          ansiRe.test(batch['tracked.txt'].patch),
+          false,
+          `expected no ANSI escapes in batch patch:\n${batch['tracked.txt'].patch}`,
+        );
+        assert.ok(
+          batch['tracked.txt'].patch.startsWith('diff --git a/tracked.txt b/tracked.txt'),
+          `unexpected header in batch patch:\n${batch['tracked.txt'].patch}`,
+        );
+      } finally {
+        gitSync(colorRepo, ['config', '--unset', 'diff.noprefix']);
+      }
+
+      // 3. getSnapshotFilePatch on untracked.txt
+      const snapPatch = await getSnapshotFilePatch(
+        colorRepo,
+        colorDataDir,
+        beforeCap.state,
+        afterCap.state,
+        'untracked.txt',
+      );
+      assert.equal(
+        ansiRe.test(snapPatch.patch),
+        false,
+        `expected no ANSI escapes in snapshot patch:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.startsWith('diff --git a/untracked.txt b/untracked.txt'),
+        `unexpected snapshot header in:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.includes('\n--- /dev/null\n'),
+        `missing --- /dev/null in:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.includes('\n+++ b/untracked.txt\n'),
+        `missing +++ b/untracked.txt in:\n${snapPatch.patch}`,
+      );
+      assert.equal(
+        snapPatch.patch.includes('/tmp/'),
+        false,
+        `leaked /tmp/ in:\n${snapPatch.patch}`,
+      );
+      assert.equal(
+        snapPatch.patch.includes(os.tmpdir()),
+        false,
+        `leaked os.tmpdir() in:\n${snapPatch.patch}`,
+      );
+    });
+  });
 });

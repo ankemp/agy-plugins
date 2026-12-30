@@ -181,6 +181,8 @@ export function isVanishedError(err, worktreePath) {
   return false;
 }
 
+const GIT_NO_COLOR_ARGS = ['-c', 'color.ui=false', '-c', 'color.diff=false'];
+
 /**
  * Executes a `git` command asynchronously with explicit timeout, buffer limits,
  * concurrency cap (`MAX_CONCURRENT_GIT`), `GIT_OPTIONAL_LOCKS=0`, and optional `AbortSignal`.
@@ -201,7 +203,7 @@ export async function runGit(cwd, args, opts = {}) {
     return await new Promise((resolve, reject) => {
       execFile(
         'git',
-        args,
+        [...GIT_NO_COLOR_ARGS, ...args],
         { cwd, timeout, maxBuffer, encoding: 'utf8', env: GIT_ENV, signal },
         (err, stdout, stderr) => {
           if (err) {
@@ -1903,7 +1905,7 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
   await acquireGitSlot(signal);
   try {
     await new Promise((resolve, reject) => {
-      const child = spawn('git', args, {
+      const child = spawn('git', [...GIT_NO_COLOR_ARGS, ...args], {
         cwd: repoRoot,
         env: GIT_ENV,
         stdio: ['ignore', 'pipe', 'pipe'],

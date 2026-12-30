@@ -631,7 +631,7 @@ export function createReviewRouter({
       turnId: t.turnId,
       index: t.index,
       conversationId: t.conversationId,
-      prompt: t.prompt,
+      prompt: typeof t.prompt === 'string' ? t.prompt : '',
       startedAt: t.startedAt,
       endedAt: t.endedAt,
       terminationReason: t.terminationReason ?? null,

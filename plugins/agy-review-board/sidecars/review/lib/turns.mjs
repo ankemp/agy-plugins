@@ -16,9 +16,14 @@ export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 export const MAX_TURN_BLOB_BYTES = 10 * 1024 * 1024;
 export const MAX_TURNS_PER_BRANCH = 100;
 export const MAX_TURN_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+export const MAX_PENDING_AGE_MS = 24 * 60 * 60 * 1000;
 export const BLOB_GC_GRACE_MS = 10 * 60 * 1000;
 export const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
 export const BINARY_PROBE_BYTES = 8192;
+
+const MAX_PENDING_CLOCK_SKEW_MS = 60 * 1000;
+const TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
+const MAX_TRANSCRIPT_SCAN_BYTES = 4 * 1024 * 1024;
 
 const DEFAULT_GIT_TIMEOUT_MS = 4_000;
 const DEFAULT_GIT_MAX_BUFFER = 10 * 1024 * 1024;
@@ -37,7 +42,7 @@ function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
   return new Promise((resolvePromise) => {
     execFile(
       'git',
-      ['-C', cwd, ...args],
+      ['-C', cwd, '-c', 'color.ui=false', '-c', 'color.diff=false', ...args],
       {
         encoding: 'utf8',
         env: GIT_READONLY_ENV,
@@ -219,6 +224,133 @@ export function computeGitBlobSha(buffer) {
  */
 export function isImageFilePath(relPath) {
   return typeof relPath === 'string' && IMAGE_EXT_RE.test(relPath);
+}
+
+function parseUserInputStepKeyLine(lineBuf) {
+  if (!lineBuf || lineBuf.length === 0) return null;
+  const line = lineBuf.toString('utf8').trim();
+  if (!line?.includes('USER_INPUT') || !line.includes('USER_EXPLICIT')) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.type !== 'USER_INPUT' ||
+    parsed.source !== 'USER_EXPLICIT'
+  ) {
+    return null;
+  }
+  const stepIdx = parsed.step_index ?? parsed.stepIndex ?? '';
+  const createdAt = parsed.created_at ?? parsed.createdAt ?? '';
+  if (stepIdx === '' && createdAt === '') return null;
+  // Opaque exact-equality key; never parsed back into stepIdx/createdAt.
+  return `${stepIdx}:${createdAt}`;
+}
+
+/**
+ * Scans a JSONL transcript backwards (bounded to `MAX_TRANSCRIPT_SCAN_BYTES`) to extract
+ * a stable identity key for the latest explicit user input step.
+ *
+ * @param {string | null | undefined} transcriptPath
+ * @returns {string | null}
+ */
+export function readLatestUserInputStepKey(transcriptPath) {
+  if (typeof transcriptPath !== 'string' || transcriptPath.length === 0) return null;
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    const size = fs.fstatSync(fd).size;
+    if (size <= 0) return null;
+
+    let pos = size;
+    let scanned = 0;
+    let trailing = Buffer.alloc(0);
+
+    while (pos > 0 && scanned < MAX_TRANSCRIPT_SCAN_BYTES) {
+      const toRead = Math.min(TRANSCRIPT_CHUNK_BYTES, pos, MAX_TRANSCRIPT_SCAN_BYTES - scanned);
+      pos -= toRead;
+      const chunk = Buffer.allocUnsafe(toRead);
+      let offset = 0;
+      while (offset < toRead) {
+        const bytesRead = fs.readSync(fd, chunk, offset, toRead - offset, pos + offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      scanned += offset;
+      const slice = offset === toRead ? chunk : chunk.subarray(0, offset);
+      const combined = trailing.length > 0 ? Buffer.concat([slice, trailing]) : slice;
+
+      let lineEnd = combined.length;
+      let completeStart = 0;
+      if (pos > 0) {
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl === -1) {
+          trailing = combined;
+          continue;
+        }
+        trailing = combined.subarray(0, firstNl);
+        completeStart = firstNl + 1;
+      } else {
+        trailing = Buffer.alloc(0);
+      }
+      while (lineEnd > completeStart) {
+        const nlIdx = combined.lastIndexOf(0x0a, lineEnd - 1);
+        const lineStart = nlIdx >= completeStart ? nlIdx + 1 : completeStart;
+        const stepKey = parseUserInputStepKeyLine(combined.subarray(lineStart, lineEnd));
+        if (stepKey !== null) return stepKey;
+        lineEnd = Math.max(nlIdx, completeStart);
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+/**
+ * Returns true when an existing pending turn represents the same in-flight user turn
+ * and its original `beforeState` / `startedAt` should be preserved across reactive wakeups.
+ *
+ * @param {unknown} existing
+ * @param {{ prompt?: string, lastUserStepKey?: string | null, nowMs?: number }} [opts]
+ * @returns {boolean}
+ */
+export function shouldPreservePendingTurn(
+  existing,
+  { prompt = '', lastUserStepKey = null, nowMs = Date.now() } = {},
+) {
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) return false;
+  if (!Array.isArray(existing.repos) || existing.repos.length === 0) return false;
+  if (typeof existing.prompt !== 'string' || existing.prompt !== prompt) return false;
+
+  const startedMs = typeof existing.startedAt === 'string' ? Date.parse(existing.startedAt) : NaN;
+  if (!Number.isFinite(startedMs)) return false;
+  if (nowMs - startedMs >= MAX_PENDING_AGE_MS) return false;
+  if (startedMs > nowMs + MAX_PENDING_CLOCK_SKEW_MS) return false;
+
+  const existingStepKey =
+    typeof existing.lastUserStepKey === 'string' && existing.lastUserStepKey.length > 0
+      ? existing.lastUserStepKey
+      : null;
+  const incomingStepKey =
+    typeof lastUserStepKey === 'string' && lastUserStepKey.length > 0 ? lastUserStepKey : null;
+  if (existingStepKey && incomingStepKey && existingStepKey !== incomingStepKey) {
+    return false;
+  }
+
+  return true;
 }
 
 async function readBranchName(repoRoot, opts) {
@@ -650,9 +782,22 @@ export function createTurnStore(dataDir) {
     return readJsonFileSafe(getPendingPath(conversationId));
   }
 
-  function clearPendingTurn(conversationId) {
+  function clearPendingTurn(conversationId, expectedPendingId = null) {
+    const pendingPath = getPendingPath(conversationId);
+    if (typeof expectedPendingId === 'string' && expectedPendingId.length > 0) {
+      const current = readJsonFileSafe(pendingPath);
+      if (
+        current &&
+        typeof current === 'object' &&
+        typeof current.pendingId === 'string' &&
+        current.pendingId.length > 0 &&
+        current.pendingId !== expectedPendingId
+      ) {
+        return;
+      }
+    }
     try {
-      fs.unlinkSync(getPendingPath(conversationId));
+      fs.unlinkSync(pendingPath);
     } catch (err) {
       if (err?.code !== 'ENOENT') {
         throw err;
@@ -666,13 +811,50 @@ export function createTurnStore(dataDir) {
     const lockPath = path.join(dataDir, '.blobs-gc.lock');
 
     return withFileLock(lockPath, async () => {
+      const referenced = new Set();
+
+      // 1. Scan all pending/*.json (and expire abandoned pending files older than MAX_PENDING_AGE_MS)
+      //    even when blobsRoot does not yet exist.
+      if (fs.existsSync(pendingRoot)) {
+        const pendingCutoffMs = nowMs - MAX_PENDING_AGE_MS;
+        for (const entry of fs.readdirSync(pendingRoot, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+          const pendingPath = path.join(pendingRoot, entry.name);
+          const pending = readJsonFileSafe(pendingPath);
+          const startedMs =
+            pending && typeof pending.startedAt === 'string' ? Date.parse(pending.startedAt) : NaN;
+          let isStale = false;
+          if (Number.isFinite(startedMs) && startedMs <= nowMs + MAX_PENDING_CLOCK_SKEW_MS) {
+            isStale = nowMs - startedMs >= MAX_PENDING_AGE_MS;
+          } else {
+            try {
+              isStale = fs.statSync(pendingPath).mtimeMs < pendingCutoffMs;
+            } catch {
+              continue;
+            }
+          }
+          if (isStale) {
+            try {
+              fs.unlinkSync(pendingPath);
+            } catch (err) {
+              if (err?.code !== 'ENOENT') {
+                throw err;
+              }
+            }
+            continue;
+          }
+          if (!pending || !Array.isArray(pending.repos)) continue;
+          for (const repo of pending.repos) {
+            collectBlobRefsFromOverlays(repo?.beforeState?.overlays, referenced);
+          }
+        }
+      }
+
       if (!fs.existsSync(blobsRoot)) {
         return { removed: 0 };
       }
 
-      const referenced = new Set();
-
-      // 1. Scan all state/*/*/turns.json
+      // 2. Scan all state/*/*/turns.json
       if (fs.existsSync(stateRoot)) {
         for (const repoEntry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
           if (!repoEntry.isDirectory()) continue;
@@ -686,18 +868,6 @@ export function createTurnStore(dataDir) {
               collectBlobRefsFromOverlays(turn?.beforeState?.overlays, referenced);
               collectBlobRefsFromOverlays(turn?.afterState?.overlays, referenced);
             }
-          }
-        }
-      }
-
-      // 2. Scan all pending/*.json
-      if (fs.existsSync(pendingRoot)) {
-        for (const entry of fs.readdirSync(pendingRoot, { withFileTypes: true })) {
-          if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-          const pending = readJsonFileSafe(path.join(pendingRoot, entry.name));
-          if (!pending || !Array.isArray(pending.repos)) continue;
-          for (const repo of pending.repos) {
-            collectBlobRefsFromOverlays(repo?.beforeState?.overlays, referenced);
           }
         }
       }

@@ -210,6 +210,7 @@ async function main() {
     const pending = turnStore.readPendingTurn(input.conversationId);
     let matchedTurnId = null;
     let matchedTurnChangedCount = 0;
+    let matchedRoundCaptureFailed = false;
 
     if (pending && typeof pending === 'object') {
       try {
@@ -273,11 +274,20 @@ async function main() {
               matchedTurnChangedCount = files.length;
             }
           } catch {
+            if (roundEligible) {
+              const canonicalRoot = tryRealpath(rootPath) ?? path.resolve(rootPath);
+              if (canonicalRoot === roundContext.realRepoRoot) {
+                matchedRoundCaptureFailed = true;
+              }
+            }
             // Skip a single failing repo without blocking other repos or round completion.
           }
         }
       } finally {
-        turnStore.clearPendingTurn(input.conversationId);
+        turnStore.clearPendingTurn(
+          input.conversationId,
+          typeof pending.pendingId === 'string' ? pending.pendingId : null,
+        );
       }
     }
 
@@ -287,6 +297,9 @@ async function main() {
     const { shas, preReviewSha } = roundCommitInfo;
 
     if (shas.length === 0 && matchedTurnChangedCount === 0) {
+      if (matchedRoundCaptureFailed) {
+        return;
+      }
       if (openRound.status === 'awaiting_reply') {
         return;
       }

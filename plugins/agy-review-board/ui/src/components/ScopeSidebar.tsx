@@ -15,7 +15,7 @@ import {
   type ScopeSelection,
 } from '../api/types';
 import { formatAutoCollapseLabel, shouldAutoCollapse } from '../lib/autoCollapse';
-import { statusBadgeKey } from '../lib/format';
+import { formatTurnPrompt, statusBadgeKey } from '../lib/format';
 import { isPreviewableRasterFile } from '../lib/imageFiles';
 import {
   buildWaveGroups,
@@ -508,7 +508,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                   className={styles.linkBtn}
                   onClick={turnsFilter.onToggleScopeAllChats}
                 >
-                  {turnFilterResult.effectiveAllChats ? 'This chat' : 'All chats'}
+                  {turnFilterResult.effectiveAllChats ? 'Show this chat' : 'Show all chats'}
                 </button>
               ) : null}
             </div>
@@ -552,7 +552,9 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                           {relTime ? <span className={styles.turnTime}>{relTime}</span> : null}
                         </>
                       }
-                      subtitle={<span className={styles.turnPrompt}>{turn.prompt}</span>}
+                      subtitle={
+                        <span className={styles.turnPrompt}>{formatTurnPrompt(turn.prompt)}</span>
+                      }
                       meta={
                         <>
                           <span>
