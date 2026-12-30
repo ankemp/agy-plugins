@@ -584,4 +584,275 @@ describe('hooks/record-turn-start.mjs & hooks/record-round.mjs turn capture', ()
     assert.equal(stopMissing.status, 0);
     assert.deepEqual(JSON.parse(stopMissing.stdout), { decision: 'allow' });
   });
+
+  it('9. Stop skips uncaptured pre-existing repo while still capturing brand-new unborn repo', () => {
+    const repoA = path.join(tmpRoot, 'repoA');
+    const repoB = path.join(tmpRoot, 'repoB');
+    const repoC = path.join(tmpRoot, 'repoC');
+    initRepo(repoA);
+    const preShaB = initRepo(repoB);
+    fs.writeFileSync(path.join(repoB, 'existing.txt'), 'already committed\n', 'utf8');
+    git(repoB, 'add', 'existing.txt');
+    git(repoB, 'commit', '-m', 'second commit on repoB');
+
+    const repoBResultPath = path.join(
+      dataDir,
+      'reviews',
+      'repobhash1234',
+      'main-000000',
+      'round-1-result.json',
+    );
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoB,
+        branch: 'main',
+        repoHash: 'repobhash1234',
+        branchSlug: 'main-000000',
+        preReviewSha: preShaB,
+        resultPath: repoBResultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    // PreInvocation only sees repoA.
+    const preProc = runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoA],
+        cwd: repoA,
+        lastUserInput: 'Init repoC and leave repoB alone',
+      }),
+    );
+    assert.equal(preProc.status, 0);
+    assert.equal(preProc.stdout, '{}\n');
+
+    // Brand-new unborn repo created mid-turn.
+    initRepo(repoC, { initialCommit: false });
+    fs.writeFileSync(path.join(repoC, 'created.txt'), 'hello\n', 'utf8');
+
+    const stopProc = runScript(
+      STOP_HOOK_SCRIPT,
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoA, repoB, repoC],
+        cwd: repoA,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+    assert.equal(stopProc.status, 0);
+    assert.deepEqual(JSON.parse(stopProc.stdout), { decision: 'allow' });
+
+    const realRepoB = tryRealpath(repoB) ?? path.resolve(repoB);
+    const realRepoC = tryRealpath(repoC) ?? path.resolve(repoC);
+
+    // Pre-existing repoB must NOT have a synthetic turn with tracked files marked 'A'.
+    assert.equal(loadTurnsJson(dataDir, realRepoB, 'main'), null);
+
+    // Brand-new unborn repoC created mid-turn MUST still be captured.
+    const repoCTurns = loadTurnsJson(dataDir, realRepoC, 'main');
+    assert.ok(repoCTurns);
+    assert.equal(repoCTurns.turns.length, 1);
+    assert.deepEqual(
+      repoCTurns.turns[0].files.map((f) => ({ path: f.path, status: f.status })),
+      [{ path: 'created.txt', status: 'A' }],
+    );
+  });
+
+  it('10. Detached-HEAD open round rejects switch to a named branch mid-turn', () => {
+    const preSha = initRepo(repoDir);
+    git(repoDir, 'checkout', '--detach', 'HEAD');
+
+    const headResultPath = path.join(
+      dataDir,
+      'reviews',
+      'deadbeef1234',
+      'head-000000',
+      'round-1-result.json',
+    );
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'HEAD',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'head-000000',
+        preReviewSha: preSha,
+        resultPath: headResultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    const preProc = runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: 'Create branch feat/fix and edit a.txt',
+      }),
+    );
+    assert.equal(preProc.status, 0);
+
+    git(repoDir, 'checkout', '-b', 'feat/fix');
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'branch-fix\n', 'utf8');
+
+    const stopProc = runScript(
+      STOP_HOOK_SCRIPT,
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+    assert.equal(stopProc.status, 0);
+    assert.deepEqual(JSON.parse(stopProc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(headResultPath), false);
+
+    const realRepo = tryRealpath(repoDir) ?? path.resolve(repoDir);
+    const featTurns = loadTurnsJson(dataDir, realRepo, 'feat/fix');
+    assert.ok(featTurns);
+    assert.equal(featTurns.turns.length, 1);
+    assert.equal(featTurns.turns[0].roundId, null);
+  });
+
+  it('11. Non-unborn git rev-list HEAD failure on initially-unborn open round returns invalid instead of completing', () => {
+    initRepo(repoDir, { initialCommit: false });
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBinDir = path.join(tmpRoot, 'fake-git-bin');
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeBinDir, 'git'),
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "rev-list" ]; then
+    echo "fatal: unable to read object database" >&2
+    exit 128
+  fi
+done
+exec "${realGit}" "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: null,
+        unbornHead: true,
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: 'Edit unborn repo while rev-list fails',
+      }),
+    );
+    fs.writeFileSync(path.join(repoDir, 'first.txt'), 'change\n', 'utf8');
+
+    const stopProc = runScript(
+      STOP_HOOK_SCRIPT,
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+      { PATH: `${fakeBinDir}:${process.env.PATH ?? ''}` },
+    );
+    assert.equal(stopProc.status, 0);
+    assert.deepEqual(JSON.parse(stopProc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(resultPath), false);
+
+    const realRepo = tryRealpath(repoDir) ?? path.resolve(repoDir);
+    const turnsFile = loadTurnsJson(dataDir, realRepo, 'main');
+    assert.ok(turnsFile);
+    assert.equal(turnsFile.turns.length, 1);
+    assert.equal(turnsFile.turns[0].roundId, null);
+  });
+
+  it('12. Unbundled resolveDataDir resolves sidecar_data/agy-review-board/review/data without PLUGIN_ROOT or override', () => {
+    initRepo(repoDir);
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.AGY_REVIEW_BOARD_DATA_DIR;
+    delete cleanEnv.PLUGIN_ROOT;
+
+    const wrongHooksDir = path.join(appDataDir, 'sidecar_data', 'hooks', 'review', 'data');
+    const expectedDir = path.join(appDataDir, 'sidecar_data', 'agy-review-board', 'review', 'data');
+
+    const preProc = spawnSync(process.execPath, [PRE_HOOK_SCRIPT], {
+      input: JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: 'Verify unbundled data dir resolution',
+      }),
+      encoding: 'utf8',
+      env: cleanEnv,
+      timeout: 10_000,
+    });
+    assert.equal(preProc.status, 0);
+    assert.equal(preProc.stdout, '{}\n');
+    assert.equal(fs.existsSync(wrongHooksDir), false);
+    assert.equal(
+      fs.existsSync(path.join(expectedDir, 'pending', `${sha256Prefix(convId, 16)}.json`)),
+      true,
+    );
+
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'updated\n', 'utf8');
+    const stopProc = spawnSync(process.execPath, [STOP_HOOK_SCRIPT], {
+      input: JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+      encoding: 'utf8',
+      env: cleanEnv,
+      timeout: 10_000,
+    });
+    assert.equal(stopProc.status, 0);
+    assert.deepEqual(JSON.parse(stopProc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(wrongHooksDir), false);
+
+    const realRepo = tryRealpath(repoDir) ?? path.resolve(repoDir);
+    const turnsFile = loadTurnsJson(expectedDir, realRepo, 'main');
+    assert.ok(turnsFile);
+    assert.equal(turnsFile.turns.length, 1);
+  });
 });
