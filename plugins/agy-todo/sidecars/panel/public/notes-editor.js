@@ -2,22 +2,20 @@
  * Hybrid live-preview Markdown notes editor for AGY Todo auxiliary pane.
  * Exposed as window.AGYNotesEditor in classic script tags and CommonJS module.exports in Node.
  */
-(function (root, factory) {
+((root, factory) => {
   if (typeof module === 'object' && module.exports) {
     module.exports = factory(root);
   } else {
-    var api = factory(root);
+    const api = factory(root);
     root.AGYNotesEditor = api;
-    if (root && root.window && root.window !== root) {
+    if (root?.window && root.window !== root) {
       root.window.AGYNotesEditor = api;
     }
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (root) {
-  'use strict';
+})(typeof globalThis !== 'undefined' ? globalThis : this, (root) => {
+  let cachedCommonJsCm = null;
 
-  var cachedCommonJsCm = null;
-
-  var INLINE_CONTAINER_TYPES = {
+  const INLINE_CONTAINER_TYPES = {
     StrongEmphasis: true,
     Emphasis: true,
     Strikethrough: true,
@@ -26,7 +24,7 @@
     Autolink: true,
   };
 
-  var INLINE_SPAN_CONFIG = {
+  const INLINE_SPAN_CONFIG = {
     StrongEmphasis: { markName: 'EmphasisMark', className: 'cm-md-strong' },
     Emphasis: { markName: 'EmphasisMark', className: 'cm-md-em' },
     Strikethrough: { markName: 'StrikethroughMark', className: 'cm-md-strike' },
@@ -43,15 +41,10 @@
     if (cm && typeof cm.syntaxTree === 'function') {
       return cm;
     }
-    if (root && root.AGYCodeMirror && typeof root.AGYCodeMirror.syntaxTree === 'function') {
+    if (root?.AGYCodeMirror && typeof root.AGYCodeMirror.syntaxTree === 'function') {
       return root.AGYCodeMirror;
     }
-    if (
-      root &&
-      root.window &&
-      root.window.AGYCodeMirror &&
-      typeof root.window.AGYCodeMirror.syntaxTree === 'function'
-    ) {
+    if (root?.window?.AGYCodeMirror && typeof root.window.AGYCodeMirror.syntaxTree === 'function') {
       return root.window.AGYCodeMirror;
     }
     if (
@@ -66,7 +59,7 @@
     }
     if (typeof require === 'function') {
       try {
-        var required = require('./vendor/cm6-bundle.js');
+        const required = require('./vendor/cm6-bundle.js');
         if (required && typeof required.syntaxTree === 'function') {
           cachedCommonJsCm = required;
           return cachedCommonJsCm;
@@ -76,10 +69,10 @@
       }
       if (typeof __dirname === 'string') {
         try {
-          var fs = require('node:fs');
-          var path = require('node:path');
-          var vm = require('node:vm');
-          var bundlePath = path.join(__dirname, 'vendor', 'cm6-bundle.js');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const vm = require('node:vm');
+          let bundlePath = path.join(__dirname, 'vendor', 'cm6-bundle.js');
           if (!fs.existsSync(bundlePath)) {
             bundlePath = path.join(
               __dirname,
@@ -98,12 +91,12 @@
               'cm6-bundle.js',
             );
           }
-          var code = fs.readFileSync(bundlePath, 'utf8');
-          var sandbox = { window: {}, globalThis: null, self: null, console: console };
+          const code = fs.readFileSync(bundlePath, 'utf8');
+          const sandbox = { window: {}, globalThis: null, self: null, console: console };
           sandbox.globalThis = sandbox;
           sandbox.self = sandbox;
           vm.runInNewContext(code, sandbox, { filename: bundlePath });
-          var loaded = sandbox.AGYCodeMirror || sandbox.window.AGYCodeMirror;
+          const loaded = sandbox.AGYCodeMirror || sandbox.window.AGYCodeMirror;
           if (loaded && typeof loaded.syntaxTree === 'function') {
             cachedCommonJsCm = loaded;
             return cachedCommonJsCm;
@@ -125,7 +118,7 @@
     }
     if (typeof require === 'function') {
       try {
-        var urlMod = require('node:url');
+        const urlMod = require('node:url');
         if (urlMod && typeof urlMod.URL === 'function') {
           return urlMod.URL;
         }
@@ -146,14 +139,14 @@
     if (typeof rawUrl !== 'string') {
       return false;
     }
-    var trimmed = rawUrl.trim();
+    const trimmed = rawUrl.trim();
     if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
       return false;
     }
-    var UrlCtor = getUrlConstructor();
+    const UrlCtor = getUrlConstructor();
     if (UrlCtor) {
       try {
-        var parsed = new UrlCtor(trimmed);
+        const parsed = new UrlCtor(trimmed);
         return (
           (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host)
         );
@@ -165,14 +158,14 @@
     if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
       return false;
     }
-    var match = trimmed.match(/^https?:\/\/([^/?#]+)(?:[/?#].*)?$/i);
+    const match = trimmed.match(/^https?:\/\/([^/?#]+)(?:[/?#].*)?$/i);
     if (!match) {
       return false;
     }
-    var authority = match[1];
-    var atIdx = authority.lastIndexOf('@');
-    var hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
-    var host = hostPort.replace(/:\d+$/, '');
+    const authority = match[1];
+    const atIdx = authority.lastIndexOf('@');
+    const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    const host = hostPort.replace(/:\d+$/, '');
     return Boolean(host);
   }
 
@@ -187,7 +180,7 @@
     if (!selection || typeof from !== 'number' || typeof to !== 'number' || from > to) {
       return false;
     }
-    var ranges = Array.isArray(selection.ranges)
+    const ranges = Array.isArray(selection.ranges)
       ? selection.ranges
       : typeof selection.from === 'number' && typeof selection.to === 'number'
         ? [selection]
@@ -195,8 +188,8 @@
     if (!ranges) {
       return false;
     }
-    for (var i = 0; i < ranges.length; i += 1) {
-      var range = ranges[i];
+    for (let i = 0; i < ranges.length; i += 1) {
+      const range = ranges[i];
       if (range && range.from <= to && range.to >= from) {
         return true;
       }
@@ -211,7 +204,7 @@
    * @returns {boolean}
    */
   function isSelectionOnLine(state, line) {
-    if (!state || !state.selection || !line) {
+    if (!state?.selection || !line) {
       return false;
     }
     return isSelectionInRange(state.selection, line.from, line.to);
@@ -224,7 +217,7 @@
   function buildSafeLinkAttrs(url) {
     return {
       'data-md-href': url,
-      title: 'Cmd/Ctrl+Click to open ' + url,
+      title: `Cmd/Ctrl+Click to open ${url}`,
     };
   }
 
@@ -240,21 +233,21 @@
   }
 
   function addHeadingSpecs(state, node, level, hasFocus, specs, addLineSpec) {
-    var line = state.doc.lineAt(node.from);
-    addLineSpec(line.from, 'cm-md-h' + level);
-    var onLine = hasFocus && isSelectionOnLine(state, line);
+    const line = state.doc.lineAt(node.from);
+    addLineSpec(line.from, `cm-md-h${level}`);
+    const onLine = hasFocus && isSelectionOnLine(state, line);
 
-    var child = node.firstChild;
+    let child = node.firstChild;
     while (child) {
       if (child.name === 'HeaderMark') {
         if (child.from === node.from) {
-          var openTo = child.to;
+          let openTo = child.to;
           if (openTo < line.to && isHorizontalWhitespace(state.sliceDoc(openTo, openTo + 1))) {
             openTo += 1;
           }
           emitSyntaxOrHide(specs, child.from, openTo, onLine);
         } else {
-          var closeFrom = child.from;
+          let closeFrom = child.from;
           if (
             closeFrom > node.from &&
             isHorizontalWhitespace(state.sliceDoc(closeFrom - 1, closeFrom))
@@ -269,26 +262,26 @@
   }
 
   function addBlockquoteSpecs(state, node, addLineSpec, minLineNum, maxLineNum) {
-    var startNum = state.doc.lineAt(node.from).number;
-    var endNum = state.doc.lineAt(node.to).number;
+    let startNum = state.doc.lineAt(node.from).number;
+    let endNum = state.doc.lineAt(node.to).number;
     if (typeof minLineNum === 'number' && startNum < minLineNum) {
       startNum = minLineNum;
     }
     if (typeof maxLineNum === 'number' && endNum > maxLineNum) {
       endNum = maxLineNum;
     }
-    for (var ln = startNum; ln <= endNum; ln += 1) {
+    for (let ln = startNum; ln <= endNum; ln += 1) {
       addLineSpec(state.doc.line(ln).from, 'cm-md-quote');
     }
   }
 
   function addQuoteMarkSpecs(state, node, hasFocus, specs, quoteLinePrefixEnd) {
-    var line = state.doc.lineAt(node.from);
-    var to = node.to;
+    const line = state.doc.lineAt(node.from);
+    let to = node.to;
     if (to < line.to && state.sliceDoc(to, to + 1) === ' ') {
       to += 1;
     }
-    var prevEnd = quoteLinePrefixEnd.get(line.from) || line.from;
+    const prevEnd = quoteLinePrefixEnd.get(line.from) || line.from;
     if (to > prevEnd) {
       quoteLinePrefixEnd.set(line.from, to);
     }
@@ -296,10 +289,10 @@
   }
 
   function addHorizontalRuleSpecs(state, node, hasFocus, specs, quoteLinePrefixEnd) {
-    var line = state.doc.lineAt(node.from);
-    var quoteEnd = quoteLinePrefixEnd.get(line.from);
-    var from = quoteEnd && quoteEnd > line.from ? Math.max(quoteEnd, node.from) : line.from;
-    var to = line.to;
+    const line = state.doc.lineAt(node.from);
+    const quoteEnd = quoteLinePrefixEnd.get(line.from);
+    const from = quoteEnd && quoteEnd > line.from ? Math.max(quoteEnd, node.from) : line.from;
+    const to = line.to;
     if (from >= to) {
       return;
     }
@@ -311,8 +304,8 @@
   }
 
   function addInlineSpanSpecs(node, config, revealed, specs) {
-    var marks = [];
-    var child = node.firstChild;
+    const marks = [];
+    let child = node.firstChild;
     while (child) {
       if (child.name === config.markName) {
         marks.push({ from: child.from, to: child.to });
@@ -322,8 +315,8 @@
     if (marks.length < 2) {
       return;
     }
-    var openMark = marks[0];
-    var closeMark = marks[marks.length - 1];
+    const openMark = marks[0];
+    const closeMark = marks[marks.length - 1];
     emitSyntaxOrHide(specs, openMark.from, openMark.to, revealed);
     if (openMark.to < closeMark.from) {
       specs.push({
@@ -337,17 +330,17 @@
   }
 
   function addLinkSpecs(state, node, revealed, specs) {
-    var openBracket = null;
-    var closeBracket = null;
-    var openParen = null;
-    var closeParen = null;
-    var urlNode = null;
-    var titleNode = null;
+    let openBracket = null;
+    let closeBracket = null;
+    let openParen = null;
+    let closeParen = null;
+    let urlNode = null;
+    let titleNode = null;
 
-    var child = node.firstChild;
+    let child = node.firstChild;
     while (child) {
       if (child.name === 'LinkMark') {
-        var markText = state.sliceDoc(child.from, child.to);
+        const markText = state.sliceDoc(child.from, child.to);
         if (markText === '[' && !openBracket) {
           openBracket = child;
         } else if (markText === ']' && openBracket && !closeBracket) {
@@ -370,7 +363,7 @@
       return;
     }
 
-    var rawUrl = urlNode ? state.sliceDoc(urlNode.from, urlNode.to) : '';
+    let rawUrl = urlNode ? state.sliceDoc(urlNode.from, urlNode.to) : '';
     if (
       rawUrl.length >= 2 &&
       rawUrl.charAt(0) === '<' &&
@@ -378,10 +371,10 @@
     ) {
       rawUrl = rawUrl.slice(1, -1);
     }
-    var safe = isSafeHttpUrl(rawUrl);
+    const safe = isSafeHttpUrl(rawUrl);
 
     if (openBracket.to < closeBracket.from) {
-      var textSpec = {
+      const textSpec = {
         kind: 'mark',
         from: openBracket.to,
         to: closeBracket.from,
@@ -431,14 +424,14 @@
   }
 
   function addAutolinkSpecs(state, node, revealed, specs) {
-    var openMark = null;
-    var closeMark = null;
-    var urlNode = null;
+    let openMark = null;
+    let closeMark = null;
+    let urlNode = null;
 
-    var child = node.firstChild;
+    let child = node.firstChild;
     while (child) {
       if (child.name === 'LinkMark') {
-        var markText = state.sliceDoc(child.from, child.to);
+        const markText = state.sliceDoc(child.from, child.to);
         if (markText === '<') {
           openMark = child;
         } else if (markText === '>') {
@@ -451,8 +444,8 @@
     }
 
     if (urlNode && urlNode.from < urlNode.to) {
-      var rawUrl = state.sliceDoc(urlNode.from, urlNode.to);
-      var urlSpec = {
+      const rawUrl = state.sliceDoc(urlNode.from, urlNode.to);
+      const urlSpec = {
         kind: 'mark',
         from: urlNode.from,
         to: urlNode.to,
@@ -473,9 +466,9 @@
   }
 
   function addListItemSpecs(state, node, hasFocus, specs) {
-    var listMark = null;
-    var taskNode = null;
-    var child = node.firstChild;
+    let listMark = null;
+    let taskNode = null;
+    let child = node.firstChild;
     while (child) {
       if (child.name === 'ListMark' && !listMark) {
         listMark = child;
@@ -490,8 +483,8 @@
     }
 
     if (taskNode) {
-      var taskMarker = null;
-      var taskChild = taskNode.firstChild;
+      let taskMarker = null;
+      let taskChild = taskNode.firstChild;
       while (taskChild) {
         if (taskChild.name === 'TaskMarker') {
           taskMarker = taskChild;
@@ -500,10 +493,10 @@
         taskChild = taskChild.nextSibling;
       }
       if (taskMarker) {
-        var markerFrom = listMark.from;
-        var markerTo = taskMarker.to;
-        var markerText = state.sliceDoc(taskMarker.from, taskMarker.to);
-        var checked = markerText === '[x]' || markerText === '[X]';
+        const markerFrom = listMark.from;
+        const markerTo = taskMarker.to;
+        const markerText = state.sliceDoc(taskMarker.from, taskMarker.to);
+        const checked = markerText === '[x]' || markerText === '[X]';
 
         if (hasFocus && isSelectionInRange(state.selection, markerFrom, markerTo)) {
           specs.push({ kind: 'mark', from: markerFrom, to: markerTo, className: 'cm-md-syntax' });
@@ -520,7 +513,7 @@
         }
 
         if (checked) {
-          var bodyFrom = taskMarker.to;
+          let bodyFrom = taskMarker.to;
           while (
             bodyFrom < taskNode.to &&
             isHorizontalWhitespace(state.sliceDoc(bodyFrom, bodyFrom + 1))
@@ -540,7 +533,7 @@
       }
     }
 
-    var markText = state.sliceDoc(listMark.from, listMark.to);
+    const markText = state.sliceDoc(listMark.from, listMark.to);
     if (markText === '-' || markText === '*' || markText === '+') {
       if (hasFocus && isSelectionInRange(state.selection, listMark.from, listMark.to)) {
         specs.push({
@@ -572,19 +565,19 @@
     if (visibleRanges.length === 0) {
       return [];
     }
-    var raw = [];
-    for (var i = 0; i < visibleRanges.length; i += 1) {
-      var r = visibleRanges[i];
+    const raw = [];
+    for (let i = 0; i < visibleRanges.length; i += 1) {
+      const r = visibleRanges[i];
       if (!r || typeof r.from !== 'number' || typeof r.to !== 'number') {
         continue;
       }
-      var from = Math.max(0, Math.min(r.from, doc.length));
-      var to = Math.max(0, Math.min(r.to, doc.length));
+      const from = Math.max(0, Math.min(r.from, doc.length));
+      const to = Math.max(0, Math.min(r.to, doc.length));
       if (from > to) {
         continue;
       }
-      var startLine = doc.lineAt(from);
-      var endLine = doc.lineAt(to);
+      const startLine = doc.lineAt(from);
+      const endLine = doc.lineAt(to);
       raw.push({
         from: startLine.from,
         to: endLine.to,
@@ -596,14 +589,12 @@
       return [];
     }
     if (raw.length > 1) {
-      raw.sort(function (a, b) {
-        return a.from - b.from || a.to - b.to;
-      });
+      raw.sort((a, b) => a.from - b.from || a.to - b.to);
     }
-    var merged = [raw[0]];
-    for (var j = 1; j < raw.length; j += 1) {
-      var prev = merged[merged.length - 1];
-      var curr = raw[j];
+    const merged = [raw[0]];
+    for (let j = 1; j < raw.length; j += 1) {
+      const prev = merged[merged.length - 1];
+      const curr = raw[j];
       if (curr.minLineNum <= prev.maxLineNum + 1) {
         if (curr.to > prev.to) {
           prev.to = curr.to;
@@ -629,24 +620,25 @@
       return;
     }
 
-    var lineIntervals = [];
-    for (var i = 0; i < listItems.length; i += 1) {
-      var item = listItems[i];
+    const lineIntervals = [];
+    for (let i = 0; i < listItems.length; i += 1) {
+      const item = listItems[i];
       if (item.depth < 2) {
         continue;
       }
-      var startLn = state.doc.lineAt(item.from).number;
+      let startLn = state.doc.lineAt(item.from).number;
       if (startLn < minLineNum) {
         startLn = minLineNum;
       }
-      var endLn = state.doc.lineAt(item.to).number;
+      let endLn = state.doc.lineAt(item.to).number;
       if (endLn > maxLineNum) {
         endLn = maxLineNum;
       }
       if (startLn > endLn) {
         continue;
       }
-      var prevInterval = lineIntervals.length > 0 ? lineIntervals[lineIntervals.length - 1] : null;
+      const prevInterval =
+        lineIntervals.length > 0 ? lineIntervals[lineIntervals.length - 1] : null;
       if (prevInterval && startLn <= prevInterval.end + 1) {
         if (endLn > prevInterval.end) {
           prevInterval.end = endLn;
@@ -660,22 +652,22 @@
       return;
     }
 
-    var activeStack = [];
-    var itemIdx = 0;
-    var fencedIdx = 0;
+    const activeStack = [];
+    let itemIdx = 0;
+    let fencedIdx = 0;
 
-    for (var iv = 0; iv < lineIntervals.length; iv += 1) {
-      var interval = lineIntervals[iv];
-      for (var ln = interval.start; ln <= interval.end; ln += 1) {
-        var line = state.doc.line(ln);
-        var scanStart = quoteLinePrefixEnd.get(line.from) || line.from;
-        var lineText = line.text;
-        var relStart = scanStart - line.from;
-        var relPos = relStart;
+    for (let iv = 0; iv < lineIntervals.length; iv += 1) {
+      const interval = lineIntervals[iv];
+      for (let ln = interval.start; ln <= interval.end; ln += 1) {
+        const line = state.doc.line(ln);
+        const scanStart = quoteLinePrefixEnd.get(line.from) || line.from;
+        const lineText = line.text;
+        const relStart = scanStart - line.from;
+        let relPos = relStart;
         while (relPos < lineText.length && isHorizontalWhitespace(lineText.charAt(relPos))) {
           relPos += 1;
         }
-        var firstNonWs = line.from + relPos;
+        const firstNonWs = line.from + relPos;
         if (firstNonWs >= line.to) {
           continue;
         }
@@ -691,23 +683,24 @@
           activeStack.pop();
         }
         while (itemIdx < listItems.length && listItems[itemIdx].from <= firstNonWs) {
-          var candidate = listItems[itemIdx];
+          const candidate = listItems[itemIdx];
           itemIdx += 1;
           if (candidate.to >= firstNonWs) {
             activeStack.push(candidate);
           }
         }
 
-        var depthAtContent = activeStack.length > 0 ? activeStack[activeStack.length - 1].depth : 0;
-        var nestingDepth = depthAtContent - 1;
+        const depthAtContent =
+          activeStack.length > 0 ? activeStack[activeStack.length - 1].depth : 0;
+        const nestingDepth = depthAtContent - 1;
         if (nestingDepth <= 0) {
           continue;
         }
 
-        var guidesEmitted = 0;
-        var relGuidePos = relStart;
+        let guidesEmitted = 0;
+        let relGuidePos = relStart;
         while (relGuidePos < relPos && guidesEmitted < nestingDepth) {
-          var ch = lineText.charAt(relGuidePos);
+          const ch = lineText.charAt(relGuidePos);
           if (ch === '\t') {
             guidesEmitted += 1;
             specs.push({
@@ -758,57 +751,57 @@
   }
 
   function compareSpecs(a, b) {
-    var startA = a.kind === 'line' ? a.pos : a.from;
-    var startB = b.kind === 'line' ? b.pos : b.from;
+    const startA = a.kind === 'line' ? a.pos : a.from;
+    const startB = b.kind === 'line' ? b.pos : b.from;
     if (startA !== startB) {
       return startA - startB;
     }
-    var orderA = specKindOrder(a);
-    var orderB = specKindOrder(b);
+    const orderA = specKindOrder(a);
+    const orderB = specKindOrder(b);
     if (orderA !== orderB) {
       return orderA - orderB;
     }
-    var endA = a.kind === 'line' ? a.pos : a.to;
-    var endB = b.kind === 'line' ? b.pos : b.to;
+    const endA = a.kind === 'line' ? a.pos : a.to;
+    const endB = b.kind === 'line' ? b.pos : b.to;
     if (endA !== endB) {
       return endA - endB;
     }
-    var depthDiff = (a.depth || 0) - (b.depth || 0);
+    const depthDiff = (a.depth || 0) - (b.depth || 0);
     if (depthDiff !== 0) {
       return depthDiff;
     }
-    var labelA = a.className || a.widget || '';
-    var labelB = b.className || b.widget || '';
+    const labelA = a.className || a.widget || '';
+    const labelB = b.className || b.widget || '';
     if (labelA < labelB) return -1;
     if (labelA > labelB) return 1;
     return 0;
   }
 
   function computeLivePreviewSpecsRaw(state, resolvedCm, options) {
-    if (!state || !state.doc || state.doc.length === 0) {
+    if (!state?.doc || state.doc.length === 0) {
       return [];
     }
     if (!resolvedCm || typeof resolvedCm.syntaxTree !== 'function') {
       return [];
     }
 
-    var tree = resolvedCm.syntaxTree(state);
+    const tree = resolvedCm.syntaxTree(state);
     if (!tree) {
       return [];
     }
 
-    var ranges = normalizeVisibleRanges(options && options.visibleRanges, state.doc);
+    const ranges = normalizeVisibleRanges(options?.visibleRanges, state.doc);
     if (ranges.length === 0) {
       return [];
     }
 
-    var hasFocus = !options || options.hasFocus !== false;
-    var specs = [];
-    var seenLineClasses = new Set();
-    var seenNodes = ranges.length > 1 ? new Set() : null;
+    const hasFocus = options?.hasFocus !== false;
+    const specs = [];
+    const seenLineClasses = new Set();
+    const seenNodes = ranges.length > 1 ? new Set() : null;
 
     function addLineSpec(pos, className) {
-      var key = pos + ':' + className;
+      const key = `${pos}:${className}`;
       if (seenLineClasses.has(key)) {
         return;
       }
@@ -816,23 +809,23 @@
       specs.push({ kind: 'line', pos: pos, className: className });
     }
 
-    for (var rIdx = 0; rIdx < ranges.length; rIdx += 1) {
-      var range = ranges[rIdx];
-      var rangeFrom = range.from;
-      var rangeTo = range.to;
-      var minLineNum = range.minLineNum;
-      var maxLineNum = range.maxLineNum;
-      var inlineRevealStack = [];
-      var listItemDepth = 0;
-      var listItems = [];
-      var fencedRanges = [];
-      var quoteLinePrefixEnd = new Map();
+    for (let rIdx = 0; rIdx < ranges.length; rIdx += 1) {
+      const range = ranges[rIdx];
+      const rangeFrom = range.from;
+      const rangeTo = range.to;
+      const minLineNum = range.minLineNum;
+      const maxLineNum = range.maxLineNum;
+      const inlineRevealStack = [];
+      let listItemDepth = 0;
+      const listItems = [];
+      const fencedRanges = [];
+      const quoteLinePrefixEnd = new Map();
 
       tree.iterate({
         from: rangeFrom,
         to: rangeTo,
-        enter: function (nodeRef) {
-          var name = nodeRef.name;
+        enter: (nodeRef) => {
+          const name = nodeRef.name;
 
           if (name === 'FencedCode') {
             fencedRanges.push({ from: nodeRef.from, to: nodeRef.to });
@@ -840,15 +833,15 @@
           }
 
           if (INLINE_CONTAINER_TYPES[name]) {
-            var parentRevealed =
+            const parentRevealed =
               inlineRevealStack.length > 0 && inlineRevealStack[inlineRevealStack.length - 1];
-            var revealed =
+            const revealed =
               hasFocus &&
               (parentRevealed || isSelectionInRange(state.selection, nodeRef.from, nodeRef.to));
             inlineRevealStack.push(revealed);
 
             if (seenNodes) {
-              var inlineKey = name + ':' + nodeRef.from + ':' + nodeRef.to;
+              const inlineKey = `${name}:${nodeRef.from}:${nodeRef.to}`;
               if (seenNodes.has(inlineKey)) {
                 return;
               }
@@ -875,7 +868,7 @@
           }
 
           if (name.startsWith('ATXHeading') && name.length === 11) {
-            var level = name.charAt(10);
+            const level = name.charAt(10);
             if (level >= '1' && level <= '6') {
               addHeadingSpecs(state, nodeRef.node, level, hasFocus, specs, addLineSpec);
             }
@@ -898,9 +891,9 @@
           }
 
           if (name === 'URL') {
-            var parent = nodeRef.node.parent;
+            const parent = nodeRef.node.parent;
             if (!parent || (parent.name !== 'Link' && parent.name !== 'Autolink')) {
-              var rawUrl = state.sliceDoc(nodeRef.from, nodeRef.to);
+              const rawUrl = state.sliceDoc(nodeRef.from, nodeRef.to);
               if (isSafeHttpUrl(rawUrl)) {
                 specs.push({
                   kind: 'mark',
@@ -913,7 +906,7 @@
             }
           }
         },
-        leave: function (nodeRef) {
+        leave: (nodeRef) => {
           if (INLINE_CONTAINER_TYPES[nodeRef.name]) {
             inlineRevealStack.pop();
           } else if (nodeRef.name === 'ListItem') {
@@ -946,13 +939,13 @@
    * @returns {Array<object>}
    */
   function computeLivePreviewSpecs(state, cm, options) {
-    var resolvedCm = resolveCodeMirror(cm);
-    var specs = computeLivePreviewSpecsRaw(state, resolvedCm, options);
+    const resolvedCm = resolveCodeMirror(cm);
+    const specs = computeLivePreviewSpecsRaw(state, resolvedCm, options);
     specs.sort(compareSpecs);
     return specs;
   }
 
-  var DELIMITER_PAIRS = {
+  const DELIMITER_PAIRS = {
     '*': '*',
     _: '_',
     '`': '`',
@@ -960,7 +953,7 @@
     '[': ']',
   };
 
-  var CLAIMED_MOD_KEYS = {
+  const CLAIMED_MOD_KEYS = {
     b: true,
     i: true,
     k: true,
@@ -972,15 +965,15 @@
   }
 
   function isInFencedCode(state, pos) {
-    var resolvedCm = resolveCodeMirror();
+    const resolvedCm = resolveCodeMirror();
     if (!resolvedCm || typeof resolvedCm.syntaxTree !== 'function') {
       return false;
     }
-    var tree = resolvedCm.syntaxTree(state);
+    const tree = resolvedCm.syntaxTree(state);
     if (!tree || typeof tree.resolveInner !== 'function') {
       return false;
     }
-    var node = tree.resolveInner(pos, -1);
+    let node = tree.resolveInner(pos, -1);
     while (node) {
       if (node.name === 'FencedCode') {
         return true;
@@ -994,13 +987,8 @@
     if (!state || state.readOnly) {
       return false;
     }
-    var resolvedCm = resolveCodeMirror(cm);
-    if (
-      resolvedCm &&
-      resolvedCm.EditorView &&
-      resolvedCm.EditorView.editable &&
-      typeof state.facet === 'function'
-    ) {
+    const resolvedCm = resolveCodeMirror(cm);
+    if (resolvedCm?.EditorView?.editable && typeof state.facet === 'function') {
       return state.facet(resolvedCm.EditorView.editable) !== false;
     }
     return true;
@@ -1017,29 +1005,29 @@
     if (isHorizontalRuleLine(text)) {
       return null;
     }
-    var taskMatch = text.match(/^([ \t]*)([-*+])[ \t]+\[[ xX]\](?:[ \t]+|$)/);
+    const taskMatch = text.match(/^([ \t]*)([-*+])[ \t]+\[[ xX]\](?:[ \t]+|$)/);
     if (taskMatch) {
       return {
         kind: 'task',
         prefixLen: taskMatch[0].length,
-        nextPrefix: taskMatch[1] + taskMatch[2] + ' [ ] ',
+        nextPrefix: `${taskMatch[1]}${taskMatch[2]} [ ] `,
       };
     }
-    var bulletMatch = text.match(/^([ \t]*)([-*+])[ \t]+/);
+    const bulletMatch = text.match(/^([ \t]*)([-*+])[ \t]+/);
     if (bulletMatch) {
       return {
         kind: 'bullet',
         prefixLen: bulletMatch[0].length,
-        nextPrefix: bulletMatch[1] + bulletMatch[2] + ' ',
+        nextPrefix: `${bulletMatch[1]}${bulletMatch[2]} `,
       };
     }
-    var orderedMatch = text.match(/^([ \t]*)(\d+)([.)])[ \t]+/);
+    const orderedMatch = text.match(/^([ \t]*)(\d+)([.)])[ \t]+/);
     if (orderedMatch) {
-      var nextNum = parseInt(orderedMatch[2], 10) + 1;
+      const nextNum = parseInt(orderedMatch[2], 10) + 1;
       return {
         kind: 'ordered',
         prefixLen: orderedMatch[0].length,
-        nextPrefix: orderedMatch[1] + String(nextNum) + orderedMatch[3] + ' ',
+        nextPrefix: `${orderedMatch[1]}${nextNum}${orderedMatch[3]} `,
       };
     }
     return null;
@@ -1070,52 +1058,52 @@
    * @returns {object | null}
    */
   function computeSmartEnter(state) {
-    if (!state || !state.doc || !state.selection || state.selection.ranges.length !== 1) {
+    if (!state?.doc || !state.selection || state.selection.ranges.length !== 1) {
       return null;
     }
-    var range = state.selection.main;
-    var line = state.doc.lineAt(range.from);
+    const range = state.selection.main;
+    const line = state.doc.lineAt(range.from);
     if (range.to > line.to || isInFencedCode(state, range.from)) {
       return null;
     }
 
-    var offset = range.from - line.from;
-    var text = line.text;
+    const offset = range.from - line.from;
+    const text = line.text;
 
-    var quoteMatch = text.match(/^([ \t]*(?:>[ \t]?)+)/);
+    const quoteMatch = text.match(/^([ \t]*(?:>[ \t]?)+)/);
     if (quoteMatch) {
-      var quotePrefix = quoteMatch[1];
+      const quotePrefix = quoteMatch[1];
       if (offset < quotePrefix.length) {
         return null;
       }
-      var innerText = text.slice(quotePrefix.length);
-      var innerList = matchListOrTaskPrefix(innerText);
+      const innerText = text.slice(quotePrefix.length);
+      const innerList = matchListOrTaskPrefix(innerText);
       if (innerList) {
-        var listOffset = offset - quotePrefix.length;
+        const listOffset = offset - quotePrefix.length;
         if (listOffset < innerList.prefixLen) {
           return null;
         }
         if (innerText.slice(innerList.prefixLen).trim() === '') {
           return buildClearRangeSpec(line.from + quotePrefix.length, line.to);
         }
-        return buildInsertContinuationSpec(range, '\n' + quotePrefix + innerList.nextPrefix);
+        return buildInsertContinuationSpec(range, `\n${quotePrefix}${innerList.nextPrefix}`);
       }
       if (innerText.trim() === '') {
         return buildClearRangeSpec(line.from, line.to);
       }
-      var lastCh = quotePrefix.charAt(quotePrefix.length - 1);
-      var normalizedQuote = isHorizontalWhitespace(lastCh) ? quotePrefix : quotePrefix + ' ';
-      return buildInsertContinuationSpec(range, '\n' + normalizedQuote);
+      const lastCh = quotePrefix.charAt(quotePrefix.length - 1);
+      const normalizedQuote = isHorizontalWhitespace(lastCh) ? quotePrefix : `${quotePrefix} `;
+      return buildInsertContinuationSpec(range, `\n${normalizedQuote}`);
     }
 
-    var listInfo = matchListOrTaskPrefix(text);
+    const listInfo = matchListOrTaskPrefix(text);
     if (!listInfo || offset < listInfo.prefixLen) {
       return null;
     }
     if (text.slice(listInfo.prefixLen).trim() === '') {
       return buildClearRangeSpec(line.from, line.to);
     }
-    return buildInsertContinuationSpec(range, '\n' + listInfo.nextPrefix);
+    return buildInsertContinuationSpec(range, `\n${listInfo.nextPrefix}`);
   }
 
   /**
@@ -1126,19 +1114,19 @@
    * @returns {object | null}
    */
   function computeSmartTab(state, outdent) {
-    if (!state || !state.doc || !state.selection) {
+    if (!state?.doc || !state.selection) {
       return null;
     }
-    var range = state.selection.main;
-    var startLineNum = state.doc.lineAt(range.from).number;
-    var endLineNum = state.doc.lineAt(range.to).number;
+    const range = state.selection.main;
+    const startLineNum = state.doc.lineAt(range.from).number;
+    let endLineNum = state.doc.lineAt(range.to).number;
     if (!range.empty && endLineNum > startLineNum && range.to === state.doc.line(endLineNum).from) {
       endLineNum -= 1;
     }
 
-    var listLines = [];
-    for (var ln = startLineNum; ln <= endLineNum; ln += 1) {
-      var line = state.doc.line(ln);
+    const listLines = [];
+    for (let ln = startLineNum; ln <= endLineNum; ln += 1) {
+      const line = state.doc.line(ln);
       if (isInFencedCode(state, line.from)) {
         return null;
       }
@@ -1153,9 +1141,9 @@
       return null;
     }
 
-    var changes = [];
-    for (var i = 0; i < listLines.length; i += 1) {
-      var targetLine = listLines[i];
+    const changes = [];
+    for (let i = 0; i < listLines.length; i += 1) {
+      const targetLine = listLines[i];
       if (!outdent) {
         changes.push({ from: targetLine.from, to: targetLine.from, insert: '  ' });
       } else if (targetLine.text.charAt(0) === '\t') {
@@ -1171,7 +1159,7 @@
       return null;
     }
 
-    var changeSet = state.changes(changes);
+    const changeSet = state.changes(changes);
     return {
       changes: changes,
       selection: state.selection.map(changeSet, outdent ? -1 : 1),
@@ -1181,10 +1169,10 @@
   }
 
   function countContiguousChars(docSliceFn, startPos, step, ch, limit) {
-    var count = 0;
-    var pos = startPos;
+    let count = 0;
+    let pos = startPos;
     while (pos >= 0 && pos < limit) {
-      var nextPos = step > 0 ? pos : pos - 1;
+      const nextPos = step > 0 ? pos : pos - 1;
       if (nextPos < 0 || nextPos + 1 > limit || docSliceFn(nextPos, nextPos + 1) !== ch) {
         break;
       }
@@ -1195,12 +1183,10 @@
   }
 
   function hasBalancedSingleStarOutside(state, from, to) {
-    var docLen = state.doc.length;
-    var slice = function (a, b) {
-      return state.sliceDoc(a, b);
-    };
-    var beforeCount = countContiguousChars(slice, from, -1, '*', docLen);
-    var afterCount = countContiguousChars(slice, to, 1, '*', docLen);
+    const docLen = state.doc.length;
+    const slice = (a, b) => state.sliceDoc(a, b);
+    const beforeCount = countContiguousChars(slice, from, -1, '*', docLen);
+    const afterCount = countContiguousChars(slice, to, 1, '*', docLen);
     // Avoid misclassifying **bold** delimiters (2 stars) as *italic* wrappers.
     return beforeCount % 2 === 1 && afterCount % 2 === 1;
   }
@@ -1213,11 +1199,11 @@
    * @returns {object}
    */
   function computeToggleInlineWrap(state, marker) {
-    if (!state || !state.doc || !state.selection || typeof marker !== 'string' || !marker) {
+    if (!state?.doc || !state.selection || typeof marker !== 'string' || !marker) {
       return { changes: [] };
     }
-    var range = state.selection.main;
-    var mLen = marker.length;
+    const range = state.selection.main;
+    const mLen = marker.length;
 
     if (range.empty) {
       return {
@@ -1228,11 +1214,11 @@
       };
     }
 
-    var from = range.from;
-    var to = range.to;
-    var docLen = state.doc.length;
+    const from = range.from;
+    const to = range.to;
+    const docLen = state.doc.length;
 
-    var hasOutside =
+    const hasOutside =
       from >= mLen &&
       to + mLen <= docLen &&
       state.sliceDoc(from - mLen, from) === marker &&
@@ -1251,16 +1237,16 @@
       };
     }
 
-    var selected = state.sliceDoc(from, to);
+    const selected = state.sliceDoc(from, to);
     if (
       selected.length >= mLen * 2 &&
       selected.slice(0, mLen) === marker &&
       selected.slice(selected.length - mLen) === marker
     ) {
-      var canUnwrapInside = false;
+      let canUnwrapInside = false;
       if (marker === '*') {
-        var lead = 0;
-        var trail = 0;
+        let lead = 0;
+        let trail = 0;
         while (lead < selected.length && selected.charAt(lead) === '*') lead += 1;
         while (trail < selected.length && selected.charAt(selected.length - 1 - trail) === '*')
           trail += 1;
@@ -1306,12 +1292,12 @@
    * @returns {object}
    */
   function computeInsertLink(state) {
-    if (!state || !state.doc || !state.selection) {
+    if (!state?.doc || !state.selection) {
       return { changes: [] };
     }
-    var range = state.selection.main;
-    var from = range.from;
-    var to = range.to;
+    const range = state.selection.main;
+    const from = range.from;
+    const to = range.to;
 
     if (range.empty) {
       return {
@@ -1322,19 +1308,19 @@
       };
     }
 
-    var selected = state.sliceDoc(from, to);
+    const selected = state.sliceDoc(from, to);
     if (isSafeHttpUrl(selected)) {
-      var cleanUrl = selected.trim();
+      const cleanUrl = selected.trim();
       return {
-        changes: { from: from, to: to, insert: '[](' + cleanUrl + ')' },
+        changes: { from: from, to: to, insert: `[](${cleanUrl})` },
         selection: { anchor: from + 1 },
         scrollIntoView: true,
         userEvent: 'input',
       };
     }
 
-    var inserted = '[' + selected + '](url)';
-    var urlStart = from + 1 + selected.length + 2;
+    const inserted = `[${selected}](url)`;
+    const urlStart = from + 1 + selected.length + 2;
     return {
       changes: { from: from, to: to, insert: inserted },
       selection: { anchor: urlStart, head: urlStart + 3 },
@@ -1354,8 +1340,7 @@
    */
   function computeDelimiterWrap(state, from, to, text) {
     if (
-      !state ||
-      !state.doc ||
+      !state?.doc ||
       typeof from !== 'number' ||
       typeof to !== 'number' ||
       from < 0 ||
@@ -1367,9 +1352,9 @@
       return null;
     }
 
-    var close = DELIMITER_PAIRS[text];
-    var main = state.selection ? state.selection.main : null;
-    var sel =
+    const close = DELIMITER_PAIRS[text];
+    const main = state.selection ? state.selection.main : null;
+    const sel =
       main && main.from === from && main.to === to
         ? makeOrientedSelection(main, from + 1, to + 1)
         : { anchor: from + 1, head: to + 1 };
@@ -1406,15 +1391,15 @@
       return null;
     }
 
-    var slice = state.sliceDoc(markerFrom, markerTo);
-    var bracketFrom = -1;
-    var bracketText = '';
+    const slice = state.sliceDoc(markerFrom, markerTo);
+    let bracketFrom = -1;
+    let bracketText = '';
 
     if (/^\[[ xX]\]$/.test(slice)) {
       bracketFrom = markerFrom;
       bracketText = slice;
     } else {
-      var prefixMatch = slice.match(/^[-*+][ \t]+(\[[ xX]\])$/);
+      const prefixMatch = slice.match(/^[-*+][ \t]+(\[[ xX]\])$/);
       if (prefixMatch) {
         bracketText = prefixMatch[1];
         bracketFrom = markerTo - 3;
@@ -1425,7 +1410,7 @@
       return null;
     }
 
-    var nextChar = bracketText === '[ ]' ? 'x' : ' ';
+    const nextChar = bracketText === '[ ]' ? 'x' : ' ';
     return {
       changes: { from: bracketFrom + 1, to: bracketFrom + 2, insert: nextChar },
       userEvent: 'input',
@@ -1436,7 +1421,7 @@
     if (!event || event.altKey || event.shiftKey) {
       return false;
     }
-    var platform = null;
+    let platform = null;
     if (typeof navigator !== 'undefined' && navigator) {
       if (
         navigator.userAgentData &&
@@ -1448,9 +1433,9 @@
         platform = navigator.platform;
       }
     }
-    var hasMod;
+    let hasMod;
     if (platform !== null) {
-      var isMac = /Mac|iPod|iPhone|iPad/i.test(platform);
+      const isMac = /Mac|iPod|iPhone|iPad/i.test(platform);
       hasMod = isMac
         ? Boolean(event.metaKey) && !event.ctrlKey
         : Boolean(event.ctrlKey) && !event.metaKey;
@@ -1460,16 +1445,16 @@
     if (!hasMod) {
       return false;
     }
-    var key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
+    const key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
     return Object.hasOwn(CLAIMED_MOD_KEYS, key) || event.code === 'Backquote';
   }
 
   function makeCommandHandler(resolvedCm, computeFn) {
-    return function (view) {
+    return (view) => {
       if (!view || !isEditorEditable(view.state, resolvedCm)) {
         return false;
       }
-      var spec = computeFn(view.state);
+      const spec = computeFn(view.state);
       if (!spec) {
         return false;
       }
@@ -1485,53 +1470,43 @@
    * @returns {Array<object>}
    */
   function createNotesKeymap(cm) {
-    var resolvedCm = resolveCodeMirror(cm);
-    if (!resolvedCm || !resolvedCm.keymap || !resolvedCm.Prec || !resolvedCm.EditorView) {
+    const resolvedCm = resolveCodeMirror(cm);
+    if (!resolvedCm?.keymap || !resolvedCm.Prec || !resolvedCm.EditorView) {
       return [];
     }
 
-    var bindings = [
+    const bindings = [
       { key: 'Enter', run: makeCommandHandler(resolvedCm, computeSmartEnter) },
       {
         key: 'Tab',
-        run: makeCommandHandler(resolvedCm, function (s) {
-          return computeSmartTab(s, false);
-        }),
+        run: makeCommandHandler(resolvedCm, (s) => computeSmartTab(s, false)),
       },
       {
         key: 'Shift-Tab',
-        run: makeCommandHandler(resolvedCm, function (s) {
-          return computeSmartTab(s, true);
-        }),
+        run: makeCommandHandler(resolvedCm, (s) => computeSmartTab(s, true)),
       },
       {
         key: 'Mod-b',
-        run: makeCommandHandler(resolvedCm, function (s) {
-          return computeToggleInlineWrap(s, '**');
-        }),
+        run: makeCommandHandler(resolvedCm, (s) => computeToggleInlineWrap(s, '**')),
       },
       {
         key: 'Mod-i',
-        run: makeCommandHandler(resolvedCm, function (s) {
-          return computeToggleInlineWrap(s, '*');
-        }),
+        run: makeCommandHandler(resolvedCm, (s) => computeToggleInlineWrap(s, '*')),
       },
       {
         key: 'Mod-`',
-        run: makeCommandHandler(resolvedCm, function (s) {
-          return computeToggleInlineWrap(s, '`');
-        }),
+        run: makeCommandHandler(resolvedCm, (s) => computeToggleInlineWrap(s, '`')),
       },
       { key: 'Mod-k', run: makeCommandHandler(resolvedCm, computeInsertLink) },
     ];
 
     // @codemirror/lang-markdown registers its own Enter binding at Prec.high; Prec.highest
     // ensures our smart list/task Enter and Tab passthrough run first regardless of extension order.
-    var extensions = [resolvedCm.Prec.highest(resolvedCm.keymap.of(bindings))];
+    const extensions = [resolvedCm.Prec.highest(resolvedCm.keymap.of(bindings))];
     if (typeof resolvedCm.EditorView.domEventHandlers === 'function') {
       extensions.push(
         resolvedCm.EditorView.domEventHandlers({
-          keydown: function (event, view) {
+          keydown: (event, view) => {
             if (view && isEditorEditable(view.state, resolvedCm) && isClaimedModShortcut(event)) {
               if (typeof event.preventDefault === 'function') {
                 event.preventDefault();
@@ -1545,9 +1520,9 @@
     return extensions;
   }
 
-  var NOTES_MODE_STORAGE_KEY = 'agy-todo.notes-mode';
-  var EXTERNAL_SYNC_USER_EVENT = 'externalSync';
-  var widgetClassCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+  const NOTES_MODE_STORAGE_KEY = 'agy-todo.notes-mode';
+  const EXTERNAL_SYNC_USER_EVENT = 'externalSync';
+  const widgetClassCache = new WeakMap();
 
   function normalizeNotesMode(mode) {
     return mode === 'source' ? 'source' : 'live';
@@ -1565,7 +1540,7 @@
       return null;
     }
     try {
-      if (root && root.localStorage) {
+      if (root?.localStorage) {
         return root.localStorage;
       }
     } catch (_err2) {
@@ -1582,11 +1557,11 @@
    */
   function loadSavedNotesMode(storage) {
     try {
-      var target = resolveStorage(storage);
+      const target = resolveStorage(storage);
       if (!target || typeof target.getItem !== 'function') {
         return 'live';
       }
-      var raw = target.getItem(NOTES_MODE_STORAGE_KEY);
+      const raw = target.getItem(NOTES_MODE_STORAGE_KEY);
       return raw === 'source' ? 'source' : 'live';
     } catch (_err) {
       return 'live';
@@ -1599,9 +1574,9 @@
    * @param {Storage | null} [storage]
    */
   function saveNotesMode(mode, storage) {
-    var normalized = normalizeNotesMode(mode);
+    const normalized = normalizeNotesMode(mode);
     try {
-      var target = resolveStorage(storage);
+      const target = resolveStorage(storage);
       if (target && typeof target.setItem === 'function') {
         target.setItem(NOTES_MODE_STORAGE_KEY, normalized);
       }
@@ -1611,11 +1586,11 @@
   }
 
   function getWidgetConstructors(resolvedCm) {
-    if (!resolvedCm || !resolvedCm.WidgetType) {
+    if (!resolvedCm?.WidgetType) {
       return null;
     }
-    var BaseWidget = resolvedCm.WidgetType;
-    if (widgetClassCache && widgetClassCache.has(BaseWidget)) {
+    const BaseWidget = resolvedCm.WidgetType;
+    if (widgetClassCache.has(BaseWidget)) {
       return widgetClassCache.get(BaseWidget);
     }
 
@@ -1643,7 +1618,7 @@
       }
 
       updateDOM(dom, view) {
-        var locked = Boolean(this.disabled) || !isEditorEditable(view && view.state, resolvedCm);
+        const locked = Boolean(this.disabled) || !isEditorEditable(view?.state, resolvedCm);
         dom.checked = Boolean(this.checked);
         dom.disabled = locked;
         dom._agyCheckboxState = {
@@ -1655,28 +1630,28 @@
       }
 
       toDOM(view) {
-        var input = document.createElement('input');
+        const input = document.createElement('input');
         input.type = 'checkbox';
         input.setAttribute('type', 'checkbox');
         input.className = 'cm-md-checkbox';
         input.setAttribute('aria-label', 'Toggle task');
         this.updateDOM(input, view);
 
-        input.addEventListener('mousedown', function (event) {
+        input.addEventListener('mousedown', (event) => {
           if (event && typeof event.preventDefault === 'function') {
             event.preventDefault();
           }
         });
 
-        input.addEventListener('change', function () {
-          var meta = input._agyCheckboxState;
-          if (!view || !view.state || !isEditorEditable(view.state, resolvedCm)) {
-            input.checked = Boolean(meta && meta.checked);
+        input.addEventListener('change', () => {
+          const meta = input._agyCheckboxState;
+          if (!view?.state || !isEditorEditable(view.state, resolvedCm)) {
+            input.checked = Boolean(meta?.checked);
             return;
           }
-          var spec = computeToggleTask(view.state, meta.markerFrom, meta.markerTo);
+          const spec = computeToggleTask(view.state, meta.markerFrom, meta.markerTo);
           if (!spec) {
-            input.checked = Boolean(meta && meta.checked);
+            input.checked = Boolean(meta?.checked);
             return;
           }
           view.dispatch(spec);
@@ -1696,7 +1671,7 @@
       }
 
       toDOM() {
-        var span = document.createElement('span');
+        const span = document.createElement('span');
         span.className = 'cm-md-bullet';
         span.setAttribute('aria-hidden', 'true');
         span.textContent = '\u2022';
@@ -1714,7 +1689,7 @@
       }
 
       toDOM() {
-        var span = document.createElement('span');
+        const span = document.createElement('span');
         span.className = 'cm-md-hr';
         span.setAttribute('role', 'separator');
         span.setAttribute('aria-hidden', 'true');
@@ -1737,41 +1712,39 @@
       }
 
       toDOM() {
-        var span = document.createElement('span');
+        const span = document.createElement('span');
         span.className = 'cm-md-indent-guide';
         span.setAttribute('aria-hidden', 'true');
         return span;
       }
     }
 
-    var ctors = {
+    const ctors = {
       CheckboxWidget: CheckboxWidget,
       BulletWidget: BulletWidget,
       HorizontalRuleWidget: HorizontalRuleWidget,
       IndentGuideWidget: IndentGuideWidget,
     };
-    if (widgetClassCache) {
-      widgetClassCache.set(BaseWidget, ctors);
-    }
+    widgetClassCache.set(BaseWidget, ctors);
     return ctors;
   }
 
   function splitCrossLineHideSpecs(spec, doc, out) {
-    var from = Math.max(0, Math.min(spec.from, doc.length));
-    var to = Math.max(0, Math.min(spec.to, doc.length));
+    const from = Math.max(0, Math.min(spec.from, doc.length));
+    const to = Math.max(0, Math.min(spec.to, doc.length));
     if (from >= to) {
       return;
     }
-    var startLine = doc.lineAt(from);
-    var endLine = doc.lineAt(to);
+    const startLine = doc.lineAt(from);
+    const endLine = doc.lineAt(to);
     if (startLine.number === endLine.number) {
       out.push({ kind: 'hide', from: from, to: to });
       return;
     }
-    for (var ln = startLine.number; ln <= endLine.number; ln += 1) {
-      var line = doc.line(ln);
-      var segFrom = Math.max(from, line.from);
-      var segTo = Math.min(to, line.to);
+    for (let ln = startLine.number; ln <= endLine.number; ln += 1) {
+      const line = doc.line(ln);
+      const segFrom = Math.max(from, line.from);
+      const segTo = Math.min(to, line.to);
       if (segFrom < segTo) {
         out.push({ kind: 'hide', from: segFrom, to: segTo });
       }
@@ -1782,9 +1755,9 @@
     if (!Array.isArray(specs) || specs.length === 0) {
       return [];
     }
-    var out = [];
-    for (var i = 0; i < specs.length; i += 1) {
-      var spec = specs[i];
+    const out = [];
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i];
       if (!spec || typeof spec !== 'object') {
         continue;
       }
@@ -1797,8 +1770,8 @@
       if (typeof spec.from !== 'number' || typeof spec.to !== 'number') {
         continue;
       }
-      var from = doc ? Math.max(0, Math.min(spec.from, doc.length)) : Math.max(0, spec.from);
-      var to = doc ? Math.max(0, Math.min(spec.to, doc.length)) : Math.max(0, spec.to);
+      const from = doc ? Math.max(0, Math.min(spec.from, doc.length)) : Math.max(0, spec.from);
+      const to = doc ? Math.max(0, Math.min(spec.to, doc.length)) : Math.max(0, spec.to);
       if (spec.kind === 'hide') {
         if (from >= to) {
           continue;
@@ -1824,11 +1797,11 @@
     }
     out.sort(compareSpecs);
 
-    var resolved = [];
-    var lastReplaceEnd = -1;
-    var needsResort = false;
-    for (var j = 0; j < out.length; j += 1) {
-      var item = out[j];
+    const resolved = [];
+    let lastReplaceEnd = -1;
+    let needsResort = false;
+    for (let j = 0; j < out.length; j += 1) {
+      let item = out[j];
       if (item.kind === 'hide') {
         if (item.from < lastReplaceEnd) {
           if (lastReplaceEnd >= item.to) {
@@ -1877,34 +1850,29 @@
    * @returns {object | null}
    */
   function buildDecorationsFromSpecs(specs, cm, options) {
-    var resolvedCm = resolveCodeMirror(cm);
-    if (
-      !resolvedCm ||
-      !resolvedCm.RangeSetBuilder ||
-      !resolvedCm.Decoration ||
-      !resolvedCm.WidgetType
-    ) {
+    const resolvedCm = resolveCodeMirror(cm);
+    if (!resolvedCm?.RangeSetBuilder || !resolvedCm.Decoration || !resolvedCm.WidgetType) {
       return null;
     }
-    var opts = options || {};
-    var widgets = getWidgetConstructors(resolvedCm);
-    var normalized = normalizeSpecsForDecorationSet(specs, opts.doc || null);
-    var builder = new resolvedCm.RangeSetBuilder();
+    const opts = options || {};
+    const widgets = getWidgetConstructors(resolvedCm);
+    const normalized = normalizeSpecsForDecorationSet(specs, opts.doc || null);
+    const builder = new resolvedCm.RangeSetBuilder();
 
-    for (var i = 0; i < normalized.length; i += 1) {
-      var spec = normalized[i];
+    for (let i = 0; i < normalized.length; i += 1) {
+      const spec = normalized[i];
       if (spec.kind === 'line') {
         builder.add(spec.pos, spec.pos, resolvedCm.Decoration.line({ class: spec.className }));
       } else if (spec.kind === 'hide') {
         builder.add(spec.from, spec.to, resolvedCm.Decoration.replace({}));
       } else if (spec.kind === 'mark') {
-        var markConfig = { class: spec.className };
+        const markConfig = { class: spec.className };
         if (spec.attrs) {
           markConfig.attributes = spec.attrs;
         }
         builder.add(spec.from, spec.to, resolvedCm.Decoration.mark(markConfig));
       } else if (spec.kind === 'widget') {
-        var widgetInstance = createWidgetForSpec(widgets, spec, Boolean(opts.disabled));
+        const widgetInstance = createWidgetForSpec(widgets, spec, Boolean(opts.disabled));
         if (spec.from === spec.to) {
           builder.add(
             spec.from,
@@ -1932,12 +1900,12 @@
    * @returns {object | null}
    */
   function buildDecorationSet(state, cm, options) {
-    var resolvedCm = resolveCodeMirror(cm);
+    const resolvedCm = resolveCodeMirror(cm);
     if (!state || !resolvedCm) {
       return null;
     }
-    var opts = options || {};
-    var specs = computeLivePreviewSpecsRaw(state, resolvedCm, {
+    const opts = options || {};
+    const specs = computeLivePreviewSpecsRaw(state, resolvedCm, {
       hasFocus: opts.hasFocus !== false,
       visibleRanges: opts.visibleRanges,
     });
@@ -1948,23 +1916,23 @@
   }
 
   function createLivePreviewPlugin(resolvedCm) {
-    if (!resolvedCm || !resolvedCm.ViewPlugin) {
+    if (!resolvedCm?.ViewPlugin) {
       return [];
     }
     return resolvedCm.ViewPlugin.fromClass(
       class {
         constructor(view) {
-          this.hasFocus = Boolean(view && view.hasFocus);
+          this.hasFocus = Boolean(view?.hasFocus);
           this.decorations =
             buildDecorationSet(view.state, resolvedCm, {
               hasFocus: this.hasFocus,
-              visibleRanges: view && view.visibleRanges,
+              visibleRanges: view?.visibleRanges,
             }) || resolvedCm.Decoration.none;
         }
 
         update(update) {
-          var nextFocus = Boolean(update && update.view && update.view.hasFocus);
-          var editableChanged =
+          const nextFocus = Boolean(update?.view?.hasFocus);
+          const editableChanged =
             Boolean(update.startState) &&
             isEditorEditable(update.startState, resolvedCm) !==
               isEditorEditable(update.state, resolvedCm);
@@ -1980,30 +1948,23 @@
             this.decorations =
               buildDecorationSet(update.state, resolvedCm, {
                 hasFocus: nextFocus,
-                visibleRanges: update.view && update.view.visibleRanges,
+                visibleRanges: update.view?.visibleRanges,
               }) || resolvedCm.Decoration.none;
           }
         }
       },
       {
-        decorations: function (value) {
-          return value.decorations;
-        },
+        decorations: (value) => value.decorations,
       },
     );
   }
 
   function createSourceHighlightExtension(resolvedCm) {
-    if (
-      !resolvedCm ||
-      !resolvedCm.HighlightStyle ||
-      !resolvedCm.syntaxHighlighting ||
-      !resolvedCm.tags
-    ) {
+    if (!resolvedCm?.HighlightStyle || !resolvedCm.syntaxHighlighting || !resolvedCm.tags) {
       return [];
     }
-    var t = resolvedCm.tags;
-    var style = resolvedCm.HighlightStyle.define([
+    const t = resolvedCm.tags;
+    const style = resolvedCm.HighlightStyle.define([
       {
         tag: [t.heading, t.heading1, t.heading2, t.heading3, t.heading4, t.heading5, t.heading6],
         color: 'var(--ui-fg)',
@@ -2033,7 +1994,7 @@
    * @returns {object | Array<object>}
    */
   function buildModeExtension(mode, cm) {
-    var resolvedCm = resolveCodeMirror(cm);
+    const resolvedCm = resolveCodeMirror(cm);
     if (!resolvedCm) {
       return [];
     }
@@ -2043,18 +2004,18 @@
   }
 
   function buildEditableExtension(disabled, resolvedCm) {
-    var exts = [];
-    if (resolvedCm.EditorState && resolvedCm.EditorState.readOnly) {
+    const exts = [];
+    if (resolvedCm.EditorState?.readOnly) {
       exts.push(resolvedCm.EditorState.readOnly.of(Boolean(disabled)));
     }
-    if (resolvedCm.EditorView && resolvedCm.EditorView.editable) {
+    if (resolvedCm.EditorView?.editable) {
       exts.push(resolvedCm.EditorView.editable.of(!disabled));
     }
     return exts;
   }
 
   function findLinkHrefElement(target) {
-    var cur = target;
+    let cur = target;
     if (cur && cur.nodeType === 3) {
       cur = cur.parentElement || cur.parentNode;
     }
@@ -2097,29 +2058,29 @@
     if (event.button !== undefined && event.button !== 0) {
       return false;
     }
-    var linkEl = findLinkHrefElement(event.target);
+    const linkEl = findLinkHrefElement(event.target);
     if (!linkEl || typeof linkEl.getAttribute !== 'function') {
       return false;
     }
-    var rawHref = linkEl.getAttribute('data-md-href');
+    const rawHref = linkEl.getAttribute('data-md-href');
     if (!isSafeHttpUrl(rawHref)) {
       return false;
     }
     if (typeof event.preventDefault === 'function') {
       event.preventDefault();
     }
-    var cleanHref = rawHref.trim();
-    var openUrl =
+    const cleanHref = rawHref.trim();
+    const openUrl =
       options && typeof options.openUrl === 'function' ? options.openUrl : openExternalUrlFallback;
     openUrl(cleanHref);
     return true;
   }
 
   function buildDelimiterWrapFilter(resolvedCm) {
-    if (!resolvedCm.EditorState || !resolvedCm.EditorState.transactionFilter) {
+    if (!resolvedCm.EditorState?.transactionFilter) {
       return [];
     }
-    return resolvedCm.EditorState.transactionFilter.of(function (tr) {
+    return resolvedCm.EditorState.transactionFilter.of((tr) => {
       if (
         !tr ||
         typeof tr.isUserEvent !== 'function' ||
@@ -2131,21 +2092,16 @@
       if (!tr.startState || !isEditorEditable(tr.startState, resolvedCm)) {
         return tr;
       }
-      var selection = tr.startState.selection;
-      if (
-        !selection ||
-        !selection.ranges ||
-        selection.ranges.length !== 1 ||
-        selection.main.empty
-      ) {
+      const selection = tr.startState.selection;
+      if (selection?.ranges?.length !== 1 || selection.main.empty) {
         return tr;
       }
-      var sel = selection.main;
-      var changeCount = 0;
-      var changeFrom = -1;
-      var changeTo = -1;
-      var insertedText = '';
-      tr.changes.iterChanges(function (fromA, toA, _fromB, _toB, inserted) {
+      const sel = selection.main;
+      let changeCount = 0;
+      let changeFrom = -1;
+      let changeTo = -1;
+      let insertedText = '';
+      tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
         changeCount += 1;
         changeFrom = fromA;
         changeTo = toA;
@@ -2154,28 +2110,27 @@
       if (changeCount !== 1 || changeFrom !== sel.from || changeTo !== sel.to) {
         return tr;
       }
-      var wrapSpec = computeDelimiterWrap(tr.startState, sel.from, sel.to, insertedText);
+      const wrapSpec = computeDelimiterWrap(tr.startState, sel.from, sel.to, insertedText);
       return wrapSpec || tr;
     });
   }
 
   function buildExternalSyncUpdateListener(resolvedCm, onChange) {
-    if (!resolvedCm.EditorView || !resolvedCm.EditorView.updateListener) {
+    if (!resolvedCm.EditorView?.updateListener) {
       return [];
     }
-    return resolvedCm.EditorView.updateListener.of(function (viewUpdate) {
-      if (!viewUpdate || !viewUpdate.docChanged || typeof onChange !== 'function') {
+    return resolvedCm.EditorView.updateListener.of((viewUpdate) => {
+      if (!viewUpdate?.docChanged || typeof onChange !== 'function') {
         return;
       }
-      var txs = viewUpdate.transactions;
-      var isExternal =
+      const txs = viewUpdate.transactions;
+      const isExternal =
         Array.isArray(txs) &&
         txs.length > 0 &&
-        txs.every(function (tr) {
-          return (
-            tr && typeof tr.isUserEvent === 'function' && tr.isUserEvent(EXTERNAL_SYNC_USER_EVENT)
-          );
-        });
+        txs.every(
+          (tr) =>
+            tr && typeof tr.isUserEvent === 'function' && tr.isUserEvent(EXTERNAL_SYNC_USER_EVENT),
+        );
       if (isExternal) {
         return;
       }
@@ -2189,22 +2144,22 @@
    * @returns {Array<object>}
    */
   function buildEditorExtensions(options) {
-    var opts = options || {};
-    var resolvedCm = resolveCodeMirror(opts.cm);
+    const opts = options || {};
+    const resolvedCm = resolveCodeMirror(opts.cm);
     if (!resolvedCm) {
       return [];
     }
 
-    var modeCompartment =
+    const modeCompartment =
       opts.modeCompartment || (resolvedCm.Compartment ? new resolvedCm.Compartment() : null);
-    var editableCompartment =
+    const editableCompartment =
       opts.editableCompartment || (resolvedCm.Compartment ? new resolvedCm.Compartment() : null);
-    var mode = normalizeNotesMode(opts.mode);
-    var disabled = Boolean(opts.disabled);
-    var extensions = [];
+    const mode = normalizeNotesMode(opts.mode);
+    const disabled = Boolean(opts.disabled);
+    const extensions = [];
 
     if (typeof resolvedCm.markdown === 'function') {
-      var mdExts = [];
+      const mdExts = [];
       if (resolvedCm.Strikethrough) mdExts.push(resolvedCm.Strikethrough);
       if (resolvedCm.TaskList) mdExts.push(resolvedCm.TaskList);
       if (resolvedCm.Autolink) mdExts.push(resolvedCm.Autolink);
@@ -2213,7 +2168,7 @@
 
     extensions.push(createNotesKeymap(resolvedCm));
 
-    var baseKeymap = [];
+    let baseKeymap = [];
     if (Array.isArray(resolvedCm.defaultKeymap)) {
       baseKeymap = baseKeymap.concat(resolvedCm.defaultKeymap);
     }
@@ -2230,7 +2185,7 @@
     if (typeof resolvedCm.drawSelection === 'function') {
       extensions.push(resolvedCm.drawSelection());
     }
-    if (resolvedCm.EditorView && resolvedCm.EditorView.lineWrapping) {
+    if (resolvedCm.EditorView?.lineWrapping) {
       extensions.push(resolvedCm.EditorView.lineWrapping);
     }
     if (
@@ -2240,7 +2195,7 @@
     ) {
       extensions.push(resolvedCm.placeholder(opts.placeholderText));
     }
-    if (resolvedCm.EditorView && resolvedCm.EditorView.contentAttributes) {
+    if (resolvedCm.EditorView?.contentAttributes) {
       extensions.push(
         resolvedCm.EditorView.contentAttributes.of({
           'aria-label': opts.ariaLabel || 'Project notes',
@@ -2248,33 +2203,30 @@
       );
     }
 
-    var modeExt = buildModeExtension(mode, resolvedCm);
+    const modeExt = buildModeExtension(mode, resolvedCm);
     extensions.push(modeCompartment ? modeCompartment.of(modeExt) : modeExt);
 
-    var editableExt = buildEditableExtension(disabled, resolvedCm);
+    const editableExt = buildEditableExtension(disabled, resolvedCm);
     extensions.push(editableCompartment ? editableCompartment.of(editableExt) : editableExt);
 
     extensions.push(buildDelimiterWrapFilter(resolvedCm));
 
     if (resolvedCm.EditorView && typeof resolvedCm.EditorView.domEventHandlers === 'function') {
-      var domHandlers = {
-        mousedown: function (event) {
-          return handleLinkClick(event, { openUrl: opts.openUrl });
-        },
+      const domHandlers = {
+        mousedown: (event) => handleLinkClick(event, { openUrl: opts.openUrl }),
       };
       if (typeof opts.onFocus === 'function') {
-        domHandlers.focus = function () {
+        domHandlers.focus = () => {
           opts.onFocus();
           return false;
         };
       }
       if (typeof opts.onBlur === 'function') {
-        domHandlers.blur = function (event, view) {
-          var related = event ? event.relatedTarget : null;
+        domHandlers.blur = (event, view) => {
+          const related = event ? event.relatedTarget : null;
           if (
             related &&
-            view &&
-            view.dom &&
+            view?.dom &&
             typeof view.dom.contains === 'function' &&
             view.dom.contains(related)
           ) {
@@ -2292,14 +2244,14 @@
   }
 
   function toggleElementClass(el, className, force) {
-    if (!el || !el.classList || typeof el.classList.toggle !== 'function') {
+    if (!el?.classList || typeof el.classList.toggle !== 'function') {
       return;
     }
     el.classList.toggle(className, Boolean(force));
   }
 
   function syncModeToggleUi(mode, mountEl, modeToggleEl) {
-    var isSource = mode === 'source';
+    const isSource = mode === 'source';
     toggleElementClass(mountEl, 'is-source', isSource);
     if (modeToggleEl) {
       if (typeof modeToggleEl.setAttribute === 'function') {
@@ -2325,7 +2277,7 @@
   }
 
   function resolveWindowTarget(opts) {
-    if (opts && opts.window) {
+    if (opts?.window) {
       return opts.window;
     }
     if (typeof window !== 'undefined' && window) {
@@ -2338,11 +2290,11 @@
   }
 
   function createFallbackNotesController(opts, initialMode) {
-    var mountEl = opts.mountEl || null;
-    var fallbackEl = opts.fallbackEl || null;
-    var modeToggleEl = opts.modeToggleEl || null;
-    var currentMode = initialMode;
-    var destroyed = false;
+    const mountEl = opts.mountEl || null;
+    const fallbackEl = opts.fallbackEl || null;
+    const modeToggleEl = opts.modeToggleEl || null;
+    let currentMode = initialMode;
+    let destroyed = false;
 
     if (mountEl) {
       mountEl.hidden = true;
@@ -2384,8 +2336,8 @@
     }
 
     function setMode(nextMode) {
-      var normalized = normalizeNotesMode(nextMode);
-      var changed = normalized !== currentMode;
+      const normalized = normalizeNotesMode(nextMode);
+      const changed = normalized !== currentMode;
       currentMode = normalized;
       syncModeToggleUi(currentMode, mountEl, modeToggleEl);
       saveNotesMode(currentMode, opts.storage);
@@ -2395,35 +2347,30 @@
     }
 
     return {
-      getValue: function () {
-        return fallbackEl ? String(fallbackEl.value || '') : '';
-      },
-      setValue: function (nextText) {
-        var text = typeof nextText === 'string' ? nextText : '';
+      getValue: () => (fallbackEl ? String(fallbackEl.value || '') : ''),
+      setValue: (nextText) => {
+        const text = typeof nextText === 'string' ? nextText : '';
         if (fallbackEl && fallbackEl.value !== text) {
           fallbackEl.value = text;
         }
       },
-      setDisabled: function (disabled) {
+      setDisabled: (disabled) => {
         if (fallbackEl) {
           fallbackEl.disabled = Boolean(disabled);
         }
       },
-      isFocused: function () {
-        return Boolean(
+      isFocused: () =>
+        Boolean(
           fallbackEl && typeof document !== 'undefined' && document.activeElement === fallbackEl,
-        );
-      },
-      getMode: function () {
-        return currentMode;
-      },
+        ),
+      getMode: () => currentMode,
       setMode: setMode,
-      focus: function () {
+      focus: () => {
         if (fallbackEl && typeof fallbackEl.focus === 'function') {
           fallbackEl.focus();
         }
       },
-      destroy: function () {
+      destroy: () => {
         if (destroyed) {
           return;
         }
@@ -2436,9 +2383,7 @@
           modeToggleEl.removeEventListener('click', onToggleClick);
         }
       },
-      isRichMode: function () {
-        return false;
-      },
+      isRichMode: () => false,
     };
   }
 
@@ -2449,16 +2394,16 @@
    * @returns {object}
    */
   function createNotesEditor(options) {
-    var opts = options || {};
-    var mountEl = opts.mountEl || null;
-    var fallbackEl = opts.fallbackEl || null;
-    var modeToggleEl = opts.modeToggleEl || null;
-    var currentMode = opts.initialMode
+    const opts = options || {};
+    const mountEl = opts.mountEl || null;
+    const fallbackEl = opts.fallbackEl || null;
+    const modeToggleEl = opts.modeToggleEl || null;
+    let currentMode = opts.initialMode
       ? normalizeNotesMode(opts.initialMode)
       : loadSavedNotesMode(opts.storage);
-    var resolvedCm = opts.cm === null || opts.cm === false ? null : resolveCodeMirror(opts.cm);
+    const resolvedCm = opts.cm === null || opts.cm === false ? null : resolveCodeMirror(opts.cm);
 
-    var canMountRich =
+    const canMountRich =
       Boolean(mountEl) &&
       typeof document !== 'undefined' &&
       typeof document.createRange === 'function' &&
@@ -2473,26 +2418,26 @@
       return createFallbackNotesController(opts, currentMode);
     }
 
-    var modeCompartment = new resolvedCm.Compartment();
-    var editableCompartment = new resolvedCm.Compartment();
-    var isDisabled = Boolean(opts.disabled);
-    var destroyed = false;
-    var blurFlushed = false;
-    var focusSyncTimer = null;
-    var placeholderText =
+    const modeCompartment = new resolvedCm.Compartment();
+    const editableCompartment = new resolvedCm.Compartment();
+    let isDisabled = Boolean(opts.disabled);
+    let destroyed = false;
+    let blurFlushed = false;
+    let focusSyncTimer = null;
+    const placeholderText =
       typeof opts.placeholderText === 'string'
         ? opts.placeholderText
         : fallbackEl && typeof fallbackEl.placeholder === 'string'
           ? fallbackEl.placeholder
           : '';
-    var ariaLabel =
+    const ariaLabel =
       typeof opts.ariaLabel === 'string' && opts.ariaLabel
         ? opts.ariaLabel
         : (fallbackEl &&
             typeof fallbackEl.getAttribute === 'function' &&
             fallbackEl.getAttribute('aria-label')) ||
           'Project notes';
-    var initialDoc =
+    const initialDoc =
       typeof opts.initialValue === 'string'
         ? opts.initialValue
         : fallbackEl && typeof fallbackEl.value === 'string'
@@ -2512,7 +2457,7 @@
     }
 
     function buildCurrentState(docText) {
-      var extensions = buildEditorExtensions({
+      const extensions = buildEditorExtensions({
         cm: resolvedCm,
         mode: currentMode,
         disabled: isDisabled,
@@ -2520,7 +2465,7 @@
         ariaLabel: ariaLabel,
         modeCompartment: modeCompartment,
         editableCompartment: editableCompartment,
-        onChange: function (value, viewUpdate) {
+        onChange: (value, viewUpdate) => {
           markFocusActive();
           if (typeof opts.onChange === 'function') {
             opts.onChange(value, viewUpdate);
@@ -2536,7 +2481,7 @@
       });
     }
 
-    var view = new resolvedCm.EditorView({
+    const view = new resolvedCm.EditorView({
       state: buildCurrentState(initialDoc),
       parent: mountEl,
     });
@@ -2548,7 +2493,7 @@
     toggleElementClass(mountEl, 'is-disabled', isDisabled);
     syncModeToggleUi(currentMode, mountEl, modeToggleEl);
 
-    var win = resolveWindowTarget(opts);
+    const win = resolveWindowTarget(opts);
 
     function clearFocusSyncTimer() {
       if (focusSyncTimer !== null) {
@@ -2590,7 +2535,7 @@
 
     function onWindowBlur() {
       toggleElementClass(mountEl, 'cm-mod-held', false);
-      var hadDomFocus = Boolean(
+      const hadDomFocus = Boolean(
         typeof document !== 'undefined' &&
           view.dom &&
           typeof view.dom.contains === 'function' &&
@@ -2620,8 +2565,8 @@
       if (destroyed) {
         return;
       }
-      var normalized = normalizeNotesMode(nextMode);
-      var changed = normalized !== currentMode;
+      const normalized = normalizeNotesMode(nextMode);
+      const changed = normalized !== currentMode;
       currentMode = normalized;
       view.dispatch({
         effects: modeCompartment.reconfigure(buildModeExtension(currentMode, resolvedCm)),
@@ -2634,20 +2579,18 @@
     }
 
     return {
-      getValue: function () {
-        return view.state.doc.toString();
-      },
-      setValue: function (nextText, setOpts) {
+      getValue: () => view.state.doc.toString(),
+      setValue: (nextText, setOpts) => {
         if (destroyed) {
           return;
         }
-        var text = typeof nextText === 'string' ? nextText : '';
-        var resetHistory = Boolean(setOpts && setOpts.resetHistory);
+        const text = typeof nextText === 'string' ? nextText : '';
+        const resetHistory = Boolean(setOpts?.resetHistory);
         if (resetHistory) {
           view.setState(buildCurrentState(text));
           return;
         }
-        var current = view.state.doc.toString();
+        const current = view.state.doc.toString();
         if (current === text) {
           return;
         }
@@ -2659,7 +2602,7 @@
           ],
         });
       },
-      setDisabled: function (disabled) {
+      setDisabled: (disabled) => {
         if (destroyed) {
           return;
         }
@@ -2672,7 +2615,7 @@
           effects: editableCompartment.reconfigure(buildEditableExtension(isDisabled, resolvedCm)),
         });
       },
-      isFocused: function () {
+      isFocused: () => {
         if (destroyed) {
           return false;
         }
@@ -2693,17 +2636,15 @@
             view.dom.contains(document.activeElement),
         );
       },
-      getMode: function () {
-        return currentMode;
-      },
+      getMode: () => currentMode,
       setMode: setMode,
-      focus: function () {
+      focus: () => {
         if (!destroyed && typeof view.focus === 'function') {
           markFocusActive();
           view.focus();
         }
       },
-      destroy: function () {
+      destroy: () => {
         if (destroyed) {
           return;
         }
@@ -2723,9 +2664,7 @@
           view.destroy();
         }
       },
-      isRichMode: function () {
-        return true;
-      },
+      isRichMode: () => true,
     };
   }
 
