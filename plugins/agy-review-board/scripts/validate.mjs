@@ -16,6 +16,10 @@ assertValidPluginBundle(outDir, {
     'sidecars/review/launcher/launcher.css',
     'sidecars/review/launcher/sidecar-ui.js',
     'sidecars/review/dist/index.html',
+    'mcp_config.json',
+    'mcp/server.mjs',
+    'skills/review-board/SKILL.md',
   ],
+  requirePluginRootInMcp: true,
   strict: true,
 });
