@@ -17,6 +17,7 @@ import {
   fetchFileImageDiff,
   fetchPlanArtifact,
   fetchSnapshot,
+  fetchTurnFiles,
   initAuthFromUrl,
   isAbortError,
   openReviewStream,
@@ -35,25 +36,30 @@ import {
   type FileDiffBatchItem,
   type FileDiffResponse,
   type FileImageDiffState,
+  type PatchKeyScope,
   type PivotMode,
   type PlanArtifactName,
   type ReviewSnapshotDataResponse,
   type RoundMode,
-  type RoundPoint,
   type ScopeSelection,
   type SendReviewRoundResponse,
+  type TurnFilesResponse,
 } from './api/types';
 import {
   createSseReconnectLoop,
   type SseReconnectLoop,
 } from '../../sidecars/review/shared/sse-client';
-import { DiffWorkspace, type AddCommentInput } from './components/DiffWorkspace';
+import {
+  DiffWorkspace,
+  type ActiveTurnInfo,
+  type AddCommentInput,
+} from './components/DiffWorkspace';
 import { ScopeSidebar } from './components/ScopeSidebar';
 import { TopBar } from './components/TopBar';
 import { MAX_EAGER_FILES, shouldAutoCollapse, shouldUseLazyLoading } from './lib/autoCollapse';
 import { isPreviewableImagePath, isPreviewableRasterFile } from './lib/imageFiles';
 import { DiffWorkerProvider } from './lib/pierreConfig';
-import { resolveScopedView } from './lib/scope';
+import { filterTurnsForScope, getAvailablePivots, resolveScopedView } from './lib/scope';
 import { usePrioritizedFetchQueue } from './lib/usePrioritizedFetchQueue';
 
 function createLazyPlanDrawer() {
@@ -192,8 +198,14 @@ export function App() {
   const [viewStyle, setViewStyle] = useState<DiffViewStyle>('split');
   const [pivot, setPivot] = useState<PivotMode>('all');
   const [selectedScope, setSelectedScope] = useState<ScopeSelection>({ kind: 'all' });
-  const [compareRoundId, setCompareRoundId] = useState<string | null>(null);
-  const [compareRoundPoint, setCompareRoundPoint] = useState<RoundPoint>('post');
+  const [scopeAllChats, setScopeAllChats] = useState(false);
+  const [showNoEditTurns, setShowNoEditTurns] = useState(false);
+  const [turnFilesState, setTurnFilesState] = useState<{
+    key: string | null;
+    data: TurnFilesResponse | null;
+    loading: boolean;
+    error: string | null;
+  }>({ key: null, data: null, loading: false, error: null });
 
   const [snapshot, setSnapshot] = useState<ReviewSnapshotDataResponse | null>(null);
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
@@ -227,10 +239,14 @@ export function App() {
 
   const planReqGenRef = useRef<number>(0);
   const planInFlightNameRef = useRef<PlanArtifactName | null>(null);
+  const turnFilesReqGenRef = useRef<number>(0);
+  const turnFilesAbortRef = useRef<AbortController | null>(null);
   const snapshotRef = useRef<ReviewSnapshotDataResponse | null>(null);
   const selectedFileKeyRef = useRef<string | null>(null);
   const selectedRepoRootRef = useRef<string | null>(selectedRepoRoot);
   const streamRepoRootRef = useRef<string | null>(streamRepoRoot);
+  const patchKeyScopeRef = useRef<PatchKeyScope | undefined>(undefined);
+  const activeFilesRef = useRef<DiffFileSummary[] | null>(null);
   const diffEpochRef = useRef<number>(0);
   const onUnauthorizedRef = useRef<() => void>(() => {});
 
@@ -242,6 +258,8 @@ export function App() {
       streamLoopRef.current = null;
       snapshotAbortRef.current?.abort();
       snapshotAbortRef.current = null;
+      turnFilesAbortRef.current?.abort();
+      turnFilesAbortRef.current = null;
     };
   }, []);
 
@@ -259,6 +277,8 @@ export function App() {
     initialFastBatch: INITIAL_FAST_BATCH,
     isEligible: (file) => !file.isBinary && !isPreviewableRasterFile(file),
     fetchBatch: async ({ items, repoRoot, baseSha: batchBaseSha, signal }) => {
+      const scope = patchKeyScopeRef.current;
+      const activeBranch = snapshotRef.current?.activeRepo?.branch;
       const reqFiles: FileDiffBatchItem[] = items.map((item) => ({
         key: item.patchKey,
         filePath: item.file.path,
@@ -271,9 +291,11 @@ export function App() {
         {
           conversationId,
           repoRoot,
+          ...(scope?.turnId && activeBranch ? { branch: activeBranch } : {}),
           baseSha: batchBaseSha,
           headRef: 'HEAD',
           includeUncommitted: true,
+          ...(scope?.turnId ? { turnId: scope.turnId, turnMode: scope.turnMode ?? 'turn' } : {}),
           files: reqFiles,
         },
         signal ? { signal } : undefined,
@@ -292,6 +314,8 @@ export function App() {
     mountedRef,
     snapshotRef,
     selectedFileKeyRef,
+    patchKeyScopeRef,
+    activeFilesRef,
   });
 
   const {
@@ -308,13 +332,17 @@ export function App() {
     isEligible: (file) => isPreviewableImagePath(file.path),
     fetchBatch: async ({ items, repoRoot, baseSha: batchBaseSha, signal }) => {
       const item = items[0];
+      const scope = patchKeyScopeRef.current;
+      const activeBranch = snapshotRef.current?.activeRepo?.branch;
       const result = await fetchFileImageDiff(
         {
           repoRoot,
+          ...(scope?.turnId && activeBranch ? { branch: activeBranch } : {}),
           conversationId,
           baseSha: batchBaseSha,
           headRef: 'HEAD',
           includeUncommitted: true,
+          ...(scope?.turnId ? { turnId: scope.turnId, turnMode: scope.turnMode ?? 'turn' } : {}),
           file: item.file,
         },
         signal ? { signal } : undefined,
@@ -334,6 +362,8 @@ export function App() {
     mountedRef,
     snapshotRef,
     selectedFileKeyRef,
+    patchKeyScopeRef,
+    activeFilesRef,
   });
 
   useEffect(() => {
@@ -356,7 +386,7 @@ export function App() {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  const streamSignature = `${conversationId ?? ''}|${streamRepoRoot ?? ''}|${compareRoundId ?? ''}|${compareRoundPoint}`;
+  const streamSignature = `${conversationId ?? ''}|${streamRepoRoot ?? ''}`;
   const prevStreamSigRef = useRef<string>(streamSignature);
 
   const cancelAllDiffRequests = useCallback(
@@ -391,6 +421,10 @@ export function App() {
         prevRepoRoot !== null &&
         (prevRepoRoot !== nextRepoRoot || prevBaseSha !== res.baseRefInfo.baseSha)
       ) {
+        if (prevRepoRoot !== nextRepoRoot) {
+          turnFilesAbortRef.current?.abort();
+          turnFilesAbortRef.current = null;
+        }
         cancelAllDiffRequests(true);
       } else {
         prunePatches(res);
@@ -426,8 +460,6 @@ export function App() {
             streamRepoRootRef.current ??
             snapshotRef.current?.activeRepo?.repoRoot ??
             selectedRepoRoot,
-          compareRoundId,
-          compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
         },
         controller ? { signal: controller.signal } : undefined,
       );
@@ -454,15 +486,7 @@ export function App() {
         snapshotAbortRef.current = null;
       }
     }
-  }, [
-    applySnapshot,
-    authError,
-    cancelAllDiffRequests,
-    compareRoundId,
-    compareRoundPoint,
-    conversationId,
-    selectedRepoRoot,
-  ]);
+  }, [applySnapshot, authError, cancelAllDiffRequests, conversationId, selectedRepoRoot]);
 
   // SSE stream lifecycle effect driven by streamSignature and document visibility.
   useEffect(() => {
@@ -494,8 +518,6 @@ export function App() {
           {
             conversationId,
             repoRoot: streamRepoRoot,
-            compareRoundId,
-            compareRoundPoint: compareRoundId ? compareRoundPoint : undefined,
             lastEtag: etagRef.current,
           },
           {
@@ -587,20 +609,54 @@ export function App() {
     applySnapshot,
     authError,
     cancelAllDiffRequests,
-    compareRoundId,
-    compareRoundPoint,
     conversationId,
     streamSignature,
     streamRepoRoot,
   ]);
 
+  const availablePivots = useMemo(() => getAvailablePivots(snapshot), [snapshot]);
+
+  const turnFilterResult = useMemo(
+    () =>
+      filterTurnsForScope(snapshot?.turns ?? [], {
+        activeConversationId: conversationId,
+        scopeAllChats,
+        showNoEditTurns,
+      }),
+    [conversationId, scopeAllChats, showNoEditTurns, snapshot?.turns],
+  );
+
+  const baseSha = snapshot?.baseRefInfo.baseSha ?? null;
+  const activeRepo = snapshot?.activeRepo ?? null;
+  const activeRepoRoot = activeRepo?.repoRoot ?? null;
+  const activeBranch = activeRepo?.branch ?? null;
+
+  const activeTurnKey =
+    pivot === 'turns' && selectedScope.kind === 'turn' && activeRepoRoot && activeBranch
+      ? `${activeRepoRoot}|${activeBranch}|${selectedScope.turnId}|${selectedScope.mode}`
+      : null;
+
+  const activeTurnFiles = useMemo<DiffFileSummary[]>(() => {
+    if (pivot !== 'turns') return [];
+    if (selectedScope.kind !== 'turn' || !activeTurnKey) return [];
+    if (turnFilesState.key !== activeTurnKey || !turnFilesState.data) return [];
+    return turnFilesState.data.files;
+  }, [activeTurnKey, pivot, selectedScope.kind, turnFilesState.data, turnFilesState.key]);
+
+  const patchKeyScope = useMemo<PatchKeyScope | undefined>(() => {
+    if (pivot === 'turns' && selectedScope.kind === 'turn') {
+      return { turnId: selectedScope.turnId, turnMode: selectedScope.mode };
+    }
+    return undefined;
+  }, [pivot, selectedScope]);
+
   // Scoped files, contributing commits, and active worker brief for current pivot.
   const scopedView = useMemo(
     () =>
       snapshot
-        ? resolveScopedView(snapshot, pivot, selectedScope)
+        ? resolveScopedView(snapshot, pivot, selectedScope, activeTurnFiles)
         : { files: [], contributingCommits: [], activeBrief: null, isValid: true },
-    [pivot, selectedScope, snapshot],
+    [activeTurnFiles, pivot, selectedScope, snapshot],
   );
 
   const stableScopedFilesRef = useRef<DiffFileSummary[]>([]);
@@ -612,27 +668,142 @@ export function App() {
     return scopedView.files;
   }, [scopedView.files]);
 
-  // Reset scope cleanly if the selected wave/worker/round disappears on a pushed snapshot.
+  // Synchronously update queue refs during render so render-driven effects and
+  // SSE prunes always observe the active scope/files without stale frames.
+  patchKeyScopeRef.current = patchKeyScope;
+  activeFilesRef.current = pivot === 'turns' ? stableScopedFiles : null;
+
+  // Auto-fallback to 'all' if the active pivot disappears on a pushed snapshot (e.g., Swarm ends).
   useEffect(() => {
-    if (snapshot && !scopedView.isValid && selectedScope.kind !== 'all') {
+    if (snapshot && !availablePivots.includes(pivot)) {
+      cancelAllDiffRequests(false);
+      setPivot('all');
       setSelectedScope({ kind: 'all' });
-      if (pivot === 'round') {
-        setCompareRoundId(null);
-      }
+      setSelectedFileKey(null);
     }
-  }, [pivot, scopedView.isValid, selectedScope.kind, snapshot]);
+  }, [availablePivots, cancelAllDiffRequests, pivot, snapshot]);
+
+  // Reset scope cleanly if the selected wave/worker disappears on a pushed snapshot,
+  // or re-select newest visible turn if the selected turnId disappears while in Turns pivot.
+  useEffect(() => {
+    if (!snapshot) return;
+    if (pivot === 'turns') {
+      if (selectedScope.kind === 'turn') {
+        const stillExists = snapshot.turns.some((t) => t.turnId === selectedScope.turnId);
+        if (!stillExists) {
+          const fallback = turnFilterResult.visibleTurns[0] ?? null;
+          cancelAllDiffRequests(false);
+          setSelectedScope(
+            fallback ? { kind: 'turn', turnId: fallback.turnId, mode: 'turn' } : { kind: 'all' },
+          );
+          setSelectedFileKey(null);
+        }
+      }
+      return;
+    }
+    if (!scopedView.isValid && selectedScope.kind !== 'all') {
+      setSelectedScope({ kind: 'all' });
+    }
+  }, [
+    cancelAllDiffRequests,
+    pivot,
+    scopedView.isValid,
+    selectedScope,
+    snapshot,
+    turnFilterResult.visibleTurns,
+  ]);
+
+  const snapshotEtag = snapshot?.etag ?? null;
+  const selectedTurnId =
+    pivot === 'turns' && selectedScope.kind === 'turn' ? selectedScope.turnId : null;
+  const selectedTurnMode =
+    pivot === 'turns' && selectedScope.kind === 'turn' ? selectedScope.mode : null;
+  const turnFilesRefreshToken = selectedTurnMode === 'since' ? snapshotEtag : null;
+
+  // Fetch turn files for active turn/mode with AbortController + generation guard.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-fetch automatically in 'since' mode when snapshot.etag changes
+  useEffect(() => {
+    if (
+      !activeTurnKey ||
+      !activeRepoRoot ||
+      !activeBranch ||
+      !selectedTurnId ||
+      !selectedTurnMode
+    ) {
+      turnFilesAbortRef.current?.abort();
+      turnFilesAbortRef.current = null;
+      setTurnFilesState({ key: null, data: null, loading: false, error: null });
+      return;
+    }
+
+    const gen = turnFilesReqGenRef.current + 1;
+    turnFilesReqGenRef.current = gen;
+    turnFilesAbortRef.current?.abort();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    turnFilesAbortRef.current = controller;
+
+    const requestKey = activeTurnKey;
+    setTurnFilesState((prev) => ({
+      key: requestKey,
+      data: prev.key === requestKey ? prev.data : null,
+      loading: true,
+      error: null,
+    }));
+
+    void (async () => {
+      try {
+        const res = await fetchTurnFiles(
+          {
+            conversationId,
+            repoRoot: activeRepoRoot,
+            branch: activeBranch,
+            turnId: selectedTurnId,
+            mode: selectedTurnMode,
+          },
+          controller ? { signal: controller.signal } : undefined,
+        );
+        if (!mountedRef.current || gen !== turnFilesReqGenRef.current) return;
+        setTurnFilesState({ key: requestKey, data: res, loading: false, error: null });
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (!mountedRef.current || gen !== turnFilesReqGenRef.current) return;
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorizedRef.current();
+          return;
+        }
+        setTurnFilesState({
+          key: requestKey,
+          data: null,
+          loading: false,
+          error: err instanceof Error ? err.message : 'Failed to load turn files.',
+        });
+      } finally {
+        if (turnFilesAbortRef.current === controller) {
+          turnFilesAbortRef.current = null;
+        }
+      }
+    })();
+
+    return () => {
+      controller?.abort();
+    };
+  }, [
+    activeBranch,
+    activeRepoRoot,
+    activeTurnKey,
+    conversationId,
+    selectedTurnId,
+    selectedTurnMode,
+    turnFilesRefreshToken,
+  ]);
 
   const allBranchFiles = useMemo(
     () => (snapshot ? [...snapshot.files, ...snapshot.worktrees.flatMap((w) => w.files)] : []),
     [snapshot],
   );
 
-  const baseSha = snapshot?.baseRefInfo.baseSha ?? null;
-  const activeRepo = snapshot?.activeRepo ?? null;
-  const activeRepoRoot = activeRepo?.repoRoot ?? null;
-
   // 2-stage batched eager load for visible non-collapsed diffs within MAX_EAGER_FILES.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-trigger eager patch/image loading when baseSha changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-trigger eager patch/image loading when baseSha or activeTurnKey changes
   useEffect(() => {
     if (!activeRepoRoot) return;
     const files = stableScopedFiles;
@@ -674,10 +845,10 @@ export function App() {
     if (patchEligible.length > 0) {
       requestPatches(patchEligible, { prioritizeSelected: true, twoStage: true });
     }
-  }, [activeRepoRoot, baseSha, requestImages, requestPatches, stableScopedFiles]);
+  }, [activeRepoRoot, activeTurnKey, baseSha, requestImages, requestPatches, stableScopedFiles]);
 
   // Always ensure the explicitly selected file loads its patch or image.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-trigger selected file loading when baseSha changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-trigger selected file loading when baseSha or activeTurnKey changes
   useEffect(() => {
     if (!selectedFileKey || !activeRepoRoot) return;
     const file = stableScopedFiles.find((f) => getFileSelectionKey(f) === selectedFileKey);
@@ -688,7 +859,15 @@ export function App() {
     }
     if (file.isBinary) return;
     requestPatch(file);
-  }, [activeRepoRoot, baseSha, requestImage, requestPatch, selectedFileKey, stableScopedFiles]);
+  }, [
+    activeRepoRoot,
+    activeTurnKey,
+    baseSha,
+    requestImage,
+    requestPatch,
+    selectedFileKey,
+    stableScopedFiles,
+  ]);
 
   // Plan artifact lazy loading.
   const loadPlanArtifact = useCallback(
@@ -765,12 +944,13 @@ export function App() {
   // Handlers
   const handleSelectRepo = useCallback(
     (repoRoot: string) => {
+      turnFilesAbortRef.current?.abort();
+      turnFilesAbortRef.current = null;
       cancelAllDiffRequests(true);
       setSelectedRepoRoot(repoRoot);
       setStreamRepoRoot(repoRoot);
       setSelectedScope({ kind: 'all' });
       setSelectedFileKey(null);
-      setCompareRoundId(null);
       setPivot('all');
     },
     [cancelAllDiffRequests],
@@ -778,60 +958,30 @@ export function App() {
 
   const handleChangePivot = useCallback(
     (nextPivot: PivotMode) => {
+      cancelAllDiffRequests(false);
       setPivot(nextPivot);
-      if (nextPivot !== 'round') {
-        setCompareRoundId(null);
-        setSelectedScope({ kind: 'all' });
-      } else if (compareRoundId) {
-        setSelectedScope({
-          kind: 'round',
-          roundId: compareRoundId,
-          point: compareRoundPoint,
-        });
+      setSelectedFileKey(null);
+      if (nextPivot === 'turns') {
+        const newestTurn = turnFilterResult.visibleTurns[0] ?? null;
+        setSelectedScope(
+          newestTurn ? { kind: 'turn', turnId: newestTurn.turnId, mode: 'turn' } : { kind: 'all' },
+        );
       } else {
         setSelectedScope({ kind: 'all' });
       }
     },
-    [compareRoundId, compareRoundPoint],
+    [cancelAllDiffRequests, turnFilterResult.visibleTurns],
   );
 
   const handleSelectScope = useCallback(
     (scope: ScopeSelection) => {
-      if (scope.kind === 'round') {
-        setCompareRoundId(scope.roundId);
-        setCompareRoundPoint(scope.point);
-        setSelectedScope(scope);
-        return;
-      }
-      if (pivot === 'round' && scope.kind === 'all') {
-        setCompareRoundId(null);
-      }
+      cancelAllDiffRequests(false);
       setSelectedScope(scope);
-    },
-    [pivot],
-  );
-
-  const handleSelectCompareRound = useCallback((roundId: string | null) => {
-    if (!roundId) {
-      setCompareRoundId(null);
-      setSelectedScope({ kind: 'all' });
-      return;
-    }
-    const round = snapshotRef.current?.rounds.find((r) => r.roundId === roundId);
-    const point: RoundPoint = round?.postReviewSha ? 'post' : 'pre';
-    setCompareRoundId(roundId);
-    setCompareRoundPoint(point);
-    setSelectedScope({ kind: 'round', roundId, point });
-  }, []);
-
-  const handleChangeCompareRoundPoint = useCallback(
-    (point: RoundPoint) => {
-      setCompareRoundPoint(point);
-      if (compareRoundId) {
-        setSelectedScope({ kind: 'round', roundId: compareRoundId, point });
+      if (scope.kind === 'turn') {
+        setSelectedFileKey(null);
       }
     },
-    [compareRoundId],
+    [cancelAllDiffRequests],
   );
 
   const handleChangeBaseRef = useCallback(
@@ -843,16 +993,9 @@ export function App() {
         branch: activeRepo.branch,
         baseRef,
       });
-      if (pivot === 'round') {
-        setPivot('all');
-        setCompareRoundId(null);
-        setSelectedScope({ kind: 'all' });
-      }
-      if (compareRoundId === null) {
-        await refreshSnapshot();
-      }
+      await refreshSnapshot();
     },
-    [activeRepo, compareRoundId, pivot, refreshSnapshot],
+    [activeRepo, refreshSnapshot],
   );
 
   const handleToggleViewed = useCallback(async (file: DiffFileSummary, viewed: boolean) => {
@@ -989,9 +1132,8 @@ export function App() {
   const handleCloseOrReclassify = useCallback(
     async (payload: {
       roundId: string;
-      action: 'close' | 'reclassify';
+      action: 'close';
       keepShas: string[];
-      reclassifyKind?: 'one-off' | 'plan';
       postReviewSha?: string | null;
     }) => {
       if (!activeRepo) {
@@ -1003,15 +1145,10 @@ export function App() {
         roundId: payload.roundId,
         action: payload.action,
         keepShas: payload.keepShas,
-        reclassifyKind: payload.reclassifyKind,
         postReviewSha: payload.postReviewSha,
       });
       setActionError(null);
-      setActionNotice(
-        payload.action === 'close'
-          ? `Closed ${res.round.roundId}.`
-          : `Reclassified commits in ${res.round.roundId}.`,
-      );
+      setActionNotice(`Closed ${res.round.roundId}.`);
       await refreshSnapshot();
     },
     [activeRepo, refreshSnapshot],
@@ -1062,8 +1199,14 @@ export function App() {
     setModalOpen(false);
   }, []);
 
+  const canComment =
+    pivot !== 'turns' || (selectedScope.kind === 'turn' && selectedScope.mode === 'since');
+  const canToggleViewed = canComment;
+  const showMissingFileOrphans = pivot !== 'turns';
+
   // Global keyboard shortcuts: ] / [ next/prev file, v toggle viewed, p toggle plan drawer.
   const keydownStateRef = useRef({
+    canToggleViewed,
     handleToggleViewed,
     modalOpen,
     planOpen,
@@ -1072,6 +1215,7 @@ export function App() {
     snapshot,
   });
   keydownStateRef.current = {
+    canToggleViewed,
     handleToggleViewed,
     modalOpen,
     planOpen,
@@ -1084,6 +1228,7 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const {
+        canToggleViewed: allowToggleViewed,
         handleToggleViewed: toggleViewed,
         modalOpen: isModalOpen,
         planOpen: isPlanOpen,
@@ -1126,7 +1271,7 @@ export function App() {
       }
 
       if (e.key === 'v') {
-        if (!activeKey || !snap) return;
+        if (!allowToggleViewed || !activeKey || !snap) return;
         const target = files.find((f) => getFileSelectionKey(f) === activeKey);
         if (!target) return;
         e.preventDefault();
@@ -1144,6 +1289,55 @@ export function App() {
       snapshot ? snapshot.comments.filter((c) => !c.resolved && c.roundId === null).length : 0,
     [snapshot],
   );
+
+  const turnsFilter = useMemo(
+    () => ({
+      activeConversationId: conversationId,
+      scopeAllChats,
+      onToggleScopeAllChats: () => setScopeAllChats((prev) => !prev),
+      showNoEditTurns,
+      onToggleShowNoEditTurns: () => setShowNoEditTurns((prev) => !prev),
+    }),
+    [conversationId, scopeAllChats, showNoEditTurns],
+  );
+
+  const activeTurn = useMemo<ActiveTurnInfo | null>(() => {
+    if (pivot !== 'turns' || selectedScope.kind !== 'turn' || !snapshot) return null;
+    const turn = snapshot.turns.find((t) => t.turnId === selectedScope.turnId);
+    if (!turn) return null;
+    const linkedRound = turn.roundId
+      ? (snapshot.rounds.find((r) => r.roundId === turn.roundId) ?? null)
+      : null;
+    return {
+      turn,
+      mode: selectedScope.mode,
+      onChangeMode: (nextMode) => {
+        cancelAllDiffRequests(false);
+        setSelectedScope({ kind: 'turn', turnId: turn.turnId, mode: nextMode });
+      },
+      onSwitchToAll: () => {
+        cancelAllDiffRequests(false);
+        setPivot('all');
+        setSelectedScope({ kind: 'all' });
+        setSelectedFileKey(null);
+      },
+      linkedRound,
+      loading: turnFilesState.key !== activeTurnKey || turnFilesState.loading,
+      error: turnFilesState.key === activeTurnKey ? turnFilesState.error : null,
+      expiredHead:
+        turnFilesState.key === activeTurnKey ? turnFilesState.data?.expiredHead : undefined,
+    };
+  }, [
+    activeTurnKey,
+    cancelAllDiffRequests,
+    pivot,
+    selectedScope,
+    snapshot,
+    turnFilesState.data?.expiredHead,
+    turnFilesState.error,
+    turnFilesState.key,
+    turnFilesState.loading,
+  ]);
 
   // Auth error screen
   if (authError) {
@@ -1209,16 +1403,12 @@ export function App() {
           baseRefInfo={snapshot.baseRefInfo}
           onChangeBaseRef={handleChangeBaseRef}
           pivot={pivot}
+          availablePivots={availablePivots}
           onChangePivot={handleChangePivot}
           viewStyle={viewStyle}
           onChangeViewStyle={setViewStyle}
           theme={theme}
           onToggleTheme={handleToggleTheme}
-          rounds={snapshot.rounds}
-          compareRoundId={compareRoundId}
-          compareRoundPoint={compareRoundPoint}
-          onSelectCompareRound={handleSelectCompareRound}
-          onChangeCompareRoundPoint={handleChangeCompareRoundPoint}
           openRound={snapshot.openRound}
           unresolvedCount={unresolvedCount}
           planOpen={planOpen}
@@ -1239,6 +1429,8 @@ export function App() {
             onSelectFile={setSelectedFileKey}
             onToggleViewed={handleToggleViewedCb}
             onJumpToPlanSection={handleJumpToPlan}
+            turnsFilter={turnsFilter}
+            canToggleViewed={canToggleViewed}
           />
 
           <main className="app-main">
@@ -1274,7 +1466,7 @@ export function App() {
               baseSha={baseSha}
               files={stableScopedFiles}
               allBranchFiles={allBranchFiles}
-              showMissingFileOrphans={snapshot.baseRefInfo.source !== 'round'}
+              showMissingFileOrphans={showMissingFileOrphans}
               patchesByKey={patchesByKey}
               loadingKeys={loadingKeys}
               onRequestPatch={requestPatch}
@@ -1293,6 +1485,14 @@ export function App() {
               onDeleteComment={handleDeleteComment}
               activeFileKey={selectedFileKey}
               activeBrief={scopedView.activeBrief}
+              activeTurn={activeTurn}
+              canComment={canComment}
+              patchKeyScope={patchKeyScope}
+              emptyMessage={
+                pivot === 'turns' && selectedScope.kind !== 'turn'
+                  ? 'No turns recorded yet. Turns appear automatically after your next prompt modifies files.'
+                  : undefined
+              }
               contributingCommits={scopedView.contributingCommits}
               onJumpToPlan={handleJumpToPlan}
             />
@@ -1371,7 +1571,6 @@ export function App() {
                 open
                 onClose={handleCloseModal}
                 openRound={snapshot.openRound}
-                rounds={snapshot.rounds}
                 commits={snapshot.commits}
                 onCloseOrReclassify={handleCloseOrReclassify}
               />
