@@ -2,9 +2,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import esbuild from 'esbuild';
+import { discoverPlugins } from './discover.mjs';
 import { ALLOWED_LOGO_EXTENSIONS, validateLogoFile } from './logo.mjs';
 
-export { ALLOWED_LOGO_EXTENSIONS, validateLogoFile };
+export { ALLOWED_LOGO_EXTENSIONS, discoverPlugins, validateLogoFile };
 
 const DEFAULT_MAX_HTML_BYTES = 10 * 1024 * 1024;
 const CREATE_REQUIRE_BANNER =
