@@ -18,6 +18,7 @@ import {
   MAX_TURN_AGE_MS,
   MAX_TURN_BLOB_BYTES,
   MAX_TURNS_PER_BRANCH,
+  overlayIdentity,
   parseStatusPorcelainZ,
   reconcileSnapshotDiff,
 } from '../sidecars/review/lib/turns.mjs';
@@ -206,7 +207,11 @@ describe('captureRepoState', () => {
     assert.deepEqual(overlays['keep.txt'], { kind: 'deleted' });
 
     // symlink
-    assert.deepEqual(overlays['link.txt'], { kind: 'symlink', target: 'tracked.txt' });
+    assert.deepEqual(overlays['link.txt'], {
+      kind: 'symlink',
+      target: 'tracked.txt',
+      gitBlobSha: computeGitBlobSha(Buffer.from('tracked.txt', 'utf8')),
+    });
 
     // oversized
     assert.equal(overlays['huge.bin'].kind, 'oversized');
@@ -319,6 +324,138 @@ describe('reconcileSnapshotDiff', () => {
     const diff = await reconcileSnapshotDiff(repoDir, expiredBefore, after.state);
     assert.equal(diff.expiredHead, true);
     assert.deepEqual(diff.files, []);
+  });
+
+  it('tracks symlink identity across mid-turn commits, target edits, and file-to-symlink swaps', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-data-');
+
+    // Commit initial symlink pointing to v1
+    fs.symlinkSync('v1', path.join(repoDir, 'link.txt'));
+    git(repoDir, ['add', 'link.txt']);
+    git(repoDir, ['commit', '-m', 'add symlink']);
+
+    const s0 = await captureRepoState(repoDir, dataDir);
+
+    // Modify symlink target v1 -> v2
+    fs.unlinkSync(path.join(repoDir, 'link.txt'));
+    fs.symlinkSync('v2', path.join(repoDir, 'link.txt'));
+    const s1 = await captureRepoState(repoDir, dataDir);
+
+    const diffTargetChange = await reconcileSnapshotDiff(repoDir, s0.state, s1.state);
+    assert.deepEqual(
+      diffTargetChange.files.map((f) => ({ path: f.path, status: f.status })),
+      [{ path: 'link.txt', status: 'M' }],
+    );
+
+    // Mid-turn commit of modified symlink -> ZERO phantom diff
+    git(repoDir, ['add', 'link.txt']);
+    git(repoDir, ['commit', '-m', 'update symlink to v2']);
+    const s2 = await captureRepoState(repoDir, dataDir);
+    const diffMidCommit = await reconcileSnapshotDiff(repoDir, s1.state, s2.state);
+    assert.deepEqual(diffMidCommit.files, []);
+
+    // Replacing a regular file containing "v2" with a symlink targeting "v2" -> 'M'
+    fs.writeFileSync(path.join(repoDir, 'same-bytes.txt'), 'v2');
+    git(repoDir, ['add', 'same-bytes.txt']);
+    git(repoDir, ['commit', '-m', 'add regular file with v2']);
+    const s3 = await captureRepoState(repoDir, dataDir);
+
+    fs.unlinkSync(path.join(repoDir, 'same-bytes.txt'));
+    fs.symlinkSync('v2', path.join(repoDir, 'same-bytes.txt'));
+    const s4 = await captureRepoState(repoDir, dataDir);
+
+    const diffFileToSymlink = await reconcileSnapshotDiff(repoDir, s3.state, s4.state);
+    assert.deepEqual(
+      diffFileToSymlink.files.map((f) => ({ path: f.path, status: f.status })),
+      [{ path: 'same-bytes.txt', status: 'M' }],
+    );
+
+    // Direct overlayIdentity contract check
+    const v2Sha = computeGitBlobSha(Buffer.from('v2', 'utf8'));
+    assert.equal(overlayIdentity({ kind: 'symlink', target: 'v2' }), `symlink:${v2Sha}`);
+    assert.equal(overlayIdentity({ kind: 'symlink', gitBlobSha: v2Sha }), `symlink:${v2Sha}`);
+    assert.notEqual(
+      overlayIdentity({ kind: 'symlink', target: 'v2' }),
+      overlayIdentity({ kind: 'git', gitBlobSha: v2Sha }),
+    );
+  });
+
+  it('uses --literal-pathspecs in lsTreeMap so pathspec magic candidates do not break sibling files', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-data-');
+
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'before\n');
+    git(repoDir, ['add', 'a.txt']);
+    git(repoDir, ['commit', '-m', 'add a.txt']);
+
+    const s0 = await captureRepoState(repoDir, dataDir);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'after\n');
+    const s1 = await captureRepoState(repoDir, dataDir);
+
+    // Inject a pathspec-magic candidate key into beforeState overlays
+    const poisonedBefore = {
+      headSha: s0.state.headSha,
+      overlays: {
+        ...s0.state.overlays,
+        ':(icase)weird.txt': { kind: 'deleted' },
+      },
+    };
+
+    const diff = await reconcileSnapshotDiff(repoDir, poisonedBefore, s1.state);
+    const aEntry = diff.files.find((f) => f.path === 'a.txt');
+    assert.ok(aEntry, 'expected a.txt in diff');
+    assert.equal(aEntry.status, 'M');
+  });
+
+  it('records tracked file replaced by a directory as deleted alongside the new nested file', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-data-');
+
+    fs.writeFileSync(path.join(repoDir, 'foo'), 'original file\n');
+    git(repoDir, ['add', 'foo']);
+    git(repoDir, ['commit', '-m', 'add foo file']);
+
+    const s0 = await captureRepoState(repoDir, dataDir);
+
+    fs.unlinkSync(path.join(repoDir, 'foo'));
+    fs.mkdirSync(path.join(repoDir, 'foo'));
+    fs.writeFileSync(path.join(repoDir, 'foo', 'bar.txt'), 'nested\n');
+
+    const s1 = await captureRepoState(repoDir, dataDir);
+    assert.deepEqual(s1.state.overlays.foo, { kind: 'deleted' });
+
+    const diff = await reconcileSnapshotDiff(repoDir, s0.state, s1.state);
+    assert.deepEqual(
+      diff.files.map((f) => ({ path: f.path, status: f.status })),
+      [
+        { path: 'foo', status: 'D' },
+        { path: 'foo/bar.txt', status: 'A' },
+      ],
+    );
+  });
+
+  it('classifies deleted committed .svg files as text images (isBinary: false, isImage: true)', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-data-');
+
+    fs.writeFileSync(
+      path.join(repoDir, 'icon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n',
+    );
+    git(repoDir, ['add', 'icon.svg']);
+    git(repoDir, ['commit', '-m', 'add icon.svg']);
+
+    const s0 = await captureRepoState(repoDir, dataDir);
+    fs.unlinkSync(path.join(repoDir, 'icon.svg'));
+    const s1 = await captureRepoState(repoDir, dataDir);
+
+    const diff = await reconcileSnapshotDiff(repoDir, s0.state, s1.state);
+    assert.equal(diff.files.length, 1);
+    assert.equal(diff.files[0].path, 'icon.svg');
+    assert.equal(diff.files[0].status, 'D');
+    assert.equal(diff.files[0].isBinary, false);
+    assert.equal(diff.files[0].isImage, true);
   });
 });
 
@@ -528,5 +665,77 @@ describe('createTurnStore', () => {
     const capped = store.loadTurns(repoDir, 'main');
     assert.equal(capped.length, MAX_TURNS_PER_BRANCH);
     assert.equal(capped.at(-1)?.index, MAX_TURNS_PER_BRANCH + 7);
+  });
+
+  it('refreshes blob mtime on dedup hit in captureRepoState and leaves empty prefix buckets after GC', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-data-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+
+    const content = 'shared dedup content\n';
+    fs.writeFileSync(path.join(repoDir, 'tracked.txt'), content);
+    const sha256 = createHash('sha256').update(content).digest('hex');
+
+    await captureRepoState(repoDir, dataDir);
+    const blobPath = store.getBlobPath(sha256);
+    const prefixDir = path.dirname(blobPath);
+    assert.equal(fs.existsSync(blobPath), true);
+
+    // Backdate blob mtime beyond BLOB_GC_GRACE_MS
+    const oldDate = new Date(nowMs - BLOB_GC_GRACE_MS - 120_000);
+    fs.utimesSync(blobPath, oldDate, oldDate);
+    const backdatedMtimeMs = fs.statSync(blobPath).mtimeMs;
+
+    // Re-capture same content -> dedup hit must refresh mtime
+    await captureRepoState(repoDir, dataDir);
+    const refreshedMtimeMs = fs.statSync(blobPath).mtimeMs;
+    assert.ok(
+      refreshedMtimeMs > backdatedMtimeMs,
+      `expected mtime to advance (${refreshedMtimeMs} > ${backdatedMtimeMs})`,
+    );
+
+    // GC must keep the refreshed unreferenced blob
+    const gc1 = await store.pruneUnreferencedBlobs({ nowMs });
+    assert.equal(gc1.removed, 0);
+    assert.equal(fs.existsSync(blobPath), true);
+
+    // Backdate again and prune -> blob removed, empty prefix bucket dir kept intact
+    fs.utimesSync(blobPath, oldDate, oldDate);
+    const gc2 = await store.pruneUnreferencedBlobs({ nowMs });
+    assert.equal(gc2.removed, 1);
+    assert.equal(fs.existsSync(blobPath), false);
+    assert.equal(fs.existsSync(prefixDir), true, 'empty prefix bucket dir must remain intact');
+  });
+
+  it('appendTurn resolves cleanly even when pruneUnreferencedBlobs throws', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-data-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+
+    // Make blobsRoot a regular file so pruneUnreferencedBlobs throws ENOTDIR
+    fs.writeFileSync(path.join(dataDir, 'blobs'), 'not-a-directory');
+
+    // Append an expired turn so prunedCount > 0 triggers best-effort GC
+    const result = await store.appendTurn(
+      repoDir,
+      'main',
+      {
+        conversationId: 'conv-gc-err',
+        prompt: 'expired turn triggers gc',
+        startedAt: new Date(nowMs - MAX_TURN_AGE_MS - 10_000).toISOString(),
+        endedAt: new Date(nowMs - MAX_TURN_AGE_MS - 5_000).toISOString(),
+        terminationReason: 'NO_TOOL_CALL',
+        roundId: null,
+        beforeState: { headSha: null, overlays: {} },
+        afterState: { headSha: null, overlays: {} },
+        files: [],
+      },
+      { nowMs },
+    );
+
+    assert.equal(result.turn.turnId, 'turn-1');
+    assert.equal(result.prunedCount, 1);
   });
 });

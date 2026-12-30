@@ -90,7 +90,7 @@ function readFileNoFollow(absPath, maxBytes) {
   }
 }
 
-function overlayIdentity(entry) {
+export function overlayIdentity(entry) {
   if (!entry || entry.kind === 'deleted' || entry.kind === 'missing') {
     return 'missing';
   }
@@ -101,7 +101,7 @@ function overlayIdentity(entry) {
     return `oversized:${entry.size}`;
   }
   if (entry.kind === 'symlink') {
-    return `symlink:${entry.target}`;
+    return `symlink:${entry.gitBlobSha ?? computeGitBlobSha(Buffer.from(entry.target ?? '', 'utf8'))}`;
   }
   return 'missing';
 }
@@ -326,7 +326,8 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
     if (lstat.isSymbolicLink()) {
       try {
         const target = fs.readlinkSync(absPath);
-        overlays[relPath] = { kind: 'symlink', target };
+        const gitBlobSha = computeGitBlobSha(Buffer.from(target, 'utf8'));
+        overlays[relPath] = { kind: 'symlink', target, gitBlobSha };
       } catch {
         overlays[relPath] = { kind: 'deleted' };
       }
@@ -334,6 +335,9 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
     }
 
     if (!lstat.isFile()) {
+      if (lstat.isDirectory() && dirtyPaths.has(relPath) && !relPath.endsWith('/')) {
+        overlays[relPath] = { kind: 'deleted' };
+      }
       continue;
     }
 
@@ -379,6 +383,15 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
       const blobPath = path.join(dataDir, 'blobs', sha256.slice(0, 2), sha256);
       if (!fs.existsSync(blobPath)) {
         writeBufferAtomic(blobPath, buffer);
+      } else {
+        try {
+          const now = new Date();
+          fs.utimesSync(blobPath, now, now);
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            writeBufferAtomic(blobPath, buffer);
+          }
+        }
       }
       overlays[relPath] = { kind: 'blob', sha256, gitBlobSha, size, mode, isBinary };
     } else {
@@ -425,7 +438,11 @@ async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
 
   for (let i = 0; i < relPaths.length; i += LS_TREE_PATH_CHUNK) {
     const chunk = relPaths.slice(i, i + LS_TREE_PATH_CHUNK);
-    const res = await runGit(repoRoot, ['ls-tree', '-r', '-z', headSha, '--', ...chunk], opts);
+    const res = await runGit(
+      repoRoot,
+      ['--literal-pathspecs', 'ls-tree', '-r', '-z', headSha, '--', ...chunk],
+      opts,
+    );
     if (!res.ok || !res.stdout) continue;
     const records = res.stdout.split('\0');
     for (const record of records) {
@@ -438,7 +455,16 @@ async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
       if (parts.length !== 3) continue;
       const [mode, type, oid] = parts;
       if (type !== 'blob') continue;
-      map.set(relPath, { kind: 'git', gitBlobSha: oid.toLowerCase(), mode, isBinary: null });
+      if (mode === '120000') {
+        map.set(relPath, {
+          kind: 'symlink',
+          gitBlobSha: oid.toLowerCase(),
+          mode,
+          isBinary: false,
+        });
+      } else {
+        map.set(relPath, { kind: 'git', gitBlobSha: oid.toLowerCase(), mode, isBinary: null });
+      }
     }
   }
 
@@ -534,7 +560,7 @@ export async function reconcileSnapshotDiff(repoRoot, beforeState, afterState, o
     const isBinary =
       beforeHasBinary || afterHasBinary
         ? Boolean(beforeEntry?.isBinary) || Boolean(afterEntry?.isBinary)
-        : isImage || COMMON_BINARY_EXT_RE.test(relPath);
+        : COMMON_BINARY_EXT_RE.test(relPath);
 
     const oversized = beforeEntry?.kind === 'oversized' || afterEntry?.kind === 'oversized';
     const contentHash = sha256Prefix(`${relPath}|${beforeId}|${afterId}`, 16);
@@ -704,13 +730,6 @@ export function createTurnStore(dataDir) {
             }
           }
         }
-        try {
-          if (fs.readdirSync(prefixDir).length === 0) {
-            fs.rmdirSync(prefixDir);
-          }
-        } catch {
-          // ignore non-empty or concurrent directory cleanup errors
-        }
       }
 
       return { removed };
@@ -765,7 +784,11 @@ export function createTurnStore(dataDir) {
     });
 
     if (prunedCount > 0) {
-      await pruneUnreferencedBlobs({ nowMs });
+      try {
+        await pruneUnreferencedBlobs({ nowMs });
+      } catch {
+        // best-effort GC
+      }
     }
 
     return { turn, prunedCount };
