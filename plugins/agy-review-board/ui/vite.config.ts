@@ -1,15 +1,16 @@
+import { resolve } from 'node:path';
 import type { Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 
-const highlightsThemesLoaderStub = decodeURIComponent(
-  new URL('./src/lib/stubs/highlights-themes-loader.ts', import.meta.url).pathname,
+const highlightsThemesLoaderStub = resolve(
+  import.meta.dirname,
+  'src/lib/stubs/highlights-themes-loader.ts',
 );
-const shikiNoopStub = decodeURIComponent(
-  new URL('./src/lib/stubs/shiki-noop.ts', import.meta.url).pathname,
-);
-const mainHighlightsNoopStub = decodeURIComponent(
-  new URL('./src/lib/stubs/main-highlights-noop.ts', import.meta.url).pathname,
+const shikiNoopStub = resolve(import.meta.dirname, 'src/lib/stubs/shiki-noop.ts');
+const mainHighlightsNoopStub = resolve(
+  import.meta.dirname,
+  'src/lib/stubs/main-highlights-noop.ts',
 );
 
 /**
