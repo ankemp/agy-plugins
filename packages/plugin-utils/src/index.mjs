@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -285,30 +285,6 @@ export function clearGitRepoRootCache() {
 }
 
 /**
- * Return the canonical main git repository root for `dirPath` (unifying linked worktrees
- * under their main repo root when `--git-common-dir` ends with `.git`), or `null` if not in git.
- * @param {string} dirPath
- * @returns {string | null}
- */
-export function resolveGitRepoRoot(dirPath) {
-  try {
-    const out = execFileSync(
-      'git',
-      ['-C', dirPath, 'rev-parse', '--show-toplevel', '--git-common-dir'],
-      {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      },
-    ).trim();
-    const candidate = parseGitRevParseCandidate(dirPath, out);
-    if (!candidate) return null;
-    return tryRealpath(candidate, candidate);
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Asynchronously return the canonical main git repository root for `dirPath` using non-blocking
  * `execFile` and `fs.promises.realpath`, with bounded LRU + TTL caching and in-flight deduplication.
  * @param {string} dirPath
@@ -407,36 +383,4 @@ export function isWithinRoot(candidate, rootDir) {
   const normCandidate = path.resolve(candidate);
   const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
   return normCandidate === normRoot || normCandidate.startsWith(prefix);
-}
-
-/**
- * Enforce strict realpath containment of `targetPath` within `rootDir`.
- * Throws an Error with `code = 'EACCES_PATH'` if containment fails.
- * @param {string} rootDir
- * @param {string} targetPath
- * @param {{ mustBeFile?: boolean, allowRoot?: boolean }} [options]
- * @returns {string} canonical resolved target path
- */
-export function assertContainedPath(
-  rootDir,
-  targetPath,
-  { mustBeFile = false, allowRoot = false } = {},
-) {
-  const realRoot = fs.realpathSync(rootDir);
-  const st = fs.lstatSync(targetPath);
-  const realTarget = fs.realpathSync(targetPath);
-  const inside = allowRoot
-    ? realTarget === realRoot || realTarget.startsWith(realRoot + path.sep)
-    : realTarget.startsWith(realRoot + path.sep);
-  if (!inside) {
-    const err = new Error(`Path escapes allowed root: ${targetPath}`);
-    err.code = 'EACCES_PATH';
-    throw err;
-  }
-  if (mustBeFile && !st.isFile()) {
-    const err = new Error(`Path is not a regular file: ${targetPath}`);
-    err.code = 'EACCES_PATH';
-    throw err;
-  }
-  return realTarget;
 }

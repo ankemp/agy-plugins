@@ -328,6 +328,73 @@ describe('review router and standalone server', () => {
     assert.equal(getRes.status, 405);
   });
 
+  test('fails closed when uiToken is missing or empty in createStandaloneServer and attachRouterHttpHandler', async () => {
+    const dummyRouter = {
+      staticRoutes: new Map([
+        [
+          '/',
+          () => ({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: '<html>ok</html>',
+          }),
+        ],
+      ]),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+
+    for (const invalidToken of [undefined, '', null, 123]) {
+      await assert.rejects(
+        () => createStandaloneServer({ router: dummyRouter, uiToken: invalidToken, port: 0 }),
+        /non-empty uiToken/i,
+      );
+    }
+
+    await assert.rejects(
+      () => createStandaloneServer({ router: dummyRouter, port: 0 }),
+      /non-empty uiToken/i,
+    );
+
+    // attachRouterHttpHandler does not throw on empty/missing uiToken (host-mode safe),
+    // serves static GET routes, and fails closed with 401 on non-GET API routes.
+    const hostServer = http.createServer();
+    mainModule.attachRouterHttpHandler(hostServer, {
+      router: dummyRouter,
+      uiToken: '',
+    });
+    await new Promise((resolve) => hostServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const hostBaseUrl = `http://127.0.0.1:${hostServer.address().port}`;
+      const getRes = await fetch(`${hostBaseUrl}/`);
+      assert.equal(getRes.status, 200);
+
+      const postNoTok = await fetch(`${hostBaseUrl}/api/context`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(postNoTok.status, 401);
+
+      const postWithTok = await fetch(`${hostBaseUrl}/api/context`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'anything' },
+        body: '{}',
+      });
+      assert.equal(postWithTok.status, 401);
+    } finally {
+      await new Promise((resolve) => hostServer.close(resolve));
+    }
+  });
+
   test('registers context, returns summary, and generates open-url with live ephemeral port', async () => {
     const ctxRes = await postJson(
       baseUrl,
@@ -3469,7 +3536,7 @@ describe('review router and standalone server', () => {
     const reqEmitter = new EventEmitter();
     reqEmitter.url = '/api/check-abort';
     reqEmitter.method = 'POST';
-    reqEmitter.headers = { 'x-sidecar-token': UI_TOKEN };
+    reqEmitter.headers = { 'x-sidecar-token': UI_TOKEN, 'content-type': 'application/json' };
     reqEmitter.destroy = () => {};
 
     const resEmitter = new EventEmitter();
@@ -5791,5 +5858,555 @@ describe('image blob route, magic-byte sniffing, and LFS detection', () => {
     });
     assert.equal(historicalDir.status, 200);
     assert.deepEqual(historicalDir.buffer, PNG_BYTES);
+  });
+});
+
+describe('standalone preload token isolation and API CSRF hardening', () => {
+  const UI_TOKEN = 'csrf-hardening-token-98765';
+  let server;
+  let baseUrl;
+  let port;
+  let receivedBodies = [];
+
+  before(async () => {
+    const router = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async (data) => {
+            receivedBodies.push(data);
+            return {
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ ok: true, received: data }),
+            };
+          },
+        ],
+      ]),
+    };
+    server = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    port = server.address().port;
+    baseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  after(async () => {
+    if (server) {
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test('GET /preload.js sets CORP: same-origin and nosniff, and rejects cross-site or cross-origin requests with 403', async () => {
+    const okRes = await fetch(`${baseUrl}/preload.js`, {
+      headers: { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(okRes.headers.get('x-content-type-options'), 'nosniff');
+    const preloadBody = await okRes.text();
+    assert.match(preloadBody, /window\.sidecar/);
+
+    const crossSiteRes = await fetch(`${baseUrl}/preload.js`, {
+      headers: {
+        Origin: 'https://example.invalid',
+        'Sec-Fetch-Site': 'cross-site',
+        'Sec-Fetch-Dest': 'script',
+      },
+    });
+    assert.equal(crossSiteRes.status, 403);
+    assert.equal(crossSiteRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.doesNotMatch(await crossSiteRes.text(), new RegExp(UI_TOKEN));
+
+    const sameSiteOtherPortRes = await fetch(`${baseUrl}/preload.js`, {
+      headers: {
+        Origin: `http://127.0.0.1:${port + 1}`,
+        'Sec-Fetch-Site': 'same-site',
+      },
+    });
+    assert.equal(sameSiteOtherPortRes.status, 403);
+    assert.doesNotMatch(await sameSiteOtherPortRes.text(), new RegExp(UI_TOKEN));
+
+    const badOriginOnlyRes = await fetch(`${baseUrl}/preload.js`, {
+      headers: { Origin: 'https://example.invalid' },
+    });
+    assert.equal(badOriginOnlyRes.status, 403);
+  });
+
+  test('preload window.sidecar.fetch attaches X-Sidecar-Token only to same-origin URLs', async () => {
+    const { default: vm } = await import('node:vm');
+    const preloadRes = await fetch(`${baseUrl}/preload.js`);
+    assert.equal(preloadRes.status, 200);
+    const script = await preloadRes.text();
+
+    const fetchCalls = [];
+    const windowObj = {
+      location: { href: `${baseUrl}/review/`, origin: baseUrl, search: '' },
+      addEventListener() {},
+      fetch(url, options = {}) {
+        fetchCalls.push({ url, headers: new Headers(options.headers || {}) });
+        return Promise.resolve({ ok: true });
+      },
+      open() {},
+    };
+    const context = vm.createContext({
+      window: windowObj,
+      document: { documentElement: { style: { setProperty() {} } } },
+      Headers,
+      URL,
+      URLSearchParams,
+      Request,
+    });
+    vm.runInContext(script, context);
+
+    await windowObj.sidecar.fetch('/api/context', { method: 'POST', body: '{}' });
+    await windowObj.sidecar.fetch('https://example.invalid/exfil', { method: 'POST', body: '{}' });
+
+    assert.equal(fetchCalls[0].headers.get('X-Sidecar-Token'), UI_TOKEN);
+    assert.equal(fetchCalls[1].headers.get('X-Sidecar-Token'), null);
+  });
+
+  test('rejects cross-site simple POST with text/plain and ?token=, enforces header-only token, and requires application/json for non-empty bodies', async () => {
+    receivedBodies = [];
+
+    // 1. Cross-site simple POST with text/plain and ?token= -> 403
+    const csrfRes = await fetch(`${baseUrl}/api/context?token=${encodeURIComponent(UI_TOKEN)}`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://example.invalid',
+        'Sec-Fetch-Site': 'cross-site',
+        'Content-Type': 'text/plain',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(csrfRes.status, 403);
+
+    // 2. Cross-origin Origin header even with valid X-Sidecar-Token and application/json -> 403
+    const badOriginRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://example.invalid',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(badOriginRes.status, 403);
+
+    // 3. Origin: null -> 403
+    const nullOriginRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: 'null',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(nullOriginRes.status, 403);
+
+    // 4. Query-string ?token= without X-Sidecar-Token header -> 401
+    const queryTokenRes = await fetch(
+      `${baseUrl}/api/context?token=${encodeURIComponent(UI_TOKEN)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspaceUris: [] }),
+      },
+    );
+    assert.equal(queryTokenRes.status, 401);
+
+    // 5. Non-empty body with Content-Type: text/plain or missing Content-Type -> 415
+    const textPlainRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'text/plain',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(textPlainRes.status, 415);
+
+    const missingContentTypeRes = await new Promise((resolve, reject) => {
+      const payload = Buffer.from(JSON.stringify({ workspaceUris: [] }), 'utf8');
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: '/api/context',
+          method: 'POST',
+          headers: {
+            'X-Sidecar-Token': UI_TOKEN,
+            'Content-Length': payload.length,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode }));
+        },
+      );
+      req.on('error', reject);
+      req.end(payload);
+    });
+    assert.equal(missingContentTypeRes.status, 415);
+
+    // 6. Empty-body POST without Content-Type -> 200
+    const emptyBodyRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': UI_TOKEN },
+    });
+    assert.equal(emptyBodyRes.status, 200);
+
+    // 7. Same-origin POST with X-Sidecar-Token and application/json; charset=utf-8 -> 200
+    const validRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: baseUrl,
+        'Sec-Fetch-Site': 'same-origin',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify({ workspaceUris: ['file:///repo'] }),
+    });
+    assert.equal(validRes.status, 200);
+
+    // 8. Embedded host webview POST with same-origin loopback Origin + Sec-Fetch-Site: cross-site -> 200
+    const embeddedRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: baseUrl,
+        'Sec-Fetch-Site': 'cross-site',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: ['file:///repo'] }),
+    });
+    assert.equal(embeddedRes.status, 200);
+
+    // 9. Missing Origin with Sec-Fetch-Site: cross-site -> 403
+    const crossSiteNoOriginRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        'Sec-Fetch-Site': 'cross-site',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(crossSiteNoOriginRes.status, 403);
+    assert.equal(receivedBodies.length, 3);
+  });
+
+  test('attachRouterHttpHandler preserves /_sidecar/* ?token= fallback while still blocking cross-origin CSRF', async () => {
+    let fallbackHits = 0;
+    const mockServer = http.createServer((req, res) => {
+      fallbackHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url }));
+    });
+    const [sdkHandler] = mockServer.listeners('request');
+    mockServer.removeAllListeners('request');
+    const router = { staticRoutes: new Map(), postRoutes: new Map() };
+    mainModule.attachRouterHttpHandler(mockServer, {
+      router,
+      uiToken: UI_TOKEN,
+      fallbackHandler: sdkHandler,
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const sdkPort = mockServer.address().port;
+    const sdkBase = `http://127.0.0.1:${sdkPort}`;
+    try {
+      const csrfFallback = await fetch(
+        `${sdkBase}/_sidecar/ping?token=${encodeURIComponent(UI_TOKEN)}`,
+        {
+          method: 'POST',
+          headers: { Origin: 'https://example.invalid', 'Sec-Fetch-Site': 'cross-site' },
+        },
+      );
+      assert.equal(csrfFallback.status, 403);
+      assert.equal(fallbackHits, 0);
+
+      const queryFallback = await fetch(
+        `${sdkBase}/_sidecar/ping?token=${encodeURIComponent(UI_TOKEN)}`,
+        {
+          method: 'POST',
+          headers: { Origin: sdkBase },
+        },
+      );
+      assert.equal(queryFallback.status, 200);
+      assert.equal(fallbackHits, 1);
+    } finally {
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  test('rejects non-loopback Host header (DNS rebinding) on POST /api/* and GET /preload.js with 403', async () => {
+    const sendWithHost = (reqPath, method, hostHeader, extraHeaders = {}) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            path: reqPath,
+            method,
+            headers: {
+              Host: hostHeader,
+              ...extraHeaders,
+            },
+          },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+              body += chunk;
+            });
+            res.on('end', () => resolve({ status: res.statusCode, body }));
+          },
+        );
+        req.on('error', reject);
+        if (method === 'POST') {
+          req.end(JSON.stringify({ workspaceUris: [] }));
+        } else {
+          req.end();
+        }
+      });
+
+    const rebindApi = await sendWithHost('/api/context', 'POST', `attacker.invalid:${port}`, {
+      'X-Sidecar-Token': UI_TOKEN,
+      'Content-Type': 'application/json',
+    });
+    assert.equal(rebindApi.status, 403);
+
+    const wrongPortApi = await sendWithHost('/api/context', 'POST', `127.0.0.1:${port + 1}`, {
+      'X-Sidecar-Token': UI_TOKEN,
+      'Content-Type': 'application/json',
+    });
+    assert.equal(wrongPortApi.status, 403);
+
+    const rebindPreload = await sendWithHost('/preload.js', 'GET', `attacker.invalid:${port}`);
+    assert.equal(rebindPreload.status, 403);
+    assert.doesNotMatch(rebindPreload.body, new RegExp(UI_TOKEN));
+
+    const validLocalhostApi = await sendWithHost('/api/context', 'POST', `localhost:${port}`, {
+      Origin: `http://localhost:${port}`,
+      'X-Sidecar-Token': UI_TOKEN,
+      'Content-Type': 'application/json',
+    });
+    assert.equal(validLocalhostApi.status, 200);
+  });
+
+  test('attachRouterHttpHandler resolves port from socket.localPort or explicit port when server.address() is null', async () => {
+    const router = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+
+    const mockServer = http.createServer();
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const livePort = mockServer.address().port;
+    // Simulate server.address() being unavailable at request time
+    mockServer.address = () => null;
+    mainModule.attachRouterHttpHandler(mockServer, {
+      router,
+      uiToken: UI_TOKEN,
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${livePort}/api/context`, {
+        method: 'POST',
+        headers: {
+          Origin: `http://127.0.0.1:${livePort}`,
+          'X-Sidecar-Token': UI_TOKEN,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ workspaceUris: [] }),
+      });
+      assert.equal(res.status, 200);
+    } finally {
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  test('rejects missing/empty uiToken in createStandaloneServer while attachRouterHttpHandler fails closed with 401 without throwing', async () => {
+    const dummyRouter = {
+      staticRoutes: new Map([
+        [
+          '/health',
+          () => ({
+            status: 200,
+            contentType: 'text/plain; charset=utf-8',
+            body: 'ok',
+          }),
+        ],
+      ]),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+
+    for (const invalidToken of [undefined, '', null, 123]) {
+      await assert.rejects(
+        () => createStandaloneServer({ router: dummyRouter, uiToken: invalidToken, port: 0 }),
+        /non-empty uiToken/i,
+      );
+    }
+
+    const mockServer = http.createServer();
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const livePort = mockServer.address().port;
+    assert.doesNotThrow(() =>
+      mainModule.attachRouterHttpHandler(mockServer, {
+        router: dummyRouter,
+        uiToken: '',
+      }),
+    );
+    try {
+      const getRes = await fetch(`http://127.0.0.1:${livePort}/health`);
+      assert.equal(getRes.status, 200);
+
+      const postNoHeader = await fetch(`http://127.0.0.1:${livePort}/api/context`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(postNoHeader.status, 401);
+
+      const postWithHeader = await fetch(`http://127.0.0.1:${livePort}/api/context`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Sidecar-Token': 'any-token',
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(postWithHeader.status, 401);
+    } finally {
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  test('standalone server enforces loopback origin guard while host mode disables it with token and content-type checks intact', async () => {
+    // Standalone server (default enforceLoopbackGuard: true) rejects plugin:// origin with 403.
+    const standalonePluginRes = await fetch(`${baseUrl}/api/context`, {
+      method: 'POST',
+      headers: {
+        Origin: 'plugin://agy-review-board',
+        'Sec-Fetch-Site': 'same-origin',
+        'X-Sidecar-Token': UI_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ workspaceUris: [] }),
+    });
+    assert.equal(standalonePluginRes.status, 403);
+
+    // Host mode (enforceLoopbackGuard: false) permits embedded/proxied origins with valid auth
+    // while keeping header-only X-Sidecar-Token (401) and JSON Content-Type (415) checks intact.
+    let fallbackHits = 0;
+    const mockServer = http.createServer((req, res) => {
+      fallbackHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url }));
+    });
+    const [sdkHandler] = mockServer.listeners('request');
+    mockServer.removeAllListeners('request');
+    const router = {
+      staticRoutes: new Map(),
+      postRoutes: new Map([
+        [
+          '/api/context',
+          async () => ({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          }),
+        ],
+      ]),
+    };
+    mainModule.attachRouterHttpHandler(mockServer, {
+      router,
+      uiToken: UI_TOKEN,
+      enforceLoopbackGuard: false,
+      fallbackHandler: sdkHandler,
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const sdkBase = `http://127.0.0.1:${mockServer.address().port}`;
+    try {
+      for (const headers of [
+        { Origin: 'plugin://agy-review-board', 'Sec-Fetch-Site': 'same-origin' },
+        { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' },
+        { Origin: 'https://gateway.example', 'Sec-Fetch-Site': 'cross-site' },
+      ]) {
+        const res = await fetch(`${sdkBase}/api/context`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'X-Sidecar-Token': UI_TOKEN,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ workspaceUris: [] }),
+        });
+        assert.equal(res.status, 200, `expected 200 for Origin=${headers.Origin}`);
+      }
+
+      const fallbackRes = await fetch(`${sdkBase}/_sidecar/ping`, {
+        method: 'POST',
+        headers: {
+          Origin: 'null',
+          'X-Sidecar-Token': UI_TOKEN,
+        },
+      });
+      assert.equal(fallbackRes.status, 200);
+      assert.equal(fallbackHits, 1);
+
+      const missingTokenRes = await fetch(`${sdkBase}/api/context`, {
+        method: 'POST',
+        headers: {
+          Origin: 'plugin://agy-review-board',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ workspaceUris: [] }),
+      });
+      assert.equal(missingTokenRes.status, 401);
+
+      const queryOnlyRes = await fetch(
+        `${sdkBase}/api/context?token=${encodeURIComponent(UI_TOKEN)}`,
+        {
+          method: 'POST',
+          headers: {
+            Origin: 'plugin://agy-review-board',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ workspaceUris: [] }),
+        },
+      );
+      assert.equal(queryOnlyRes.status, 401);
+
+      const textPlainRes = await fetch(`${sdkBase}/api/context`, {
+        method: 'POST',
+        headers: {
+          Origin: 'plugin://agy-review-board',
+          'X-Sidecar-Token': UI_TOKEN,
+          'Content-Type': 'text/plain',
+        },
+        body: JSON.stringify({ workspaceUris: [] }),
+      });
+      assert.equal(textPlainRes.status, 415);
+    } finally {
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+    }
   });
 });

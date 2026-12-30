@@ -7,11 +7,11 @@ import { promisify } from 'node:util';
 import {
   createTestSandbox,
   createGitRepoWithWorktree,
+  pathToFileUri,
   writeProjectJson,
   createConversationDb,
   writeAnnotationPbtxt,
 } from './helpers.mjs';
-import { pathToFileUri } from '../src/core/paths.mjs';
 import { scanCruft } from '../src/core/cruft-scanner.mjs';
 import { inspectWorktree } from '../src/core/git-worktree.mjs';
 import {

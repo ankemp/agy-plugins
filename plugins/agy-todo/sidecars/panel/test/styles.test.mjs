@@ -381,8 +381,28 @@ test('styles.css styles Kanban full-bleed track, lanes, cards, drawer, modal, an
   );
   assert.match(
     css,
+    /\.todos-section\.is-kanban\s+\.todos-header\s*\{[^}]*max-width:\s*var\(--col\);[^}]*margin-inline:\s*auto;/,
+    'Expected .todos-section.is-kanban .todos-header to stay centered at var(--col)',
+  );
+  assert.match(
+    css,
+    /\.kanban-lanes-drawer\s*\{[^}]*max-width:\s*var\(--col\);[^}]*margin-inline:\s*auto;/,
+    'Expected .kanban-lanes-drawer to stay centered at var(--col)',
+  );
+  assert.match(
+    css,
+    /\.kanban-jump-pills\s*\{[^}]*justify-content:\s*safe\s+center;/,
+    'Expected safe-centered alignment on .kanban-jump-pills',
+  );
+  assert.match(
+    css,
     /\.kanban-modal-backdrop\s*\{[^}]*z-index:\s*45;/,
     'Expected z-index: 45 on .kanban-modal-backdrop',
+  );
+  assert.match(
+    css,
+    /\.todos-board-track\s*\{[^}]*justify-content:\s*safe\s+center;/,
+    'Expected safe-centered alignment on .todos-board-track',
   );
   assert.match(
     css,

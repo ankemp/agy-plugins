@@ -60,17 +60,5 @@
   },
   "assist": {
     "enabled": false
-  },
-  "overrides": [
-    {
-      "includes": ["plugins/agy-todo/sidecars/panel/public/notes-editor.js"],
-      "linter": {
-        "rules": {
-          "correctness": {
-            "noInnerDeclarations": "off"
-          }
-        }
-      }
-    }
-  ]
+  }
 }

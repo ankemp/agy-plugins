@@ -1,9 +1,20 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { constants, promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, extname, join } from 'node:path';
 
 import { ValidationError } from './store.mjs';
+
+const DEFAULT_EDITOR_CACHE_TTL_MS = 60_000;
+const MAX_EDITOR_CACHE_ENTRIES = 128;
+const editorResolutionCache = new Map();
+
+/**
+ * Clear the in-memory async editor resolution cache.
+ */
+export function clearEditorResolutionCache() {
+  editorResolutionCache.clear();
+}
 
 function buildEditorConfigs() {
   const home = homedir();
@@ -47,13 +58,14 @@ function buildEditorConfigs() {
   };
 }
 
-function isExecutableFile(candidate, platform) {
+async function isExecutableFileAsync(candidate, platform) {
   try {
-    if (!existsSync(candidate) || !statSync(candidate).isFile()) {
+    const st = await fsp.stat(candidate);
+    if (!st.isFile()) {
       return false;
     }
     if (platform !== 'win32') {
-      accessSync(candidate, constants.X_OK);
+      await fsp.access(candidate, constants.X_OK);
     }
     return true;
   } catch {
@@ -61,7 +73,16 @@ function isExecutableFile(candidate, platform) {
   }
 }
 
-function defaultWhich(bin, platform) {
+async function fileExistsAsync(candidate) {
+  try {
+    await fsp.access(candidate, constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function defaultWhichAsync(bin, platform) {
   const pathEnv = process.env.PATH || '';
   if (!pathEnv) {
     return null;
@@ -76,12 +97,38 @@ function defaultWhich(bin, platform) {
   for (const dir of dirs) {
     for (const ext of exts) {
       const candidate = join(dir, `${bin}${ext}`);
-      if (isExecutableFile(candidate, platform)) {
+      if (await isExecutableFileAsync(candidate, platform)) {
         return candidate;
       }
     }
   }
   return null;
+}
+
+function getEditorCacheKey(platform, editor) {
+  const pathEnv = process.env.PATH || '';
+  const pathExt = platform === 'win32' ? process.env.PATHEXT || '' : '';
+  return `${platform}\0${editor}\0${pathEnv}\0${pathExt}`;
+}
+
+function setCachedEditorResolution(cacheKey, command, prefixArgs, ttlMs) {
+  if (ttlMs <= 0) {
+    return;
+  }
+  if (
+    editorResolutionCache.size >= MAX_EDITOR_CACHE_ENTRIES &&
+    !editorResolutionCache.has(cacheKey)
+  ) {
+    const oldestKey = editorResolutionCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      editorResolutionCache.delete(oldestKey);
+    }
+  }
+  editorResolutionCache.set(cacheKey, {
+    command,
+    prefixArgs,
+    expiresAt: Date.now() + ttlMs,
+  });
 }
 
 /**
@@ -169,32 +216,32 @@ export function splitCommandArgs(commandLine) {
   return tokens;
 }
 
-/**
- * Resolve the executable command and argument array for opening a file in an external editor.
- */
-export function resolveEditorInvocation(filePath, options = {}) {
+async function resolveEditorInvocationInternal(filePath, options = {}) {
   if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
     throw new ValidationError('A valid file path is required');
   }
 
   const editor = options.editor || 'system';
   const platform = options.platform || process.platform;
-  const existsFn = options.existsFn || existsSync;
-  const whichFn = options.whichFn || ((bin) => defaultWhich(bin, platform));
 
   if (editor === 'system') {
     if (platform === 'darwin') {
-      return { command: 'open', args: [filePath] };
+      return { command: 'open', args: [filePath], fromCache: false, cacheKey: null };
     }
     if (platform === 'win32') {
-      return { command: 'explorer.exe', args: [filePath] };
+      return { command: 'explorer.exe', args: [filePath], fromCache: false, cacheKey: null };
     }
-    return { command: 'xdg-open', args: [filePath] };
+    return { command: 'xdg-open', args: [filePath], fromCache: false, cacheKey: null };
   }
 
   if (editor === 'custom') {
     const tokens = splitCommandArgs(options.customCommand);
-    return { command: tokens[0], args: [...tokens.slice(1), filePath] };
+    return {
+      command: tokens[0],
+      args: [...tokens.slice(1), filePath],
+      fromCache: false,
+      cacheKey: null,
+    };
   }
 
   const configs = buildEditorConfigs();
@@ -203,38 +250,76 @@ export function resolveEditorInvocation(filePath, options = {}) {
     throw new ValidationError(`Unsupported editor: ${editor}`);
   }
 
-  const fromPath = whichFn(config.cli);
+  const hasCustomProbe = Boolean(options.whichFn || options.existsFn);
+  const useCache = !hasCustomProbe && options.useCache !== false;
+  const ttlMs =
+    typeof options.cacheTtlMs === 'number' && Number.isFinite(options.cacheTtlMs)
+      ? options.cacheTtlMs
+      : DEFAULT_EDITOR_CACHE_TTL_MS;
+  const cacheKey = useCache ? getEditorCacheKey(platform, editor) : null;
+
+  if (useCache && cacheKey) {
+    const cached = editorResolutionCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return {
+          command: cached.command,
+          args: [...cached.prefixArgs, filePath],
+          fromCache: true,
+          cacheKey,
+        };
+      }
+      editorResolutionCache.delete(cacheKey);
+    }
+  }
+
+  const existsFn = options.existsFn || fileExistsAsync;
+  const whichFn = options.whichFn || ((bin) => defaultWhichAsync(bin, platform));
+
+  const fromPath = await whichFn(config.cli);
   if (typeof fromPath === 'string' && fromPath.length > 0) {
-    return { command: fromPath, args: [filePath] };
+    if (useCache && cacheKey) {
+      setCachedEditorResolution(cacheKey, fromPath, [], ttlMs);
+    }
+    return { command: fromPath, args: [filePath], fromCache: false, cacheKey };
   }
 
   if (platform === 'darwin') {
     const candidates = [...config.macBundlePaths, ...config.homebrewPaths];
     for (const candidate of candidates) {
-      if (existsFn(candidate)) {
-        return { command: candidate, args: [filePath] };
+      if (await existsFn(candidate)) {
+        if (useCache && cacheKey) {
+          setCachedEditorResolution(cacheKey, candidate, [], ttlMs);
+        }
+        return { command: candidate, args: [filePath], fromCache: false, cacheKey };
       }
     }
-    return { command: 'open', args: ['-a', config.appName, filePath] };
+    const prefixArgs = ['-a', config.appName];
+    if (useCache && cacheKey) {
+      setCachedEditorResolution(cacheKey, 'open', prefixArgs, ttlMs);
+    }
+    return { command: 'open', args: [...prefixArgs, filePath], fromCache: false, cacheKey };
   }
 
   throw new ValidationError(`Editor CLI "${config.cli}" was not found in PATH`);
 }
 
 /**
- * Launch the resolved external editor detached without invoking a shell.
+ * Asynchronously resolve the executable command and argument array for opening a file
+ * in an external editor, using a TTL cache keyed by platform, editor, PATH, and PATHEXT.
  */
-export async function openFileInEditor(filePath, options = {}) {
-  const editor = options.editor || 'system';
-  const { command, args } = resolveEditorInvocation(filePath, options);
-  const spawnFn = options.spawnFn || spawn;
+export async function resolveEditorInvocationAsync(filePath, options = {}) {
+  const { command, args } = await resolveEditorInvocationInternal(filePath, options);
+  return { command, args };
+}
 
+function spawnDetached(spawnFn, command, args) {
   const child = spawnFn(command, args, {
     detached: true,
     stdio: 'ignore',
   });
 
-  await new Promise((resolvePromise, rejectPromise) => {
+  return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     const cleanup = () => {
       if (typeof child?.removeListener === 'function') {
@@ -249,9 +334,7 @@ export async function openFileInEditor(filePath, options = {}) {
       }
       settled = true;
       cleanup();
-      rejectPromise(
-        new ValidationError(`Failed to launch editor "${command}": ${err?.message || String(err)}`),
-      );
+      rejectPromise(err);
     };
 
     if (typeof child?.once === 'function') {
@@ -272,6 +355,35 @@ export async function openFileInEditor(filePath, options = {}) {
       resolvePromise();
     });
   });
+}
 
-  return { ok: true, editor, command, args };
+/**
+ * Launch the resolved external editor detached without invoking a shell.
+ */
+export async function openFileInEditor(filePath, options = {}) {
+  const editor = options.editor || 'system';
+  const spawnFn = options.spawnFn || spawn;
+  let resolved = await resolveEditorInvocationInternal(filePath, options);
+
+  try {
+    await spawnDetached(spawnFn, resolved.command, resolved.args);
+  } catch (err) {
+    if (err?.code === 'ENOENT' && resolved.fromCache && resolved.cacheKey) {
+      editorResolutionCache.delete(resolved.cacheKey);
+      resolved = await resolveEditorInvocationInternal(filePath, options);
+      try {
+        await spawnDetached(spawnFn, resolved.command, resolved.args);
+      } catch (retryErr) {
+        throw new ValidationError(
+          `Failed to launch editor "${resolved.command}": ${retryErr?.message || String(retryErr)}`,
+        );
+      }
+    } else {
+      throw new ValidationError(
+        `Failed to launch editor "${resolved.command}": ${err?.message || String(err)}`,
+      );
+    }
+  }
+
+  return { ok: true, editor, command: resolved.command, args: resolved.args };
 }

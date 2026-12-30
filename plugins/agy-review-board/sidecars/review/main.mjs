@@ -4,10 +4,13 @@ import path from 'node:path';
 import {
   attachHttpRouter,
   createMockPreloadScript,
+  hasJsonContentType,
   hasSidecarEnv as hasHostSidecarEnv,
+  isAllowedLoopbackRequest,
   isDirectExecution,
   isTokenValid,
   readRequestBody,
+  resolveServerPort,
   sendGzippableResponse,
 } from '@agy/sidecar-server';
 
@@ -22,6 +25,12 @@ const BIND_HOST = '127.0.0.1';
 const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MIN_JSON_GZIP_BYTES = 4096;
 const __dirname = import.meta.dirname;
+
+function assertNonEmptyUiToken(uiToken, caller) {
+  if (typeof uiToken !== 'string' || uiToken.length === 0) {
+    throw new Error(`${caller} requires a non-empty uiToken`);
+  }
+}
 
 function sendDescriptor(res, desc, req) {
   sendGzippableResponse(req, res, {
@@ -57,6 +66,11 @@ async function readJsonRequestBody(req, res, url, onReady) {
     }
   }
   if (body.length > 0) {
+    if (!hasJsonContentType(req)) {
+      res.writeHead(415, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unsupported Media Type: expected application/json' }));
+      return;
+    }
     try {
       const parsed = JSON.parse(body);
       if (parsed && typeof parsed === 'object') {
@@ -87,15 +101,20 @@ async function readJsonRequestBody(req, res, url, onReady) {
  *     close?: () => void,
  *   },
  *   uiToken?: string,
+ *   port?: number,
+ *   enforceLoopbackGuard?: boolean,
  *   fallbackHandler?: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void,
  * }} options
  */
-export function attachRouterHttpHandler(server, { router, uiToken = '', fallbackHandler }) {
+export function attachRouterHttpHandler(
+  server,
+  { router, uiToken = '', port = 0, enforceLoopbackGuard = true, fallbackHandler },
+) {
   return attachHttpRouter(server, {
     fallbackHandler,
     onClose: () => router.close?.(),
     handler: (req, res, resolvedFallback) => {
-      const hostPort = server.address?.()?.port ?? 0;
+      const hostPort = resolveServerPort(server, req, port);
       const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
       const pathname = url.pathname;
       const method = (req.method || 'GET').toUpperCase();
@@ -110,11 +129,19 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
         return;
       }
 
-      // 2. Global non-GET auth guard (matches sidecar-bridge.md §2).
-      if (method !== 'GET' && !isTokenValid(req, url, uiToken)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unauthorized' }));
-        return;
+      // 2. Global non-GET Host / Origin / Sec-Fetch-Site CSRF (standalone) and token auth guard.
+      if (method !== 'GET') {
+        if (enforceLoopbackGuard && !isAllowedLoopbackRequest(req, hostPort)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden' }));
+          return;
+        }
+        const isPluginRoute = isStreamRoute || isPostRoute;
+        if (!isTokenValid(req, url, uiToken, { allowQuery: !isPluginRoute })) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
       }
 
       // 3. Authorized non-POST on POST/stream routes returns 405.
@@ -214,12 +241,13 @@ export function attachRouterHttpHandler(server, { router, uiToken = '', fallback
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
  *   },
- *   uiToken?: string,
+ *   uiToken: string,
  *   port?: number,
  * }} options
  * @returns {Promise<import('node:http').Server>}
  */
-export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
+export async function createStandaloneServer({ router, uiToken, port = 0 }) {
+  assertNonEmptyUiToken(uiToken, 'createStandaloneServer');
   const mockPreloadJs = createMockPreloadScript({
     token: uiToken,
     includeUi: true,
@@ -230,14 +258,27 @@ export function createStandaloneServer({ router, uiToken = '', port = 0 }) {
   attachRouterHttpHandler(server, {
     router,
     uiToken,
+    port,
     fallbackHandler: (req, res) => {
-      const hostPort = server.address()?.port ?? port;
+      const hostPort = resolveServerPort(server, req, port);
       const url = new URL(req.url || '/', `http://${BIND_HOST}:${hostPort}`);
       const method = (req.method || 'GET').toUpperCase();
       if (method === 'GET' && url.pathname === '/preload.js') {
+        if (!isAllowedLoopbackRequest(req, hostPort, { allowCrossSiteWithValidOrigin: false })) {
+          res.writeHead(403, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end('Forbidden');
+          return;
+        }
         res.writeHead(200, {
           'Content-Type': 'application/javascript; charset=utf-8',
           'Cache-Control': 'no-store',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(mockPreloadJs);
         return;
@@ -290,6 +331,11 @@ async function startMain() {
     const { SidecarApp } = await import('sidecar_sdk');
     const app = new SidecarApp();
     const uiToken = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
+    if (!uiToken) {
+      console.warn(
+        '[review-sidecar] ANTIGRAVITY_SIDECAR_UI_TOKEN is unset or empty; non-GET API routes will fail closed with 401',
+      );
+    }
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
     let boundPort = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
 
@@ -310,6 +356,8 @@ async function startMain() {
     attachRouterHttpHandler(server, {
       router,
       uiToken,
+      port: Number.isInteger(boundPort) && boundPort > 0 ? boundPort : 0,
+      enforceLoopbackGuard: false,
     });
     const actualPort = server?.address?.()?.port;
     if (typeof actualPort === 'number') {

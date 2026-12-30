@@ -1036,50 +1036,7 @@
     if (typeof sidecarUi?.copyTextSafe === 'function') {
       return sidecarUi.copyTextSafe(text);
     }
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        // Fall back to hidden textarea + execCommand below
-      }
-    }
-    if (typeof document.execCommand !== 'function' || !document.body) {
-      return false;
-    }
-    const textarea = document.createElement('textarea');
-    textarea.value = String(text ?? '');
-    textarea.setAttribute('readonly', '');
-    textarea.setAttribute('aria-hidden', 'true');
-    textarea.style.position = 'fixed';
-    textarea.style.top = '0';
-    textarea.style.left = '-9999px';
-    textarea.style.opacity = '0';
-    const previousFocus = document.activeElement;
-    document.body.appendChild(textarea);
-    try {
-      if (typeof textarea.focus === 'function') {
-        textarea.focus();
-      }
-      if (typeof textarea.select === 'function') {
-        textarea.select();
-      }
-      if (typeof textarea.setSelectionRange === 'function') {
-        textarea.setSelectionRange(0, textarea.value.length);
-      }
-      return Boolean(document.execCommand('copy'));
-    } catch {
-      return false;
-    } finally {
-      textarea.remove();
-      if (
-        previousFocus &&
-        previousFocus.isConnected !== false &&
-        typeof previousFocus.focus === 'function'
-      ) {
-        previousFocus.focus();
-      }
-    }
+    return false;
   }
 
   function closeExportModal() {
@@ -1525,6 +1482,13 @@
         }
 
         menu.addEventListener('keydown', (event) => {
+          if (event.key === 'Tab') {
+            const targetFile = openMenuForFile;
+            openMenuForFile = null;
+            renderFiles();
+            restoreOpenMenuFocus(targetFile);
+            return;
+          }
           const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
           if (items.length === 0) return;
           const currentIndex = items.indexOf(document.activeElement);
@@ -1546,6 +1510,16 @@
             event.stopPropagation();
             items[nextIndex].focus();
           }
+        });
+
+        menu.addEventListener('focusout', (event) => {
+          if (openMenuForFile !== file.name) return;
+          const nextTarget = event.relatedTarget;
+          if (nextTarget && menu.contains(nextTarget)) {
+            return;
+          }
+          openMenuForFile = null;
+          renderFiles();
         });
 
         openSplit.appendChild(menu);

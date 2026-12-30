@@ -550,6 +550,30 @@ async function auditSidecarSurface() {
       minRatio: TEXT_AA,
     },
     {
+      label: '.live.stale (over .app-header)',
+      fgSelector: '.live.stale',
+      bgSelectors: ['.app-header'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.link-anchor:hover (over .link-pill:hover)',
+      fgSelector: '.link-anchor:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.link-pill:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.link-anchor:hover (over .link-pill)',
+      fgSelector: '.link-anchor:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.link-pill'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.notes-editor .cm-md-link (over --ui-bg)',
+      fgSelector: '.notes-editor .cm-md-link',
+      bgSelectors: [{ token: '--ui-bg' }],
+      minRatio: TEXT_AA,
+    },
+    {
       label: '.kanban-modal-delete-btn (over .kanban-modal)',
       fgSelector: '.kanban-modal-delete-btn',
       bgSelectors: ['.kanban-modal'],
@@ -616,6 +640,12 @@ async function auditSidecarSurface() {
       label: '#error-banner .callout-error .ghost-btn (over .callout-error)',
       fgSelector: '.ghost-btn',
       bgSelectors: [{ token: '--ui-bg' }, '.callout-error', '.ghost-btn'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.btn-primary:not(:disabled):hover (over --ui-bg)',
+      fgSelector: '.btn-primary',
+      bgSelectors: [{ token: '--ui-bg' }, '.btn-primary:not(:disabled):hover'],
       minRatio: TEXT_AA,
     },
   ]);
