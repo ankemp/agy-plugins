@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig } from 'vitest/config';
+import { discoverPlugins } from '../../packages/plugin-build/src/discover.mjs';
 import { loadCatalog, normalizeBase } from './scripts/load-catalog.mjs';
 
 const __dirname = import.meta.dirname;
@@ -12,39 +13,31 @@ const RESOLVED_VIRTUAL_MODULE_ID = `\0${VIRTUAL_MODULE_ID}`;
 function collectCatalogWatchPaths(rootDir) {
   const paths = [path.join(rootDir, 'marketplace.json')];
   const pluginsDir = path.join(rootDir, 'plugins');
-  if (!fs.existsSync(pluginsDir)) {
-    return paths;
-  }
 
-  for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const pluginDir = path.join(pluginsDir, entry.name);
+  for (const name of discoverPlugins(pluginsDir)) {
+    const pluginDir = path.join(pluginsDir, name);
     const manifestPath = path.join(pluginDir, 'plugin.json');
-    if (fs.existsSync(manifestPath)) {
-      paths.push(manifestPath);
-      const resolvedPluginDir = path.resolve(pluginDir);
-      try {
-        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        const logoRel =
-          typeof manifest?.logo === 'string' && manifest.logo.trim()
-            ? manifest.logo.trim()
-            : 'assets/logo.svg';
-        const logoPath = path.resolve(resolvedPluginDir, logoRel);
-        const rel = path.relative(resolvedPluginDir, logoPath);
-        if (
-          !path.isAbsolute(logoRel) &&
-          rel !== '' &&
-          !rel.startsWith('..') &&
-          !path.isAbsolute(rel)
-        ) {
-          paths.push(logoPath);
-        }
-      } catch {
-        paths.push(path.join(resolvedPluginDir, 'assets', 'logo.png'));
-        paths.push(path.join(resolvedPluginDir, 'assets', 'logo.svg'));
+    paths.push(manifestPath);
+    const resolvedPluginDir = path.resolve(pluginDir);
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const logoRel =
+        typeof manifest?.logo === 'string' && manifest.logo.trim()
+          ? manifest.logo.trim()
+          : 'assets/logo.svg';
+      const logoPath = path.resolve(resolvedPluginDir, logoRel);
+      const rel = path.relative(resolvedPluginDir, logoPath);
+      if (
+        !path.isAbsolute(logoRel) &&
+        rel !== '' &&
+        !rel.startsWith('..') &&
+        !path.isAbsolute(rel)
+      ) {
+        paths.push(logoPath);
       }
+    } catch {
+      paths.push(path.join(resolvedPluginDir, 'assets', 'logo.png'));
+      paths.push(path.join(resolvedPluginDir, 'assets', 'logo.svg'));
     }
   }
 

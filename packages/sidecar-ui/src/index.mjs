@@ -10,7 +10,6 @@ export {
   computeThemeFromColor,
   copyTextSafe,
   createSidecarClient,
-  createVisibilityPoller,
   downloadBlobSafe,
   observeHostTheme,
   syncScheme,

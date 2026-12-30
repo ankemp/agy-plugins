@@ -550,6 +550,42 @@ async function auditSidecarSurface() {
       minRatio: TEXT_AA,
     },
     {
+      label: '.live.stale (over .app-header)',
+      fgSelector: '.live.stale',
+      bgSelectors: ['.app-header'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.link-anchor:hover (over .link-pill:hover)',
+      fgSelector: '.link-anchor:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.link-pill:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.link-anchor:hover (over .link-pill)',
+      fgSelector: '.link-anchor:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.link-pill'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.file-name:hover (over .file-row:hover)',
+      fgSelector: '.file-name:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.file-row:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.file-name:hover (over --ui-bg)',
+      fgSelector: '.file-name:hover',
+      bgSelectors: [{ token: '--ui-bg' }],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.notes-editor .cm-md-link (over --ui-bg)',
+      fgSelector: '.notes-editor .cm-md-link',
+      bgSelectors: [{ token: '--ui-bg' }],
+      minRatio: TEXT_AA,
+    },
+    {
       label: '.kanban-modal-delete-btn (over .kanban-modal)',
       fgSelector: '.kanban-modal-delete-btn',
       bgSelectors: ['.kanban-modal'],
@@ -618,6 +654,12 @@ async function auditSidecarSurface() {
       bgSelectors: [{ token: '--ui-bg' }, '.callout-error', '.ghost-btn'],
       minRatio: TEXT_AA,
     },
+    {
+      label: '.btn-primary:not(:disabled):hover (over --ui-bg)',
+      fgSelector: '.btn-primary',
+      bgSelectors: [{ token: '--ui-bg' }, '.btn-primary:not(:disabled):hover'],
+      minRatio: TEXT_AA,
+    },
   ]);
 
   const themeContexts = [
@@ -678,10 +720,14 @@ async function auditSidecarSurface() {
 
 function auditReviewBoardSurface() {
   const tokensRel = 'plugins/agy-review-board/ui/src/styles/tokens.css';
+  const topBarStylesRel = 'plugins/agy-review-board/ui/src/components/TopBar.module.css';
+  const imageDiffStylesRel =
+    'plugins/agy-review-board/ui/src/components/ImageDiffViewer.module.css';
   const tokensCss = fs.readFileSync(path.join(REPO_ROOT, tokensRel), 'utf8');
   const blocks = parseCssTokenBlocks(tokensCss);
 
   const surfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt', '--ui-surface-elevated'];
+  const softBadgeSurfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt'];
   const textTokens = ['--ui-fg', '--ui-fg-2', '--ui-fg-muted', '--ui-fg-faint'];
   const accentTokens = [
     '--ui-primary',
@@ -708,27 +754,81 @@ function auditReviewBoardSurface() {
   for (const accent of accentTokens) {
     pairs.push({ fg: accent, bg: '--ui-bg', minRatio: ACCENT_AA });
     pairs.push({ fg: accent, bg: '--ui-surface', minRatio: ACCENT_AA });
-    pairs.push({ fg: accent, bg: `${accent}-soft`, minRatio: ACCENT_AA });
+    for (const surface of softBadgeSurfaces) {
+      pairs.push({
+        fg: accent,
+        bgStack: [surface, `${accent}-soft`],
+        minRatio: TEXT_AA,
+      });
+    }
   }
 
-  return [
-    ...evaluatePairs({
-      surface: 'review-board',
-      theme: 'light',
-      sourceFile: tokensRel,
-      vars: { ...blocks.root },
-      baseBgToken: '--ui-bg',
-      pairs,
-    }),
-    ...evaluatePairs({
-      surface: 'review-board',
-      theme: 'dark',
-      sourceFile: tokensRel,
-      vars: { ...blocks.root, ...blocks.darkAttr },
-      baseBgToken: '--ui-bg',
-      pairs,
-    }),
+  const topBarComponentPairs = extractSidecarComponentPairs(topBarStylesRel, [
+    {
+      label: '.countBadge (over --ui-primary)',
+      fgSelector: '.countBadge',
+      bgSelectors: [{ token: '--ui-primary' }, '.countBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.countBadge (over --ui-primary-hover)',
+      fgSelector: '.countBadge',
+      bgSelectors: [{ token: '--ui-primary-hover' }, '.countBadge'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const imageDiffComponentPairs = extractSidecarComponentPairs(imageDiffStylesRel, [
+    {
+      label: '.paneMeta (over .paneHeaderBefore)',
+      fgSelector: '.paneMeta',
+      bgSelectors: ['.pane', '.paneHeaderBefore'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.paneMeta (over .paneHeaderAfter)',
+      fgSelector: '.paneMeta',
+      bgSelectors: ['.pane', '.paneHeaderAfter'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const themeContexts = [
+    { theme: 'light', vars: { ...blocks.root } },
+    { theme: 'dark', vars: { ...blocks.root, ...blocks.darkAttr } },
   ];
+
+  const results = [];
+  for (const { theme, vars } of themeContexts) {
+    results.push(
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: tokensRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: topBarStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: topBarComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: imageDiffStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: imageDiffComponentPairs,
+      }),
+    );
+  }
+
+  return results;
 }
 
 async function auditProjectManagerSurface() {

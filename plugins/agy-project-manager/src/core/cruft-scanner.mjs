@@ -6,7 +6,7 @@ import { inspectWorktree, createRepoPathIndex, isRepoPathIndex } from './git-wor
 
 export const IGNORED_WORKTREE_ENTRIES = new Set(['.DS_Store', '.pnpm-store']);
 export const BACKUP_FILE_RE = /\.json\.bak\.[^/\\]+$/;
-export const DEFAULT_SCAN_CONCURRENCY = 8;
+const DEFAULT_SCAN_CONCURRENCY = 8;
 
 async function safeReaddir(dirPath) {
   try {

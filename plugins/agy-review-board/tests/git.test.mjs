@@ -24,7 +24,17 @@ import {
   getFilePatchesBatch,
   listVerifiedWorktrees,
   getWorktreeChanges,
+  normalizeNoIndexPatchHeader,
+  getSnapshotDiffSummary,
+  getSnapshotFilePatch,
+  getSnapshotFilePatchesBatch,
+  readSnapshotFileBlob,
 } from '../sidecars/review/lib/git.mjs';
+import {
+  captureRepoState,
+  createTurnStore,
+  MAX_TURN_BLOB_BYTES,
+} from '../sidecars/review/lib/turns.mjs';
 
 function gitSync(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -2022,6 +2032,601 @@ describe('git.mjs', () => {
       await assert.rejects(
         () => promise,
         (err) => err && err.name === 'AbortError',
+      );
+    });
+  });
+
+  describe('snapshot diffing, numstats & image blob serving', () => {
+    let snapRepo;
+    let snapDataDir;
+    let snapStore;
+    let initialHead;
+    let pngV1;
+    let pngV2;
+
+    before(() => {
+      snapRepo = path.join(tmpRoot, 'snap-repo');
+      snapDataDir = path.join(tmpRoot, 'snap-data');
+      fs.mkdirSync(snapDataDir, { recursive: true });
+      initRepo(snapRepo, 'main');
+      initialHead = commitFile(snapRepo, 'code.txt', 'alpha\nbeta\ngamma\n', 'initial code');
+      commitFile(snapRepo, 'del.txt', 'to be removed\nline 2\n', 'initial del');
+      commitFile(snapRepo, 'clean.txt', 'stays untouched\n', 'initial clean');
+      initialHead = gitSync(snapRepo, ['rev-parse', 'HEAD']);
+      snapStore = createTurnStore(snapDataDir);
+
+      // Minimal distinct PNG byte sequences
+      pngV1 = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x11, 0x22, 0x33,
+      ]);
+      pngV2 = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x02, 0xaa, 0xbb, 0xcc,
+      ]);
+    });
+
+    function listGitFiles(repoDir) {
+      const gitDir = path.join(repoDir, '.git');
+      const results = [];
+      const walk = (dir) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          const rel = path.relative(gitDir, full);
+          if (entry.isDirectory()) walk(full);
+          else results.push(rel);
+        }
+      };
+      walk(gitDir);
+      return results.sort();
+    }
+
+    function listSnapTmpDirs() {
+      return fs
+        .readdirSync(os.tmpdir())
+        .filter((name) => name.startsWith('agy-snap-diff-'))
+        .sort();
+    }
+
+    it('normalizeNoIndexPatchHeader normalizes diff --git, ---, +++, and Binary files headers', () => {
+      const modPatch = [
+        'diff --git a/tmp/old123 b/tmp/new456',
+        'index 1111111..2222222 100644',
+        '--- a/tmp/old123',
+        '+++ b/tmp/new456',
+        '@@ -1,2 +1,2 @@',
+        '-old',
+        '+new',
+      ].join('\n');
+      const normMod = normalizeNoIndexPatchHeader(modPatch, 'src/app.js');
+      assert.ok(normMod.includes('diff --git a/src/app.js b/src/app.js'));
+      assert.ok(normMod.includes('--- a/src/app.js'));
+      assert.ok(normMod.includes('+++ b/src/app.js'));
+
+      const addPatch = [
+        'diff --git a/dev/null b/tmp/new456',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/tmp/new456',
+        '@@ -0,0 +1 @@',
+        '+hello',
+      ].join('\n');
+      const normAdd = normalizeNoIndexPatchHeader(addPatch, 'src/new.js');
+      assert.ok(normAdd.includes('diff --git a/src/new.js b/src/new.js'));
+      assert.ok(normAdd.includes('--- /dev/null'));
+      assert.ok(normAdd.includes('+++ b/src/new.js'));
+
+      const delPatch = [
+        'diff --git a/tmp/old123 b/dev/null',
+        'deleted file mode 100644',
+        '--- a/tmp/old123',
+        '+++ /dev/null',
+        '@@ -1 +0,0 @@',
+        '-bye',
+      ].join('\n');
+      const normDel = normalizeNoIndexPatchHeader(delPatch, 'src/old.js');
+      assert.ok(normDel.includes('diff --git a/src/old.js b/src/old.js'));
+      assert.ok(normDel.includes('--- a/src/old.js'));
+      assert.ok(normDel.includes('+++ /dev/null'));
+
+      const binPatch = [
+        'diff --git a/tmp/old123 b/tmp/new456',
+        'index 1111111..2222222 100644',
+        'Binary files /tmp/old123 and /tmp/new456 differ',
+      ].join('\n');
+      const normBin = normalizeNoIndexPatchHeader(binPatch, 'assets/sprite.png');
+      assert.ok(normBin.includes('diff --git a/assets/sprite.png b/assets/sprite.png'));
+      assert.ok(
+        normBin.includes('Binary files a/assets/sprite.png and b/assets/sprite.png differ'),
+      );
+    });
+
+    it('getSnapshotFilePatch handles overlay, commit, live, added, deleted, binary, oversized, and expired cases', async () => {
+      const gitBefore = listGitFiles(snapRepo);
+      const tmpBefore = listSnapTmpDirs();
+
+      // (a) Overlay v1 -> overlay v2 (uncommitted edit)
+      fs.writeFileSync(path.join(snapRepo, 'code.txt'), 'alpha\nbeta-v1\ngamma\n');
+      const snap1 = (await captureRepoState(snapRepo, snapDataDir)).state;
+
+      fs.writeFileSync(path.join(snapRepo, 'code.txt'), 'alpha\nbeta-v2\ngamma\ndelta\n');
+      const snap2 = (await captureRepoState(snapRepo, snapDataDir)).state;
+
+      const overlayPatch = await getSnapshotFilePatch(
+        snapRepo,
+        snapDataDir,
+        snap1,
+        snap2,
+        'code.txt',
+      );
+      assert.equal(overlayPatch.path, 'code.txt');
+      assert.equal(overlayPatch.isBinary, false);
+      assert.equal(overlayPatch.truncated, false);
+      assert.equal(overlayPatch.notice, undefined);
+      assert.ok(overlayPatch.patch.includes('--- a/code.txt'));
+      assert.ok(overlayPatch.patch.includes('+++ b/code.txt'));
+      assert.ok(overlayPatch.patch.includes('-beta-v1'));
+      assert.ok(overlayPatch.patch.includes('+beta-v2'));
+      assert.ok(overlayPatch.patch.includes('+delta'));
+
+      // (b) Committed headSha -> overlay blob
+      const cleanSnap = { headSha: initialHead, overlays: {} };
+      const commitToOverlay = await getSnapshotFilePatch(
+        snapRepo,
+        snapDataDir,
+        cleanSnap,
+        snap1,
+        'code.txt',
+      );
+      assert.ok(commitToOverlay.patch.includes('-beta'));
+      assert.ok(commitToOverlay.patch.includes('+beta-v1'));
+
+      // (c) Overlay blob -> live working tree (afterState: null), bypassing patch LRU cache
+      fs.writeFileSync(path.join(snapRepo, 'code.txt'), 'alpha\nbeta-live-1\ngamma\n');
+      const livePatch1 = await getSnapshotFilePatch(snapRepo, snapDataDir, snap1, null, 'code.txt');
+      assert.ok(livePatch1.patch.includes('+beta-live-1'));
+
+      fs.writeFileSync(path.join(snapRepo, 'code.txt'), 'alpha\nbeta-live-2\ngamma\n');
+      const livePatch2 = await getSnapshotFilePatch(snapRepo, snapDataDir, snap1, null, 'code.txt');
+      assert.ok(livePatch2.patch.includes('+beta-live-2'));
+      assert.ok(!livePatch2.patch.includes('+beta-live-1'));
+
+      // (d) Added untracked file (--- /dev/null)
+      fs.writeFileSync(path.join(snapRepo, 'added-new.txt'), 'brand new line\n');
+      const snapWithAdd = (await captureRepoState(snapRepo, snapDataDir)).state;
+      const addPatch = await getSnapshotFilePatch(
+        snapRepo,
+        snapDataDir,
+        cleanSnap,
+        snapWithAdd,
+        'added-new.txt',
+      );
+      assert.ok(addPatch.patch.includes('--- /dev/null'));
+      assert.ok(addPatch.patch.includes('+++ b/added-new.txt'));
+      assert.ok(addPatch.patch.includes('+brand new line'));
+
+      // (e) Deleted file (+++ /dev/null)
+      fs.unlinkSync(path.join(snapRepo, 'del.txt'));
+      const snapWithDel = (await captureRepoState(snapRepo, snapDataDir)).state;
+      const delPatch = await getSnapshotFilePatch(
+        snapRepo,
+        snapDataDir,
+        cleanSnap,
+        snapWithDel,
+        'del.txt',
+      );
+      assert.ok(delPatch.patch.includes('--- a/del.txt'));
+      assert.ok(delPatch.patch.includes('+++ /dev/null'));
+      assert.ok(delPatch.patch.includes('-to be removed'));
+
+      // (f) Binary image diff (untracked v1 -> v2)
+      fs.writeFileSync(path.join(snapRepo, 'sprite.png'), pngV1);
+      const snapPng1 = (await captureRepoState(snapRepo, snapDataDir)).state;
+      fs.writeFileSync(path.join(snapRepo, 'sprite.png'), pngV2);
+      const snapPng2 = (await captureRepoState(snapRepo, snapDataDir)).state;
+      const binPatch = await getSnapshotFilePatch(
+        snapRepo,
+        snapDataDir,
+        snapPng1,
+        snapPng2,
+        'sprite.png',
+      );
+      assert.equal(binPatch.isBinary, true);
+      assert.ok(binPatch.patch.includes('Binary files a/sprite.png and b/sprite.png differ'));
+
+      // (g) Oversized & expired blob / pruned headSha
+      const oversizedState = {
+        headSha: initialHead,
+        overlays: {
+          'huge.bin': { kind: 'oversized', size: MAX_TURN_BLOB_BYTES + 100, isBinary: true },
+        },
+      };
+      const oversizedRes = await getSnapshotFilePatch(
+        snapRepo,
+        snapDataDir,
+        cleanSnap,
+        oversizedState,
+        'huge.bin',
+      );
+      assert.deepEqual(oversizedRes, {
+        path: 'huge.bin',
+        patch: '',
+        isBinary: false,
+        truncated: true,
+        notice: 'oversized',
+      });
+
+      const missingBlobState = {
+        headSha: initialHead,
+        overlays: {
+          'gone.txt': {
+            kind: 'blob',
+            sha256: 'a'.repeat(64),
+            gitBlobSha: 'b'.repeat(40),
+            size: 10,
+            mode: '100644',
+            isBinary: false,
+          },
+        },
+      };
+      const expiredBlobRes = await getSnapshotFilePatch(
+        snapRepo,
+        snapDataDir,
+        cleanSnap,
+        missingBlobState,
+        'gone.txt',
+      );
+      assert.deepEqual(expiredBlobRes, {
+        path: 'gone.txt',
+        patch: '',
+        isBinary: false,
+        truncated: true,
+        notice: 'expired',
+      });
+
+      const prunedHead = 'f'.repeat(40);
+      const expiredHeadRes = await getSnapshotFilePatch(
+        snapRepo,
+        snapDataDir,
+        { headSha: prunedHead, overlays: {} },
+        cleanSnap,
+        'clean.txt',
+      );
+      assert.deepEqual(expiredHeadRes, {
+        path: 'clean.txt',
+        patch: '',
+        isBinary: false,
+        truncated: true,
+        notice: 'expired',
+      });
+
+      // Batch helper
+      const batch = await getSnapshotFilePatchesBatch(snapRepo, snapDataDir, snap1, snap2, [
+        { key: 'k-code', filePath: 'code.txt' },
+        { key: 'k-clean', filePath: 'clean.txt' },
+      ]);
+      assert.ok(batch['k-code'].patch.includes('+beta-v2'));
+      assert.equal(batch['k-clean'].patch, '');
+
+      // Verify zero temp dir leftovers and zero .git/ writes
+      assert.deepEqual(listSnapTmpDirs(), tmpBefore);
+      assert.deepEqual(listGitFiles(snapRepo), gitBefore);
+
+      // Restore working tree for subsequent tests
+      gitSync(snapRepo, ['checkout', '--', '.']);
+      for (const rel of ['added-new.txt', 'sprite.png']) {
+        fs.rmSync(path.join(snapRepo, rel), { force: true });
+      }
+    });
+
+    it('getSnapshotDiffSummary returns accurate numstats and per-file hasUncommitted', async () => {
+      const gitBefore = listGitFiles(snapRepo);
+      const cleanSnap = { headSha: initialHead, overlays: {} };
+
+      fs.writeFileSync(path.join(snapRepo, 'code.txt'), 'alpha\nbeta-mod\ngamma\nextra\n');
+      fs.writeFileSync(path.join(snapRepo, 'added.txt'), 'one\ntwo\nthree\n');
+      const afterSnap = (await captureRepoState(snapRepo, snapDataDir)).state;
+
+      // Historical "This turn": hasUncommitted must be false
+      const histSummary = await getSnapshotDiffSummary(snapRepo, snapDataDir, cleanSnap, afterSnap);
+      assert.equal(histSummary.expiredHead, false);
+      const codeHist = histSummary.files.find((f) => f.path === 'code.txt');
+      const addedHist = histSummary.files.find((f) => f.path === 'added.txt');
+      assert.ok(codeHist);
+      assert.equal(codeHist.additions, 2);
+      assert.equal(codeHist.deletions, 1);
+      assert.equal(codeHist.hasUncommitted, false);
+      assert.ok(addedHist);
+      assert.equal(addedHist.additions, 3);
+      assert.equal(addedHist.deletions, 0);
+      assert.equal(addedHist.hasUncommitted, false);
+      assert.equal(histSummary.totalAdditions, 5);
+      assert.equal(histSummary.totalDeletions, 1);
+
+      // Live "Since Turn N -> now": hasUncommitted reflects live overlays
+      const liveSummary = await getSnapshotDiffSummary(snapRepo, snapDataDir, cleanSnap, null);
+      const codeLive = liveSummary.files.find((f) => f.path === 'code.txt');
+      assert.ok(codeLive);
+      assert.equal(codeLive.hasUncommitted, true);
+      assert.equal(codeLive.additions, 2);
+      assert.equal(codeLive.deletions, 1);
+
+      assert.deepEqual(listGitFiles(snapRepo), gitBefore);
+
+      // Restore working tree
+      gitSync(snapRepo, ['checkout', '--', '.']);
+      fs.rmSync(path.join(snapRepo, 'added.txt'), { force: true });
+    });
+
+    it('readSnapshotFileBlob serves overlay blob, overlay live, state:null, too_large, deleted, pruned blob, and pruned headSha', async () => {
+      fs.writeFileSync(path.join(snapRepo, 'icon.png'), pngV1);
+      const snap1 = (await captureRepoState(snapRepo, snapDataDir)).state;
+
+      fs.writeFileSync(path.join(snapRepo, 'icon.png'), pngV2);
+      const snap2 = (await captureRepoState(snapRepo, snapDataDir)).state;
+      const liveSnap = (await captureRepoState(snapRepo, null, { writeBlobs: false })).state;
+
+      // v1 from overlay 'blob'
+      const v1Res = await readSnapshotFileBlob(snapRepo, snapDataDir, snap1, 'icon.png');
+      assert.equal(v1Res.status, 'ok');
+      assert.ok(v1Res.buffer.equals(pngV1));
+
+      // v2 from overlay 'blob'
+      const v2BlobRes = await readSnapshotFileBlob(snapRepo, snapDataDir, snap2, 'icon.png');
+      assert.equal(v2BlobRes.status, 'ok');
+      assert.ok(v2BlobRes.buffer.equals(pngV2));
+
+      // v2 from overlay 'live'
+      assert.equal(liveSnap.overlays['icon.png'].kind, 'live');
+      const v2LiveOverlayRes = await readSnapshotFileBlob(
+        snapRepo,
+        snapDataDir,
+        liveSnap,
+        'icon.png',
+      );
+      assert.equal(v2LiveOverlayRes.status, 'ok');
+      assert.ok(v2LiveOverlayRes.buffer.equals(pngV2));
+
+      // v2 from state: null
+      const nullStateRes = await readSnapshotFileBlob(snapRepo, snapDataDir, null, 'icon.png');
+      assert.equal(nullStateRes.status, 'ok');
+      assert.ok(nullStateRes.buffer.equals(pngV2));
+
+      // too_large for { kind: 'oversized' }
+      const bigState = {
+        headSha: initialHead,
+        overlays: {
+          'big.png': { kind: 'oversized', size: MAX_TURN_BLOB_BYTES + 1, isBinary: true },
+        },
+      };
+      const bigRes = await readSnapshotFileBlob(snapRepo, snapDataDir, bigState, 'big.png');
+      assert.equal(bigRes.status, 'too_large');
+
+      // missing for { kind: 'deleted' }
+      const delState = {
+        headSha: initialHead,
+        overlays: { 'del.txt': { kind: 'deleted' } },
+      };
+      const delRes = await readSnapshotFileBlob(snapRepo, snapDataDir, delState, 'del.txt');
+      assert.deepEqual(delRes, { status: 'missing' });
+
+      // expired for pruned blob
+      const prunedBlobState = {
+        headSha: initialHead,
+        overlays: {
+          'icon.png': {
+            kind: 'blob',
+            sha256: 'c'.repeat(64),
+            gitBlobSha: 'd'.repeat(40),
+            size: 12,
+            mode: '100644',
+            isBinary: true,
+          },
+        },
+      };
+      const prunedBlobRes = await readSnapshotFileBlob(
+        snapRepo,
+        snapDataDir,
+        prunedBlobState,
+        'icon.png',
+      );
+      assert.deepEqual(prunedBlobRes, { status: 'expired' });
+
+      // expired for pruned headSha
+      const prunedHeadState = { headSha: 'e'.repeat(40), overlays: {} };
+      const prunedHeadRes = await readSnapshotFileBlob(
+        snapRepo,
+        snapDataDir,
+        prunedHeadState,
+        'code.txt',
+      );
+      assert.deepEqual(prunedHeadRes, { status: 'expired' });
+
+      // Clean up untracked icon.png
+      fs.rmSync(path.join(snapRepo, 'icon.png'), { force: true });
+      assert.ok(snapStore);
+    });
+
+    it('aborted getSnapshotDiffSummary rejects with AbortError and does not poison numstat cache', async () => {
+      fs.writeFileSync(path.join(snapRepo, 'abort-test.txt'), 'line1\nline2\n', 'utf8');
+      gitSync(snapRepo, ['add', 'abort-test.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'add abort-test.txt']);
+      const beforeCap = await captureRepoState(snapRepo, snapDataDir);
+
+      fs.writeFileSync(path.join(snapRepo, 'abort-test.txt'), 'line1\nline2-mod\nline3\n', 'utf8');
+      gitSync(snapRepo, ['add', 'abort-test.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'modify abort-test.txt']);
+      const afterCap = await captureRepoState(snapRepo, snapDataDir);
+
+      const abortedCtrl = new AbortController();
+      abortedCtrl.abort();
+      await assert.rejects(
+        () =>
+          getSnapshotDiffSummary(snapRepo, snapDataDir, beforeCap.state, afterCap.state, {
+            signal: abortedCtrl.signal,
+          }),
+        (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+      );
+
+      const freshSummary = await getSnapshotDiffSummary(
+        snapRepo,
+        snapDataDir,
+        beforeCap.state,
+        afterCap.state,
+      );
+      const entry = freshSummary.files.find((f) => f.path === 'abort-test.txt');
+      assert.ok(entry);
+      assert.equal(entry.additions, 2);
+      assert.equal(entry.deletions, 1);
+    });
+
+    it('getSnapshotDiffSummary in since mode bypasses numstat cache on live working-tree edits', async () => {
+      const target = path.join(snapRepo, 'live-stat.txt');
+      fs.writeFileSync(target, 'a\nb\n', 'utf8');
+      gitSync(snapRepo, ['add', 'live-stat.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'add live-stat.txt']);
+      const beforeCap = await captureRepoState(snapRepo, snapDataDir);
+
+      // Edit once and compute live numstat
+      fs.writeFileSync(target, 'a\nb\nc\n', 'utf8');
+      const first = await getSnapshotDiffSummary(snapRepo, snapDataDir, beforeCap.state, null);
+      const firstEntry = first.files.find((f) => f.path === 'live-stat.txt');
+      assert.ok(firstEntry);
+      assert.equal(firstEntry.additions, 1);
+      assert.equal(firstEntry.deletions, 0);
+
+      // Edit again in place (same git state if only cache were checked with LIVE key)
+      fs.writeFileSync(target, 'a\nb\nc\nd\ne\n', 'utf8');
+      const second = await getSnapshotDiffSummary(snapRepo, snapDataDir, beforeCap.state, null);
+      const secondEntry = second.files.find((f) => f.path === 'live-stat.txt');
+      assert.ok(secondEntry);
+      assert.equal(secondEntry.additions, 3);
+      assert.equal(secondEntry.deletions, 0);
+
+      fs.rmSync(target, { force: true });
+      gitSync(snapRepo, ['checkout', '--', 'live-stat.txt']);
+    });
+
+    it('deleted committed .svg in working tree reports isBinary: false, isImage: true, and nonzero deletions', async () => {
+      const svgPath = path.join(snapRepo, 'deleted-icon.svg');
+      fs.writeFileSync(
+        svgPath,
+        '<svg xmlns="http://www.w3.org/2000/svg">\n  <circle cx="5" cy="5" r="4"/>\n</svg>\n',
+        'utf8',
+      );
+      gitSync(snapRepo, ['add', 'deleted-icon.svg']);
+      gitSync(snapRepo, ['commit', '-m', 'add deleted-icon.svg']);
+      const beforeCap = await captureRepoState(snapRepo, snapDataDir);
+
+      fs.rmSync(svgPath);
+      const afterCap = await captureRepoState(snapRepo, snapDataDir);
+      const summary = await getSnapshotDiffSummary(
+        snapRepo,
+        snapDataDir,
+        beforeCap.state,
+        afterCap.state,
+      );
+      const entry = summary.files.find((f) => f.path === 'deleted-icon.svg');
+      assert.ok(entry);
+      assert.equal(entry.status, 'D');
+      assert.equal(entry.isBinary, false);
+      assert.equal(entry.isImage, true);
+      assert.equal(entry.deletions, 3);
+    });
+  });
+
+  describe('color.ui / color.diff suppression', () => {
+    it('strips ANSI color escapes when color.ui=always and color.diff=always', async () => {
+      const colorRepo = path.join(tmpRoot, 'color-always-repo');
+      const colorDataDir = path.join(tmpRoot, 'color-always-data');
+      initRepo(colorRepo, 'main');
+      gitSync(colorRepo, ['config', 'color.ui', 'always']);
+      gitSync(colorRepo, ['config', 'color.diff', 'always']);
+
+      const baseSha = commitFile(colorRepo, 'tracked.txt', 'line1\nline2\n', 'base');
+      const beforeCap = await captureRepoState(colorRepo, colorDataDir);
+
+      // Modify tracked.txt (committed)
+      fs.writeFileSync(path.join(colorRepo, 'tracked.txt'), 'line1\nline2-committed\n', 'utf8');
+      gitSync(colorRepo, ['add', 'tracked.txt']);
+      execFileSync('git', ['commit', '-m', 'modify tracked'], { cwd: colorRepo, encoding: 'utf8' });
+
+      // Modify tracked.txt (uncommitted) and add untracked.txt
+      fs.writeFileSync(path.join(colorRepo, 'tracked.txt'), 'line1\nline2-uncommitted\n', 'utf8');
+      fs.writeFileSync(path.join(colorRepo, 'untracked.txt'), 'hello untracked\n', 'utf8');
+      const afterCap = await captureRepoState(colorRepo, colorDataDir);
+
+      const ansiRe = new RegExp(`${String.fromCharCode(0x1b)}\\[`);
+
+      // 1. getFilePatch with includeUncommitted: true
+      const single = await getFilePatch(colorRepo, baseSha, 'HEAD', 'tracked.txt', {
+        includeUncommitted: true,
+      });
+      assert.equal(
+        ansiRe.test(single.patch),
+        false,
+        `expected no ANSI escapes in:\n${single.patch}`,
+      );
+      assert.ok(
+        single.patch.startsWith('diff --git a/tracked.txt b/tracked.txt'),
+        `unexpected header in:\n${single.patch}`,
+      );
+
+      // 2. getFilePatchesBatch with diff.noprefix=true (proves runGitDiffBatch matched directly)
+      gitSync(colorRepo, ['config', 'diff.noprefix', 'true']);
+      try {
+        const batch = await getFilePatchesBatch(
+          colorRepo,
+          baseSha,
+          'HEAD',
+          [{ key: 'tracked.txt', filePath: 'tracked.txt', status: 'M' }],
+          { includeUncommitted: true },
+        );
+        assert.equal(
+          ansiRe.test(batch['tracked.txt'].patch),
+          false,
+          `expected no ANSI escapes in batch patch:\n${batch['tracked.txt'].patch}`,
+        );
+        assert.ok(
+          batch['tracked.txt'].patch.startsWith('diff --git a/tracked.txt b/tracked.txt'),
+          `unexpected header in batch patch:\n${batch['tracked.txt'].patch}`,
+        );
+      } finally {
+        gitSync(colorRepo, ['config', '--unset', 'diff.noprefix']);
+      }
+
+      // 3. getSnapshotFilePatch on untracked.txt
+      const snapPatch = await getSnapshotFilePatch(
+        colorRepo,
+        colorDataDir,
+        beforeCap.state,
+        afterCap.state,
+        'untracked.txt',
+      );
+      assert.equal(
+        ansiRe.test(snapPatch.patch),
+        false,
+        `expected no ANSI escapes in snapshot patch:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.startsWith('diff --git a/untracked.txt b/untracked.txt'),
+        `unexpected snapshot header in:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.includes('\n--- /dev/null\n'),
+        `missing --- /dev/null in:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.includes('\n+++ b/untracked.txt\n'),
+        `missing +++ b/untracked.txt in:\n${snapPatch.patch}`,
+      );
+      assert.equal(
+        snapPatch.patch.includes('/tmp/'),
+        false,
+        `leaked /tmp/ in:\n${snapPatch.patch}`,
+      );
+      assert.equal(
+        snapPatch.patch.includes(os.tmpdir()),
+        false,
+        `leaked os.tmpdir() in:\n${snapPatch.patch}`,
       );
     });
   });

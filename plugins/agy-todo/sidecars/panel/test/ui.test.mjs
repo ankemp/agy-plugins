@@ -597,6 +597,20 @@ test('public/app.js wires @agy/sidecar-ui theme sync, diffed polling, native fil
     appJs.includes('createSidecarClient'),
     'Expected app.js to delegate fetch to createSidecarClient()',
   );
+  assert.ok(
+    appJs.includes('copyTextSafe'),
+    'Expected app.js to delegate clipboard writes to sidecarUi.copyTextSafe()',
+  );
+  assert.doesNotMatch(
+    appJs,
+    /\bexecCommand\b/,
+    'app.js must not retain an inline document.execCommand clipboard fallback',
+  );
+  assert.doesNotMatch(
+    appJs,
+    /\bnavigator\.clipboard\b/,
+    'app.js must not retain an inline navigator.clipboard fallback',
+  );
   assert.doesNotMatch(appJs, /function\s+syncScheme\b/, 'app.js must not define local syncScheme');
   assert.doesNotMatch(
     appJs,
@@ -640,6 +654,7 @@ function createMockDomSandbox({
   hidden = false,
   execCommand = null,
   openImpl = null,
+  fetchImpl = null,
   dateNow = null,
 } = {}) {
   const timers = new Set();
@@ -1093,6 +1108,9 @@ function createMockDomSandbox({
   win.innerHeight = innerHeight;
   win.location = { search };
   win.sidecar = sidecar;
+  if (typeof fetchImpl === 'function') {
+    win.fetch = fetchImpl;
+  }
   win.matchMedia = () => ({ matches: prefersDark });
   win.localStorage = localStorageMock;
   win.open = (...args) => {
@@ -3653,4 +3671,322 @@ test('app.js traps Tab/Shift+Tab in export modal and handles file menu Escape in
   assert.equal(filesListEl.querySelector('[role="menu"]'), null);
   const restoredToggleBtn = filesListEl.querySelector('.open-split-toggle');
   assert.equal(dom.document.activeElement, restoredToggleBtn);
+});
+
+test('app.js closes .open-with-menu on Tab, Shift+Tab, and focusout to an external element', async (t) => {
+  const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-menu-tab'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Menu Tab WS',
+                canonicalPath: '/ws-menu-tab',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                files: [
+                  {
+                    name: 'guide.md',
+                    size: 120,
+                    updatedAt: '2026-01-01T00:00:00.000Z',
+                    path: '/ws-menu-tab/guide.md',
+                  },
+                ],
+                settings: { defaultEditor: 'system' },
+              }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  const filesListEl = dom.document.getElementById('files-list');
+  const openMenu = async () => {
+    const toggleBtn = filesListEl.querySelector('.open-split-toggle');
+    assert.ok(toggleBtn, 'Expected file open menu toggle button');
+    toggleBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const menuEl = filesListEl.querySelector('[role="menu"]');
+    assert.ok(menuEl, 'Expected file menu to render');
+    const items = menuEl.querySelectorAll('[role="menuitem"]');
+    assert.ok(items.length >= 2);
+    return { menuEl, items };
+  };
+
+  // 1. Tab closes menu and restores focus to .open-split-toggle
+  {
+    const { items } = await openMenu();
+    const tabEv = { type: 'keydown', key: 'Tab', shiftKey: false };
+    items[0].dispatchEvent(tabEv);
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+    assert.equal(dom.document.activeElement, filesListEl.querySelector('.open-split-toggle'));
+  }
+
+  // 2. Shift+Tab closes menu and restores focus to .open-split-toggle
+  {
+    const { items } = await openMenu();
+    const shiftTabEv = { type: 'keydown', key: 'Tab', shiftKey: true };
+    items[0].dispatchEvent(shiftTabEv);
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+    assert.equal(dom.document.activeElement, filesListEl.querySelector('.open-split-toggle'));
+  }
+
+  // 3. focusout to another item inside the menu keeps menu open; focusout outside closes it
+  {
+    const { menuEl, items } = await openMenu();
+    items[0].dispatchEvent({ type: 'focusout', relatedTarget: items[1] });
+    assert.equal(filesListEl.querySelector('[role="menu"]'), menuEl);
+
+    const externalEl = dom.document.getElementById('todo-input');
+    items[1].dispatchEvent({ type: 'focusout', relatedTarget: externalEl });
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+  }
+});
+
+test('app.js delegates workspace startup, standalone query fallbacks, conversation metadata, and onWorkspaceChange to sidecarClient', async (t) => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 25));
+
+  const createWorkspaceFetch = (requestedUris) => async (url) => {
+    if (url.startsWith('/api/scratchpad')) {
+      const parsed = new URL(url, 'http://127.0.0.1');
+      const uri = parsed.searchParams.get('workspaceUri') || '';
+      requestedUris.push(uri);
+      const name = uri.split('/').filter(Boolean).pop() || 'workspace';
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            displayName: name,
+            canonicalPath: uri.replace(/^file:\/\//, ''),
+            links: [],
+            todos: [],
+            notes: '',
+          }),
+      };
+    }
+    if (url.startsWith('/api/files?')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            files: [],
+            settings: { defaultEditor: 'system', customEditorCommand: '' },
+          }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => '{}' };
+  };
+
+  // 1. Standalone ?workspace= query parameter loads without window.sidecar
+  {
+    const requestedUris = [];
+    const dom = createMockDomSandbox({
+      search: '?workspace=file%3A%2F%2F%2Ftmp%2Fstandalone-ws',
+      sidecar: null,
+      fetchImpl: createWorkspaceFetch(requestedUris),
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+
+    assert.deepEqual(requestedUris, ['file:///tmp/standalone-ws']);
+    assert.equal(dom.document.getElementById('loading-state').hidden, true);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+    assert.equal(dom.document.getElementById('project-name').textContent, 'standalone-ws');
+  }
+
+  // 2. Standalone ?workspaceUri= query parameter loads without window.sidecar
+  {
+    const requestedUris = [];
+    const dom = createMockDomSandbox({
+      search: '?workspaceUri=file%3A%2F%2F%2Ftmp%2Fstandalone-uri',
+      sidecar: null,
+      fetchImpl: createWorkspaceFetch(requestedUris),
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+
+    assert.deepEqual(requestedUris, ['file:///tmp/standalone-uri']);
+    assert.equal(dom.document.getElementById('loading-state').hidden, true);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+    assert.equal(dom.document.getElementById('project-name').textContent, 'standalone-uri');
+  }
+
+  // 3. When getWorkspaceUris returns empty (or rejects), falls back to conversation metadata without empty flash
+  {
+    const requestedUris = [];
+    const metadataCalls = [];
+    let resolveMeta;
+    const dom = createMockDomSandbox({
+      sidecar: {
+        conversationId: 'conv-empty-fallback',
+        fetch: createWorkspaceFetch(requestedUris),
+        getWorkspaceUris: async () => [],
+        agent: {
+          getConversationMetadata: (cid) => {
+            metadataCalls.push(cid);
+            return new Promise((resolve) => {
+              resolveMeta = resolve;
+            });
+          },
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+    // While metadata is still pending, stay in loading state (no premature empty flash)
+    assert.deepEqual(metadataCalls, ['conv-empty-fallback']);
+    assert.equal(dom.document.getElementById('loading-state').hidden, false);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+
+    resolveMeta({
+      response: {
+        conversationMetadata: {
+          metadata: {
+            workspaceUris: ['file:///tmp/from-conversation'],
+          },
+        },
+      },
+    });
+    await flush();
+
+    assert.deepEqual(requestedUris, ['file:///tmp/from-conversation']);
+    assert.equal(dom.document.getElementById('loading-state').hidden, true);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+  }
+
+  // 4. When getWorkspaceUris rejects, catches as [] and still falls back to conversation metadata
+  {
+    const requestedUris = [];
+    const dom = createMockDomSandbox({
+      sidecar: {
+        conversationId: 'conv-after-reject',
+        fetch: createWorkspaceFetch(requestedUris),
+        getWorkspaceUris: async () => {
+          throw new Error('bridge unavailable');
+        },
+        agent: {
+          getConversationMetadata: async () => ({
+            response: {
+              conversationMetadata: {
+                metadata: {
+                  workspaceUris: ['file:///tmp/after-reject'],
+                },
+              },
+            },
+          }),
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+
+    assert.deepEqual(requestedUris, ['file:///tmp/after-reject']);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+  }
+
+  // 5. Metadata rejection surfaces error detail in empty-state description
+  {
+    const dom = createMockDomSandbox({
+      sidecar: {
+        conversationId: 'conv-meta-error',
+        getWorkspaceUris: async () => [],
+        agent: {
+          getConversationMetadata: async () => {
+            throw new Error('metadata RPC timeout');
+          },
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+
+    assert.equal(dom.document.getElementById('loading-state').hidden, true);
+    assert.equal(dom.document.getElementById('empty-state').hidden, false);
+    assert.match(
+      dom.document.getElementById('empty-description').textContent,
+      /Unable to read workspace metadata \((?:Error: )?metadata RPC timeout\)/,
+    );
+  }
+
+  // 6. onWorkspaceChange respects hasHostWorkspace guard and handles live workspace transitions
+  {
+    const requestedUris = [];
+    let workspaceListener = null;
+    const dom = createMockDomSandbox({
+      sidecar: {
+        conversationId: 'conv-live-ws',
+        fetch: createWorkspaceFetch(requestedUris),
+        getWorkspaceUris: async () => [],
+        onWorkspaceChange: (cb) => {
+          workspaceListener = cb;
+          return () => {};
+        },
+        agent: {
+          getConversationMetadata: async () => ({
+            response: {
+              conversationMetadata: {
+                metadata: {
+                  workspaceUris: ['file:///tmp/conv-initial'],
+                },
+              },
+            },
+          }),
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+    assert.equal(typeof workspaceListener, 'function');
+    assert.deepEqual(requestedUris, ['file:///tmp/conv-initial']);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+
+    // Empty onWorkspaceChange before any host workspace is ignored (preserves conversation workspace)
+    workspaceListener([]);
+    await flush();
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+
+    // Non-empty onWorkspaceChange switches workspace and arms hasHostWorkspace
+    workspaceListener(['file:///tmp/host-switched']);
+    await flush();
+    assert.deepEqual(requestedUris, ['file:///tmp/conv-initial', 'file:///tmp/host-switched']);
+    assert.equal(dom.document.getElementById('project-name').textContent, 'host-switched');
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+
+    // Subsequent empty onWorkspaceChange clears to empty state
+    workspaceListener([]);
+    await flush();
+    assert.equal(dom.document.getElementById('empty-state').hidden, false);
+    assert.equal(dom.document.getElementById('app-shell').hidden, true);
+  }
 });

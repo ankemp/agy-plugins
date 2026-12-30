@@ -5,11 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import {
-  clearGitRepoRootCache,
-  resolveGitRepoRoot,
-  resolveGitRepoRootAsync,
-} from '../src/index.mjs';
+import { clearGitRepoRootCache, resolveGitRepoRootAsync } from '../src/index.mjs';
 
 function makeTempDir(prefix = 'plugin-utils-git-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -28,7 +24,7 @@ function git(cwd, args) {
   });
 }
 
-test('1. resolveGitRepoRootAsync matches resolveGitRepoRoot for main repo, linked worktree, nested subdir, and non-git dir', async (t) => {
+test('1. resolveGitRepoRootAsync resolves main repo, linked worktree, nested subdir, and non-git dir', async (t) => {
   clearGitRepoRootCache();
   const root = makeTempDir('plugin-utils-wt-');
   t.after(() => {
@@ -53,11 +49,9 @@ test('1. resolveGitRepoRootAsync matches resolveGitRepoRoot for main repo, linke
 
   const expectedMain = realpathSync(mainRepo);
   for (const dir of [mainRepo, wtDir, nestedDir]) {
-    assert.equal(resolveGitRepoRoot(dir), expectedMain);
     assert.equal(await resolveGitRepoRootAsync(dir), expectedMain);
   }
 
-  assert.equal(resolveGitRepoRoot(nonGitDir), null);
   assert.equal(await resolveGitRepoRootAsync(nonGitDir), null);
 });
 

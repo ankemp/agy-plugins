@@ -9,7 +9,6 @@ import { ValidationError } from '../store.mjs';
 import {
   clearEditorResolutionCache,
   openFileInEditor,
-  resolveEditorInvocation,
   resolveEditorInvocationAsync,
   splitCommandArgs,
 } from '../editor.mjs';
@@ -43,12 +42,12 @@ test('1. splitCommandArgs parses quoted and unquoted tokens without shell interp
   }
 });
 
-test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open -a when missing', () => {
+test('2. resolveEditorInvocationAsync prefers macOS CLI paths and falls back to open -a when missing', async () => {
   const filePath = '/tmp/plan.md';
 
   // CLI binary found in PATH via whichFn
   assert.deepEqual(
-    resolveEditorInvocation(filePath, {
+    await resolveEditorInvocationAsync(filePath, {
       editor: 'code',
       platform: 'darwin',
       whichFn: (bin) => (bin === 'code' ? '/usr/local/bin/code' : null),
@@ -60,7 +59,7 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
   // CLI binary found in standard macOS app bundle path
   const sublBundle = '/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl';
   assert.deepEqual(
-    resolveEditorInvocation(filePath, {
+    await resolveEditorInvocationAsync(filePath, {
       editor: 'subl',
       platform: 'darwin',
       whichFn: () => null,
@@ -71,7 +70,7 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
 
   // Homebrew path fallback on darwin when whichFn returns null
   assert.deepEqual(
-    resolveEditorInvocation(filePath, {
+    await resolveEditorInvocationAsync(filePath, {
       editor: 'agy',
       platform: 'darwin',
       whichFn: () => null,
@@ -82,7 +81,7 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
 
   // Neither PATH nor bundle CLI exists -> fall back to `open -a` on darwin
   assert.deepEqual(
-    resolveEditorInvocation(filePath, {
+    await resolveEditorInvocationAsync(filePath, {
       editor: 'subl',
       platform: 'darwin',
       whichFn: () => null,
@@ -91,7 +90,7 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
     { command: 'open', args: ['-a', 'Sublime Text', filePath] },
   );
   assert.deepEqual(
-    resolveEditorInvocation(filePath, {
+    await resolveEditorInvocationAsync(filePath, {
       editor: 'code',
       platform: 'darwin',
       whichFn: () => null,
@@ -100,7 +99,7 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
     { command: 'open', args: ['-a', 'Visual Studio Code', filePath] },
   );
   assert.deepEqual(
-    resolveEditorInvocation(filePath, {
+    await resolveEditorInvocationAsync(filePath, {
       editor: 'cursor',
       platform: 'darwin',
       whichFn: () => null,
@@ -109,7 +108,7 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
     { command: 'open', args: ['-a', 'Cursor', filePath] },
   );
   assert.deepEqual(
-    resolveEditorInvocation(filePath, {
+    await resolveEditorInvocationAsync(filePath, {
       editor: 'agy',
       platform: 'darwin',
       whichFn: () => null,
@@ -119,21 +118,30 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
   );
 
   // System default on darwin, linux, win32
-  assert.deepEqual(resolveEditorInvocation(filePath, { editor: 'system', platform: 'darwin' }), {
-    command: 'open',
-    args: [filePath],
-  });
-  assert.deepEqual(resolveEditorInvocation(filePath, { editor: 'system', platform: 'linux' }), {
-    command: 'xdg-open',
-    args: [filePath],
-  });
-  assert.deepEqual(resolveEditorInvocation(filePath, { editor: 'system', platform: 'win32' }), {
-    command: 'explorer.exe',
-    args: [filePath],
-  });
+  assert.deepEqual(
+    await resolveEditorInvocationAsync(filePath, { editor: 'system', platform: 'darwin' }),
+    {
+      command: 'open',
+      args: [filePath],
+    },
+  );
+  assert.deepEqual(
+    await resolveEditorInvocationAsync(filePath, { editor: 'system', platform: 'linux' }),
+    {
+      command: 'xdg-open',
+      args: [filePath],
+    },
+  );
+  assert.deepEqual(
+    await resolveEditorInvocationAsync(filePath, { editor: 'system', platform: 'win32' }),
+    {
+      command: 'explorer.exe',
+      args: [filePath],
+    },
+  );
   const winSpecialPath = 'C:\\Users\\Demo User\\notes&100%done.txt';
   assert.deepEqual(
-    resolveEditorInvocation(winSpecialPath, { editor: 'system', platform: 'win32' }),
+    await resolveEditorInvocationAsync(winSpecialPath, { editor: 'system', platform: 'win32' }),
     {
       command: 'explorer.exe',
       args: [winSpecialPath],
@@ -141,9 +149,9 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
   );
 
   // Non-macOS without CLI throws ValidationError
-  assert.throws(
+  await assert.rejects(
     () =>
-      resolveEditorInvocation(filePath, {
+      resolveEditorInvocationAsync(filePath, {
         editor: 'subl',
         platform: 'linux',
         whichFn: () => null,
@@ -153,12 +161,12 @@ test('2. resolveEditorInvocation prefers macOS CLI paths and falls back to open 
   );
 
   // Unsupported editor or missing filePath throws ValidationError
-  assert.throws(
-    () => resolveEditorInvocation(filePath, { editor: 'vim-unknown' }),
+  await assert.rejects(
+    () => resolveEditorInvocationAsync(filePath, { editor: 'vim-unknown' }),
     (err) => err instanceof ValidationError,
   );
-  assert.throws(
-    () => resolveEditorInvocation('   ', { editor: 'system' }),
+  await assert.rejects(
+    () => resolveEditorInvocationAsync('   ', { editor: 'system' }),
     (err) => err instanceof ValidationError,
   );
 });

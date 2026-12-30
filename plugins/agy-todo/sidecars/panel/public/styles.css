@@ -235,7 +235,7 @@
 }
 
 .live.stale {
-  color: var(--ui-warning);
+  color: color-mix(in srgb, var(--ui-warning) 80%, var(--ui-fg));
 }
 
 .live.stale .status-dot {
@@ -482,7 +482,7 @@
 }
 
 .link-anchor:hover {
-  color: var(--ui-primary);
+  color: color-mix(in srgb, var(--ui-primary) 80%, var(--ui-fg));
   text-decoration: underline;
 }
 
@@ -1657,7 +1657,7 @@
 }
 
 .file-name:hover {
-  color: var(--ui-primary);
+  color: color-mix(in srgb, var(--ui-primary) 80%, var(--ui-fg));
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -2073,7 +2073,7 @@
 }
 
 .notes-editor .cm-md-link {
-  color: var(--ui-primary);
+  color: color-mix(in srgb, var(--ui-primary) 85%, var(--ui-fg));
   text-decoration: underline;
   text-underline-offset: 2px;
   text-decoration-color: color-mix(in srgb, var(--ui-primary) 50%, transparent);

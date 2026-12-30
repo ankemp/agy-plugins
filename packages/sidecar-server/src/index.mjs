@@ -111,17 +111,24 @@ export function getMimeType(filePath) {
 }
 
 /**
- * Constant-time check for `X-Sidecar-Token` header or `?token=` query param.
- * Returns true if `expectedToken` is empty/unset.
+ * Constant-time check for `X-Sidecar-Token` header (and optionally `?token=` query param).
+ * Pass `{ allowQuery: false }` on state-changing `POST` endpoints to require the
+ * `X-Sidecar-Token` header.
+ * Fails closed and returns `false` if `expectedToken` is missing, empty, or not a string.
  * @param {import('node:http').IncomingMessage} req
  * @param {URL} url
  * @param {string} expectedToken
+ * @param {{ allowQuery?: boolean }} [options]
+ * @returns {boolean}
  */
-export function isTokenValid(req, url, expectedToken) {
-  if (!expectedToken) return true;
-  const rawHeader = req.headers['x-sidecar-token'];
+export function isTokenValid(req, url, expectedToken, { allowQuery = true } = {}) {
+  if (typeof expectedToken !== 'string' || expectedToken.length === 0) {
+    return false;
+  }
+  const rawHeader = req?.headers?.['x-sidecar-token'];
   const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-  const candidate = String(headerVal || url.searchParams.get('token') || '');
+  const queryVal = allowQuery ? url?.searchParams?.get('token') : '';
+  const candidate = String(headerVal || queryVal || '');
   const a = Buffer.from(candidate, 'utf8');
   const b = Buffer.from(expectedToken, 'utf8');
   if (a.length !== b.length) return false;
@@ -374,7 +381,30 @@ export function createMockPreloadScript({
       }
       const activeToken =
         new URLSearchParams(window.location.search).get('token') || DEFAULT_TOKEN;
-      if (activeToken && !headers.has('X-Sidecar-Token')) {
+      let isSameOrigin = false;
+      try {
+        const rawUrl =
+          typeof url === 'string'
+            ? url
+            : typeof URL === 'function' && url instanceof URL
+              ? url.href
+              : url?.url;
+        if (typeof rawUrl === 'string') {
+          const baseHref = window.location?.href;
+          const rawOrigin = window.location?.origin;
+          if (rawOrigin || baseHref) {
+            const pageOrigin = rawOrigin || new URL(baseHref).origin;
+            const resolved = new URL(rawUrl, baseHref || rawOrigin);
+            isSameOrigin = pageOrigin !== 'null' && resolved.origin === pageOrigin;
+          } else {
+            isSameOrigin =
+              rawUrl.startsWith('/') && !rawUrl.startsWith('//') && !rawUrl.startsWith('/\\\\');
+          }
+        }
+      } catch {
+        isSameOrigin = false;
+      }
+      if (isSameOrigin && activeToken && !headers.has('X-Sidecar-Token')) {
         headers.set('X-Sidecar-Token', activeToken);
       }
       return window.fetch(url, { ...options, headers });

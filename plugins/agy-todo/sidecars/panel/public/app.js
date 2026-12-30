@@ -977,50 +977,7 @@
     if (typeof sidecarUi?.copyTextSafe === 'function') {
       return sidecarUi.copyTextSafe(text);
     }
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        // Fall back to hidden textarea + execCommand below
-      }
-    }
-    if (typeof document.execCommand !== 'function' || !document.body) {
-      return false;
-    }
-    const textarea = document.createElement('textarea');
-    textarea.value = String(text ?? '');
-    textarea.setAttribute('readonly', '');
-    textarea.setAttribute('aria-hidden', 'true');
-    textarea.style.position = 'fixed';
-    textarea.style.top = '0';
-    textarea.style.left = '-9999px';
-    textarea.style.opacity = '0';
-    const previousFocus = document.activeElement;
-    document.body.appendChild(textarea);
-    try {
-      if (typeof textarea.focus === 'function') {
-        textarea.focus();
-      }
-      if (typeof textarea.select === 'function') {
-        textarea.select();
-      }
-      if (typeof textarea.setSelectionRange === 'function') {
-        textarea.setSelectionRange(0, textarea.value.length);
-      }
-      return Boolean(document.execCommand('copy'));
-    } catch {
-      return false;
-    } finally {
-      textarea.remove();
-      if (
-        previousFocus &&
-        previousFocus.isConnected !== false &&
-        typeof previousFocus.focus === 'function'
-      ) {
-        previousFocus.focus();
-      }
-    }
+    return false;
   }
 
   function closeExportModal() {
@@ -1465,6 +1422,13 @@
         }
 
         menu.addEventListener('keydown', (event) => {
+          if (event.key === 'Tab') {
+            const targetFile = openMenuForFile;
+            openMenuForFile = null;
+            renderFiles();
+            restoreOpenMenuFocus(targetFile);
+            return;
+          }
           const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
           if (items.length === 0) return;
           const currentIndex = items.indexOf(document.activeElement);
@@ -1486,6 +1450,16 @@
             event.stopPropagation();
             items[nextIndex].focus();
           }
+        });
+
+        menu.addEventListener('focusout', (event) => {
+          if (openMenuForFile !== file.name) return;
+          const nextTarget = event.relatedTarget;
+          if (nextTarget && menu.contains(nextTarget)) {
+            return;
+          }
+          openMenuForFile = null;
+          renderFiles();
         });
 
         openSplit.appendChild(menu);
@@ -2747,16 +2721,12 @@
   }
 
   async function resolveWorkspaceFromConversation() {
-    const cid =
-      window.sidecar?.conversationId ||
-      new URLSearchParams(window.location?.search || '').get('conversationId') ||
-      '';
-    const getMeta = window.sidecar?.agent?.getConversationMetadata;
-    if (!cid || typeof getMeta !== 'function') {
+    const cid = sidecarClient?.conversationId || '';
+    if (!cid || typeof sidecarClient?.getConversationMetadata !== 'function') {
       return [];
     }
     try {
-      const data = await getMeta(cid);
+      const data = await sidecarClient.getConversationMetadata(cid);
       return extractWorkspaceUrisFromMetadata(data);
     } catch (err) {
       console.error('Failed to resolve workspace from conversation metadata:', err);
@@ -2770,33 +2740,40 @@
     }
   }
 
-  if (window.sidecar?.onWorkspaceChange) {
-    window.sidecar.onWorkspaceChange((uris) => {
-      const list = Array.isArray(uris) ? uris.filter(Boolean) : [];
-      if (list.length > 0 || hasHostWorkspace) {
-        hasHostWorkspace = true;
-        void enqueueWorkspaceUris(list);
-      }
-    });
-  }
-
-  if (window.sidecar?.getWorkspaceUris) {
-    window.sidecar.getWorkspaceUris().then((uris) => {
-      const list = Array.isArray(uris) ? uris.filter(Boolean) : [];
-      if (list.length > 0) {
-        hasHostWorkspace = true;
-        void enqueueWorkspaceUris(list);
-      } else if (workspaceUris.length === 0) {
-        void enqueueWorkspaceUris([]);
-      }
-    });
-  }
-
-  void resolveWorkspaceFromConversation().then((uris) => {
-    if (uris.length > 0 && workspaceUris.length === 0) {
-      void enqueueWorkspaceUris(uris);
-    } else if (!window.sidecar?.getWorkspaceUris && uris.length === 0) {
-      void enqueueWorkspaceUris([]);
+  sidecarClient?.onWorkspaceChange?.((uris) => {
+    const list = Array.isArray(uris) ? uris.filter(Boolean) : [];
+    if (list.length > 0 || hasHostWorkspace) {
+      hasHostWorkspace = true;
+      void enqueueWorkspaceUris(list);
     }
   });
+
+  async function initWorkspaces() {
+    let initialUris = [];
+    if (typeof sidecarClient?.getWorkspaceUris === 'function') {
+      try {
+        const uris = await sidecarClient.getWorkspaceUris();
+        initialUris = Array.isArray(uris) ? uris.filter(Boolean) : [];
+      } catch {
+        initialUris = [];
+      }
+    }
+
+    if (initialUris.length > 0) {
+      hasHostWorkspace = true;
+      void enqueueWorkspaceUris(initialUris);
+      return;
+    }
+
+    const conversationUris = await resolveWorkspaceFromConversation();
+    if (conversationUris.length > 0) {
+      if (workspaceUris.length === 0 && !hasHostWorkspace) {
+        void enqueueWorkspaceUris(conversationUris);
+      }
+    } else if (workspaceUris.length === 0 && !hasHostWorkspace) {
+      void enqueueWorkspaceUris([]);
+    }
+  }
+
+  void initWorkspaces();
 })();

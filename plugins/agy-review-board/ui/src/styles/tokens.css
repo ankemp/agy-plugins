@@ -25,20 +25,21 @@
   --ui-border-strong: #b6c2cf;
 
   /* Brand & semantic */
-  --ui-primary: #0969da;
-  --ui-primary-hover: #0550ae;
+  --ui-primary: #0550ae;
+  --ui-primary-hover: #033d8b;
   --ui-primary-fg: #ffffff;
-  --ui-primary-soft: rgba(9, 105, 218, 0.1);
-  --ui-ring: rgba(9, 105, 218, 0.45);
+  --ui-primary-badge-bg: rgba(0, 0, 0, 0.2);
+  --ui-primary-soft: rgba(5, 80, 174, 0.1);
+  --ui-ring: rgba(5, 80, 174, 0.45);
 
-  --ui-success: #1a7f37;
-  --ui-success-soft: rgba(26, 127, 55, 0.12);
-  --ui-danger: #cf222e;
-  --ui-danger-soft: rgba(207, 34, 46, 0.1);
-  --ui-warning: #9a6700;
-  --ui-warning-soft: rgba(154, 103, 0, 0.12);
-  --ui-purple: #8250df;
-  --ui-purple-soft: rgba(130, 80, 223, 0.12);
+  --ui-success: #116329;
+  --ui-success-soft: rgba(17, 99, 41, 0.1);
+  --ui-danger: #a40e26;
+  --ui-danger-soft: rgba(164, 14, 38, 0.1);
+  --ui-warning: #7d4e00;
+  --ui-warning-soft: rgba(125, 78, 0, 0.1);
+  --ui-purple: #6639ba;
+  --ui-purple-soft: rgba(102, 57, 186, 0.1);
 
   /* Typography */
   --ui-font:
@@ -93,27 +94,28 @@
 
   --ui-fg: #e6edf3;
   --ui-fg-2: #c9d1d9;
-  --ui-fg-muted: #8b949e;
+  --ui-fg-muted: #96a0aa;
   --ui-fg-faint: #858f99;
 
   --ui-border: #30363d;
   --ui-border-subtle: #21262d;
   --ui-border-strong: #484f58;
 
-  --ui-primary: #2f81f7;
-  --ui-primary-hover: #58a6ff;
+  --ui-primary: #58a6ff;
+  --ui-primary-hover: #79c0ff;
   --ui-primary-fg: #0d1117;
-  --ui-primary-soft: rgba(47, 129, 247, 0.15);
+  --ui-primary-badge-bg: rgba(255, 255, 255, 0.22);
+  --ui-primary-soft: rgba(88, 166, 255, 0.14);
   --ui-ring: rgba(88, 166, 255, 0.55);
 
   --ui-success: #3fb950;
-  --ui-success-soft: rgba(63, 185, 80, 0.16);
-  --ui-danger: #f85149;
-  --ui-danger-soft: rgba(248, 81, 73, 0.16);
+  --ui-success-soft: rgba(63, 185, 80, 0.14);
+  --ui-danger: #ff7b72;
+  --ui-danger-soft: rgba(255, 123, 114, 0.14);
   --ui-warning: #d29922;
-  --ui-warning-soft: rgba(210, 153, 34, 0.16);
-  --ui-purple: #a371f7;
-  --ui-purple-soft: rgba(163, 113, 247, 0.16);
+  --ui-warning-soft: rgba(210, 153, 34, 0.14);
+  --ui-purple: #bc8cff;
+  --ui-purple-soft: rgba(188, 140, 255, 0.14);
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);

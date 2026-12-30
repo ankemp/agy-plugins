@@ -40,6 +40,14 @@ export async function build() {
       external: ['sidecar_sdk'],
     }),
     bundleNodeEntry({
+      entryPoint: path.join(pluginRoot, 'mcp/server.mjs'),
+      outfile: path.join(outDir, 'mcp/server.mjs'),
+    }),
+    bundleNodeEntry({
+      entryPoint: path.join(pluginRoot, 'hooks/record-turn-start.mjs'),
+      outfile: path.join(outDir, 'hooks/record-turn-start.mjs'),
+    }),
+    bundleNodeEntry({
       entryPoint: path.join(pluginRoot, 'hooks/record-round.mjs'),
       outfile: path.join(outDir, 'hooks/record-round.mjs'),
     }),
@@ -88,8 +96,10 @@ export async function build() {
     path.join(outDir, 'sidecars/review/sidecar.json'),
   );
   copyFiltered(path.join(pluginRoot, 'plugin.json'), path.join(outDir, 'plugin.json'));
+  copyFiltered(path.join(pluginRoot, 'mcp_config.json'), path.join(outDir, 'mcp_config.json'));
   copyFiltered(path.join(pluginRoot, 'hooks.json'), path.join(outDir, 'hooks.json'));
   copyFiltered(path.join(pluginRoot, 'assets'), path.join(outDir, 'assets'));
+  copyFiltered(path.join(pluginRoot, 'skills'), path.join(outDir, 'skills'));
 
   console.log(`Built agy-review-board -> ${path.relative(repoRoot, outDir)}`);
 }
@@ -98,5 +108,15 @@ await runPluginBuildCli({
   name: 'agy-review-board',
   build,
   pluginRoot,
-  watchPaths: ['sidecars/review', 'hooks', 'ui/src', 'assets', 'plugin.json', 'hooks.json'],
+  watchPaths: [
+    'sidecars/review',
+    'hooks',
+    'mcp',
+    'skills',
+    'ui/src',
+    'assets',
+    'plugin.json',
+    'mcp_config.json',
+    'hooks.json',
+  ],
 });

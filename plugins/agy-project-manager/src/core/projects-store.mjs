@@ -4,10 +4,7 @@ import path from 'node:path';
 import { fileUriToPath } from './paths.mjs';
 import { mapPool } from './async-utils.mjs';
 
-export const EXCLUDED_PROJECT_FILES = new Set([
-  'default-cli-project.json',
-  'outside-of-project.json',
-]);
+const EXCLUDED_PROJECT_FILES = new Set(['default-cli-project.json', 'outside-of-project.json']);
 
 const PROJECT_IO_CONCURRENCY = 64;
 

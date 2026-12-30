@@ -1,5 +1,9 @@
 import { createElement, type ReactNode } from 'react';
-import { WorkerPoolContextProvider, type FileDiffOptions } from '@pierre/diffs/react';
+import {
+  WorkerPoolContextProvider,
+  type FileDiffOptions,
+  type FileOptions,
+} from '@pierre/diffs/react';
 import DiffsWorker from '@pierre/diffs/worker/worker.js?worker';
 import type { DiffTheme, DiffViewStyle } from '../api/types';
 
@@ -58,6 +62,19 @@ export function buildBaseDiffOptions<LAnnotation = undefined, Caret = undefined>
     diffStyle: viewStyle,
     diffIndicators: 'bars',
     hunkSeparators: 'line-info',
+    overflow: 'scroll',
+    preferredHighlighter: 'highlights',
+    ...overrides,
+  };
+}
+
+export function buildBaseFileOptions<LAnnotation = undefined, Caret = undefined>(
+  theme: DiffTheme,
+  overrides?: Partial<FileOptions<LAnnotation, Caret>>,
+): FileOptions<LAnnotation, Caret> {
+  return {
+    theme: DEFAULT_DIFF_THEMES,
+    themeType: theme,
     overflow: 'scroll',
     preferredHighlighter: 'highlights',
     ...overrides,
