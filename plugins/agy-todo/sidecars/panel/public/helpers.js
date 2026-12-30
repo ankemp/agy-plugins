@@ -2,13 +2,13 @@
  * Pure UI helper functions for AGY Todo auxiliary pane.
  * Exposed as window.AGYTodoHelpers in classic script tags and CommonJS module.exports in Node.
  */
-(function (root, factory) {
+((root, factory) => {
   if (typeof module === 'object' && module.exports) {
     module.exports = factory(root);
   } else {
     root.AGYTodoHelpers = factory(root);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (root) {
+})(typeof globalThis !== 'undefined' ? globalThis : this, (root) => {
   'use strict';
 
   const boardSchema = root && root.AGYTodoBoardSchema;

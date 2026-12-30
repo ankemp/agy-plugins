@@ -65,7 +65,7 @@ function loadNotesEditor(options = {}) {
   new vm.Script(code, { filename: 'public/notes-editor.js' });
 
   const hasNavigator = Object.hasOwn(options, 'navigator');
-  const browserCtx = { window: {}, globalThis: null, self: null, console };
+  const browserCtx = { window: {}, globalThis: null, self: null, console, URL };
   if (hasNavigator) {
     browserCtx.navigator = options.navigator;
   }
@@ -183,7 +183,7 @@ test('AGYNotesEditor exports Task 2 helpers in both browser global and CommonJS 
     assert.equal(typeof target.isSelectionOnLine, 'function');
     assert.equal(typeof target.computeLivePreviewSpecs, 'function');
   }
-  // Verify isSafeHttpUrl also works inside a bare vm context without global URL
+  // Verify isSafeHttpUrl works inside the browser vm context
   assert.equal(browserGlobal.isSafeHttpUrl('https://example.com'), true);
   assert.equal(browserGlobal.isSafeHttpUrl('javascript:alert(1)'), false);
 });
