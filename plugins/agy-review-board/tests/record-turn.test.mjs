@@ -1076,4 +1076,72 @@ exec "${realGit}" "$@"
     assert.equal(pending2.lastUserStepKey, '5:2026-12-30T15:10:00Z');
     assert.ok(Object.keys(pending2.repos[0].beforeState.overlays).includes('a.txt'));
   });
+
+  it('16. Stop clears pending and skips writing resultPath when capture fails on open-round repo', () => {
+    const preSha = initRepo(repoDir);
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBinDir = path.join(tmpRoot, 'fake-git-status-fail');
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeBinDir, 'git'),
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "status" ]; then
+    echo "fatal: simulated status failure" >&2
+    exit 1
+  fi
+done
+exec "${realGit}" "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    writeOpenRounds({
+      [convId]: {
+        roundId: 'round-1',
+        index: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        repoHash: 'deadbeef1234',
+        branchSlug: 'main-000000',
+        preReviewSha: preSha,
+        resultPath,
+        createdAt: '2026-12-23T00:00:00.000Z',
+      },
+    });
+
+    const preProc = runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: 'Edit file before simulated capture failure',
+      }),
+    );
+    assert.equal(preProc.status, 0);
+    assert.equal(fs.existsSync(pendingFilePath()), true);
+
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'uncommitted edit\n', 'utf8');
+
+    const stopProc = runScript(
+      STOP_HOOK_SCRIPT,
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+      { PATH: `${fakeBinDir}:${process.env.PATH ?? ''}` },
+    );
+    assert.equal(stopProc.status, 0);
+    assert.deepEqual(JSON.parse(stopProc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(pendingFilePath()), false);
+    assert.equal(fs.existsSync(resultPath), false);
+  });
 });

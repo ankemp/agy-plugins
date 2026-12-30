@@ -968,6 +968,62 @@ describe('createTurnStore', () => {
     assert.equal(fs.existsSync(store.getBlobPath(freshSha)), true);
   });
 
+  it('pruneUnreferencedBlobs expires future-skewed startedAt pending files by mtimeMs and reaps their blobs', async () => {
+    const repo = initRepo();
+    const dataDir = makeTempDir('agy-pending-skew-gc-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+
+    const content = 'future skew pending blob\n';
+    fs.writeFileSync(path.join(repo, 'skew.txt'), content);
+    const blobSha = createHash('sha256').update(content).digest('hex');
+
+    const cap = await captureRepoState(repo, dataDir);
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'skew-pending',
+      conversationId: 'conv-skew',
+      prompt: 'clock skew',
+      startedAt: '2099-01-01T00:00:00.000Z',
+      repos: [{ repoRoot: cap.repoRoot, branch: cap.branch, beforeState: cap.state }],
+    });
+
+    const pendingPath = store.getPendingPath('conv-skew');
+    const oldPendingDate = new Date(nowMs - MAX_PENDING_AGE_MS - 10_000);
+    fs.utimesSync(pendingPath, oldPendingDate, oldPendingDate);
+
+    const oldBlobDate = new Date(nowMs - BLOB_GC_GRACE_MS - 120_000);
+    fs.utimesSync(store.getBlobPath(blobSha), oldBlobDate, oldBlobDate);
+
+    const gc = await store.pruneUnreferencedBlobs({ nowMs });
+    assert.equal(gc.removed, 1);
+    assert.equal(fs.existsSync(pendingPath), false);
+    assert.equal(fs.existsSync(store.getBlobPath(blobSha)), false);
+  });
+
+  it('pruneUnreferencedBlobs expires abandoned pending files even when blobs root does not exist', async () => {
+    const dataDir = makeTempDir('agy-pending-no-blobs-gc-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'abandoned-no-blobs',
+      conversationId: 'conv-no-blobs',
+      prompt: 'abandoned without blobs',
+      startedAt: new Date(nowMs - MAX_PENDING_AGE_MS - 10_000).toISOString(),
+      repos: [],
+    });
+
+    const pendingPath = store.getPendingPath('conv-no-blobs');
+    assert.equal(fs.existsSync(path.join(dataDir, 'blobs')), false);
+    assert.equal(fs.existsSync(pendingPath), true);
+
+    const gc = await store.pruneUnreferencedBlobs({ nowMs });
+    assert.equal(gc.removed, 0);
+    assert.equal(fs.existsSync(pendingPath), false);
+  });
+
   it('reconcileSnapshotDiff ignores global/repo color.ui=always when diffing commits', async () => {
     const repoDir = initRepo();
     const dataDir = makeTempDir('agy-color-ui-');

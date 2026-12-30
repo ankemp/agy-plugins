@@ -42,7 +42,7 @@ function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
   return new Promise((resolvePromise) => {
     execFile(
       'git',
-      ['-C', cwd, '-c', 'color.ui=false', ...args],
+      ['-C', cwd, '-c', 'color.ui=false', '-c', 'color.diff=false', ...args],
       {
         encoding: 'utf8',
         env: GIT_READONLY_ENV,
@@ -229,7 +229,7 @@ export function isImageFilePath(relPath) {
 function parseUserInputStepKeyLine(lineBuf) {
   if (!lineBuf || lineBuf.length === 0) return null;
   const line = lineBuf.toString('utf8').trim();
-  if (!line || !line.includes('USER_INPUT') || !line.includes('USER_EXPLICIT')) return null;
+  if (!line?.includes('USER_INPUT') || !line.includes('USER_EXPLICIT')) return null;
   let parsed;
   try {
     parsed = JSON.parse(line);
@@ -247,6 +247,7 @@ function parseUserInputStepKeyLine(lineBuf) {
   const stepIdx = parsed.step_index ?? parsed.stepIndex ?? '';
   const createdAt = parsed.created_at ?? parsed.createdAt ?? '';
   if (stepIdx === '' && createdAt === '') return null;
+  // Opaque exact-equality key; never parsed back into stepIdx/createdAt.
   return `${stepIdx}:${createdAt}`;
 }
 
@@ -284,6 +285,7 @@ export function readLatestUserInputStepKey(transcriptPath) {
       const combined = trailing.length > 0 ? Buffer.concat([slice, trailing]) : slice;
 
       let lineEnd = combined.length;
+      let completeStart = 0;
       if (pos > 0) {
         const firstNl = combined.indexOf(0x0a);
         if (firstNl === -1) {
@@ -291,23 +293,16 @@ export function readLatestUserInputStepKey(transcriptPath) {
           continue;
         }
         trailing = combined.subarray(0, firstNl);
-        const completeStart = firstNl + 1;
-        while (lineEnd > completeStart) {
-          const nlIdx = combined.lastIndexOf(0x0a, lineEnd - 1);
-          const lineStart = nlIdx >= completeStart ? nlIdx + 1 : completeStart;
-          const stepKey = parseUserInputStepKeyLine(combined.subarray(lineStart, lineEnd));
-          if (stepKey !== null) return stepKey;
-          lineEnd = nlIdx >= completeStart ? nlIdx : completeStart;
-        }
+        completeStart = firstNl + 1;
       } else {
         trailing = Buffer.alloc(0);
-        while (lineEnd > 0) {
-          const nlIdx = combined.lastIndexOf(0x0a, lineEnd - 1);
-          const lineStart = nlIdx >= 0 ? nlIdx + 1 : 0;
-          const stepKey = parseUserInputStepKeyLine(combined.subarray(lineStart, lineEnd));
-          if (stepKey !== null) return stepKey;
-          lineEnd = nlIdx >= 0 ? nlIdx : 0;
-        }
+      }
+      while (lineEnd > completeStart) {
+        const nlIdx = combined.lastIndexOf(0x0a, lineEnd - 1);
+        const lineStart = nlIdx >= completeStart ? nlIdx + 1 : completeStart;
+        const stepKey = parseUserInputStepKeyLine(combined.subarray(lineStart, lineEnd));
+        if (stepKey !== null) return stepKey;
+        lineEnd = Math.max(nlIdx, completeStart);
       }
     }
     return null;
@@ -816,31 +811,10 @@ export function createTurnStore(dataDir) {
     const lockPath = path.join(dataDir, '.blobs-gc.lock');
 
     return withFileLock(lockPath, async () => {
-      if (!fs.existsSync(blobsRoot)) {
-        return { removed: 0 };
-      }
-
       const referenced = new Set();
 
-      // 1. Scan all state/*/*/turns.json
-      if (fs.existsSync(stateRoot)) {
-        for (const repoEntry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
-          if (!repoEntry.isDirectory()) continue;
-          const repoDir = path.join(stateRoot, repoEntry.name);
-          for (const branchEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
-            if (!branchEntry.isDirectory()) continue;
-            const turnsFile = path.join(repoDir, branchEntry.name, 'turns.json');
-            const parsed = readJsonFileSafe(turnsFile);
-            if (!parsed || !Array.isArray(parsed.turns)) continue;
-            for (const turn of parsed.turns) {
-              collectBlobRefsFromOverlays(turn?.beforeState?.overlays, referenced);
-              collectBlobRefsFromOverlays(turn?.afterState?.overlays, referenced);
-            }
-          }
-        }
-      }
-
-      // 2. Scan all pending/*.json (and expire abandoned pending files older than MAX_PENDING_AGE_MS)
+      // 1. Scan all pending/*.json (and expire abandoned pending files older than MAX_PENDING_AGE_MS)
+      //    even when blobsRoot does not yet exist.
       if (fs.existsSync(pendingRoot)) {
         const pendingCutoffMs = nowMs - MAX_PENDING_AGE_MS;
         for (const entry of fs.readdirSync(pendingRoot, { withFileTypes: true })) {
@@ -850,7 +824,7 @@ export function createTurnStore(dataDir) {
           const startedMs =
             pending && typeof pending.startedAt === 'string' ? Date.parse(pending.startedAt) : NaN;
           let isStale = false;
-          if (Number.isFinite(startedMs)) {
+          if (Number.isFinite(startedMs) && startedMs <= nowMs + MAX_PENDING_CLOCK_SKEW_MS) {
             isStale = nowMs - startedMs >= MAX_PENDING_AGE_MS;
           } else {
             try {
@@ -872,6 +846,28 @@ export function createTurnStore(dataDir) {
           if (!pending || !Array.isArray(pending.repos)) continue;
           for (const repo of pending.repos) {
             collectBlobRefsFromOverlays(repo?.beforeState?.overlays, referenced);
+          }
+        }
+      }
+
+      if (!fs.existsSync(blobsRoot)) {
+        return { removed: 0 };
+      }
+
+      // 2. Scan all state/*/*/turns.json
+      if (fs.existsSync(stateRoot)) {
+        for (const repoEntry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
+          if (!repoEntry.isDirectory()) continue;
+          const repoDir = path.join(stateRoot, repoEntry.name);
+          for (const branchEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
+            if (!branchEntry.isDirectory()) continue;
+            const turnsFile = path.join(repoDir, branchEntry.name, 'turns.json');
+            const parsed = readJsonFileSafe(turnsFile);
+            if (!parsed || !Array.isArray(parsed.turns)) continue;
+            for (const turn of parsed.turns) {
+              collectBlobRefsFromOverlays(turn?.beforeState?.overlays, referenced);
+              collectBlobRefsFromOverlays(turn?.afterState?.overlays, referenced);
+            }
           }
         }
       }
