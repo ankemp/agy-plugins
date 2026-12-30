@@ -1275,7 +1275,7 @@ describe('review router and standalone server', () => {
 
   test('5c. POST /api/review/base-ref forwards signal and aborts without mutating state or returning 400', async () => {
     const testBranch = 'feat/abort-base-ref-test';
-    state.saveBaseRefOverride(realRepoDir, testBranch, 'HEAD~1');
+    await state.saveBaseRefOverride(realRepoDir, testBranch, 'HEAD~1');
     assert.equal(state.loadBranchState(realRepoDir, testBranch).baseRefOverride, 'HEAD~1');
 
     let observedSignal = null;
@@ -1569,25 +1569,29 @@ describe('review router and standalone server', () => {
     });
 
     // Create a completed round-1 in repoB and an open round-1 in repoA (registered in open-rounds.json).
-    const roundB = rrState.createReviewRound(realRB, 'feat/review', {
-      conversationId: null,
-      mode: 'copy',
-      preReviewSha: null,
-      generalNote: 'note B',
-      registerOpen: false,
-    }).round;
-    rrState.closeOrReclassifyRound(realRB, 'feat/review', roundB.roundId, {
+    const roundB = (
+      await rrState.createReviewRound(realRB, 'feat/review', {
+        conversationId: null,
+        mode: 'copy',
+        preReviewSha: null,
+        generalNote: 'note B',
+        registerOpen: false,
+      })
+    ).round;
+    await rrState.closeOrReclassifyRound(realRB, 'feat/review', roundB.roundId, {
       action: 'close',
       keepShas: [],
     });
 
-    const roundA = rrState.createReviewRound(realRA, 'feat/review', {
-      conversationId: rrConvId,
-      mode: 'quick-fix',
-      preReviewSha: runGitSync(realRA, ['rev-parse', 'HEAD']),
-      generalNote: 'note A',
-      registerOpen: true,
-    }).round;
+    const roundA = (
+      await rrState.createReviewRound(realRA, 'feat/review', {
+        conversationId: rrConvId,
+        mode: 'quick-fix',
+        preReviewSha: runGitSync(realRA, ['rev-parse', 'HEAD']),
+        generalNote: 'note A',
+        registerOpen: true,
+      })
+    ).round;
     assert.equal(roundA.roundId, 'round-1');
 
     // repoB summary must NOT match repoB's completed round-1 via repoA's open-rounds.json entry.
@@ -1788,26 +1792,30 @@ describe('review router and standalone server', () => {
     };
 
     const localState = createStateStore(tmpData);
-    const round1 = localState.createReviewRound(realTmpRepo, 'feat/review', {
-      conversationId: null,
-      mode: 'copy',
-      preReviewSha: repoShas.baseSha,
-      generalNote: 'r1',
-      registerOpen: false,
-    }).round;
-    localState.closeOrReclassifyRound(realTmpRepo, 'feat/review', round1.roundId, {
+    const round1 = (
+      await localState.createReviewRound(realTmpRepo, 'feat/review', {
+        conversationId: null,
+        mode: 'copy',
+        preReviewSha: repoShas.baseSha,
+        generalNote: 'r1',
+        registerOpen: false,
+      })
+    ).round;
+    await localState.closeOrReclassifyRound(realTmpRepo, 'feat/review', round1.roundId, {
       action: 'close',
       keepShas: [repoShas.planSha],
       postReviewSha: repoShas.planSha,
     });
-    const round2 = localState.createReviewRound(realTmpRepo, 'feat/review', {
-      conversationId: null,
-      mode: 'copy',
-      preReviewSha: repoShas.planSha,
-      generalNote: 'r2',
-      registerOpen: false,
-    }).round;
-    localState.closeOrReclassifyRound(realTmpRepo, 'feat/review', round2.roundId, {
+    const round2 = (
+      await localState.createReviewRound(realTmpRepo, 'feat/review', {
+        conversationId: null,
+        mode: 'copy',
+        preReviewSha: repoShas.planSha,
+        generalNote: 'r2',
+        registerOpen: false,
+      })
+    ).round;
+    await localState.closeOrReclassifyRound(realTmpRepo, 'feat/review', round2.roundId, {
       action: 'close',
       keepShas: [repoShas.oneOffSha],
       postReviewSha: repoShas.oneOffSha,
@@ -2505,14 +2513,16 @@ describe('review router and standalone server', () => {
     const sseConvId = 'dddddddd-1111-2222-3333-444444444444';
 
     const localState = createStateStore(sseData);
-    const round1 = localState.createReviewRound(realSseRepo, 'feat/review', {
-      conversationId: null,
-      mode: 'copy',
-      preReviewSha: sseShas.baseSha,
-      generalNote: 'r1',
-      registerOpen: false,
-    }).round;
-    localState.closeOrReclassifyRound(realSseRepo, 'feat/review', round1.roundId, {
+    const round1 = (
+      await localState.createReviewRound(realSseRepo, 'feat/review', {
+        conversationId: null,
+        mode: 'copy',
+        preReviewSha: sseShas.baseSha,
+        generalNote: 'r1',
+        registerOpen: false,
+      })
+    ).round;
+    await localState.closeOrReclassifyRound(realSseRepo, 'feat/review', round1.roundId, {
       action: 'close',
       keepShas: [sseShas.planSha],
       postReviewSha: sseShas.planSha,
@@ -4004,7 +4014,7 @@ describe('review router and standalone server', () => {
 
       // 1) degraded: true with scope ['state'] must run full recompute.
       detectCalls = 0;
-      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+      await stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
         shaOrHash: 'h1',
         viewed: true,
       });
@@ -4017,7 +4027,7 @@ describe('review router and standalone server', () => {
       // 2) hasActiveWatch: false with scope ['state'] must run full recompute.
       detectCalls = 0;
       activeWatch = false;
-      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+      await stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
         shaOrHash: 'h1',
         viewed: false,
       });
@@ -4040,7 +4050,7 @@ describe('review router and standalone server', () => {
       assert.equal(detectCalls, 1);
 
       // Now trigger a state-only event while the 'git' recompute is still in flight.
-      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'oneoff.txt', {
+      await stateStore.setFileViewed(realTmpRepo, 'feat/review', 'oneoff.txt', {
         shaOrHash: 'h2',
         viewed: true,
       });
@@ -4074,7 +4084,7 @@ describe('review router and standalone server', () => {
       },
     };
     const stateStore2 = createStateStore(tmpData);
-    const { round } = stateStore2.createReviewRound(realTmpRepo, 'feat/review', {
+    const { round } = await stateStore2.createReviewRound(realTmpRepo, 'feat/review', {
       conversationId: fbConvId,
       mode: 'quick-fix',
       preReviewSha: planSha,
@@ -5103,7 +5113,7 @@ describe('review router and standalone server', () => {
       detectCalls = 0;
       updateTargetsCalls = 0;
       pendingPromotion = false;
-      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+      await stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
         shaOrHash: 'h1',
         viewed: true,
       });
@@ -5122,7 +5132,7 @@ describe('review router and standalone server', () => {
       detectCalls = 0;
       updateTargetsCalls = 0;
       pendingPromotion = true;
-      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+      await stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
         shaOrHash: 'h1',
         viewed: false,
       });
@@ -5156,7 +5166,7 @@ describe('review router and standalone server', () => {
 
       detectCalls = 0;
       updateTargetsCalls = 0;
-      stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
+      await stateStore.setFileViewed(realTmpRepo, 'feat/review', 'plan-file.txt', {
         shaOrHash: 'h1',
         viewed: true,
       });
@@ -7110,6 +7120,740 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
       abortCtrl.abort();
       router.close();
       realHub.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('Task 3: triage, bulk triage, context-file, snapshot contextFiles, launcher counts, and send round gate', async () => {
+    const tDataDir = makeTempDir('agy-router-t3-data-');
+    const tRepoDir = makeTempDir('agy-router-t3-repo-');
+    tmpRoots.push(tDataDir, tRepoDir);
+    const realTRepo = fs.realpathSync(tRepoDir);
+    initFixtureRepo(realTRepo);
+
+    // Commit untouched binary file and oversized (>1 MiB) file on main/feat so they stay outside diff
+    runGitSync(realTRepo, ['checkout', 'main']);
+    fs.writeFileSync(path.join(realTRepo, 'outside.bin'), Buffer.from([0x61, 0x00, 0x62, 0x63]));
+    fs.writeFileSync(path.join(realTRepo, 'huge.txt'), 'a'.repeat(1024 * 1024 + 64), 'utf8');
+    runGitSync(realTRepo, ['add', 'outside.bin', 'huge.txt']);
+    runGitSync(realTRepo, ['commit', '-m', 'chore: add outside binary and huge fixture files']);
+    runGitSync(realTRepo, ['checkout', 'feat/review']);
+    runGitSync(realTRepo, ['rebase', 'main']);
+
+    const localState = createStateStore(tDataDir);
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: localState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: tDataDir,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      // Check !activeRepo fallbacks before registering any workspace
+      const noRepoSummaryRes = await postJson(url, '/api/launcher/summary', {}, UI_TOKEN);
+      assert.equal(noRepoSummaryRes.status, 200);
+      assert.equal(noRepoSummaryRes.json.unresolvedCommentCount, 0);
+      assert.equal(noRepoSummaryRes.json.proposedCommentCount, 0);
+
+      const noRepoSnapshotRes = await postJson(url, '/api/review/snapshot', {}, UI_TOKEN);
+      assert.equal(noRepoSnapshotRes.status, 200);
+      assert.deepEqual(noRepoSnapshotRes.json.contextFiles, []);
+
+      // Register repo
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realTRepo}`] },
+        UI_TOKEN,
+      );
+
+      // Seed findings via store
+      const imported = await localState.importFindings(realTRepo, 'feat/review', {
+        source: 'software-review',
+        findings: [
+          {
+            filePath: 'plan-file.txt',
+            lineNumber: 1,
+            severity: 'critical',
+            body: 'Critical finding in diff',
+          },
+          {
+            filePath: 'README.md',
+            lineNumber: 1,
+            severity: 'warning',
+            body: 'Warning outside diff',
+          },
+          {
+            filePath: 'gone.txt',
+            lineNumber: 1,
+            severity: 'note',
+            body: 'Missing file finding',
+          },
+          {
+            filePath: 'outside.bin',
+            lineNumber: 0,
+            severity: 'note',
+            body: 'Binary outside diff',
+          },
+        ],
+      });
+      const blastImported = await localState.importFindings(realTRepo, 'feat/review', {
+        source: 'blast-radius',
+        findings: [
+          {
+            filePath: 'README.md',
+            lineNumber: 1,
+            severity: 'critical',
+            body: 'Blast critical outside diff',
+          },
+        ],
+      });
+
+      const [criticalId, warningId] = imported.commentIds;
+      const [blastId] = blastImported.commentIds;
+
+      // Add a human comment and an agent reply on it
+      const humanComment = await localState.addComment(realTRepo, 'feat/review', {
+        filePath: 'plan-file.txt',
+        side: 'additions',
+        lineNumber: 1,
+        body: 'Human review comment',
+      });
+      await localState.replyToComment(realTRepo, 'feat/review', humanComment.id, {
+        body: 'Agent note on human comment',
+      });
+
+      // Launcher summary counts exclude proposed/dismissed/replies from unresolvedCommentCount
+      const summaryRes = await postJson(
+        url,
+        '/api/launcher/summary',
+        { conversationId: CONV_ID, repoRoot: realTRepo },
+        UI_TOKEN,
+      );
+      assert.equal(summaryRes.status, 200);
+      assert.equal(summaryRes.json.unresolvedCommentCount, 1);
+      assert.equal(summaryRes.json.proposedCommentCount, 5);
+
+      // Snapshot includes contextFiles for unique non-diff commented files
+      const snapRes = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realTRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snapRes.status, 200);
+      assert.ok(Array.isArray(snapRes.json.contextFiles));
+      const readmeCtx = snapRes.json.contextFiles.find((cf) => cf.path === 'README.md');
+      assert.equal(readmeCtx?.exists, true);
+      assert.equal(readmeCtx?.isBinary, false);
+      const goneCtx = snapRes.json.contextFiles.find((cf) => cf.path === 'gone.txt');
+      assert.equal(goneCtx?.exists, false);
+      const binCtx = snapRes.json.contextFiles.find((cf) => cf.path === 'outside.bin');
+      assert.equal(binCtx?.exists, true);
+      assert.equal(binCtx?.isBinary, true);
+
+      // POST /api/review/context-file checks
+      const validCtxRes = await postJson(
+        url,
+        '/api/review/context-file',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          filePath: 'README.md',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(validCtxRes.status, 200);
+      assert.equal(validCtxRes.json.path, 'README.md');
+      assert.equal(validCtxRes.json.contents, 'base line\n');
+      assert.equal(validCtxRes.json.missing, false);
+      assert.equal(validCtxRes.json.isBinary, false);
+      assert.equal(validCtxRes.json.truncated, false);
+
+      const missingCtxRes = await postJson(
+        url,
+        '/api/review/context-file',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          filePath: 'gone.txt',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(missingCtxRes.status, 200);
+      assert.equal(missingCtxRes.json.missing, true);
+      assert.equal(missingCtxRes.json.contents, null);
+
+      const binaryCtxRes = await postJson(
+        url,
+        '/api/review/context-file',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          filePath: 'outside.bin',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(binaryCtxRes.status, 200);
+      assert.equal(binaryCtxRes.json.isBinary, true);
+      assert.equal(binaryCtxRes.json.contents, null);
+
+      const hugeCtxRes = await postJson(
+        url,
+        '/api/review/context-file',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          filePath: 'huge.txt',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(hugeCtxRes.status, 200);
+      assert.equal(hugeCtxRes.json.truncated, true);
+      assert.equal(hugeCtxRes.json.contents, null);
+
+      const traversalRes = await postJson(
+        url,
+        '/api/review/context-file',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          filePath: '../secret.txt',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(traversalRes.status, 403);
+
+      const absPathRes = await postJson(
+        url,
+        '/api/review/context-file',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          filePath: path.join(realTRepo, 'README.md'),
+        },
+        UI_TOKEN,
+      );
+      assert.equal(absPathRes.status, 403);
+
+      // Sending a proposed comment ID fails with 400 INVALID_ROUND_COMMENTS
+      const rejectedSendRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          mode: 'copy',
+          commentIds: [criticalId],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(rejectedSendRes.status, 400);
+
+      // Single triage: edit & approve warningId (outside diff)
+      const approveRes = await postJson(
+        url,
+        '/api/review/comments/triage',
+        {
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          id: warningId,
+          action: 'approve',
+          body: 'Approved warning outside diff',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(approveRes.status, 200);
+      assert.equal(approveRes.json.comment.triageStatus, 'approved');
+      assert.equal(approveRes.json.comment.body, 'Approved warning outside diff');
+
+      // Invalid triage action returns 400
+      const badTriageRes = await postJson(
+        url,
+        '/api/review/comments/triage',
+        { repoRoot: realTRepo, branch: 'feat/review', id: warningId, action: 'bogus' },
+        UI_TOKEN,
+      );
+      assert.equal(badTriageRes.status, 400);
+
+      // Bulk triage filtered by source + severity
+      const bulkBothRes = await postJson(
+        url,
+        '/api/review/comments/triage-bulk',
+        {
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          action: 'dismiss',
+          source: 'blast-radius',
+          severity: 'critical',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(bulkBothRes.status, 200);
+      assert.equal(bulkBothRes.json.updatedCount, 1);
+      assert.equal(bulkBothRes.json.comments[0].id, blastId);
+
+      // Bulk triage filtered by severity only
+      const bulkSevRes = await postJson(
+        url,
+        '/api/review/comments/triage-bulk',
+        {
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          action: 'approve',
+          severity: 'critical',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(bulkSevRes.status, 200);
+      assert.equal(bulkSevRes.json.updatedCount, 1);
+      assert.equal(bulkSevRes.json.comments[0].id, criticalId);
+
+      // Bulk triage filtered by source only
+      const bulkSrcRes = await postJson(
+        url,
+        '/api/review/comments/triage-bulk',
+        {
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          action: 'dismiss',
+          source: 'software-review',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(bulkSrcRes.status, 200);
+      assert.equal(bulkSrcRes.json.updatedCount, 2);
+
+      // Send review embeds (outside diff) for approved README.md comment
+      const sendRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTRepo,
+          branch: 'feat/review',
+          mode: 'copy',
+          commentIds: [warningId, criticalId],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(sendRes.status, 200);
+      assert.match(sendRes.json.markdown, /\(outside diff\)/);
+      assert.match(sendRes.json.markdown, /Approved warning outside diff/);
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('Task 3: SSE /api/review/stream pushes external importFindings and ingests live round-N-result.json', async () => {
+    const sseDataDir = makeTempDir('agy-router-t3-sse-data-');
+    const sseRepoDir = makeTempDir('agy-router-t3-sse-repo-');
+    tmpRoots.push(sseDataDir, sseRepoDir);
+    const realSseRepo = fs.realpathSync(sseRepoDir);
+    const { planSha, oneOffSha } = initFixtureRepo(realSseRepo);
+
+    const sidecarState = createStateStore(sseDataDir);
+    const externalState = createStateStore(sseDataDir);
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: sidecarState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: sseDataDir,
+      sseKeepaliveMs: 60_000,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    const abortCtrl = new AbortController();
+
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realSseRepo}`] },
+        UI_TOKEN,
+      );
+
+      // Create an open round so round-1-result.json can be ingested live
+      const sendRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realSseRepo,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(sendRes.status, 200);
+      assert.equal(sendRes.json.round.roundId, 'round-1');
+
+      const streamRes = await fetch(`${url}/api/review/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({ conversationId: CONV_ID, repoRoot: realSseRepo }),
+        signal: abortCtrl.signal,
+      });
+      assert.equal(streamRes.status, 200);
+
+      const reader = streamRes.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const nextSnapshotEvent = async () => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const splitIdx = buffer.indexOf('\n\n');
+          if (splitIdx !== -1) {
+            const chunk = buffer.slice(0, splitIdx);
+            buffer = buffer.slice(splitIdx + 2);
+            const lines = chunk.split('\n');
+            const eventLine = lines.find((l) => l.startsWith('event: '));
+            const dataLine = lines.find((l) => l.startsWith('data: '));
+            if (eventLine?.slice(7).trim() === 'snapshot' && dataLine) {
+              return JSON.parse(dataLine.slice(6));
+            }
+            continue;
+          }
+          const { value, done } = await reader.read();
+          if (done) throw new Error('SSE stream ended unexpectedly');
+          buffer += decoder.decode(value, { stream: true });
+        }
+        throw new Error('Timed out waiting for SSE snapshot event');
+      };
+
+      const first = await nextSnapshotEvent();
+      assert.equal(first.comments.length, 0);
+      assert.equal(first.rounds[0].status, 'open');
+
+      // 1. External process writes proposed finding on outside-diff README.md
+      await externalState.importFindings(realSseRepo, 'feat/review', {
+        source: 'code-review',
+        findings: [
+          {
+            filePath: 'README.md',
+            lineNumber: 1,
+            severity: 'suggestion',
+            body: 'External MCP finding',
+          },
+        ],
+      });
+
+      const afterImport = await nextSnapshotEvent();
+      assert.equal(afterImport.comments.length, 1);
+      assert.equal(afterImport.comments[0].body, 'External MCP finding');
+      assert.ok(
+        afterImport.contextFiles.some((cf) => cf.path === 'README.md' && cf.exists === true),
+        'expected SSE snapshot to recompute contextFiles for newly commented outside-diff file',
+      );
+
+      // 2. Live round-1-result.json written into reviewsDir triggers async ingestion
+      const { repoHash, branchSlug } = env.normalizeRepoKey(realSseRepo, 'feat/review');
+      const resultPath = path.join(
+        sseDataDir,
+        'reviews',
+        repoHash,
+        branchSlug,
+        'round-1-result.json',
+      );
+      fs.mkdirSync(path.dirname(resultPath), { recursive: true });
+      fs.writeFileSync(
+        resultPath,
+        JSON.stringify({
+          roundId: 'round-1',
+          conversationId: CONV_ID,
+          outcome: 'completed',
+          preReviewSha: planSha,
+          postReviewSha: oneOffSha,
+          reportedShas: [oneOffSha],
+        }),
+        'utf8',
+      );
+
+      const afterIngest = await nextSnapshotEvent();
+      assert.equal(afterIngest.rounds[0].status, 'completed');
+      assert.deepEqual(afterIngest.rounds[0].reportedShas, [oneOffSha]);
+      assert.equal(fs.existsSync(resultPath), false, 'round-1-result.json should be unlinked');
+    } finally {
+      abortCtrl.abort();
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('Task 3 (red): live dist/ reload serves updated index.html/assets, keeps snapshot during missing index.html, and updates uiBuildId', async () => {
+    const liveDataDir = makeTempDir('agy-router-live-dist-data-');
+    const liveRepoDir = makeTempDir('agy-router-live-dist-repo-');
+    const liveDistDir = makeTempDir('agy-router-live-dist-');
+    tmpRoots.push(liveDataDir, liveRepoDir, liveDistDir);
+    const realLiveRepo = fs.realpathSync(liveRepoDir);
+    initFixtureRepo(realLiveRepo);
+
+    const assetsDir = path.join(liveDistDir, 'assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    const indexPath = path.join(liveDistDir, 'index.html');
+    const oldHtml = '<!doctype html><html><body>v1</body></html>';
+    fs.writeFileSync(indexPath, oldHtml, 'utf8');
+    fs.writeFileSync(path.join(assetsDir, 'index-old.js'), 'console.log("v1");', 'utf8');
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(liveDataDir),
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: liveDataDir,
+      distDir: liveDistDir,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realLiveRepo}`] },
+        UI_TOKEN,
+      );
+
+      const initialHtmlRes = await fetch(`${url}/review`);
+      assert.equal(initialHtmlRes.status, 200);
+      assert.equal(await initialHtmlRes.text(), oldHtml);
+
+      const snap1 = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realLiveRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap1.status, 200);
+      assert.match(snap1.json.uiBuildId, /^[0-9a-f]{12}$/);
+
+      // Mid-build delete keeps last valid snapshot instead of 404/500.
+      fs.unlinkSync(indexPath);
+      const midBuildHtmlRes = await fetch(`${url}/review`);
+      assert.equal(midBuildHtmlRes.status, 200);
+      assert.equal(await midBuildHtmlRes.text(), oldHtml);
+      const snapMid = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realLiveRepo, etag: snap1.json.etag },
+        UI_TOKEN,
+      );
+      assert.equal(snapMid.status, 200);
+      assert.equal(snapMid.json.unchanged, true);
+
+      // Replace index.html and add a newly hashed asset.
+      const newHtml = '<!doctype html><html><body>version-2-updated</body></html>';
+      fs.writeFileSync(indexPath, newHtml, 'utf8');
+      const nowPlus = new Date(Date.now() + 2000);
+      fs.utimesSync(indexPath, nowPlus, nowPlus);
+      fs.writeFileSync(path.join(assetsDir, 'index-new.js'), 'console.log("v2");', 'utf8');
+
+      const newAssetRes = await fetch(`${url}/review/assets/index-new.js`);
+      assert.equal(newAssetRes.status, 200);
+      assert.equal(await newAssetRes.text(), 'console.log("v2");');
+
+      const updatedHtmlRes = await fetch(`${url}/review`);
+      assert.equal(updatedHtmlRes.status, 200);
+      assert.equal(await updatedHtmlRes.text(), newHtml);
+
+      const snap2 = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realLiveRepo, etag: snap1.json.etag },
+        UI_TOKEN,
+      );
+      assert.equal(snap2.status, 200);
+      assert.equal(snap2.json.unchanged, false);
+      assert.match(snap2.json.uiBuildId, /^[0-9a-f]{12}$/);
+      assert.notEqual(snap2.json.uiBuildId, snap1.json.uiBuildId);
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('Task 3 (red): coded HTTP 400 INVALID_ROUND_COMMENTS, sequential & concurrent 409 OPEN_ROUND_EXISTS', async () => {
+    const errDataDir = makeTempDir('agy-router-err-codes-data-');
+    const errRepoDir = makeTempDir('agy-router-err-codes-repo-');
+    tmpRoots.push(errDataDir, errRepoDir);
+    const realErrRepo = fs.realpathSync(errRepoDir);
+    initFixtureRepo(realErrRepo);
+
+    const errState = createStateStore(errDataDir);
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: errState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: errDataDir,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realErrRepo}`] },
+        UI_TOKEN,
+      );
+
+      // Ineligible commentIds -> 400 with code: 'INVALID_ROUND_COMMENTS'
+      const invalidRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realErrRepo,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+          commentIds: ['non-existent-id'],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(invalidRes.status, 400);
+      assert.equal(invalidRes.json.code, 'INVALID_ROUND_COMMENTS');
+      assert.ok(invalidRes.json.error);
+
+      // Concurrent quick-fix sends -> exactly one 200 and one 409 with code: 'OPEN_ROUND_EXISTS'
+      const [r1, r2] = await Promise.all([
+        postJson(
+          url,
+          '/api/review/rounds/send',
+          {
+            conversationId: CONV_ID,
+            repoRoot: realErrRepo,
+            branch: 'feat/review',
+            mode: 'quick-fix',
+          },
+          UI_TOKEN,
+        ),
+        postJson(
+          url,
+          '/api/review/rounds/send',
+          {
+            conversationId: CONV_ID,
+            repoRoot: realErrRepo,
+            branch: 'feat/review',
+            mode: 'quick-fix',
+          },
+          UI_TOKEN,
+        ),
+      ]);
+      const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+      assert.deepEqual(statuses, [200, 409]);
+      const conflict = r1.status === 409 ? r1 : r2;
+      assert.equal(conflict.json.code, 'OPEN_ROUND_EXISTS');
+
+      // Sequential send while open -> 409 with code: 'OPEN_ROUND_EXISTS'
+      const seqConflict = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realErrRepo,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(seqConflict.status, 409);
+      assert.equal(seqConflict.json.code, 'OPEN_ROUND_EXISTS');
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('Task 3 (red): orphaned child reply comments on non-diff files do not produce contextFiles entries', async () => {
+    const ctxDataDir = makeTempDir('agy-router-orphan-ctx-data-');
+    const ctxRepoDir = makeTempDir('agy-router-orphan-ctx-repo-');
+    tmpRoots.push(ctxDataDir, ctxRepoDir);
+    const realCtxRepo = fs.realpathSync(ctxRepoDir);
+    initFixtureRepo(realCtxRepo);
+
+    const ctxState = createStateStore(ctxDataDir);
+    const { repoHash, branchSlug } = env.normalizeRepoKey(realCtxRepo, 'feat/review');
+    const stateFile = path.join(ctxDataDir, 'state', repoHash, branchSlug, 'branch-state.json');
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        comments: [
+          {
+            id: 'reply-orphan-1',
+            parentId: 'missing-parent-id',
+            filePath: 'README.md',
+            lineNumber: 1,
+            side: 'additions',
+            body: 'Orphaned reply on non-diff file',
+            status: 'unresolved',
+            author: 'human',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+        rounds: [],
+        viewed: {},
+        provenance: {},
+      }),
+      'utf8',
+    );
+
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: ctxState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: ctxDataDir,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realCtxRepo}`] },
+        UI_TOKEN,
+      );
+      const snap = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realCtxRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap.status, 200);
+      assert.deepEqual(snap.json.contextFiles, []);
+    } finally {
+      router.close();
       await new Promise((resolve) => srv.close(resolve));
     }
   });

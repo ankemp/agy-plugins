@@ -737,8 +737,8 @@ describe('format helpers', () => {
     );
     expect(md).toContain('````\nconst x = ```1```;\n````');
     expect(md).toContain('## General Note\n\nPlease check');
-    expect(md).toContain('## General Comments\n\n- General note comment');
-    expect(md).toContain('## File-Level Comments\n\n### `file.ts`\n\n- File note');
+    expect(md).toContain('## General Comments\n\n- [id: c3] General note comment');
+    expect(md).toContain('## File-Level Comments\n\n### `file.ts`\n\n- [id: c4] File note');
   });
 
   it('ignores createdAt for tie-breaking and matches renderRoundMarkdown body output', () => {
@@ -868,14 +868,14 @@ describe('format helpers', () => {
     );
 
     const orderedSnippets = [
-      '- General 1',
-      '- General 2',
-      '- File 1',
-      '- File 2',
-      'Line 12 additions 1',
-      'Line 12 additions 2',
-      'Line 12 deletions',
-      'Line range 12-15',
+      '- [id: gen-1] General 1',
+      '- [id: gen-2] General 2',
+      '- [id: file-1] File 1',
+      '- [id: file-2] File 2',
+      '[id: line-add-1] Line 12 additions 1',
+      '[id: line-add-2] Line 12 additions 2',
+      '[id: line-del] Line 12 deletions',
+      '[id: line-range] Line range 12-15',
     ];
     let lastPos = -1;
     for (const snippet of orderedSnippets) {

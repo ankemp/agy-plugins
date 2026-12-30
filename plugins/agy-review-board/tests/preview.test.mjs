@@ -101,6 +101,53 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
       Array.isArray(snapshot.comments) && snapshot.comments.length >= 3,
       'expected at least 3 comments',
     );
+    const proposedDiffFinding = snapshot.comments.find(
+      (c) => !c.parentId && c.triageStatus === 'proposed' && c.filePath === 'src/theme.ts',
+    );
+    assert.ok(proposedDiffFinding, 'expected a proposed diff finding on src/theme.ts');
+    assert.ok(
+      typeof proposedDiffFinding.quote === 'string' && proposedDiffFinding.quote.length > 0,
+      'expected proposed diff finding to have populated quote',
+    );
+    assert.ok(
+      Array.isArray(proposedDiffFinding.anchor?.before) ||
+        Array.isArray(proposedDiffFinding.anchor?.after),
+      'expected proposed diff finding to have anchor context',
+    );
+
+    const proposedOutsideDiffFinding = snapshot.comments.find(
+      (c) => !c.parentId && c.triageStatus === 'proposed' && c.filePath === 'src/billing-worker.ts',
+    );
+    assert.ok(
+      proposedOutsideDiffFinding,
+      'expected a proposed outside-diff finding on src/billing-worker.ts',
+    );
+    assert.ok(
+      typeof proposedOutsideDiffFinding.quote === 'string' &&
+        proposedOutsideDiffFinding.quote.length > 0,
+      'expected proposed outside-diff finding to have populated quote',
+    );
+    assert.ok(
+      Array.isArray(snapshot.contextFiles) &&
+        snapshot.contextFiles.some(
+          (cf) => cf.path === 'src/billing-worker.ts' && cf.exists === true && !cf.isBinary,
+        ),
+      'expected snapshot.contextFiles to include src/billing-worker.ts',
+    );
+
+    const agentResolvedComment = snapshot.comments.find(
+      (c) => !c.parentId && c.resolved === true && c.resolvedBy === 'agent',
+    );
+    assert.ok(agentResolvedComment, 'expected an Agent resolved top-level comment');
+    const agentReply = snapshot.comments.find(
+      (c) => c.parentId === agentResolvedComment.id && c.author === 'agent',
+    );
+    assert.ok(agentReply, 'expected an agent reply attached to the Agent resolved comment');
+
+    assert.ok(
+      summary.proposedCommentCount >= 2,
+      'expected launcher summary proposedCommentCount >= 2',
+    );
     assert.ok(
       Array.isArray(snapshot.rounds) && snapshot.rounds.length >= 1,
       'expected at least 1 review round',

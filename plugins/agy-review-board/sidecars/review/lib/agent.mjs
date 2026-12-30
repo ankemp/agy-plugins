@@ -44,6 +44,7 @@ function buildReviewPrompt({ mode, roundId, roundMdPath, commentCount, repoRoot,
   return [
     `Read the review feedback${roundLabel} at ${roundMdPath}.`,
     `Apply minimal, targeted fixes for the ${count} ${itemLabel}${location}, run relevant verification, and commit cleanly.`,
+    'After applying and verifying each fix, call Review Board MCP reply_to_comment with a brief fix note and resolve_comment for each addressed [id: ...] from the feedback file.',
   ].join(' ');
 }
 

@@ -205,15 +205,49 @@ describe('env.mjs', () => {
   });
 
   describe('resolveDataDir', () => {
-    it('returns ANTIGRAVITY_EXECUTABLE_DATA_DIR when set, or falls back to a temp dir', () => {
-      const custom = path.join(tmpRoot, 'exec-data');
+    it('follows precedence: options.dataDir > AGY_REVIEW_BOARD_DATA_DIR > ANTIGRAVITY_EXECUTABLE_DATA_DIR > default sidecar_data path', () => {
+      const optDir = path.join(tmpRoot, 'opt-data');
+      const overrideDir = path.join(tmpRoot, 'override-data');
+      const execDir = path.join(tmpRoot, 'exec-data');
+
       assert.equal(
-        resolveDataDir({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: custom }),
-        path.resolve(custom),
+        resolveDataDir(
+          {
+            AGY_REVIEW_BOARD_DATA_DIR: overrideDir,
+            ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDir,
+          },
+          { dataDir: optDir },
+        ),
+        path.resolve(optDir),
       );
-      const fallback = resolveDataDir({});
-      assert.equal(typeof fallback, 'string');
-      assert.equal(path.isAbsolute(fallback), true);
+      assert.equal(
+        resolveDataDir({
+          AGY_REVIEW_BOARD_DATA_DIR: overrideDir,
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDir,
+        }),
+        path.resolve(overrideDir),
+      );
+      assert.equal(
+        resolveDataDir({
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDir,
+        }),
+        path.resolve(execDir),
+      );
+      assert.equal(
+        resolveDataDir({
+          AGY_REVIEW_BOARD_DATA_DIR: '',
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: `${execDir}\0bad`,
+        }),
+        path.join(
+          os.homedir(),
+          '.gemini',
+          'antigravity',
+          'sidecar_data',
+          'agy-review-board',
+          'review',
+          'data',
+        ),
+      );
     });
   });
 

@@ -6,6 +6,7 @@ import { deflateSync } from 'node:zlib';
 import { isDirectExecution, runPreviewCli } from '@agy/sidecar-server';
 
 import { createStandaloneServer } from '../sidecars/review/main.mjs';
+import { extractAnchorsForFindings } from '../sidecars/review/lib/anchor-extract.mjs';
 import { createReviewRouter } from '../sidecars/review/lib/router.mjs';
 import { createStateStore } from '../sidecars/review/lib/state.mjs';
 import { createSwarmWatcher } from '../sidecars/review/lib/swarm.mjs';
@@ -159,6 +160,26 @@ function seedSampleRepo(repoDir) {
     [
       'export function formatLegacyLabel(name: string): string {',
       '  return `[legacy] ${name}`;',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  fs.writeFileSync(
+    path.join(srcDir, 'billing-worker.ts'),
+    [
+      'export interface BillingJob {',
+      '  id: string;',
+      '  amountCents: number;',
+      '  retries: number;',
+      '}',
+      '',
+      'export async function processBillingJob(job: BillingJob): Promise<boolean> {',
+      '  if (job.retries > 3) {',
+      '    return false;',
+      '  }',
+      '  return job.amountCents > 0;',
       '}',
       '',
     ].join('\n'),
@@ -337,7 +358,7 @@ async function seedPreviewTurns({ dataDir, canonicalRepoDir }) {
   );
 }
 
-function seedPreviewState({ dataDir, canonicalRepoDir, headSha }) {
+async function seedPreviewState({ dataDir, canonicalRepoDir, headSha }) {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(
     path.join(dataDir, 'context.json'),
@@ -358,40 +379,107 @@ function seedPreviewState({ dataDir, canonicalRepoDir, headSha }) {
 
   const state = createStateStore(dataDir);
 
-  state.addComment(canonicalRepoDir, BRANCH_NAME, {
+  await state.addComment(canonicalRepoDir, BRANCH_NAME, {
     filePath: '',
     side: 'additions',
     lineNumber: 0,
     body: 'Overall token alignment looks solid; spot-check dark surface contrast.',
   });
 
-  state.addComment(canonicalRepoDir, BRANCH_NAME, {
+  await state.addComment(canonicalRepoDir, BRANCH_NAME, {
     filePath: 'src/theme.ts',
     side: 'additions',
     lineNumber: 3,
     body: 'Verify WCAG AA contrast on dark surface.',
   });
 
-  state.addComment(canonicalRepoDir, BRANCH_NAME, {
+  const agentResolvedTarget = await state.addComment(canonicalRepoDir, BRANCH_NAME, {
     filePath: 'src/tokens.ts',
     side: 'additions',
     lineNumber: 2,
-    resolved: true,
-    body: 'Confirmed 20-token alias coverage.',
+    body: 'Confirm 20-token alias coverage before merging.',
+  });
+  await state.resolveCommentByAgent(canonicalRepoDir, BRANCH_NAME, agentResolvedTarget.id, {
+    resolutionNote: 'Verified all 20 host token aliases against @agy/sidecar-ui/src/tokens.css.',
   });
 
-  state.setFileViewed(canonicalRepoDir, BRANCH_NAME, 'src/tokens.ts', {
+  const resolvedBase = await git.resolveBaseRef(canonicalRepoDir, {
+    headSha,
+    branch: BRANCH_NAME,
+    includeAvailableRefs: false,
+  });
+  const diffSummary = await git.getBranchDiffSummary(
+    canonicalRepoDir,
+    resolvedBase.baseSha,
+    'HEAD',
+    {
+      includeUncommitted: true,
+      headSha,
+      includeNumstat: false,
+      skipContentHash: true,
+    },
+  );
+  const diffFilesByPath = new Map(
+    diffSummary.files.map((f) => [f.path, { status: f.status, oldPath: f.oldPath }]),
+  );
+
+  const diffExtracted = await extractAnchorsForFindings({
+    repoRoot: canonicalRepoDir,
+    branch: BRANCH_NAME,
+    baseSha: resolvedBase.baseSha,
+    diffFilesByPath,
+    source: 'software-review',
+    findings: [
+      {
+        filePath: 'src/theme.ts',
+        lineNumber: 3,
+        side: 'additions',
+        severity: 'suggestion',
+        category: 'Contrast',
+        body: 'Fallback hex `#232326` is slightly darker than `--card`; double-check border contrast.',
+      },
+    ],
+  });
+  await state.importFindings(canonicalRepoDir, BRANCH_NAME, {
+    source: 'software-review',
+    findings: diffExtracted.map((item) => item.finding),
+  });
+
+  const outsideExtracted = await extractAnchorsForFindings({
+    repoRoot: canonicalRepoDir,
+    branch: BRANCH_NAME,
+    baseSha: resolvedBase.baseSha,
+    diffFilesByPath,
+    source: 'blast-radius',
+    findings: [
+      {
+        filePath: 'src/billing-worker.ts',
+        lineNumber: 8,
+        side: 'additions',
+        severity: 'warning',
+        category: 'Caller Risk',
+        body: 'Hardcoded retry limit (`> 3`) bypasses shared backoff policy outside the diff.',
+      },
+    ],
+  });
+  await state.importFindings(canonicalRepoDir, BRANCH_NAME, {
+    source: 'blast-radius',
+    findings: outsideExtracted.map((item) => item.finding),
+  });
+
+  await state.setFileViewed(canonicalRepoDir, BRANCH_NAME, 'src/tokens.ts', {
     shaOrHash: headSha,
     viewed: true,
   });
 
-  state.createReviewRound(canonicalRepoDir, BRANCH_NAME, {
+  await state.createReviewRound(canonicalRepoDir, BRANCH_NAME, {
     conversationId: null,
     mode: 'copy',
     preReviewSha: headSha,
     unbornHead: false,
     generalNote: 'Initial UI contract pass',
     registerOpen: false,
+    diffFilePaths: new Set(diffSummary.files.map((f) => f.path)),
   });
 
   return state;
@@ -444,7 +532,7 @@ export async function startPreview({
 
   try {
     const { headSha, canonicalRepoDir } = seedSampleRepo(repoDir);
-    const state = seedPreviewState({ dataDir, canonicalRepoDir, headSha });
+    const state = await seedPreviewState({ dataDir, canonicalRepoDir, headSha });
     await seedPreviewTurns({ dataDir, canonicalRepoDir });
 
     let boundPort = port;

@@ -96,6 +96,7 @@ async function readJsonRequestBody(req, res, url, onReady) {
  * @param {{
  *   router: {
  *     staticRoutes: Map<string, Function>,
+ *     resolveStaticRoute?: (pathname: string) => Function | undefined,
  *     postRoutes: Map<string, Function>,
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
@@ -202,14 +203,17 @@ export function attachRouterHttpHandler(
       }
 
       // 5. Static routes (GET only; authorized non-GET returns 405).
-      if (router.staticRoutes.has(pathname)) {
+      const staticHandler = router.resolveStaticRoute
+        ? router.resolveStaticRoute(pathname)
+        : router.staticRoutes.get(pathname);
+      if (staticHandler) {
         if (method !== 'GET') {
           res.writeHead(405, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Method Not Allowed' }));
           return;
         }
         try {
-          const desc = router.staticRoutes.get(pathname)();
+          const desc = staticHandler();
           sendDescriptor(res, desc, req);
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -237,6 +241,7 @@ export function attachRouterHttpHandler(
  * @param {{
  *   router: {
  *     staticRoutes: Map<string, Function>,
+ *     resolveStaticRoute?: (pathname: string) => Function | undefined,
  *     postRoutes: Map<string, Function>,
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
