@@ -1,4 +1,5 @@
-export type PivotMode = 'all' | 'wave' | 'worker' | 'provenance' | 'round';
+export type PivotMode = 'all' | 'turns' | 'wave' | 'worker';
+export type TurnCompareMode = 'turn' | 'since';
 export type DiffViewStyle = 'split' | 'unified';
 export type DiffTheme = 'light' | 'dark';
 export type CommentSide = 'additions' | 'deletions';
@@ -138,6 +139,45 @@ export interface ReviewRound {
   status: 'open' | 'awaiting_reply' | 'completed' | 'exported' | 'failed';
   exportMdPath: string;
   exportJsonPath: string;
+  turnId?: string | null;
+}
+
+export interface TurnSummary {
+  turnId: string;
+  index: number;
+  conversationId: string;
+  prompt: string;
+  startedAt: string;
+  endedAt: string;
+  terminationReason: string | null;
+  roundId: string | null;
+  changedFileCount: number;
+  hasImages: boolean;
+}
+
+export interface TurnFilesRequest {
+  conversationId?: string | null;
+  repoRoot: string;
+  branch?: string;
+  turnId: string;
+  mode: TurnCompareMode;
+}
+
+export interface TurnFilesResponse {
+  turnId: string;
+  mode: TurnCompareMode;
+  files: DiffFileSummary[];
+  totalAdditions: number;
+  totalDeletions: number;
+  isLiveRightSide: boolean;
+  expiredHead: boolean;
+}
+
+export interface PatchKeyScope {
+  headRef?: string | null;
+  includeUncommitted?: boolean;
+  turnId?: string | null;
+  turnMode?: TurnCompareMode;
 }
 
 export interface ViewedEntry {
@@ -169,6 +209,7 @@ export interface ReviewSnapshotDataResponse {
   totalDeletions: number;
   worktrees: LiveWorktreeInfo[];
   swarm: SwarmSnapshot | null;
+  turns: TurnSummary[];
   comments: ReviewComment[];
   rounds: ReviewRound[];
   openRound: ReviewRound | null;
@@ -206,9 +247,12 @@ export interface FileDiffBatchItem {
 export interface FileDiffsBatchRequest {
   conversationId?: string | null;
   repoRoot: string;
+  branch?: string;
   baseSha?: string | null;
   headRef?: string;
   includeUncommitted?: boolean;
+  turnId?: string | null;
+  turnMode?: TurnCompareMode;
   files: FileDiffBatchItem[];
 }
 
@@ -218,6 +262,7 @@ export interface FileDiffResponse {
   patch: string;
   isBinary: boolean;
   truncated: boolean;
+  notice?: 'oversized' | 'expired';
 }
 
 export interface FileDiffsBatchResponse {
@@ -230,11 +275,14 @@ export type FileBlobSide = 'old' | 'new';
 
 export interface FileBlobRequest {
   repoRoot: string;
+  branch?: string;
   worktreePath?: string;
   conversationId?: string;
   baseSha: string | null;
   headRef?: string;
   includeUncommitted?: boolean;
+  turnId?: string | null;
+  turnMode?: TurnCompareMode;
   filePath: string;
   oldPath?: string;
   status?: DiffFileSummary['status'];
@@ -365,13 +413,9 @@ export interface UpdateReviewRoundResponse {
 
 export type ScopeSelection =
   | { kind: 'all' }
+  | { kind: 'turn'; turnId: string; mode: TurnCompareMode }
   | { kind: 'wave'; waveId: string }
-  | { kind: 'worker'; workerName: string }
-  | {
-      kind: 'provenance';
-      bucket: 'plan' | 'review-followup' | 'one-off' | 'uncommitted';
-    }
-  | { kind: 'round'; roundId: string; point: RoundPoint };
+  | { kind: 'worker'; workerName: string };
 
 export function getFileSelectionKey(file: { worktreePath?: string; path: string }): string {
   return `${file.worktreePath ?? 'repo'}:${file.path}`;
@@ -380,6 +424,12 @@ export function getFileSelectionKey(file: { worktreePath?: string; path: string 
 export function getFilePatchKey(
   baseSha: string | null,
   file: { worktreePath?: string; path: string; contentHash: string },
+  scope?: PatchKeyScope,
 ): string {
-  return `${baseSha ?? 'empty'}:${file.worktreePath ?? 'repo'}:${file.path}:${file.contentHash}`;
+  if (scope?.turnId) {
+    return `turn:${scope.turnId}:${scope.turnMode ?? 'turn'}:${file.worktreePath ?? 'repo'}:${file.path}:${file.contentHash}`;
+  }
+  const head = scope?.headRef ?? 'HEAD';
+  const wt = scope?.includeUncommitted === false ? 'committed' : 'wt';
+  return `${baseSha ?? 'empty'}:${head}:${wt}:${file.worktreePath ?? 'repo'}:${file.path}:${file.contentHash}`;
 }

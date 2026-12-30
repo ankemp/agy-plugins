@@ -6,6 +6,7 @@ import {
   fetchFileDiffs,
   fetchFileImageDiff,
   fetchSnapshot,
+  fetchTurnFiles,
   initAuthFromUrl,
   openReviewStream,
   resetAuthTokenForTests,
@@ -927,5 +928,143 @@ describe('file blob & image diff client', () => {
       }),
     ).rejects.toBe(boom);
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:first-ok');
+  });
+
+  it('fetchTurnFiles sends POST /api/review/turn-files with auth token and AbortSignal', async () => {
+    const controller = new AbortController();
+    const expected = {
+      turnId: 'turn-2',
+      mode: 'since' as const,
+      files: [makeImgFile({ path: 'assets/boss-emblem.png', status: 'M' })],
+      totalAdditions: 0,
+      totalDeletions: 0,
+      isLiveRightSide: true,
+      expiredHead: false,
+    };
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(expected), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await fetchTurnFiles(
+      {
+        conversationId: 'conv-1',
+        repoRoot: '/repo',
+        branch: 'feat/turns',
+        turnId: 'turn-2',
+        mode: 'since',
+      },
+      { signal: controller.signal },
+    );
+
+    expect(res).toEqual(expected);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/turn-files');
+    expect(init.method).toBe('POST');
+    expect(init.signal).toBe(controller.signal);
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('blob-tok');
+    expect(JSON.parse(String(init.body))).toEqual({
+      conversationId: 'conv-1',
+      repoRoot: '/repo',
+      branch: 'feat/turns',
+      turnId: 'turn-2',
+      mode: 'since',
+    });
+  });
+
+  it('fetchFileDiffs forwards branch, turnId, and turnMode', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ diffs: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchFileDiffs({
+      conversationId: 'conv-1',
+      repoRoot: '/repo',
+      branch: 'feat/turns',
+      baseSha: null,
+      turnId: 'turn-3',
+      turnMode: 'turn',
+      files: [{ key: 'k-1', filePath: 'src/a.ts', status: 'M' }],
+    });
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/file-diffs');
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      repoRoot: '/repo',
+      branch: 'feat/turns',
+      baseSha: null,
+      turnId: 'turn-3',
+      turnMode: 'turn',
+    });
+  });
+
+  it('fetchFileImageDiff forwards branch/turnId/turnMode and fetches old side for turn-scoped M even when baseSha is null or EMPTY_TREE_SHA, skipping old for A', async () => {
+    let urlCounter = 0;
+    const createObjectURL = vi.fn(() => `blob:turn-img-${++urlCounter}`);
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '3' },
+        }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    for (const baseSha of [null, EMPTY_TREE_SHA]) {
+      fetchMock.mockClear();
+      const diff = await fetchFileImageDiff({
+        repoRoot: '/repo',
+        branch: 'feat/turns',
+        baseSha,
+        turnId: 'turn-2',
+        turnMode: 'turn',
+        file: makeImgFile({ status: 'M' }),
+      });
+
+      expect(diff.old.status).toBe('ok');
+      expect(diff.new.status).toBe('ok');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const bodies = fetchMock.mock.calls.map((c) =>
+        JSON.parse(String((c as [string, RequestInit])[1].body)),
+      );
+      expect(bodies.map((b) => b.side).sort()).toEqual(['new', 'old']);
+      for (const body of bodies) {
+        expect(body.branch).toBe('feat/turns');
+        expect(body.turnId).toBe('turn-2');
+        expect(body.turnMode).toBe('turn');
+      }
+      revokeImageDiffUrls(diff);
+    }
+
+    // Status A in turn scope still skips old
+    fetchMock.mockClear();
+    const added = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      branch: 'feat/turns',
+      baseSha: null,
+      turnId: 'turn-1',
+      turnMode: 'since',
+      file: makeImgFile({ status: 'A' }),
+    });
+    expect(added.old).toEqual({ status: 'missing' });
+    expect(added.new.status).toBe('ok');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const addBody = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(addBody.side).toBe('new');
+    expect(addBody.turnId).toBe('turn-1');
+    expect(addBody.turnMode).toBe('since');
+    expect(addBody.branch).toBe('feat/turns');
+    revokeImageDiffUrls(added);
   });
 });
