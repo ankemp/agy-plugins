@@ -89,10 +89,10 @@ jobs:
           RELEASE_PLUGIN: ${{ steps.meta.outputs.plugin }}
         run: |
           if [ "${RELEASE_MODE}" = "plugin" ]; then
-            pnpm --filter "${RELEASE_PLUGIN}" --if-present run typecheck
-            pnpm --filter "${RELEASE_PLUGIN}" --if-present run build
-            pnpm --filter "${RELEASE_PLUGIN}" --if-present run test
-            pnpm --filter "${RELEASE_PLUGIN}" --if-present run validate
+            pnpm --filter "${RELEASE_PLUGIN}..." --if-present run typecheck
+            pnpm --filter "${RELEASE_PLUGIN}..." --if-present run build
+            pnpm --filter "${RELEASE_PLUGIN}..." --if-present run test
+            pnpm --filter "${RELEASE_PLUGIN}..." --if-present run validate
             pnpm run validate:contrast
           else
             pnpm run check:ci
