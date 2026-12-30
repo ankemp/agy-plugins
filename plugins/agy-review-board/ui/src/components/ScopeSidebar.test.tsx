@@ -476,11 +476,19 @@ describe('ScopeSidebar accessibility & turns', () => {
     expect(container.textContent).toContain('-5');
   });
 
-  it('renders fallback label for empty or whitespace-only turn prompts', async () => {
+  it('renders fallback label for empty, whitespace-only, null, or undefined turn prompts', async () => {
     const files = [makeFile('src/a.ts')];
     const turns: TurnSummary[] = [
       makeTurn({ index: 1, turnId: 'turn-1', prompt: '', changedFileCount: 1 }),
       makeTurn({ index: 2, turnId: 'turn-2', prompt: '   \n\t  ', changedFileCount: 2 }),
+      {
+        ...makeTurn({ index: 3, turnId: 'turn-3', changedFileCount: 1 }),
+        prompt: null as unknown as string,
+      },
+      {
+        ...makeTurn({ index: 4, turnId: 'turn-4', changedFileCount: 1 }),
+        prompt: undefined as unknown as string,
+      },
     ];
 
     await act(async () => {
@@ -499,6 +507,6 @@ describe('ScopeSidebar accessibility & turns', () => {
     });
 
     const matches = container.textContent?.match(/\(Automated \/ subagent turn\)/g) ?? [];
-    expect(matches).toHaveLength(2);
+    expect(matches).toHaveLength(4);
   });
 });

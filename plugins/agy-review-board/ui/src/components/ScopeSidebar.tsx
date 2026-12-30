@@ -15,7 +15,7 @@ import {
   type ScopeSelection,
 } from '../api/types';
 import { formatAutoCollapseLabel, shouldAutoCollapse } from '../lib/autoCollapse';
-import { statusBadgeKey } from '../lib/format';
+import { formatTurnPrompt, statusBadgeKey } from '../lib/format';
 import { isPreviewableRasterFile } from '../lib/imageFiles';
 import {
   buildWaveGroups,
@@ -553,9 +553,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                         </>
                       }
                       subtitle={
-                        <span className={styles.turnPrompt}>
-                          {turn.prompt.trim() || '(Automated / subagent turn)'}
-                        </span>
+                        <span className={styles.turnPrompt}>{formatTurnPrompt(turn.prompt)}</span>
                       }
                       meta={
                         <>

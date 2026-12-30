@@ -47,7 +47,7 @@ import {
   shouldUseLazyLoading,
   type AutoCollapseReason,
 } from '../lib/autoCollapse';
-import { getErrorMessage, statusBadgeKey } from '../lib/format';
+import { formatTurnPrompt, getErrorMessage, statusBadgeKey } from '../lib/format';
 import { isPreviewableRasterFile, isToggleableSvgFile } from '../lib/imageFiles';
 import { buildBaseDiffOptions } from '../lib/pierreConfig';
 import { CommentItem } from './CommentItem';
@@ -1540,7 +1540,7 @@ export function DiffWorkspace({
 
           <div className={styles.panelBody}>
             <pre className={styles.turnPromptPre}>
-              {activeTurn.turn.prompt.trim() || '(Automated / subagent turn)'}
+              {formatTurnPrompt(activeTurn.turn.prompt, { preserveWhitespace: true })}
             </pre>
 
             {activeTurn.loading ? (

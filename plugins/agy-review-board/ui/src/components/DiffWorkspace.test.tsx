@@ -2157,6 +2157,102 @@ describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
     expect(turnHeader.textContent).toContain('-4');
   });
 
+  it('renders fallback label inside pre for empty, whitespace-only, or null activeTurn prompts', async () => {
+    const prompts = ['', '  \n\t ', null as unknown as string];
+    for (const prompt of prompts) {
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            baseSha="base123"
+            files={[]}
+            patchesByKey={{}}
+            loadingKeys={new Set()}
+            onRequestPatch={vi.fn()}
+            viewStyle="split"
+            theme="light"
+            comments={[]}
+            viewedMap={{}}
+            onToggleViewed={vi.fn()}
+            onAddComment={vi.fn()}
+            onUpdateComment={vi.fn()}
+            onDeleteComment={vi.fn()}
+            activeFileKey={null}
+            activeBrief={null}
+            activeTurn={{
+              turn: {
+                turnId: 'turn-1',
+                index: 1,
+                conversationId: 'c1',
+                prompt,
+                startedAt: '2026-12-29T10:00:00Z',
+                endedAt: '2026-12-29T10:01:00Z',
+                terminationReason: 'NO_TOOL_CALL',
+                roundId: null,
+                changedFileCount: 0,
+                hasImages: false,
+              },
+              mode: 'turn',
+              onChangeMode: vi.fn(),
+              onSwitchToAll: vi.fn(),
+            }}
+            contributingCommits={[]}
+            onJumpToPlan={vi.fn()}
+          />,
+        );
+      });
+
+      const pre = container.querySelector('pre');
+      expect(pre?.textContent).toBe('(Automated / subagent turn)');
+    }
+  });
+
+  it('preserves exact leading indentation inside pre for activeTurn prompts', async () => {
+    const indentedPrompt = '  indented first line\n    second line';
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="base123"
+          files={[]}
+          patchesByKey={{}}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          activeTurn={{
+            turn: {
+              turnId: 'turn-1',
+              index: 1,
+              conversationId: 'c1',
+              prompt: indentedPrompt,
+              startedAt: '2026-12-29T10:00:00Z',
+              endedAt: '2026-12-29T10:01:00Z',
+              terminationReason: 'NO_TOOL_CALL',
+              roundId: null,
+              changedFileCount: 0,
+              hasImages: false,
+            },
+            mode: 'turn',
+            onChangeMode: vi.fn(),
+            onSwitchToAll: vi.fn(),
+          }}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+        />,
+      );
+    });
+
+    const pre = container.querySelector('pre');
+    expect(pre?.textContent).toBe(indentedPrompt);
+  });
+
   it('cancels pending IntersectionObserver rAF batch on scopeKey change so stale-scope files are not requested', async () => {
     vi.useFakeTimers();
     const originalIO = globalThis.IntersectionObserver;

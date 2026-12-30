@@ -6547,6 +6547,91 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
     }
   });
 
+  test('Task 3: snapshot coerces null and missing turn.prompt values to empty string', async () => {
+    const turnDataDir = makeTempDir('agy-router-nullprompt-data-');
+    const turnRepoDir = makeTempDir('agy-router-nullprompt-repo-');
+    tmpRoots.push(turnDataDir, turnRepoDir);
+    const realTurnRepo = fs.realpathSync(turnRepoDir);
+    initFixtureRepo(realTurnRepo);
+
+    const cap = await captureRepoState(realTurnRepo, turnDataDir);
+    const stateDir = getBranchStateDir(turnDataDir, realTurnRepo, cap.branch);
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(stateDir, 'turns.json'),
+      JSON.stringify({
+        version: 1,
+        repoRoot: realTurnRepo,
+        branch: cap.branch,
+        turns: [
+          {
+            turnId: 'turn-null',
+            index: 1,
+            conversationId: CONV_ID,
+            prompt: null,
+            startedAt: '2026-12-29T19:00:00Z',
+            endedAt: '2026-12-29T19:01:00Z',
+            terminationReason: 'NO_TOOL_CALL',
+            roundId: null,
+            files: [],
+          },
+          {
+            turnId: 'turn-missing',
+            index: 2,
+            conversationId: CONV_ID,
+            startedAt: '2026-12-29T19:02:00Z',
+            endedAt: '2026-12-29T19:03:00Z',
+            terminationReason: 'NO_TOOL_CALL',
+            roundId: null,
+            files: [],
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const swarm = createSwarmWatcher({ appDataDir });
+    const stateStore = createStateStore(turnDataDir);
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm,
+      state: stateStore,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: turnDataDir,
+    });
+    const srv = await createStandaloneServer({
+      router,
+      uiToken: UI_TOKEN,
+      port: 0,
+    });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realTurnRepo}`] },
+        UI_TOKEN,
+      );
+      const snap = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realTurnRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap.status, 200);
+      assert.equal(snap.json.turns.length, 2);
+      assert.equal(snap.json.turns[0].prompt, '');
+      assert.equal(snap.json.turns[1].prompt, '');
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
   test('Task 6: /api/review/turn-files returns reconciled turn/since files, expiredHead, 400 and 404', async () => {
     const turnDataDir = makeTempDir('agy-router-turnfiles-data-');
     const turnRepoDir = makeTempDir('agy-router-turnfiles-repo-');
