@@ -272,77 +272,68 @@ export function createStateStore(dataDir) {
     return structuredClone(list);
   }
 
-  function markMatchingOpenRoundAwaitingReply(
-    openRounds,
-    { conversationId, repoHash, branchSlug, roundId },
-  ) {
-    let changed = false;
-
-    if (typeof conversationId === 'string' && conversationId.length > 0) {
-      const entry = openRounds[conversationId];
-      if (
-        entry &&
+  function isMatchingOpenRound(entry, { repoHash, branchSlug, roundId }) {
+    return Boolean(
+      entry &&
         entry.repoHash === repoHash &&
         entry.branchSlug === branchSlug &&
-        entry.roundId === roundId
-      ) {
-        if (entry.status !== 'awaiting_reply') {
-          entry.status = 'awaiting_reply';
-          changed = true;
-        }
-        return changed;
-      }
-    }
-
-    for (const entry of Object.values(openRounds)) {
-      if (
-        entry &&
-        entry.repoHash === repoHash &&
-        entry.branchSlug === branchSlug &&
-        entry.roundId === roundId
-      ) {
-        if (entry.status !== 'awaiting_reply') {
-          entry.status = 'awaiting_reply';
-          changed = true;
-        }
-      }
-    }
-
-    return changed;
+        entry.roundId === roundId,
+    );
   }
 
-  function removeMatchingOpenRounds(openRounds, { conversationId, repoHash, branchSlug, roundId }) {
-    let changed = false;
-    let matchedConversationId = null;
-
+  function forEachMatchingOpenRound(
+    openRounds,
+    { conversationId, repoHash, branchSlug, roundId },
+    visitor,
+    { stopAfterDirectMatch = false } = {},
+  ) {
+    const criteria = { repoHash, branchSlug, roundId };
     if (typeof conversationId === 'string' && conversationId.length > 0) {
       const entry = openRounds[conversationId];
-      if (
-        entry &&
-        entry.repoHash === repoHash &&
-        entry.branchSlug === branchSlug &&
-        entry.roundId === roundId
-      ) {
-        delete openRounds[conversationId];
-        changed = true;
-        matchedConversationId = conversationId;
+      if (isMatchingOpenRound(entry, criteria)) {
+        visitor(conversationId, entry);
+        if (stopAfterDirectMatch) {
+          return;
+        }
       }
     }
 
     for (const [key, entry] of Object.entries(openRounds)) {
-      if (
-        entry &&
-        entry.repoHash === repoHash &&
-        entry.branchSlug === branchSlug &&
-        entry.roundId === roundId
-      ) {
-        delete openRounds[key];
-        changed = true;
-        if (!matchedConversationId) {
-          matchedConversationId = key;
-        }
+      if (isMatchingOpenRound(entry, criteria)) {
+        visitor(key, entry);
       }
     }
+  }
+
+  function markMatchingOpenRoundAwaitingReply(openRounds, match) {
+    let changed = false;
+
+    forEachMatchingOpenRound(
+      openRounds,
+      match,
+      (_key, entry) => {
+        if (entry.status !== 'awaiting_reply') {
+          entry.status = 'awaiting_reply';
+          changed = true;
+        }
+      },
+      { stopAfterDirectMatch: true },
+    );
+
+    return changed;
+  }
+
+  function removeMatchingOpenRounds(openRounds, match) {
+    let changed = false;
+    let matchedConversationId = null;
+
+    forEachMatchingOpenRound(openRounds, match, (key) => {
+      delete openRounds[key];
+      changed = true;
+      if (!matchedConversationId) {
+        matchedConversationId = key;
+      }
+    });
 
     return { changed, matchedConversationId };
   }

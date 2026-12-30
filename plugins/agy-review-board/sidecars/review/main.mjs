@@ -324,6 +324,19 @@ async function startMain() {
   const state = createStateStore(dataDir);
   const launcherDir = path.join(__dirname, 'launcher');
   const distDir = path.join(__dirname, 'dist');
+  const buildReviewRouter = ({ agent, getPort, uiToken }) =>
+    createReviewRouter({
+      env,
+      git,
+      swarm,
+      state,
+      agent,
+      getPort,
+      uiToken,
+      launcherDir,
+      distDir,
+      dataDir,
+    });
 
   const hasSidecarEnv = hasHostSidecarEnv(process.env);
 
@@ -339,17 +352,10 @@ async function startMain() {
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
     let boundPort = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
 
-    const router = createReviewRouter({
-      env,
-      git,
-      swarm,
-      state,
+    const router = buildReviewRouter({
       agent,
       getPort: () => boundPort,
       uiToken,
-      launcherDir,
-      distDir,
-      dataDir,
     });
 
     const server = await app.run();
@@ -373,17 +379,10 @@ async function startMain() {
   const agent = createAgentClient({ fallbackProjectId: process.env.ANTIGRAVITY_PROJECT_ID || '' });
   let boundPort = port;
 
-  const router = createReviewRouter({
-    env,
-    git,
-    swarm,
-    state,
+  const router = buildReviewRouter({
     agent,
     getPort: () => boundPort,
     uiToken,
-    launcherDir,
-    distDir,
-    dataDir,
   });
 
   const server = await createStandaloneServer({ router, uiToken, port });
