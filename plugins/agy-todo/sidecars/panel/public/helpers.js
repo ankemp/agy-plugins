@@ -24,26 +24,6 @@
     resolveTodoLaneId,
   } = boardSchema;
 
-  const HTML_ESCAPE_MAP = {
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  };
-
-  /**
-   * Escapes HTML special characters to neutralize markup/attribute injection.
-   * @param {unknown} value
-   * @returns {string}
-   */
-  function escapeHtml(value) {
-    if (value === null || value === undefined) {
-      return '';
-    }
-    return String(value).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
-  }
-
   /**
    * Splits todos into open and done arrays while preserving relative order.
    * @param {Array<{ done?: boolean }>} todos
@@ -789,7 +769,6 @@
   }
 
   return {
-    escapeHtml,
     partitionTodos,
     DEFAULT_BOARD_LANES,
     getEffectiveBoard,

@@ -1938,7 +1938,7 @@
       };
     }
 
-    function renderBoardTrack(board, lanes, grouped, helpers) {
+    function renderBoardTrack(lanes, grouped, helpers) {
       if (!boardEl || !doc) {
         return;
       }
@@ -2098,7 +2098,7 @@
 
       renderJumpPills(lanes, grouped);
       renderDrawer(lanes);
-      renderBoardTrack(board, lanes, grouped, h);
+      renderBoardTrack(lanes, grouped, h);
     }
 
     function render(scratchpad) {
