@@ -135,7 +135,16 @@ function normalizeBranchState(raw, repoRoot, branch) {
       raw.provenance && typeof raw.provenance === 'object' && !Array.isArray(raw.provenance)
         ? { ...raw.provenance }
         : {},
-    rounds: Array.isArray(raw.rounds) ? [...raw.rounds] : [],
+    rounds: Array.isArray(raw.rounds)
+      ? raw.rounds.map((r) =>
+          r && typeof r === 'object'
+            ? {
+                ...r,
+                turnId: typeof r.turnId === 'string' && r.turnId.length > 0 ? r.turnId : null,
+              }
+            : r,
+        )
+      : [],
     comments: Array.isArray(raw.comments) ? [...raw.comments] : [],
     viewed:
       raw.viewed && typeof raw.viewed === 'object' && !Array.isArray(raw.viewed)
@@ -388,7 +397,10 @@ export function createStateStore(dataDir) {
       }
 
       const reportedShas = normalizeShaList(result.reportedShas);
-      if (result.outcome === 'awaiting_reply' || reportedShas.length === 0) {
+      const shouldComplete =
+        result.outcome === 'completed' ||
+        (result.outcome !== 'awaiting_reply' && reportedShas.length > 0);
+      if (!shouldComplete) {
         if (round.status !== 'awaiting_reply') {
           round.status = 'awaiting_reply';
           stateChanged = true;
@@ -417,6 +429,10 @@ export function createStateStore(dataDir) {
       round.reportedShas = reportedShas;
       round.postReviewSha = postReviewSha;
       round.status = 'completed';
+      round.turnId =
+        typeof result.turnId === 'string' && result.turnId.length > 0
+          ? result.turnId
+          : (round.turnId ?? null);
 
       const removed = removeMatchingOpenRounds(openRounds, {
         conversationId: typeof result.conversationId === 'string' ? result.conversationId : null,
@@ -499,7 +515,7 @@ export function createStateStore(dataDir) {
       pendingFiles.length > 0
         ? pendingFiles.map((f) => `${f.name}:${statSignature(f.fullPath)}`).join(',')
         : 'none';
-    return `state:${statSignature(paths.statePath)}|open:${statSignature(openRoundsPath)}|results:${pendingSig}`;
+    return `state:${statSignature(paths.statePath)}|open:${statSignature(openRoundsPath)}|results:${pendingSig}|turns:${statSignature(path.join(paths.stateDir, 'turns.json'))}`;
   }
 
   function saveBaseRefOverride(repoRoot, branch, baseRef) {
@@ -712,6 +728,7 @@ export function createStateStore(dataDir) {
         postReviewSha: null,
         reportedShas: [],
         status,
+        turnId: null,
         exportMdPath,
         exportJsonPath,
       };
