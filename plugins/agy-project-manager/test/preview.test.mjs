@@ -556,6 +556,56 @@ describe('agy-project-manager preview RPC handler', () => {
       initial.summary.archivedConversationCount - purged.result.structuredContent.deletedCount,
     );
   });
+
+  it('returns identical cruft counts from app_get_state and app_get_cruft_details', () => {
+    const rpc = createPreviewRpcHandler(createPreviewFixtureState());
+
+    const stateBefore = rpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'app_get_state', arguments: {} },
+    }).result.structuredContent;
+    const cruftBefore = rpc({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'app_get_cruft_details', arguments: {} },
+    }).result.structuredContent;
+
+    assert.deepEqual(stateBefore.cruft.counts, cruftBefore.counts);
+    assert.equal(stateBefore.cruft.counts.total, stateBefore.summary.cruftCount);
+
+    rpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'app_cleanup_cruft',
+        arguments: {
+          backupPaths: [cruftBefore.backupFiles[0].path],
+          emptyDirPaths: [],
+        },
+      },
+    });
+
+    const stateAfter = rpc({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'app_get_state', arguments: {} },
+    }).result.structuredContent;
+    const cruftAfter = rpc({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'app_get_cruft_details', arguments: {} },
+    }).result.structuredContent;
+
+    assert.deepEqual(stateAfter.cruft.counts, cruftAfter.counts);
+    assert.equal(stateAfter.cruft.counts.backupFiles, cruftBefore.counts.backupFiles - 1);
+    assert.equal(stateAfter.cruft.counts.total, cruftBefore.counts.total - 1);
+  });
 });
 
 describe('agy-project-manager preview HTTP server', () => {
