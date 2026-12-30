@@ -34,6 +34,10 @@ export async function build() {
       external: ['sidecar_sdk'],
     }),
     bundleNodeEntry({
+      entryPoint: path.join(pluginRoot, 'hooks/record-turn-start.mjs'),
+      outfile: path.join(outDir, 'hooks/record-turn-start.mjs'),
+    }),
+    bundleNodeEntry({
       entryPoint: path.join(pluginRoot, 'hooks/record-round.mjs'),
       outfile: path.join(outDir, 'hooks/record-round.mjs'),
     }),
