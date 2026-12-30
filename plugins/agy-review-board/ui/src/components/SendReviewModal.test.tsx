@@ -391,7 +391,7 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('ReclassifyRoundModal handles awaiting_reply close flow, completed reclassify flow, and double-submit guard', async () => {
+  it('ReclassifyRoundModal handles awaiting_reply close flow, 0-commit close, and double-submit guard', async () => {
     const preSha = '1111111111111111111111111111111111111111';
     const fixSha = '2222222222222222222222222222222222222222';
     const completedSha = '3333333333333333333333333333333333333333';
@@ -401,14 +401,6 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
       index: 2,
       status: 'awaiting_reply',
       preReviewSha: preSha,
-    });
-    const completedRound = makeRound({
-      roundId: 'round-1',
-      index: 1,
-      status: 'completed',
-      preReviewSha: preSha,
-      postReviewSha: completedSha,
-      reportedShas: [completedSha],
     });
     const commits = [
       makeCommit(preSha, 'Initial'),
@@ -431,7 +423,6 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
           open
           onClose={onClose}
           openRound={awaitingRound}
-          rounds={[completedRound, awaitingRound]}
           commits={commits}
           onCloseOrReclassify={onCloseOrReclassify}
         />,
@@ -439,6 +430,7 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     });
 
     expect(container.textContent).toContain('Awaiting reply');
+    expect(container.querySelector('[role="tablist"]')).toBeNull();
     const closeBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
       (btn) => btn.textContent?.trim() === 'Close Round',
     );
@@ -462,36 +454,38 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    // Switch to reclassify tab when only completed rounds exist.
-    const onReclassify = vi.fn().mockResolvedValue(undefined);
+    // Closing an open round with 0 commits passes keepShas: [] cleanly.
+    const onCloseEmpty = vi.fn().mockResolvedValue(undefined);
     await act(async () => {
       root.render(
         <ReclassifyRoundModal
           open
           onClose={vi.fn()}
-          openRound={null}
-          rounds={[completedRound]}
-          commits={commits}
-          onCloseOrReclassify={onReclassify}
+          openRound={makeRound({
+            roundId: 'round-3',
+            index: 3,
+            status: 'open',
+            preReviewSha: preSha,
+          })}
+          commits={[makeCommit(preSha, 'Initial')]}
+          onCloseOrReclassify={onCloseEmpty}
         />,
       );
     });
 
-    const applyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Apply Reclassification',
-    );
-    expect(applyBtn).toBeDefined();
+    const closeEmptyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Close Round',
+    )!;
     await act(async () => {
-      applyBtn!.click();
+      closeEmptyBtn.click();
     });
 
-    expect(onReclassify).toHaveBeenCalledTimes(1);
-    expect(onReclassify).toHaveBeenCalledWith({
-      roundId: 'round-1',
-      action: 'reclassify',
-      keepShas: [completedSha],
-      reclassifyKind: 'one-off',
-      postReviewSha: completedSha,
+    expect(onCloseEmpty).toHaveBeenCalledTimes(1);
+    expect(onCloseEmpty).toHaveBeenCalledWith({
+      roundId: 'round-3',
+      action: 'close',
+      keepShas: [],
+      postReviewSha: preSha,
     });
   });
 
@@ -654,7 +648,7 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     trigger.remove();
   });
 
-  it('supports focus trap/restore, labeled roving tablist, and role=alert in ReclassifyRoundModal', async () => {
+  it('supports focus trap/restore and role=alert in close-only ReclassifyRoundModal', async () => {
     const trigger = document.createElement('button');
     trigger.textContent = 'Close Round';
     document.body.appendChild(trigger);
@@ -668,14 +662,6 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
       status: 'open',
       preReviewSha: preSha,
     });
-    const completedRound = makeRound({
-      roundId: 'round-1',
-      index: 1,
-      status: 'completed',
-      preReviewSha: preSha,
-      postReviewSha: completedSha,
-      reportedShas: [completedSha],
-    });
     const onCloseOrReclassify = vi.fn().mockRejectedValueOnce(new Error('Round update failed'));
 
     await act(async () => {
@@ -684,32 +670,13 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
           open
           onClose={vi.fn()}
           openRound={openRound}
-          rounds={[completedRound, openRound]}
           commits={[makeCommit(preSha, 'Base'), makeCommit(completedSha, 'Fix')]}
           onCloseOrReclassify={onCloseOrReclassify}
         />,
       );
     });
 
-    const tablist = container.querySelector('[role="tablist"]');
-    expect(tablist?.getAttribute('aria-label')).toBeTruthy();
-
-    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-    expect(tabs).toHaveLength(2);
-    expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1]);
-
-    tabs[0].focus();
-    await act(async () => {
-      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-    });
-    expect(document.activeElement).toBe(tabs[1]);
-    expect(tabs.map((t) => t.tabIndex)).toEqual([-1, 0]);
-
-    await act(async () => {
-      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
-    });
-    expect(document.activeElement).toBe(tabs[0]);
-    expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1]);
+    expect(container.querySelector('[role="tablist"]')).toBeNull();
 
     // Trigger error to verify role="alert".
     const submitBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
@@ -727,7 +694,6 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
           open={false}
           onClose={vi.fn()}
           openRound={openRound}
-          rounds={[completedRound, openRound]}
           commits={[]}
           onCloseOrReclassify={onCloseOrReclassify}
         />,
@@ -796,35 +762,19 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     expect(allLabels[2].textContent).toContain('[round-1]');
   });
 
-  it('omits empty author span for synthetic commits outside the base range in ReclassifyRoundModal', async () => {
-    const missingSha = '9999999999999999999999999999999999999999';
-    const completedRound = makeRound({
-      roundId: 'round-1',
-      index: 1,
-      status: 'completed',
-      postReviewSha: missingSha,
-      reportedShas: [missingSha],
-    });
-
+  it('renders empty message when no open round exists in ReclassifyRoundModal', async () => {
     await act(async () => {
       root.render(
         <ReclassifyRoundModal
           open
           onClose={vi.fn()}
           openRound={null}
-          rounds={[completedRound]}
           commits={[]}
           onCloseOrReclassify={vi.fn()}
         />,
       );
     });
 
-    const commitLabels = Array.from(container.querySelectorAll<HTMLLabelElement>('label')).filter(
-      (label) => label.querySelector('input[type="checkbox"]') !== null,
-    );
-    expect(commitLabels).toHaveLength(1);
-    expect(commitLabels[0].textContent).toContain('9999999');
-    expect(commitLabels[0].textContent).toContain('(commit outside current base range)');
-    expect(commitLabels[0].querySelectorAll('span')).toHaveLength(0);
+    expect(container.textContent).toContain('No open review round to close.');
   });
 });
