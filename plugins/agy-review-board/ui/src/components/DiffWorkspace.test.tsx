@@ -6,11 +6,14 @@ import {
   getFileSelectionKey,
   type DiffFileSummary,
   type FileImageDiffState,
+  type PatchKeyScope,
   type ReviewComment,
+  type ReviewRound,
+  type TurnSummary,
 } from '../api/types';
 import * as formatLib from '../lib/format';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
-import { DiffWorkspace, normalizeSelectedLineRange } from './DiffWorkspace';
+import { DiffWorkspace, normalizeSelectedLineRange, type ActiveTurnInfo } from './DiffWorkspace';
 
 const fileDiffRenderSpy = vi.fn();
 const parsePatchFilesSpy = vi.fn();
@@ -1626,5 +1629,449 @@ describe('DiffWorkspace image preview & SVG toggle', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let observerInstances: Array<{
+    callback: IntersectionObserverCallback;
+    options?: IntersectionObserverInit;
+    observed: Element[];
+    disconnect: ReturnType<typeof vi.fn>;
+  }>;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    fileDiffRenderSpy.mockClear();
+    observerInstances = [];
+
+    class MockIntersectionObserver {
+      callback: IntersectionObserverCallback;
+      options?: IntersectionObserverInit;
+      observed: Element[] = [];
+      disconnect = vi.fn();
+
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.callback = callback;
+        this.options = options;
+        observerInstances.push(this);
+      }
+
+      observe(el: Element) {
+        this.observed.push(el);
+      }
+
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+    }
+
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function makeTurn(overrides: Partial<TurnSummary> = {}): TurnSummary {
+    return {
+      turnId: 'turn-3',
+      index: 3,
+      conversationId: 'conv-1',
+      prompt: 'Fix the header spacing\nand keep it subtle',
+      startedAt: '2026-12-23T19:00:00Z',
+      endedAt: '2026-12-23T19:01:00Z',
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: 'round-1',
+      changedFileCount: 1,
+      hasImages: false,
+      ...overrides,
+    };
+  }
+
+  function makeRound(overrides: Partial<ReviewRound> = {}): ReviewRound {
+    return {
+      id: 'round-1',
+      index: 1,
+      mode: 'open',
+      status: 'completed',
+      createdAt: '2026-12-23T18:55:00Z',
+      completedAt: '2026-12-23T19:01:00Z',
+      preReviewSha: 'abc123',
+      postReviewSha: 'def456',
+      commentIds: [],
+      generalNote: '',
+      reportedShas: [],
+      markdownPreview: '',
+      ...overrides,
+    };
+  }
+
+  it('renders Turn Prompt Header with verbatim prompt, Review #1 pill, expiredHead banner, and fires onChangeMode', async () => {
+    const onChangeMode = vi.fn();
+    const onSwitchToAll = vi.fn();
+    const activeTurn: ActiveTurnInfo = {
+      turn: makeTurn(),
+      mode: 'turn',
+      onChangeMode,
+      onSwitchToAll,
+      linkedRound: makeRound(),
+      expiredHead: true,
+    };
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="abc123"
+          files={[makeFile('src/header.css')]}
+          patchesByKey={{}}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+          activeTurn={activeTurn}
+          canComment={false}
+        />,
+      );
+    });
+
+    const section = container.querySelector('section[aria-label="Turn details"]');
+    expect(section).not.toBeNull();
+    expect(section?.textContent).toContain('#3');
+    expect(section?.textContent).toContain('Review #1');
+    expect(section?.textContent).toContain('Fix the header spacing\nand keep it subtle');
+    expect(section?.textContent).toContain('pruned by git gc');
+
+    const buttons = Array.from(section!.querySelectorAll<HTMLButtonElement>('button'));
+    const thisTurnBtn = buttons.find((b) => b.textContent?.trim() === 'This turn');
+    const sinceBtn = buttons.find((b) => b.textContent?.includes('Since #3'));
+    expect(thisTurnBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(sinceBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      sinceBtn?.click();
+    });
+    expect(onChangeMode).toHaveBeenCalledWith('since');
+  });
+
+  it('hides commenting controls, keeps scrollRoot observer active, and shows Switch to All when canComment is false', async () => {
+    const file = makeFile('src/app.ts');
+    const patchKeyScope: PatchKeyScope = { turnId: 'turn-3', turnMode: 'turn' };
+    const patchKey = getFilePatchKey('abc123', file, patchKeyScope);
+    const patch = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1 +1 @@',
+      '-const x = 1;',
+      '+const x = 2;',
+    ].join('\n');
+    const liveComments = [
+      makeComment('g-1', '', { lineNumber: 0, body: 'General note' }),
+      makeComment('l-1', 'src/app.ts', { lineNumber: 1, quote: 'const x = 2;', body: 'Live note' }),
+      makeComment('o-1', 'src/app.ts', {
+        lineNumber: 99,
+        quote: 'missing line',
+        body: 'Orphaned note',
+      }),
+    ];
+    const onSwitchToAll = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="abc123"
+          files={[file]}
+          patchesByKey={{
+            [patchKey]: {
+              path: file.path,
+              worktreePath: null,
+              patch,
+              isBinary: false,
+              truncated: false,
+            },
+          }}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={liveComments}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+          activeTurn={{
+            turn: makeTurn({ roundId: null }),
+            mode: 'turn',
+            onChangeMode: vi.fn(),
+            onSwitchToAll,
+          }}
+          canComment={false}
+          patchKeyScope={patchKeyScope}
+        />,
+      );
+    });
+
+    // General Review Comments panel hidden
+    expect(container.querySelector('section[aria-label="General review comments"]')).toBeNull();
+    // Comment on File & Viewed hidden
+    expect(container.textContent).not.toContain('Comment on File');
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+    // Live comments and orphan banners not leaked into historical turn
+    expect(container.textContent).not.toContain('Live note');
+    expect(container.textContent).not.toContain('Orphaned note');
+    expect(container.textContent).not.toContain('orphaned / modified');
+
+    // Line selection disabled
+    const lastRender = fileDiffRenderSpy.mock.calls[
+      fileDiffRenderSpy.mock.calls.length - 1
+    ]?.[0] as {
+      options?: { enableLineSelection?: boolean };
+    };
+    expect(lastRender?.options?.enableLineSelection).toBe(false);
+
+    // Switch to All button works
+    const switchBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('Switch to All to comment'),
+    );
+    expect(switchBtn).toBeDefined();
+    await act(async () => {
+      switchBtn!.click();
+    });
+    expect(onSwitchToAll).toHaveBeenCalledTimes(1);
+
+    // Scroll root observer is still attached even with General Review Comments hidden
+    const cardObservers = observerInstances.filter(
+      (inst) => inst.options?.rootMargin === '300px 0px',
+    );
+    expect(cardObservers.length).toBe(1);
+    expect(cardObservers[0].options?.root).toBeInstanceOf(Element);
+  });
+
+  it('re-renders memoized FileDiffCard and restores commenting controls when canComment toggles false -> true', async () => {
+    const file = makeFile('src/toggle.ts');
+    const patchKeyScope: PatchKeyScope = { turnId: 'turn-3', turnMode: 'turn' };
+    const patchKey = getFilePatchKey('abc123', file, patchKeyScope);
+    const patch = [
+      'diff --git a/src/toggle.ts b/src/toggle.ts',
+      '--- a/src/toggle.ts',
+      '+++ b/src/toggle.ts',
+      '@@ -1 +1 @@',
+      '-const a = 0;',
+      '+const a = 1;',
+    ].join('\n');
+
+    const baseProps = {
+      baseSha: 'abc123',
+      files: [file],
+      patchesByKey: {
+        [patchKey]: {
+          path: file.path,
+          worktreePath: null,
+          patch,
+          isBinary: false,
+          truncated: false,
+        },
+      },
+      loadingKeys: new Set<string>(),
+      onRequestPatch: vi.fn(),
+      viewStyle: 'split' as const,
+      theme: 'light' as const,
+      comments: [] as ReviewComment[],
+      viewedMap: {},
+      onToggleViewed: vi.fn(),
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+      activeFileKey: null,
+      activeBrief: null,
+      contributingCommits: [],
+      onJumpToPlan: vi.fn(),
+      patchKeyScope,
+    };
+
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} canComment={false} />);
+    });
+    expect(container.textContent).not.toContain('Comment on File');
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+    const firstRender = fileDiffRenderSpy.mock.calls[
+      fileDiffRenderSpy.mock.calls.length - 1
+    ]?.[0] as {
+      options?: { enableLineSelection?: boolean };
+    };
+    expect(firstRender?.options?.enableLineSelection).toBe(false);
+
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} canComment={true} />);
+    });
+    expect(container.querySelector('section[aria-label="General review comments"]')).not.toBeNull();
+    expect(container.textContent).toContain('Comment on File');
+    expect(container.querySelector('input[type="checkbox"]')).not.toBeNull();
+    const secondRender = fileDiffRenderSpy.mock.calls[
+      fileDiffRenderSpy.mock.calls.length - 1
+    ]?.[0] as {
+      options?: { enableLineSelection?: boolean };
+    };
+    expect(secondRender?.options?.enableLineSelection).toBe(true);
+  });
+
+  it('uses scoped patchKeyScope keys and renders oversized/expired notices before empty patch check', async () => {
+    const file = makeFile('src/scoped.ts');
+    const allKey = getFilePatchKey('abc123', file);
+    const turnScope: PatchKeyScope = { turnId: 'turn-3', turnMode: 'turn' };
+    const turnKey = getFilePatchKey('abc123', file, turnScope);
+    const turnPatch = [
+      'diff --git a/src/scoped.ts b/src/scoped.ts',
+      '--- a/src/scoped.ts',
+      '+++ b/src/scoped.ts',
+      '@@ -1 +1 @@',
+      '-const scope = "old";',
+      '+const scope = "turn";',
+    ].join('\n');
+
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="abc123"
+          files={[file]}
+          patchesByKey={{
+            [allKey]: {
+              path: file.path,
+              worktreePath: null,
+              patch: '',
+              isBinary: false,
+              truncated: false,
+            },
+            [turnKey]: {
+              path: file.path,
+              worktreePath: null,
+              patch: turnPatch,
+              isBinary: false,
+              truncated: false,
+            },
+          }}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+          patchKeyScope={turnScope}
+        />,
+      );
+    });
+
+    const rendered = fileDiffRenderSpy.mock.calls[0]?.[0] as {
+      fileDiff: { cacheKey?: string };
+    };
+    expect(rendered.fileDiff.cacheKey).toContain(turnKey);
+
+    // Oversized notice with empty patch
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="abc123"
+          files={[file]}
+          patchesByKey={{
+            [turnKey]: {
+              path: file.path,
+              worktreePath: null,
+              patch: '',
+              isBinary: false,
+              truncated: true,
+              notice: 'oversized',
+            },
+          }}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+          patchKeyScope={turnScope}
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain('No textual changes to display.');
+    expect(container.textContent?.toLowerCase()).toContain('size limit');
+
+    // Expired notice with empty patch
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="abc123"
+          files={[file]}
+          patchesByKey={{
+            [turnKey]: {
+              path: file.path,
+              worktreePath: null,
+              patch: '',
+              isBinary: false,
+              truncated: true,
+              notice: 'expired',
+            },
+          }}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+          patchKeyScope={turnScope}
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain('No textual changes to display.');
+    expect(container.textContent?.toLowerCase()).toContain('expired');
   });
 });

@@ -87,6 +87,7 @@ function makeSnapshot(
     commits: [],
     worktrees,
     swarm: null,
+    turns: [],
     comments: [],
     viewed: {},
     rounds: [],
@@ -568,6 +569,102 @@ describe('usePrioritizedFetchQueue', () => {
     harness.unmount();
     expect(onEvict).toHaveBeenCalledTimes(4);
     expect(onEvict).toHaveBeenLastCalledWith({ id: '1.png#1' });
+  });
+
+  it('keys requests with patchKeyScopeRef and keeps turn entries during SSE prune when activeFilesRef contains them', async () => {
+    const branchFile = makeFile({ path: 'src/branch.ts', contentHash: 'h-branch' });
+    const turnFile = makeFile({ path: 'src/turn.ts', contentHash: 'h-turn' });
+    const turnScope = { turnId: 'turn-1', turnMode: 'turn' as const };
+    const expectedTurnKey = getFilePatchKey('base-sha-1', turnFile, turnScope);
+    const patchKeyScopeRef = {
+      current: turnScope as { turnId: string; turnMode: 'turn' | 'since' } | undefined,
+    };
+    const activeFilesRef = { current: [turnFile] as DiffFileSummary[] | null };
+    const snapshot = makeSnapshot([branchFile], 'base-sha-1');
+    const seenKeys: string[] = [];
+
+    const harness = mountQueueHarness<string>(container, {
+      initialSnapshot: snapshot,
+      options: {
+        maxConcurrent: 2,
+        maxCacheEntries: 10,
+        batchSize: 5,
+        isEligible: () => true,
+        patchKeyScopeRef,
+        activeFilesRef,
+        fetchBatch: async ({ items }) => {
+          const out: Record<string, string> = {};
+          for (const item of items) {
+            seenKeys.push(item.patchKey);
+            out[item.patchKey] = `turn-diff:${item.file.path}`;
+          }
+          return out;
+        },
+        formatError: () => 'err',
+        onError: vi.fn(),
+        onUnauthorized: vi.fn(),
+      },
+    });
+
+    await act(async () => {
+      harness.getResult().request([turnFile]);
+      await Promise.resolve();
+    });
+
+    expect(seenKeys).toEqual([expectedTurnKey]);
+    expect(expectedTurnKey.startsWith('turn:turn-1:turn:')).toBe(true);
+    expect(harness.getResult().cacheByKey[expectedTurnKey]).toBe('turn-diff:src/turn.ts');
+
+    // Simulate SSE snapshot push updating branch files (turnFile is NOT in snapshot.files)
+    const nextSnapshot = makeSnapshot([makeFile({ path: 'src/other.ts' })], 'base-sha-2');
+    harness.snapshotRef.current = nextSnapshot;
+    act(() => {
+      harness.getResult().prune(nextSnapshot);
+    });
+
+    // Turn-scoped entry must still be cached because activeFilesRef still lists turnFile
+    expect(harness.getResult().cacheByKey[expectedTurnKey]).toBe('turn-diff:src/turn.ts');
+    harness.unmount();
+  });
+
+  it('does not fall back to snapshot.files when activeFilesRef.current is empty array', async () => {
+    const branchFile = makeFile({ path: 'src/branch.ts', contentHash: 'h-branch' });
+    const branchKey = getFilePatchKey('base-sha-1', branchFile);
+    const snapshot = makeSnapshot([branchFile], 'base-sha-1');
+    const activeFilesRef = { current: [branchFile] as DiffFileSummary[] | null };
+    const patchKeyScopeRef = { current: undefined };
+
+    const harness = mountQueueHarness<string>(container, {
+      initialSnapshot: snapshot,
+      options: {
+        maxConcurrent: 2,
+        maxCacheEntries: 10,
+        batchSize: 5,
+        isEligible: () => true,
+        patchKeyScopeRef,
+        activeFilesRef,
+        fetchBatch: async ({ items }) => ({ [items[0].patchKey]: 'branch-diff' }),
+        formatError: () => 'err',
+        onError: vi.fn(),
+        onUnauthorized: vi.fn(),
+      },
+    });
+
+    await act(async () => {
+      harness.getResult().request([branchFile]);
+      await Promise.resolve();
+    });
+    expect(harness.getResult().cacheByKey[branchKey]).toBe('branch-diff');
+
+    // Switch to an in-flight turn where activeFilesRef is []
+    activeFilesRef.current = [];
+    act(() => {
+      harness.getResult().prune(snapshot);
+    });
+
+    // Zero keys are active when activeFilesRef.current is [] — must NOT fall back to snapshot.files
+    expect(Object.keys(harness.getResult().cacheByKey)).toHaveLength(0);
+    harness.unmount();
   });
 
   it('maintains loadingKeys referential stability when no keys change and works without global AbortController', async () => {

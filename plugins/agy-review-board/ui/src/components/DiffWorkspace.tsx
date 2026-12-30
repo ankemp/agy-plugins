@@ -27,7 +27,11 @@ import {
   type DiffViewStyle,
   type FileDiffResponse,
   type FileImageDiffState,
+  type PatchKeyScope,
   type ReviewComment,
+  type ReviewRound,
+  type TurnCompareMode,
+  type TurnSummary,
   type ViewedEntry,
 } from '../api/types';
 import {
@@ -60,6 +64,17 @@ export interface ActiveBriefInfo {
   text: string;
   seq?: number;
   time?: string;
+}
+
+export interface ActiveTurnInfo {
+  turn: TurnSummary;
+  mode: TurnCompareMode;
+  onChangeMode: (mode: TurnCompareMode) => void;
+  onSwitchToAll: () => void;
+  linkedRound?: ReviewRound | null;
+  loading?: boolean;
+  error?: string | null;
+  expiredHead?: boolean;
 }
 
 export interface AddCommentInput {
@@ -98,6 +113,10 @@ export interface DiffWorkspaceProps {
   onDeleteComment: (id: string) => Promise<void> | void;
   activeFileKey: string | null;
   activeBrief: ActiveBriefInfo | null;
+  activeTurn?: ActiveTurnInfo | null;
+  canComment?: boolean;
+  patchKeyScope?: PatchKeyScope;
+  emptyMessage?: string;
   contributingCommits: CommitInfo[];
   onJumpToPlan: (rosterName: string) => void;
 }
@@ -378,8 +397,28 @@ const CachedFileDiff = memo(function CachedFileDiff({
   );
 });
 
+function serializePatchKeyScope(scope?: PatchKeyScope): string {
+  if (!scope) return '';
+  return `${scope.turnId ?? ''}|${scope.turnMode ?? ''}|${scope.headRef ?? ''}|${scope.includeUncommitted === false ? '0' : '1'}`;
+}
+
+function formatTurnTimestamp(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  try {
+    return new Date(ms).toLocaleTimeString(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
 interface FileDiffCardProps {
   baseSha: string | null;
+  patchKeyScope?: PatchKeyScope;
+  canComment: boolean;
   file: DiffFileSummary;
   collapseReason: AutoCollapseReason | undefined;
   patchResponse: FileDiffResponse | undefined;
@@ -413,6 +452,11 @@ interface FileDiffCardProps {
 function areFileDiffCardPropsEqual(prev: FileDiffCardProps, next: FileDiffCardProps): boolean {
   return (
     prev.baseSha === next.baseSha &&
+    prev.canComment === next.canComment &&
+    prev.patchKeyScope?.turnId === next.patchKeyScope?.turnId &&
+    prev.patchKeyScope?.turnMode === next.patchKeyScope?.turnMode &&
+    prev.patchKeyScope?.headRef === next.patchKeyScope?.headRef &&
+    prev.patchKeyScope?.includeUncommitted === next.patchKeyScope?.includeUncommitted &&
     areFileSummaryEqual(prev.file, next.file) &&
     prev.collapseReason === next.collapseReason &&
     prev.patchResponse === next.patchResponse &&
@@ -440,6 +484,8 @@ function areFileDiffCardPropsEqual(prev: FileDiffCardProps, next: FileDiffCardPr
 
 const FileDiffCard = memo(function FileDiffCard({
   baseSha,
+  patchKeyScope,
+  canComment,
   file,
   collapseReason,
   patchResponse,
@@ -469,7 +515,7 @@ const FileDiffCard = memo(function FileDiffCard({
   const [svgMode, setSvgMode] = useState<'preview' | 'code'>('preview');
 
   const selectionKey = getFileSelectionKey(file);
-  const patchKey = getFilePatchKey(baseSha, file);
+  const patchKey = getFilePatchKey(baseSha, file, patchKeyScope);
   const isRaster = isPreviewableRasterFile(file);
   const isToggleableSvg = isToggleableSvgFile(file);
   const showImagePreview = isRaster || (isToggleableSvg && svgMode === 'preview');
@@ -486,6 +532,14 @@ const FileDiffCard = memo(function FileDiffCard({
   useEffect(() => {
     setDraft(null);
   }, [patchKey]);
+
+  // Close open composers and drafts when switching to read-only mode.
+  useEffect(() => {
+    if (!canComment) {
+      setFileComposerOpen(false);
+      setDraft(null);
+    }
+  }, [canComment]);
 
   const patchText = patchResponse?.patch ?? null;
   const reanchored = useMemo(
@@ -541,7 +595,7 @@ const FileDiffCard = memo(function FileDiffCard({
 
   const handleLineSelectionEnd = useCallback(
     (range: SelectedLineRange | null) => {
-      if (!range || !patchResponse?.patch) return;
+      if (!canComment || !range || !patchResponse?.patch) return;
 
       const normalized = normalizeSelectedLineRange(patchResponse.patch, range);
       const { quote, anchor } = extractQuoteAndAnchor(
@@ -560,17 +614,17 @@ const FileDiffCard = memo(function FileDiffCard({
         selectedRange: range,
       });
     },
-    [patchResponse],
+    [canComment, patchResponse],
   );
 
   const diffOptions = useMemo(
     () =>
       buildBaseDiffOptions<MergedAnnotationPayload>(theme, viewStyle, {
         disableFileHeader: true,
-        enableLineSelection: true,
+        enableLineSelection: canComment,
         onLineSelectionEnd: handleLineSelectionEnd,
       }),
-    [handleLineSelectionEnd, theme, viewStyle],
+    [canComment, handleLineSelectionEnd, theme, viewStyle],
   );
 
   // Merge thread + active draft sharing the same (side, lineNumber) into one
@@ -686,7 +740,8 @@ const FileDiffCard = memo(function FileDiffCard({
 
   const displayPath = file.oldPath ? `${file.oldPath} \u2192 ${file.path}` : file.path;
 
-  const hasFileStrip = reanchored.fileLevel.length > 0 || fileComposerOpen;
+  const showFileComposer = canComment && fileComposerOpen;
+  const hasFileStrip = reanchored.fileLevel.length > 0 || showFileComposer;
   const hasOrphaned = orphanedComments.length > 0;
 
   return (
@@ -816,23 +871,27 @@ const FileDiffCard = memo(function FileDiffCard({
             </span>
           )}
 
-          <button
-            type="button"
-            className={`${controls.btn} ${controls.btnSm}`}
-            onClick={() => setFileComposerOpen((prev) => !prev)}
-          >
-            Comment on File
-          </button>
+          {canComment ? (
+            <>
+              <button
+                type="button"
+                className={`${controls.btn} ${controls.btnSm}`}
+                onClick={() => setFileComposerOpen((prev) => !prev)}
+              >
+                Comment on File
+              </button>
 
-          <label className={styles.viewedLabel}>
-            <input
-              type="checkbox"
-              className={styles.viewedCheckbox}
-              checked={isViewed}
-              onChange={(e) => onToggleViewed(file, e.target.checked)}
-            />
-            <span>Viewed</span>
-          </label>
+              <label className={styles.viewedLabel}>
+                <input
+                  type="checkbox"
+                  className={styles.viewedCheckbox}
+                  checked={isViewed}
+                  onChange={(e) => onToggleViewed(file, e.target.checked)}
+                />
+                <span>Viewed</span>
+              </label>
+            </>
+          ) : null}
         </div>
       </div>
 
@@ -853,7 +912,7 @@ const FileDiffCard = memo(function FileDiffCard({
             </div>
           ) : null}
 
-          {fileComposerOpen ? (
+          {showFileComposer ? (
             <CommentComposer
               label={`File comment on ${file.path}`}
               placeholder="Leave a comment about this file as a whole\u2026"
@@ -976,6 +1035,14 @@ const FileDiffCard = memo(function FileDiffCard({
                 Load diff
               </button>
             </div>
+          ) : patchResponse.notice === 'oversized' ? (
+            <div className={styles.diffNotice}>
+              <span>Diff exceeds the size limit for turn snapshot storage.</span>
+            </div>
+          ) : patchResponse.notice === 'expired' ? (
+            <div className={styles.diffNotice}>
+              <span>Turn snapshot blob is expired or no longer available.</span>
+            </div>
           ) : !patchResponse.patch.trim() ? (
             <div className={styles.diffNotice}>
               <span>No textual changes to display.</span>
@@ -1028,6 +1095,10 @@ export function DiffWorkspace({
   onDeleteComment,
   activeFileKey,
   activeBrief,
+  activeTurn = null,
+  canComment = true,
+  patchKeyScope,
+  emptyMessage,
   contributingCommits,
   onJumpToPlan,
 }: DiffWorkspaceProps) {
@@ -1061,7 +1132,9 @@ export function DiffWorkspace({
   const observedKindsRef = useRef<Map<string, 'patch' | 'image'>>(new Map());
   const filesByKeyRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const baseShaRef = useRef(baseSha);
-  const prevBaseShaRef = useRef(baseSha);
+  const patchKeyScopeRef = useRef(patchKeyScope);
+  const scopeKey = `${baseSha ?? ''}\0${serializePatchKeyScope(patchKeyScope)}`;
+  const prevScopeKeyRef = useRef(scopeKey);
   const patchesByKeyRef = useRef(patchesByKey);
   const loadingKeysRef = useRef(loadingKeys);
   const imagesByKeyRef = useRef(imagesByKey);
@@ -1115,8 +1188,8 @@ export function DiffWorkspace({
     };
   }, []);
 
-  if (prevBaseShaRef.current !== baseSha) {
-    prevBaseShaRef.current = baseSha;
+  if (prevScopeKeyRef.current !== scopeKey) {
+    prevScopeKeyRef.current = scopeKey;
     for (const kind of ['patch', 'image'] as const) {
       const channel = getObserveChannel(kind);
       channel.autoRequestedRef.current.clear();
@@ -1124,6 +1197,7 @@ export function DiffWorkspace({
     }
   }
   baseShaRef.current = baseSha;
+  patchKeyScopeRef.current = patchKeyScope;
   patchesByKeyRef.current = patchesByKey;
   loadingKeysRef.current = loadingKeys;
   imagesByKeyRef.current = imagesByKey;
@@ -1149,7 +1223,7 @@ export function DiffWorkspace({
       { cache: imagesByKey, loading: imageLoadingKeys, channel: getObserveChannel('image') },
     ];
     for (const file of files) {
-      const patchKey = getFilePatchKey(baseSha, file);
+      const patchKey = getFilePatchKey(baseSha, file, patchKeyScope);
       for (const { cache, loading, channel } of channels) {
         if (cache[patchKey]) {
           channel.everHadRef.current.add(patchKey);
@@ -1159,7 +1233,16 @@ export function DiffWorkspace({
         }
       }
     }
-  }, [baseSha, files, getObserveChannel, imageLoadingKeys, imagesByKey, loadingKeys, patchesByKey]);
+  }, [
+    baseSha,
+    files,
+    getObserveChannel,
+    imageLoadingKeys,
+    imagesByKey,
+    loadingKeys,
+    patchKeyScope,
+    patchesByKey,
+  ]);
 
   const flushPendingBatch = useCallback(() => {
     flushTimerRef.current = null;
@@ -1195,7 +1278,7 @@ export function DiffWorkspace({
           if (!selectionKey) continue;
           const file = filesByKeyRef.current.get(selectionKey);
           if (!file) continue;
-          const patchKey = getFilePatchKey(baseShaRef.current, file);
+          const patchKey = getFilePatchKey(baseShaRef.current, file, patchKeyScopeRef.current);
           const kind = observedKindsRef.current.get(selectionKey) ?? 'patch';
           const channel = getObserveChannel(kind);
           const isCached = Boolean(channel.cacheRef.current[patchKey]);
@@ -1240,7 +1323,9 @@ export function DiffWorkspace({
       for (const kind of ['patch', 'image'] as const) {
         const channel = getObserveChannel(kind);
         for (const file of channel.pendingBatchRef.current.values()) {
-          channel.autoRequestedRef.current.delete(getFilePatchKey(baseShaRef.current, file));
+          channel.autoRequestedRef.current.delete(
+            getFilePatchKey(baseShaRef.current, file, patchKeyScopeRef.current),
+          );
         }
         channel.pendingBatchRef.current.clear();
       }
@@ -1370,84 +1455,169 @@ export function DiffWorkspace({
       contentClassName={styles.workspace}
       config={VIRTUALIZER_CONFIG}
     >
-      {/* General Review Comments Panel */}
-      <section ref={setScrollAnchor} className={styles.panel} aria-label="General review comments">
-        <div
-          className={`${styles.panelHeader} ${showGeneralBody ? styles.panelHeaderExpanded : ''}`}
-        >
-          <button
-            type="button"
-            className={styles.panelTitleBtn}
-            aria-expanded={showGeneralBody}
-            onClick={() => setGeneralExpanded((prev) => !prev)}
-          >
-            <span className={styles.chevron} aria-hidden="true">
-              {showGeneralBody ? '\u25be' : '\u25b8'}
-            </span>
-            <span>General Review Comments</span>
-            <span
-              className={`${styles.pill} ${unresolvedGeneralCount > 0 ? styles.pillWarning : ''}`}
-            >
-              {generalComments.length}
-              {unresolvedGeneralCount > 0 ? ` (${unresolvedGeneralCount} open)` : ''}
-            </span>
-          </button>
+      <div ref={setScrollAnchor} className={styles.scrollAnchor} aria-hidden="true" />
 
-          <div className={styles.panelActions}>
-            <button
-              type="button"
-              className={`${controls.btn} ${controls.btnSm}`}
-              onClick={() => {
-                setGeneralExpanded(true);
-                setGeneralComposerOpen(true);
-              }}
-            >
-              Add General Comment
-            </button>
+      {/* Turn Prompt Header */}
+      {activeTurn ? (
+        <section className={styles.panel} aria-label="Turn details">
+          <div className={`${styles.panelHeader} ${styles.panelHeaderExpanded}`}>
+            <div className={styles.turnHeaderMeta}>
+              <span className={styles.turnIndex}>#{activeTurn.turn.index}</span>
+              {activeTurn.linkedRound ? (
+                <span className={`${styles.pill} ${styles.pillPurple}`}>
+                  Review #{activeTurn.linkedRound.index}
+                </span>
+              ) : null}
+              <span
+                className={styles.turnTimestamp}
+                title={activeTurn.turn.endedAt || activeTurn.turn.startedAt}
+              >
+                {formatTurnTimestamp(activeTurn.turn.endedAt || activeTurn.turn.startedAt)}
+              </span>
+            </div>
+
+            <div className={styles.panelActions}>
+              {/* biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div */}
+              <div className={controls.segmented} role="group" aria-label="Turn compare mode">
+                <button
+                  type="button"
+                  className={`${controls.segmentBtn} ${controls.segmentBtnSm} ${
+                    activeTurn.mode === 'turn' ? controls.segmentBtnActive : ''
+                  }`}
+                  aria-pressed={activeTurn.mode === 'turn'}
+                  onClick={() => activeTurn.onChangeMode('turn')}
+                >
+                  This turn
+                </button>
+                <button
+                  type="button"
+                  className={`${controls.segmentBtn} ${controls.segmentBtnSm} ${
+                    activeTurn.mode === 'since' ? controls.segmentBtnActive : ''
+                  }`}
+                  aria-pressed={activeTurn.mode === 'since'}
+                  onClick={() => activeTurn.onChangeMode('since')}
+                >
+                  Since #{activeTurn.turn.index} &rarr; now
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
 
-        {showGeneralBody ? (
           <div className={styles.panelBody}>
-            {generalComposerOpen ? (
-              <CommentComposer
-                label="General review comment"
-                placeholder="Leave overall feedback applying to the whole review\u2026"
-                submitLabel="Add comment"
-                onCancel={() => setGeneralComposerOpen(false)}
-                onSubmit={async (body) => {
-                  await onAddComment({
-                    filePath: '',
-                    side: 'additions',
-                    lineNumber: 0,
-                    quote: '',
-                    anchor: { before: [], after: [] },
-                    body,
-                  });
-                  setGeneralComposerOpen(false);
-                }}
-              />
+            <pre className={styles.turnPromptPre}>{activeTurn.turn.prompt}</pre>
+
+            {activeTurn.loading ? (
+              <div className={styles.composerHint}>Loading turn diff&hellip;</div>
             ) : null}
 
-            {generalComments.length === 0 && !generalComposerOpen ? (
-              <div className={styles.composerHint}>No general review comments yet.</div>
-            ) : (
-              <div className={styles.simpleCommentList}>
-                {generalComments.map((comment) => (
-                  <CommentItem
-                    key={comment.id}
-                    comment={comment}
-                    variant="card"
-                    meta={renderStandardCommentMeta(comment)}
-                    onUpdate={onUpdateComment}
-                    onDelete={onDeleteComment}
-                  />
-                ))}
+            {activeTurn.error ? (
+              <div className={styles.turnBannerError} role="alert">
+                {activeTurn.error}
               </div>
-            )}
+            ) : null}
+
+            {activeTurn.expiredHead ? (
+              <div className={styles.turnBannerWarning} role="status">
+                Base commit for this turn was pruned by git gc; committed diffs may be incomplete.
+              </div>
+            ) : null}
+
+            {!canComment ? (
+              <div className={styles.turnReadOnlyBar}>
+                <span>Historical turn snapshot is read-only.</span>
+                <button
+                  type="button"
+                  className={`${controls.btn} ${controls.btnSm}`}
+                  onClick={activeTurn.onSwitchToAll}
+                >
+                  Switch to All to comment
+                </button>
+              </div>
+            ) : null}
           </div>
-        ) : null}
-      </section>
+        </section>
+      ) : null}
+
+      {/* General Review Comments Panel */}
+      {canComment ? (
+        <section className={styles.panel} aria-label="General review comments">
+          <div
+            className={`${styles.panelHeader} ${showGeneralBody ? styles.panelHeaderExpanded : ''}`}
+          >
+            <button
+              type="button"
+              className={styles.panelTitleBtn}
+              aria-expanded={showGeneralBody}
+              onClick={() => setGeneralExpanded((prev) => !prev)}
+            >
+              <span className={styles.chevron} aria-hidden="true">
+                {showGeneralBody ? '\u25be' : '\u25b8'}
+              </span>
+              <span>General Review Comments</span>
+              <span
+                className={`${styles.pill} ${unresolvedGeneralCount > 0 ? styles.pillWarning : ''}`}
+              >
+                {generalComments.length}
+                {unresolvedGeneralCount > 0 ? ` (${unresolvedGeneralCount} open)` : ''}
+              </span>
+            </button>
+
+            <div className={styles.panelActions}>
+              <button
+                type="button"
+                className={`${controls.btn} ${controls.btnSm}`}
+                onClick={() => {
+                  setGeneralExpanded(true);
+                  setGeneralComposerOpen(true);
+                }}
+              >
+                Add General Comment
+              </button>
+            </div>
+          </div>
+
+          {showGeneralBody ? (
+            <div className={styles.panelBody}>
+              {generalComposerOpen ? (
+                <CommentComposer
+                  label="General review comment"
+                  placeholder="Leave overall feedback applying to the whole review\u2026"
+                  submitLabel="Add comment"
+                  onCancel={() => setGeneralComposerOpen(false)}
+                  onSubmit={async (body) => {
+                    await onAddComment({
+                      filePath: '',
+                      side: 'additions',
+                      lineNumber: 0,
+                      quote: '',
+                      anchor: { before: [], after: [] },
+                      body,
+                    });
+                    setGeneralComposerOpen(false);
+                  }}
+                />
+              ) : null}
+
+              {generalComments.length === 0 && !generalComposerOpen ? (
+                <div className={styles.composerHint}>No general review comments yet.</div>
+              ) : (
+                <div className={styles.simpleCommentList}>
+                  {generalComments.map((comment) => (
+                    <CommentItem
+                      key={comment.id}
+                      comment={comment}
+                      variant="card"
+                      meta={renderStandardCommentMeta(comment)}
+                      onUpdate={onUpdateComment}
+                      onDelete={onDeleteComment}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       {/* Scope Banner (Wave / Worker / Provenance) */}
       {hasScopeBanner ? (
@@ -1575,21 +1745,27 @@ export function DiffWorkspace({
 
       {/* File Diff Cards */}
       {files.length === 0 ? (
-        <div className={styles.emptyState}>No changed files in the current scope.</div>
+        <div className={styles.emptyState}>
+          {emptyMessage ?? 'No changed files in the current scope.'}
+        </div>
       ) : (
         files.map((file) => {
           const selectionKey = getFileSelectionKey(file);
-          const patchKey = getFilePatchKey(baseSha, file);
+          const patchKey = getFilePatchKey(baseSha, file, patchKeyScope);
           const collapseInfo = autoCollapseByKey.get(selectionKey);
           const defaultExpanded = !collapseInfo?.collapsed;
           const isExpanded = expandedOverrides[selectionKey] ?? defaultExpanded;
           const isViewed = viewedMap[file.path]?.shaOrHash === file.contentHash;
-          const fileComments = commentsByFile.get(file.path) ?? EMPTY_COMMENTS;
+          const fileComments = canComment
+            ? (commentsByFile.get(file.path) ?? EMPTY_COMMENTS)
+            : EMPTY_COMMENTS;
 
           return (
             <FileDiffCard
               key={selectionKey}
               baseSha={baseSha}
+              patchKeyScope={patchKeyScope}
+              canComment={canComment}
               file={file}
               collapseReason={collapseInfo?.reason}
               patchResponse={patchesByKey[patchKey]}
