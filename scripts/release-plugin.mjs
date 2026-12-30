@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { discoverPlugins } from '../packages/plugin-build/src/discover.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const pluginsDir = path.join(repoRoot, 'plugins');
@@ -18,17 +19,6 @@ function usage() {
   console.log(`Usage:
   pnpm --filter <plugin> release -- --version=<X.Y.Z|patch|minor|major> [--dry-run] [--no-push] [--allow-dirty]
   node scripts/release-plugin.mjs <plugin> --version=<X.Y.Z|patch|minor|major> [--dry-run] [--no-push] [--allow-dirty]`);
-}
-
-function discoverPlugins() {
-  return fs
-    .readdirSync(pluginsDir, { withFileTypes: true })
-    .filter(
-      (entry) =>
-        entry.isDirectory() && fs.existsSync(path.join(pluginsDir, entry.name, 'plugin.json')),
-    )
-    .map((entry) => entry.name)
-    .sort();
 }
 
 function parseSemver(raw) {
@@ -183,7 +173,7 @@ function updateReadmeTable(readmePath, plugin, currentVersion, nextVersion) {
   return true;
 }
 
-const knownPlugins = discoverPlugins();
+const knownPlugins = discoverPlugins(pluginsDir);
 const opts = parseArgs(process.argv.slice(2), knownPlugins);
 
 if (opts.help) {

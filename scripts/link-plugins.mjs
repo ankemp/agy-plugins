@@ -2,18 +2,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { discoverPlugins } from '../packages/plugin-build/src/discover.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
+const pluginsDir = path.join(repoRoot, 'plugins');
 const distPluginsDir = path.join(repoRoot, 'dist', 'plugins');
 const targetRoot = path.join(os.homedir(), '.gemini', 'config', 'plugins');
-
-const DEFAULT_PLUGINS = ['agy-project-manager', 'agy-todo', 'agy-review-board'];
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
 const unlink = args.includes('--unlink');
 const requested = args.filter((a) => !a.startsWith('--'));
-const plugins = requested.length > 0 ? requested : DEFAULT_PLUGINS;
+const plugins = requested.length > 0 ? requested : discoverPlugins(pluginsDir);
 
 fs.mkdirSync(targetRoot, { recursive: true });
 
