@@ -1701,18 +1701,16 @@ describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
 
   function makeRound(overrides: Partial<ReviewRound> = {}): ReviewRound {
     return {
-      id: 'round-1',
+      roundId: 'round-1',
       index: 1,
-      mode: 'open',
-      status: 'completed',
       createdAt: '2026-12-23T18:55:00Z',
-      completedAt: '2026-12-23T19:01:00Z',
+      mode: 'quick-fix',
       preReviewSha: 'abc123',
       postReviewSha: 'def456',
-      commentIds: [],
-      generalNote: '',
       reportedShas: [],
-      markdownPreview: '',
+      status: 'completed',
+      exportMdPath: '',
+      exportJsonPath: '',
       ...overrides,
     };
   }
