@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants, existsSync, promises as fsp, statSync } from 'node:fs';
+import { constants, promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, extname, join } from 'node:path';
 
@@ -56,43 +56,6 @@ function buildEditorConfigs() {
       homebrewPaths: ['/opt/homebrew/bin/agy', '/usr/local/bin/agy'],
     },
   };
-}
-
-function isExecutableFile(candidate, platform) {
-  try {
-    if (!existsSync(candidate) || !statSync(candidate).isFile()) {
-      return false;
-    }
-    if (platform !== 'win32') {
-      accessSync(candidate, constants.X_OK);
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function defaultWhich(bin, platform) {
-  const pathEnv = process.env.PATH || '';
-  if (!pathEnv) {
-    return null;
-  }
-  const sep = platform === 'win32' ? ';' : delimiter;
-  const dirs = pathEnv.split(sep).filter(Boolean);
-  const exts =
-    platform === 'win32' && !extname(bin)
-      ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
-      : [''];
-
-  for (const dir of dirs) {
-    for (const ext of exts) {
-      const candidate = join(dir, `${bin}${ext}`);
-      if (isExecutableFile(candidate, platform)) {
-        return candidate;
-      }
-    }
-  }
-  return null;
 }
 
 async function isExecutableFileAsync(candidate, platform) {
@@ -251,58 +214,6 @@ export function splitCommandArgs(commandLine) {
   }
 
   return tokens;
-}
-
-/**
- * Resolve the executable command and argument array for opening a file in an external editor.
- */
-export function resolveEditorInvocation(filePath, options = {}) {
-  if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\0')) {
-    throw new ValidationError('A valid file path is required');
-  }
-
-  const editor = options.editor || 'system';
-  const platform = options.platform || process.platform;
-  const existsFn = options.existsFn || existsSync;
-  const whichFn = options.whichFn || ((bin) => defaultWhich(bin, platform));
-
-  if (editor === 'system') {
-    if (platform === 'darwin') {
-      return { command: 'open', args: [filePath] };
-    }
-    if (platform === 'win32') {
-      return { command: 'explorer.exe', args: [filePath] };
-    }
-    return { command: 'xdg-open', args: [filePath] };
-  }
-
-  if (editor === 'custom') {
-    const tokens = splitCommandArgs(options.customCommand);
-    return { command: tokens[0], args: [...tokens.slice(1), filePath] };
-  }
-
-  const configs = buildEditorConfigs();
-  const config = configs[editor];
-  if (!config) {
-    throw new ValidationError(`Unsupported editor: ${editor}`);
-  }
-
-  const fromPath = whichFn(config.cli);
-  if (typeof fromPath === 'string' && fromPath.length > 0) {
-    return { command: fromPath, args: [filePath] };
-  }
-
-  if (platform === 'darwin') {
-    const candidates = [...config.macBundlePaths, ...config.homebrewPaths];
-    for (const candidate of candidates) {
-      if (existsFn(candidate)) {
-        return { command: candidate, args: [filePath] };
-      }
-    }
-    return { command: 'open', args: ['-a', config.appName, filePath] };
-  }
-
-  throw new ValidationError(`Editor CLI "${config.cli}" was not found in PATH`);
 }
 
 async function resolveEditorInvocationInternal(filePath, options = {}) {
