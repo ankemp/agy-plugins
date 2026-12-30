@@ -1336,14 +1336,22 @@ test('drawer polish: single-lane done radio disabled, rejected done radio revert
   h.controller.render(makeScratchpad());
   h.controller.toggleLanesDrawer(true);
 
-  // Re-rendering an open drawer while a drawer input is focused notifies interaction false
+  // Re-rendering an open drawer while a drawer input is focused preserves focus and keeps interaction active;
+  // closing the drawer resets focusedDrawerEl and notifies interaction false.
   let rows = h.drawerEl.querySelectorAll('.kanban-lane-row');
   const rename0 = rows[0].querySelector('.kanban-lane-rename-input');
   rename0.dispatchEvent({ type: 'focus', target: rename0 });
   assert.equal(h.controller.isInteractionActive(), true);
   h.controller.render(makeScratchpad());
+  assert.equal(h.controller.isInteractionActive(), true);
+  assert.equal(
+    h.doc.activeElement,
+    h.drawerEl.querySelectorAll('.kanban-lane-row')[0].querySelector('.kanban-lane-rename-input'),
+  );
+  h.controller.toggleLanesDrawer(false);
   assert.equal(h.controller.isInteractionActive(), false);
   assert.equal(h.calls.interactionChanges.at(-1), false);
+  h.controller.toggleLanesDrawer(true);
 
   // Rejecting done radio re-syncs checked state back to previous done lane
   rows = h.drawerEl.querySelectorAll('.kanban-lane-row');
@@ -1783,4 +1791,226 @@ test('openCardModal sets initial focus, traps Tab/Shift+Tab, and holds focus on 
   resolveUpdate();
   await flushMicrotasks();
   assert.equal(h.doc.body.querySelector('.kanban-modal'), null);
+});
+
+test('lanes drawer tracks delegated focus for all controls and restores focus across render, reorder, and delete', () => {
+  const h = createMockHarness();
+  const initialLanes = [
+    { id: 'lane_todo', title: 'To Do', role: 'default' },
+    { id: 'lane_in_progress', title: 'In Progress', role: 'active' },
+    { id: 'lane_done', title: 'Done', role: 'done' },
+  ];
+  const pad = makeScratchpad({ board: { mode: 'kanban', lanes: initialLanes } });
+  h.controller.render(pad);
+  h.controller.toggleLanesDrawer(true);
+
+  const getRow = (laneId) =>
+    h.drawerEl
+      .querySelectorAll('.kanban-lane-row')
+      .find((row) => row.getAttribute('data-lane-id') === laneId);
+
+  // Verify data-drawer-role attributes on all interactive drawer controls
+  const todoRow = getRow('lane_todo');
+  assert.ok(todoRow.querySelector('[data-drawer-role="rename"]'));
+  assert.ok(todoRow.querySelector('[data-drawer-role="done"]'));
+  assert.ok(todoRow.querySelector('[data-drawer-role="move-left"]'));
+  assert.ok(todoRow.querySelector('[data-drawer-role="move-right"]'));
+  assert.ok(todoRow.querySelector('[data-drawer-role="delete"]'));
+  assert.ok(h.drawerEl.querySelector('[data-drawer-role="add-input"]'));
+  assert.ok(h.drawerEl.querySelector('[data-drawer-role="add-submit"]'));
+
+  // 1. Delegated focusin on done radio activates interaction and survives render()
+  const doneRadio = getRow('lane_in_progress').querySelector('[data-drawer-role="done"]');
+  doneRadio.focus();
+  doneRadio.dispatchEvent({ type: 'focusin', target: doneRadio });
+  assert.equal(h.controller.isInteractionActive(), true);
+
+  h.controller.render(pad);
+  const rebuiltDoneRadio = getRow('lane_in_progress').querySelector('[data-drawer-role="done"]');
+  assert.notEqual(rebuiltDoneRadio, doneRadio);
+  assert.equal(h.doc.activeElement, rebuiltDoneRadio);
+  assert.equal(h.controller.isInteractionActive(), true);
+
+  // 2. Rename input preserves text selection range across render()
+  const renameInput = getRow('lane_todo').querySelector('[data-drawer-role="rename"]');
+  renameInput.selectionStart = 1;
+  renameInput.selectionEnd = 4;
+  renameInput.selectionDirection = 'forward';
+  renameInput.focus();
+  renameInput.dispatchEvent({ type: 'focusin', target: renameInput });
+
+  const selectionCalls = [];
+  const origCreateElement = h.doc.createElement;
+  h.doc.createElement = (tag) => {
+    const el = origCreateElement(tag);
+    if (tag === 'input') {
+      el.setSelectionRange = (start, end, dir) => {
+        selectionCalls.push({ el, start, end, dir });
+      };
+    }
+    return el;
+  };
+  h.controller.render(pad);
+  h.doc.createElement = origCreateElement;
+  const rebuiltRename = getRow('lane_todo').querySelector('[data-drawer-role="rename"]');
+  assert.equal(h.doc.activeElement, rebuiltRename);
+  assert.equal(selectionCalls.length, 1);
+  assert.equal(selectionCalls[0].el, rebuiltRename);
+  assert.equal(selectionCalls[0].start, 1);
+  assert.equal(selectionCalls[0].end, 4);
+  assert.equal(selectionCalls[0].dir, 'forward');
+
+  // 3. Reorder disabling move-left falls back to move-right
+  const midMoveLeft = getRow('lane_in_progress').querySelector('[data-drawer-role="move-left"]');
+  midMoveLeft.focus();
+  midMoveLeft.dispatchEvent({ type: 'focusin', target: midMoveLeft });
+  const movedLeftPad = makeScratchpad({
+    board: {
+      mode: 'kanban',
+      lanes: [initialLanes[1], initialLanes[0], initialLanes[2]],
+    },
+  });
+  h.controller.render(movedLeftPad);
+  const afterLeftRow = getRow('lane_in_progress');
+  assert.equal(afterLeftRow.querySelector('[data-drawer-role="move-left"]').disabled, true);
+  assert.equal(h.doc.activeElement, afterLeftRow.querySelector('[data-drawer-role="move-right"]'));
+
+  // 4. Reorder disabling move-right falls back to move-left
+  const todoMoveRight = getRow('lane_todo').querySelector('[data-drawer-role="move-right"]');
+  todoMoveRight.focus();
+  todoMoveRight.dispatchEvent({ type: 'focusin', target: todoMoveRight });
+  const movedRightPad = makeScratchpad({
+    board: {
+      mode: 'kanban',
+      lanes: [initialLanes[1], initialLanes[2], initialLanes[0]],
+    },
+  });
+  h.controller.render(movedRightPad);
+  const afterRightRow = getRow('lane_todo');
+  assert.equal(afterRightRow.querySelector('[data-drawer-role="move-right"]').disabled, true);
+  assert.equal(h.doc.activeElement, afterRightRow.querySelector('[data-drawer-role="move-left"]'));
+
+  // 5. Deleting a lane falls back to next remaining row's delete button, then add-input when 1 lane remains
+  const midDeleteBtn = getRow('lane_done').querySelector('[data-drawer-role="delete"]');
+  midDeleteBtn.focus();
+  midDeleteBtn.dispatchEvent({ type: 'focusin', target: midDeleteBtn });
+  const twoLanesPad = makeScratchpad({
+    board: {
+      mode: 'kanban',
+      lanes: [initialLanes[1], initialLanes[0]],
+    },
+  });
+  h.controller.render(twoLanesPad);
+  assert.equal(
+    h.doc.activeElement,
+    getRow('lane_todo').querySelector('[data-drawer-role="delete"]'),
+  );
+
+  const oneLanePad = makeScratchpad({
+    board: {
+      mode: 'kanban',
+      lanes: [initialLanes[1]],
+    },
+  });
+  h.controller.render(oneLanePad);
+  assert.equal(h.doc.activeElement, h.drawerEl.querySelector('[data-drawer-role="add-input"]'));
+
+  // 6. Moving focus inside drawer keeps interaction active; focusout outside clears it
+  const addSubmit = h.drawerEl.querySelector('[data-drawer-role="add-submit"]');
+  const addInput = h.drawerEl.querySelector('[data-drawer-role="add-input"]');
+  addSubmit.focus();
+  addSubmit.dispatchEvent({ type: 'focusin', target: addSubmit });
+  assert.equal(h.controller.isInteractionActive(), true);
+
+  addSubmit.dispatchEvent({ type: 'focusout', target: addSubmit, relatedTarget: addInput });
+  assert.equal(h.controller.isInteractionActive(), true);
+
+  addInput.dispatchEvent({ type: 'focusout', target: addInput, relatedTarget: h.boardEl });
+  assert.equal(h.controller.isInteractionActive(), false);
+
+  // 7. destroy() removes drawer focus listeners
+  h.controller.destroy();
+  addSubmit.dispatchEvent({ type: 'focusin', target: addSubmit });
+  assert.equal(h.controller.isInteractionActive(), false);
+});
+
+test('add-card composer dismisses on Escape, suppresses Escape while submitting, restores focus on Cancel/Escape, and avoids stealing focus on programmatic close', async () => {
+  let resolveAdd = null;
+  const h = createMockHarness({
+    onAddCard: () =>
+      new Promise((resolve) => {
+        resolveAdd = resolve;
+      }),
+  });
+  const pad = makeScratchpad();
+  h.controller.render(pad);
+
+  const lane0 = h.boardEl.querySelectorAll('.kanban-lane')[0];
+
+  // 1. Escape dismisses composer, stops propagation, and restores focus to + Add card
+  lane0.querySelector('.kanban-add-btn').click();
+  const form1 = lane0.querySelector('.kanban-add-form');
+  assert.ok(form1);
+  const titleInput1 = form1.querySelector('input');
+  assert.equal(h.doc.activeElement, titleInput1);
+
+  let boardSawEscape = false;
+  h.boardEl.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') boardSawEscape = true;
+  });
+  const escEv = titleInput1.dispatchEvent({ type: 'keydown', key: 'Escape', target: titleInput1 });
+  assert.equal(escEv.defaultPrevented, true);
+  assert.equal(escEv.propagationStopped, true);
+  assert.equal(boardSawEscape, false);
+  assert.equal(lane0.querySelector('.kanban-add-form'), null);
+  assert.equal(h.controller.isInteractionActive(), false);
+  assert.equal(h.doc.activeElement, lane0.querySelector('.kanban-add-btn'));
+
+  // 2. Cancel click restores focus to + Add card
+  lane0.querySelector('.kanban-add-btn').click();
+  const cancelBtn = lane0
+    .querySelector('.kanban-add-form')
+    .querySelectorAll('button')
+    .find((b) => b.textContent === 'Cancel');
+  cancelBtn.click();
+  assert.equal(lane0.querySelector('.kanban-add-form'), null);
+  assert.equal(h.doc.activeElement, lane0.querySelector('.kanban-add-btn'));
+
+  // 3. Busy-state Escape is suppressed while onAddCard is in flight
+  lane0.querySelector('.kanban-add-btn').click();
+  const form2 = lane0.querySelector('.kanban-add-form');
+  form2.querySelector('input').value = 'In-flight card';
+  form2.dispatchEvent({ type: 'submit', target: form2 });
+  const busyEsc = form2.dispatchEvent({ type: 'keydown', key: 'Escape', target: form2 });
+  assert.equal(busyEsc.defaultPrevented, false);
+  assert.ok(lane0.querySelector('.kanban-add-form'), 'Composer must stay open while submitting');
+
+  resolveAdd();
+  await flushMicrotasks();
+  assert.equal(lane0.querySelector('.kanban-add-form'), null);
+
+  // 4. resetTransientState() does NOT move focus to + Add card
+  lane0.querySelector('.kanban-add-btn').click();
+  h.boardEl.focus();
+  h.controller.resetTransientState();
+  assert.equal(lane0.querySelector('.kanban-add-form'), null);
+  assert.equal(h.doc.activeElement, h.boardEl);
+
+  // 5. Background refresh removing the lane does NOT move focus to + Add card
+  const lane1 = h.boardEl.querySelectorAll('.kanban-lane')[1];
+  lane1.querySelector('.kanban-add-btn').click();
+  h.boardEl.focus();
+  h.controller.render(
+    makeScratchpad({
+      board: {
+        mode: 'kanban',
+        lanes: [
+          { id: 'lane_todo', title: 'To Do', role: 'default' },
+          { id: 'lane_done', title: 'Done', role: 'done' },
+        ],
+      },
+    }),
+  );
+  assert.equal(h.boardEl.querySelector('.kanban-add-form'), null);
+  assert.equal(h.doc.activeElement, h.boardEl);
 });

@@ -227,6 +227,7 @@
     let openComposerLaneId = null;
     let shouldFocusComposer = false;
     let focusedDrawerEl = null;
+    let isRenderingDrawer = false;
     let drawerBusy = false;
     let activeDrag = null;
     let autoScrollDir = 0;
@@ -816,8 +817,39 @@
       }
     }
 
+    function onDrawerFocusIn(event) {
+      if (destroyed || !drawerOpen || !drawerEl) {
+        return;
+      }
+      const control = closestWithin(event?.target, '[data-drawer-role]', drawerEl);
+      if (control) {
+        focusedDrawerEl = control;
+        syncInteractionState();
+      }
+    }
+
+    function onDrawerFocusOut(event) {
+      if (destroyed || isRenderingDrawer || !drawerEl) {
+        return;
+      }
+      const related = event?.relatedTarget || null;
+      if (related && typeof drawerEl.contains === 'function' && drawerEl.contains(related)) {
+        return;
+      }
+      if (focusedDrawerEl !== null) {
+        focusedDrawerEl = null;
+        syncInteractionState();
+      }
+    }
+
     if (jumpPillsEl && typeof jumpPillsEl.addEventListener === 'function') {
       jumpPillsEl.addEventListener('click', onJumpPillsClick);
+    }
+    if (drawerEl && typeof drawerEl.addEventListener === 'function') {
+      drawerEl.addEventListener('focusin', onDrawerFocusIn);
+      drawerEl.addEventListener('focusout', onDrawerFocusOut);
+      drawerEl.addEventListener('focus', onDrawerFocusIn, true);
+      drawerEl.addEventListener('blur', onDrawerFocusOut, true);
     }
     if (boardEl && typeof boardEl.addEventListener === 'function') {
       boardEl.addEventListener('click', onBoardClick);
@@ -1220,17 +1252,115 @@
       }
     }
 
-    function bindDrawerInputFocus(inputEl) {
-      inputEl.addEventListener('focus', () => {
-        focusedDrawerEl = inputEl;
-        syncInteractionState();
-      });
-      inputEl.addEventListener('blur', () => {
-        if (focusedDrawerEl === inputEl) {
-          focusedDrawerEl = null;
-          syncInteractionState();
+    function captureDrawerFocusState() {
+      if (!drawerEl || !doc) {
+        return null;
+      }
+      const containsFn = typeof drawerEl.contains === 'function';
+      const activeInDrawer =
+        doc.activeElement && containsFn && drawerEl.contains(doc.activeElement)
+          ? doc.activeElement
+          : null;
+      const trackedInDrawer =
+        focusedDrawerEl && containsFn && drawerEl.contains(focusedDrawerEl)
+          ? focusedDrawerEl
+          : null;
+      const prevEl = activeInDrawer || trackedInDrawer;
+      if (!prevEl) {
+        return null;
+      }
+      const control = closestWithin(prevEl, '[data-drawer-role]', drawerEl);
+      if (!control) {
+        return null;
+      }
+      const role = getDataAttr(control, 'drawerRole', 'data-drawer-role');
+      if (!role) {
+        return null;
+      }
+      const row = closestWithin(control, '.kanban-lane-row', drawerEl);
+      const laneId = row ? getDataAttr(row, 'laneId', 'data-lane-id') : '';
+      let rowIndex = -1;
+      if (row) {
+        const rows = Array.from(drawerEl.children || []).filter((child) =>
+          Boolean(child?.classList && child.classList.contains('kanban-lane-row')),
+        );
+        rowIndex = rows.indexOf(row);
+      }
+      let selectionStart = null;
+      let selectionEnd = null;
+      let selectionDirection;
+      if (
+        (role === 'rename' || role === 'add-input') &&
+        typeof control.selectionStart === 'number' &&
+        typeof control.selectionEnd === 'number'
+      ) {
+        selectionStart = control.selectionStart;
+        selectionEnd = control.selectionEnd;
+        selectionDirection = control.selectionDirection;
+      }
+      return {
+        laneId,
+        role,
+        rowIndex,
+        selectionStart,
+        selectionEnd,
+        selectionDirection,
+      };
+    }
+
+    function resolveDrawerFocusTarget(
+      savedFocus,
+      rowControlsByLaneId,
+      rowControlsList,
+      addInput,
+      addBtn,
+    ) {
+      if (!savedFocus) {
+        return null;
+      }
+      const { laneId, role, rowIndex } = savedFocus;
+      if (role === 'add-input') {
+        return addInput && !addInput.disabled ? addInput : null;
+      }
+      if (role === 'add-submit') {
+        if (addBtn && !addBtn.disabled) {
+          return addBtn;
         }
-      });
+        return addInput && !addInput.disabled ? addInput : null;
+      }
+      const controls = laneId ? rowControlsByLaneId.get(laneId) : null;
+      if (controls) {
+        const exact = controls[role];
+        if (exact && !exact.disabled) {
+          return exact;
+        }
+        if (role === 'move-left') {
+          if (controls['move-right'] && !controls['move-right'].disabled) {
+            return controls['move-right'];
+          }
+          if (controls.rename && !controls.rename.disabled) {
+            return controls.rename;
+          }
+        } else if (role === 'move-right') {
+          if (controls['move-left'] && !controls['move-left'].disabled) {
+            return controls['move-left'];
+          }
+          if (controls.rename && !controls.rename.disabled) {
+            return controls.rename;
+          }
+        } else if (controls.rename && !controls.rename.disabled) {
+          return controls.rename;
+        }
+        return addInput && !addInput.disabled ? addInput : null;
+      }
+      if (rowControlsList.length > 0) {
+        const fallbackIdx = rowIndex >= 0 ? Math.min(rowIndex, rowControlsList.length - 1) : 0;
+        const fallbackDelete = rowControlsList[fallbackIdx]?.delete;
+        if (fallbackDelete && !fallbackDelete.disabled) {
+          return fallbackDelete;
+        }
+      }
+      return addInput && !addInput.disabled ? addInput : null;
     }
 
     function renderDrawer(lanes) {
@@ -1246,11 +1376,12 @@
         return;
       }
       drawerEl.hidden = false;
-      if (focusedDrawerEl !== null) {
-        focusedDrawerEl = null;
-        syncInteractionState();
-      }
+      const savedFocus = captureDrawerFocusState();
+      isRenderingDrawer = true;
       clearChildren(drawerEl);
+
+      const rowControlsByLaneId = new Map();
+      const rowControlsList = [];
 
       for (let index = 0; index < lanes.length; index += 1) {
         const lane = lanes[index];
@@ -1261,7 +1392,7 @@
         renameInput.type = 'text';
         renameInput.value = lane.title;
         renameInput.setAttribute('aria-label', `Rename lane ${lane.title}`);
-        bindDrawerInputFocus(renameInput);
+        setDataAttr(renameInput, 'drawerRole', 'data-drawer-role', 'rename');
 
         let lastCommittedTitle = lane.title;
         const commitRename = () => {
@@ -1317,6 +1448,7 @@
         doneRadio.checked = lane.role === 'done';
         doneRadio.disabled = lanes.length <= 1;
         doneRadio.setAttribute('aria-label', `Set ${lane.title} as Done lane`);
+        setDataAttr(doneRadio, 'drawerRole', 'data-drawer-role', 'done');
         doneRadio.addEventListener('change', () => {
           if (doneRadio.checked) {
             runConfigureBoard({ setDoneLane: lane.id }, undefined, () => {
@@ -1332,6 +1464,7 @@
         leftBtn.type = 'button';
         leftBtn.disabled = index === 0;
         leftBtn.setAttribute('aria-label', `Move ${lane.title} left`);
+        setDataAttr(leftBtn, 'drawerRole', 'data-drawer-role', 'move-left');
         leftBtn.addEventListener('click', () => {
           if (index === 0 || drawerBusy) {
             return;
@@ -1347,6 +1480,7 @@
         rightBtn.type = 'button';
         rightBtn.disabled = index === lanes.length - 1;
         rightBtn.setAttribute('aria-label', `Move ${lane.title} right`);
+        setDataAttr(rightBtn, 'drawerRole', 'data-drawer-role', 'move-right');
         rightBtn.addEventListener('click', () => {
           if (index >= lanes.length - 1 || drawerBusy) {
             return;
@@ -1362,6 +1496,7 @@
         deleteBtn.type = 'button';
         deleteBtn.disabled = lanes.length <= 1;
         deleteBtn.setAttribute('aria-label', `Delete lane ${lane.title}`);
+        setDataAttr(deleteBtn, 'drawerRole', 'data-drawer-role', 'delete');
         deleteBtn.addEventListener('click', () => {
           if (lanes.length <= 1 || drawerBusy) {
             return;
@@ -1377,6 +1512,16 @@
         row.appendChild(doneLabel);
         row.appendChild(actions);
         drawerEl.appendChild(row);
+
+        const rowControls = {
+          rename: renameInput,
+          done: doneRadio,
+          'move-left': leftBtn,
+          'move-right': rightBtn,
+          delete: deleteBtn,
+        };
+        rowControlsByLaneId.set(lane.id, rowControls);
+        rowControlsList.push(rowControls);
       }
 
       const addForm = makeEl(doc, 'form', 'kanban-lane-add-form');
@@ -1384,10 +1529,11 @@
       addInput.type = 'text';
       addInput.placeholder = 'New lane title…';
       addInput.setAttribute('aria-label', 'New lane title');
-      bindDrawerInputFocus(addInput);
+      setDataAttr(addInput, 'drawerRole', 'data-drawer-role', 'add-input');
 
       const addBtn = makeEl(doc, 'button', 'btn btn-secondary btn-xs', 'Add lane');
       addBtn.type = 'submit';
+      setDataAttr(addBtn, 'drawerRole', 'data-drawer-role', 'add-submit');
 
       addForm.addEventListener('submit', (event) => {
         if (event && typeof event.preventDefault === 'function') {
@@ -1423,6 +1569,44 @@
       addForm.appendChild(addInput);
       addForm.appendChild(addBtn);
       drawerEl.appendChild(addForm);
+
+      const nextFocusEl = resolveDrawerFocusTarget(
+        savedFocus,
+        rowControlsByLaneId,
+        rowControlsList,
+        addInput,
+        addBtn,
+      );
+      isRenderingDrawer = false;
+
+      if (nextFocusEl) {
+        focusedDrawerEl = nextFocusEl;
+        if (typeof nextFocusEl.focus === 'function') {
+          nextFocusEl.focus();
+        }
+        if (
+          savedFocus &&
+          (savedFocus.role === 'rename' || savedFocus.role === 'add-input') &&
+          getDataAttr(nextFocusEl, 'drawerRole', 'data-drawer-role') === savedFocus.role &&
+          savedFocus.selectionStart !== null &&
+          savedFocus.selectionEnd !== null &&
+          typeof nextFocusEl.setSelectionRange === 'function'
+        ) {
+          try {
+            nextFocusEl.setSelectionRange(
+              savedFocus.selectionStart,
+              savedFocus.selectionEnd,
+              savedFocus.selectionDirection,
+            );
+          } catch (_err) {
+            // Ignore selection restoration errors on unsupported inputs.
+          }
+        }
+        syncInteractionState();
+      } else if (focusedDrawerEl !== null) {
+        focusedDrawerEl = null;
+        syncInteractionState();
+      }
     }
 
     function syncSelectOptions(selectEl, lanes, selectedLaneId) {
@@ -1579,7 +1763,7 @@
 
       let submitting = false;
 
-      cancelBtn.addEventListener('click', () => {
+      const cancelComposer = () => {
         if (submitting) {
           return;
         }
@@ -1588,7 +1772,26 @@
         shouldFocusComposer = false;
         syncInteractionState();
         if (prevLaneId) {
-          syncLaneFooter(prevLaneId);
+          syncLaneFooter(prevLaneId, { focusButton: true });
+        }
+      };
+
+      cancelBtn.addEventListener('click', () => {
+        cancelComposer();
+      });
+
+      form.addEventListener('keydown', (event) => {
+        if (event && event.key === 'Escape') {
+          if (submitting) {
+            return;
+          }
+          if (typeof event.preventDefault === 'function') {
+            event.preventDefault();
+          }
+          if (typeof event.stopPropagation === 'function') {
+            event.stopPropagation();
+          }
+          cancelComposer();
         }
       });
 
@@ -1641,11 +1844,12 @@
       return form;
     }
 
-    function syncLaneFooter(laneId) {
+    function syncLaneFooter(laneId, footerOpts) {
       const rec = laneRecordsById.get(laneId);
       if (!rec || !doc) {
         return;
       }
+      const focusButton = Boolean(footerOpts?.focusButton);
       const shouldShowComposer = openComposerLaneId === laneId;
       if (shouldShowComposer === rec.hasComposer) {
         if (shouldShowComposer && shouldFocusComposer) {
@@ -1654,6 +1858,12 @@
           if (composerTitle && typeof composerTitle.focus === 'function') {
             composerTitle.focus();
           }
+        } else if (
+          !shouldShowComposer &&
+          focusButton &&
+          typeof rec.footerEl?.focus === 'function'
+        ) {
+          rec.footerEl.focus();
         }
         return;
       }
@@ -1673,6 +1883,8 @@
         if (composerTitle && typeof composerTitle.focus === 'function') {
           composerTitle.focus();
         }
+      } else if (!shouldShowComposer && focusButton && typeof nextFooter.focus === 'function') {
+        nextFooter.focus();
       }
     }
 
@@ -1947,6 +2159,12 @@
       resetTransientState({ closeDrawer: true });
       if (jumpPillsEl && typeof jumpPillsEl.removeEventListener === 'function') {
         jumpPillsEl.removeEventListener('click', onJumpPillsClick);
+      }
+      if (drawerEl && typeof drawerEl.removeEventListener === 'function') {
+        drawerEl.removeEventListener('focusin', onDrawerFocusIn);
+        drawerEl.removeEventListener('focusout', onDrawerFocusOut);
+        drawerEl.removeEventListener('focus', onDrawerFocusIn, true);
+        drawerEl.removeEventListener('blur', onDrawerFocusOut, true);
       }
       if (boardEl && typeof boardEl.removeEventListener === 'function') {
         boardEl.removeEventListener('click', onBoardClick);

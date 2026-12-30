@@ -1422,6 +1422,13 @@
         }
 
         menu.addEventListener('keydown', (event) => {
+          if (event.key === 'Tab') {
+            const targetFile = openMenuForFile;
+            openMenuForFile = null;
+            renderFiles();
+            restoreOpenMenuFocus(targetFile);
+            return;
+          }
           const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
           if (items.length === 0) return;
           const currentIndex = items.indexOf(document.activeElement);
@@ -1443,6 +1450,16 @@
             event.stopPropagation();
             items[nextIndex].focus();
           }
+        });
+
+        menu.addEventListener('focusout', (event) => {
+          if (openMenuForFile !== file.name) return;
+          const nextTarget = event.relatedTarget;
+          if (nextTarget && menu.contains(nextTarget)) {
+            return;
+          }
+          openMenuForFile = null;
+          renderFiles();
         });
 
         openSplit.appendChild(menu);

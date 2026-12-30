@@ -3668,3 +3668,92 @@ test('app.js traps Tab/Shift+Tab in export modal and handles file menu Escape in
   const restoredToggleBtn = filesListEl.querySelector('.open-split-toggle');
   assert.equal(dom.document.activeElement, restoredToggleBtn);
 });
+
+test('app.js closes .open-with-menu on Tab, Shift+Tab, and focusout to an external element', async (t) => {
+  const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-menu-tab'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Menu Tab WS',
+                canonicalPath: '/ws-menu-tab',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                files: [
+                  {
+                    name: 'guide.md',
+                    size: 120,
+                    updatedAt: '2026-01-01T00:00:00.000Z',
+                    path: '/ws-menu-tab/guide.md',
+                  },
+                ],
+                settings: { defaultEditor: 'system' },
+              }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  const filesListEl = dom.document.getElementById('files-list');
+  const openMenu = async () => {
+    const toggleBtn = filesListEl.querySelector('.open-split-toggle');
+    assert.ok(toggleBtn, 'Expected file open menu toggle button');
+    toggleBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const menuEl = filesListEl.querySelector('[role="menu"]');
+    assert.ok(menuEl, 'Expected file menu to render');
+    const items = menuEl.querySelectorAll('[role="menuitem"]');
+    assert.ok(items.length >= 2);
+    return { menuEl, items };
+  };
+
+  // 1. Tab closes menu and restores focus to .open-split-toggle
+  {
+    const { items } = await openMenu();
+    const tabEv = { type: 'keydown', key: 'Tab', shiftKey: false };
+    items[0].dispatchEvent(tabEv);
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+    assert.equal(dom.document.activeElement, filesListEl.querySelector('.open-split-toggle'));
+  }
+
+  // 2. Shift+Tab closes menu and restores focus to .open-split-toggle
+  {
+    const { items } = await openMenu();
+    const shiftTabEv = { type: 'keydown', key: 'Tab', shiftKey: true };
+    items[0].dispatchEvent(shiftTabEv);
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+    assert.equal(dom.document.activeElement, filesListEl.querySelector('.open-split-toggle'));
+  }
+
+  // 3. focusout to another item inside the menu keeps menu open; focusout outside closes it
+  {
+    const { menuEl, items } = await openMenu();
+    items[0].dispatchEvent({ type: 'focusout', relatedTarget: items[1] });
+    assert.equal(filesListEl.querySelector('[role="menu"]'), menuEl);
+
+    const externalEl = dom.document.getElementById('todo-input');
+    items[1].dispatchEvent({ type: 'focusout', relatedTarget: externalEl });
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+  }
+});
