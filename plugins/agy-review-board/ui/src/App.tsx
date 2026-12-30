@@ -54,12 +54,17 @@ import {
   type ActiveTurnInfo,
   type AddCommentInput,
 } from './components/DiffWorkspace';
-import { ScopeSidebar } from './components/ScopeSidebar';
+import { ScopeSidebar, type TurnCachedStats } from './components/ScopeSidebar';
 import { TopBar } from './components/TopBar';
 import { MAX_EAGER_FILES, shouldAutoCollapse, shouldUseLazyLoading } from './lib/autoCollapse';
 import { isPreviewableImagePath, isPreviewableRasterFile } from './lib/imageFiles';
 import { DiffWorkerProvider } from './lib/pierreConfig';
-import { filterTurnsForScope, getAvailablePivots, resolveScopedView } from './lib/scope';
+import {
+  filterTurnsForScope,
+  getAvailablePivots,
+  isSameScope,
+  resolveScopedView,
+} from './lib/scope';
 import { usePrioritizedFetchQueue } from './lib/usePrioritizedFetchQueue';
 
 function createLazyPlanDrawer() {
@@ -206,6 +211,7 @@ export function App() {
     loading: boolean;
     error: string | null;
   }>({ key: null, data: null, loading: false, error: null });
+  const [turnStatsById, setTurnStatsById] = useState<Record<string, TurnCachedStats>>({});
 
   const [snapshot, setSnapshot] = useState<ReviewSnapshotDataResponse | null>(null);
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
@@ -415,15 +421,23 @@ export function App() {
       setLiveStatus('live');
 
       const prevRepoRoot = snapshotRef.current?.activeRepo?.repoRoot ?? null;
+      const prevBranch = snapshotRef.current?.activeRepo?.branch ?? null;
       const prevBaseSha = snapshotRef.current?.baseRefInfo.baseSha ?? null;
       const nextRepoRoot = res.activeRepo?.repoRoot ?? null;
+      const nextBranch = res.activeRepo?.branch ?? null;
+      const repoChanged = prevRepoRoot !== null && prevRepoRoot !== nextRepoRoot;
+      const branchChanged = prevRepoRoot !== null && prevBranch !== nextBranch;
       if (
-        prevRepoRoot !== null &&
-        (prevRepoRoot !== nextRepoRoot || prevBaseSha !== res.baseRefInfo.baseSha)
+        repoChanged ||
+        branchChanged ||
+        (prevRepoRoot !== null && prevBaseSha !== res.baseRefInfo.baseSha)
       ) {
-        if (prevRepoRoot !== nextRepoRoot) {
+        if (repoChanged || branchChanged) {
           turnFilesAbortRef.current?.abort();
           turnFilesAbortRef.current = null;
+          turnFilesReqGenRef.current += 1;
+          setTurnFilesState({ key: null, data: null, loading: false, error: null });
+          setTurnStatsById({});
         }
         cancelAllDiffRequests(true);
       } else {
@@ -645,10 +659,14 @@ export function App() {
 
   const patchKeyScope = useMemo<PatchKeyScope | undefined>(() => {
     if (pivot === 'turns' && selectedScope.kind === 'turn') {
-      return { turnId: selectedScope.turnId, turnMode: selectedScope.mode };
+      return {
+        turnId: selectedScope.turnId,
+        turnMode: selectedScope.mode,
+        branch: activeBranch,
+      };
     }
     return undefined;
-  }, [pivot, selectedScope]);
+  }, [activeBranch, pivot, selectedScope]);
 
   // Scoped files, contributing commits, and active worker brief for current pivot.
   const scopedView = useMemo(
@@ -698,6 +716,11 @@ export function App() {
           );
           setSelectedFileKey(null);
         }
+      } else if (turnFilterResult.visibleTurns.length > 0) {
+        const newest = turnFilterResult.visibleTurns[0];
+        cancelAllDiffRequests(false);
+        setSelectedScope({ kind: 'turn', turnId: newest.turnId, mode: 'turn' });
+        setSelectedFileKey(null);
       }
       return;
     }
@@ -764,6 +787,16 @@ export function App() {
         );
         if (!mountedRef.current || gen !== turnFilesReqGenRef.current) return;
         setTurnFilesState({ key: requestKey, data: res, loading: false, error: null });
+        if (selectedTurnMode === 'turn') {
+          setTurnStatsById((prev) => ({
+            ...prev,
+            [selectedTurnId]: {
+              fileCount: res.files.length,
+              totalAdditions: res.totalAdditions,
+              totalDeletions: res.totalDeletions,
+            },
+          }));
+        }
       } catch (err) {
         if (isAbortError(err)) return;
         if (!mountedRef.current || gen !== turnFilesReqGenRef.current) return;
@@ -946,6 +979,9 @@ export function App() {
     (repoRoot: string) => {
       turnFilesAbortRef.current?.abort();
       turnFilesAbortRef.current = null;
+      turnFilesReqGenRef.current += 1;
+      setTurnFilesState({ key: null, data: null, loading: false, error: null });
+      setTurnStatsById({});
       cancelAllDiffRequests(true);
       setSelectedRepoRoot(repoRoot);
       setStreamRepoRoot(repoRoot);
@@ -958,6 +994,7 @@ export function App() {
 
   const handleChangePivot = useCallback(
     (nextPivot: PivotMode) => {
+      if (nextPivot === pivot) return;
       cancelAllDiffRequests(false);
       setPivot(nextPivot);
       setSelectedFileKey(null);
@@ -970,18 +1007,19 @@ export function App() {
         setSelectedScope({ kind: 'all' });
       }
     },
-    [cancelAllDiffRequests, turnFilterResult.visibleTurns],
+    [cancelAllDiffRequests, pivot, turnFilterResult.visibleTurns],
   );
 
   const handleSelectScope = useCallback(
     (scope: ScopeSelection) => {
+      if (isSameScope(selectedScope, scope)) return;
       cancelAllDiffRequests(false);
       setSelectedScope(scope);
       if (scope.kind === 'turn') {
         setSelectedFileKey(null);
       }
     },
-    [cancelAllDiffRequests],
+    [cancelAllDiffRequests, selectedScope],
   );
 
   const handleChangeBaseRef = useCallback(
@@ -1201,7 +1239,7 @@ export function App() {
 
   const canComment =
     pivot !== 'turns' || (selectedScope.kind === 'turn' && selectedScope.mode === 'since');
-  const canToggleViewed = canComment;
+  const canToggleViewed = canComment && pivot !== 'turns';
   const showMissingFileOrphans = pivot !== 'turns';
 
   // Global keyboard shortcuts: ] / [ next/prev file, v toggle viewed, p toggle plan drawer.
@@ -1308,10 +1346,22 @@ export function App() {
     const linkedRound = turn.roundId
       ? (snapshot.rounds.find((r) => r.roundId === turn.roundId) ?? null)
       : null;
+    const activeTurnData = turnFilesState.key === activeTurnKey ? turnFilesState.data : null;
+    const cachedStats =
+      activeTurnData !== null
+        ? {
+            fileCount: activeTurnData.files.length,
+            totalAdditions: activeTurnData.totalAdditions,
+            totalDeletions: activeTurnData.totalDeletions,
+          }
+        : selectedScope.mode === 'turn'
+          ? turnStatsById[turn.turnId]
+          : undefined;
     return {
       turn,
       mode: selectedScope.mode,
       onChangeMode: (nextMode) => {
+        if (nextMode === selectedScope.mode) return;
         cancelAllDiffRequests(false);
         setSelectedScope({ kind: 'turn', turnId: turn.turnId, mode: nextMode });
       },
@@ -1326,6 +1376,9 @@ export function App() {
       error: turnFilesState.key === activeTurnKey ? turnFilesState.error : null,
       expiredHead:
         turnFilesState.key === activeTurnKey ? turnFilesState.data?.expiredHead : undefined,
+      fileCount: cachedStats?.fileCount,
+      totalAdditions: cachedStats?.totalAdditions,
+      totalDeletions: cachedStats?.totalDeletions,
     };
   }, [
     activeTurnKey,
@@ -1333,10 +1386,11 @@ export function App() {
     pivot,
     selectedScope,
     snapshot,
-    turnFilesState.data?.expiredHead,
+    turnFilesState.data,
     turnFilesState.error,
     turnFilesState.key,
     turnFilesState.loading,
+    turnStatsById,
   ]);
 
   // Auth error screen
@@ -1431,6 +1485,7 @@ export function App() {
             onJumpToPlanSection={handleJumpToPlan}
             turnsFilter={turnsFilter}
             canToggleViewed={canToggleViewed}
+            turnStatsById={turnStatsById}
           />
 
           <main className="app-main">
@@ -1487,10 +1542,13 @@ export function App() {
               activeBrief={scopedView.activeBrief}
               activeTurn={activeTurn}
               canComment={canComment}
+              canToggleViewed={canToggleViewed}
               patchKeyScope={patchKeyScope}
               emptyMessage={
                 pivot === 'turns' && selectedScope.kind !== 'turn'
-                  ? 'No turns recorded yet. Turns appear automatically after your next prompt modifies files.'
+                  ? snapshot.turns.length > 0 && turnFilterResult.visibleTurns.length === 0
+                    ? 'Only no-edit turns recorded so far.'
+                    : 'No turns recorded yet. Turns appear automatically after your next prompt modifies files.'
                   : undefined
               }
               contributingCommits={scopedView.contributingCommits}

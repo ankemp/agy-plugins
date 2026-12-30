@@ -392,4 +392,87 @@ describe('ScopeSidebar accessibility & turns', () => {
 
     expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
   });
+
+  it('displays scoped visibleFiles line totals in .summary instead of whole-branch totals', async () => {
+    const scopedFiles = [makeFile('src/only.ts', { additions: 2, deletions: 1 })];
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            scopedFiles,
+            { canToggleViewed: false },
+            { totalAdditions: 999, totalDeletions: 555 },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('1 file');
+    expect(container.textContent).toContain('+2');
+    expect(container.textContent).toContain('-1');
+    expect(container.textContent).not.toContain('+999');
+    expect(container.textContent).not.toContain('-555');
+  });
+
+  it('hides "This chat" toggle when active conversation has 0 turns and another chat has turns', async () => {
+    const files = [makeFile('src/a.ts')];
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, conversationId: 'conv-other', prompt: 'Other chat edit' }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+              turnsFilter: {
+                activeConversationId: 'conv-empty',
+                scopeAllChats: false,
+                onToggleScopeAllChats: vi.fn(),
+                showNoEditTurns: false,
+                onToggleShowNoEditTurns: vi.fn(),
+              },
+            },
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    const toggleBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('This chat') || b.textContent?.includes('All chats'),
+    );
+    expect(toggleBtn).toBeUndefined();
+  });
+
+  it('renders cached +X -Y stats on turn cards when turnStatsById is provided', async () => {
+    const files = [makeFile('src/a.ts')];
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, turnId: 'turn-1', prompt: 'Cached turn', changedFileCount: 2 }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+              turnStatsById: {
+                'turn-1': { fileCount: 2, totalAdditions: 14, totalDeletions: 5 },
+              },
+            } as Partial<ScopeSidebarProps>,
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('+14');
+    expect(container.textContent).toContain('-5');
+  });
 });

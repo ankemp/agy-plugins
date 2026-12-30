@@ -1297,7 +1297,7 @@ describe('App integration (SSE & batched diffs)', () => {
     expect(turnDiffReq?.branch).toBe('feat/test');
     expect(turnDiffReq?.turnMode).toBe('turn');
     expect(turnDiffReq?.files[0].filePath).toBe('src/turn2.ts');
-    expect(turnDiffReq?.files[0].cacheKey?.startsWith('turn:turn-2:turn:')).toBe(true);
+    expect(turnDiffReq?.files[0].cacheKey?.startsWith('turn:feat/test:turn-2:turn:')).toBe(true);
 
     expect(blobReqs.length).toBeGreaterThanOrEqual(2);
     expect(
@@ -1493,7 +1493,7 @@ describe('App integration (SSE & batched diffs)', () => {
     await flushMicrotasks();
 
     const turn2Key = diffReqs[1].files[0].cacheKey!;
-    expect(turn2Key.startsWith('turn:turn-2:turn:')).toBe(true);
+    expect(turn2Key.startsWith('turn:feat/test:turn-2:turn:')).toBe(true);
     expect(turn2Key).not.toBe(allKey);
 
     // Switch back to All -> renders All diff from non-colliding cache key (no re-fetch needed)
@@ -3180,5 +3180,390 @@ describe('App SSE diff memoization & stable callbacks', () => {
     expect(container.querySelector('[role="dialog"][aria-label="Plan artifacts"]')).toBeNull();
     expect(planBtn.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(planBtn);
+  });
+
+  it('Since #N -> now keeps commenting enabled while disabling viewed checkboxes in sidebar & DiffWorkspace and v shortcut', async () => {
+    const turn1: TurnSummary = {
+      turnId: 'turn-1',
+      index: 1,
+      conversationId: 'c1',
+      prompt: 'Edit for since viewed test',
+      startedAt: '2026-12-29T10:00:00Z',
+      endedAt: '2026-12-29T10:01:00Z',
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      changedFileCount: 1,
+      hasImages: false,
+    };
+    const viewedReqs: Array<{ filePath: string; viewed: boolean }> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent('snapshot', makeSnapshot({ etag: 'etag-sv-1', turns: [turn1] }));
+        return s.response;
+      }
+      if (url === '/api/review/turn-files') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as TurnFilesRequest;
+        return jsonResponse({
+          turnId: body.turnId,
+          mode: body.mode,
+          files: [makeFile({ path: 'src/since.ts', contentHash: 'turn-pair-hash' })],
+          totalAdditions: 4,
+          totalDeletions: 2,
+          isLiveRightSide: body.mode === 'since',
+          expiredHead: false,
+        } satisfies TurnFilesResponse);
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      if (url === '/api/review/viewed') {
+        viewedReqs.push(
+          JSON.parse(String(init?.body ?? '{}')) as { filePath: string; viewed: boolean },
+        );
+        return jsonResponse({ viewed: {} });
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const turnsTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (b) => b.textContent?.trim() === 'Turns',
+    )!;
+    await act(async () => {
+      turnsTab.click();
+    });
+    await flushMicrotasks();
+
+    const sinceBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Since #1'),
+    )!;
+    await act(async () => {
+      sinceBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain('Comment on File');
+    expect(container.querySelectorAll('aside input[type="checkbox"]')).toHaveLength(0);
+    const fileCard = container.querySelector('section[aria-label="src/since.ts"]')!;
+    expect(fileCard.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+
+    // Select file and press 'v' — must NOT send /api/review/viewed in Turns -> Since mode
+    const sidebarFile = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('aside button'),
+    ).find((b) => b.getAttribute('title') === 'src/since.ts')!;
+    await act(async () => {
+      sidebarFile.click();
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'v', cancelable: true }));
+    });
+    await flushMicrotasks();
+    expect(viewedReqs).toHaveLength(0);
+  });
+
+  it('resets turnFilesState, caches, and turnStatsById on SSE branch switch with identical baseSha', async () => {
+    const turn1: TurnSummary = {
+      turnId: 'turn-1',
+      index: 1,
+      conversationId: 'c1',
+      prompt: 'Turn one',
+      startedAt: '2026-12-29T10:00:00Z',
+      endedAt: '2026-12-29T10:01:00Z',
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      changedFileCount: 1,
+      hasImages: false,
+    };
+    const sameBaseSha = '1111111111111111111111111111111111111111';
+    let activeStream: MockSseStream | null = null;
+    const turnFilesReqs: TurnFilesRequest[] = [];
+    const diffReqs: FileDiffsBatchRequest[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        activeStream = createMockSseStream(init?.signal);
+        activeStream.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            etag: 'etag-branch-a',
+            activeRepo: {
+              name: 'repo',
+              repoRoot: '/repo',
+              branch: 'feat-a',
+              headSha: '2222222222222222222222222222222222222222',
+            },
+            baseRefInfo: {
+              baseRef: 'main',
+              baseSha: sameBaseSha,
+              source: 'merge-base',
+              availableRefs: ['main'],
+            },
+            turns: [turn1],
+          }),
+        );
+        return activeStream.response;
+      }
+      if (url === '/api/review/turn-files') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as TurnFilesRequest;
+        turnFilesReqs.push(body);
+        if (body.branch === 'feat-a') {
+          return jsonResponse({
+            turnId: body.turnId,
+            mode: body.mode,
+            files: [makeFile({ path: 'src/shared.ts', contentHash: 'h-same' })],
+            totalAdditions: 7,
+            totalDeletions: 3,
+            isLiveRightSide: false,
+            expiredHead: false,
+          } satisfies TurnFilesResponse);
+        }
+        return jsonResponse({
+          turnId: body.turnId,
+          mode: body.mode,
+          files: [makeFile({ path: 'src/shared.ts', contentHash: 'h-same' })],
+          totalAdditions: 1,
+          totalDeletions: 0,
+          isLiveRightSide: false,
+          expiredHead: false,
+        } satisfies TurnFilesResponse);
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        diffReqs.push(body);
+        const diffs: Record<string, FileDiffResponse> = {};
+        for (const f of body.files) {
+          const marker = body.branch === 'feat-a' ? 'BRANCH_A_LINE' : 'BRANCH_B_LINE';
+          diffs[f.key] = {
+            path: f.filePath,
+            worktreePath: f.worktreePath ?? null,
+            patch: `diff --git a/${f.filePath} b/${f.filePath}\n--- a/${f.filePath}\n+++ b/${f.filePath}\n@@ -1 +1 @@\n-old\n+${marker}\n`,
+            isBinary: false,
+            truncated: false,
+          };
+        }
+        return jsonResponse({ diffs });
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const turnsTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (b) => b.textContent?.trim() === 'Turns',
+    )!;
+    await act(async () => {
+      turnsTab.click();
+    });
+    await flushMicrotasks();
+
+    expect(turnFilesReqs.some((r) => r.branch === 'feat-a')).toBe(true);
+    expect(container.textContent).toContain('+7');
+    expect(container.textContent).toContain('-3');
+    const featADiffReq = diffReqs.find((r) => r.branch === 'feat-a')!;
+    expect(featADiffReq.files[0].cacheKey?.startsWith('turn:feat-a:turn-1:turn:')).toBe(true);
+
+    // Switch branch via SSE keeping identical baseSha
+    await act(async () => {
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-branch-b',
+          activeRepo: {
+            name: 'repo',
+            repoRoot: '/repo',
+            branch: 'feat-b',
+            headSha: '3333333333333333333333333333333333333333',
+          },
+          baseRefInfo: {
+            baseRef: 'main',
+            baseSha: sameBaseSha,
+            source: 'merge-base',
+            availableRefs: ['main'],
+          },
+          turns: [turn1],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(turnFilesReqs.some((r) => r.branch === 'feat-b')).toBe(true);
+    const featBDiffReq = diffReqs.find((r) => r.branch === 'feat-b')!;
+    expect(featBDiffReq).toBeDefined();
+    expect(featBDiffReq.files[0].cacheKey?.startsWith('turn:feat-b:turn-1:turn:')).toBe(true);
+    expect(container.textContent).not.toContain('BRANCH_A_LINE');
+    // Cached feat-a stats (+7/-3) must be cleared and replaced by feat-b (+1/-0)
+    const turnSidebar = container.querySelector('aside')!;
+    expect(turnSidebar.textContent).toContain('+1');
+    expect(turnSidebar.textContent).not.toContain('+7');
+  });
+
+  it('treats clicking already-active Pivot tab, Turn card, and mode button as no-ops without aborting in-flight diffs', async () => {
+    const turn1: TurnSummary = {
+      turnId: 'turn-1',
+      index: 1,
+      conversationId: 'c1',
+      prompt: 'Turn one',
+      startedAt: '2026-12-29T10:00:00Z',
+      endedAt: '2026-12-29T10:01:00Z',
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      changedFileCount: 1,
+      hasImages: false,
+    };
+    const signals: AbortSignal[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        const s = createMockSseStream(init?.signal);
+        s.pushEvent('snapshot', makeSnapshot({ etag: 'etag-noop', turns: [turn1] }));
+        return s.response;
+      }
+      if (url === '/api/review/turn-files') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as TurnFilesRequest;
+        return jsonResponse({
+          turnId: body.turnId,
+          mode: body.mode,
+          files: [makeFile({ path: 'src/a.ts', contentHash: 'h-a' })],
+          totalAdditions: 2,
+          totalDeletions: 1,
+          isLiveRightSide: false,
+          expiredHead: false,
+        } satisfies TurnFilesResponse);
+      }
+      if (url === '/api/review/file-diffs') {
+        if (init?.signal) signals.push(init.signal);
+        // Keep promise pending to observe whether clicks abort it
+        return new Promise<Response>(() => {});
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const turnsTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (b) => b.textContent?.trim() === 'Turns',
+    )!;
+    await act(async () => {
+      turnsTab.click();
+    });
+    await flushMicrotasks();
+
+    expect(signals.length).toBeGreaterThanOrEqual(2);
+    const activeTurnSignal = signals[signals.length - 1];
+    expect(activeTurnSignal.aborted).toBe(false);
+
+    // Clicking already-active Turns tab, active turn card, and active 'This turn' mode button
+    const turnCardBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('aside button[aria-pressed="true"]'),
+    )[0]!;
+    const thisTurnBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'This turn',
+    )!;
+
+    await act(async () => {
+      turnsTab.click();
+      turnCardBtn.click();
+      thisTurnBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(activeTurnSignal.aborted).toBe(false);
+  });
+
+  it('auto-selects newest visible turn when SSE delivers a turn while on empty Turns tab or when showing no-edit turns', async () => {
+    const turn1: TurnSummary = {
+      turnId: 'turn-1',
+      index: 1,
+      conversationId: 'c1',
+      prompt: 'Arriving turn',
+      startedAt: '2026-12-29T10:00:00Z',
+      endedAt: '2026-12-29T10:01:00Z',
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      changedFileCount: 1,
+      hasImages: false,
+    };
+    let activeStream: MockSseStream | null = null;
+    const turnFilesReqs: TurnFilesRequest[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        activeStream = createMockSseStream(init?.signal);
+        activeStream.pushEvent('snapshot', makeSnapshot({ etag: 'etag-empty-1', turns: [] }));
+        return activeStream.response;
+      }
+      if (url === '/api/review/turn-files') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as TurnFilesRequest;
+        turnFilesReqs.push(body);
+        return jsonResponse({
+          turnId: body.turnId,
+          mode: body.mode,
+          files: [makeFile({ path: 'src/arrived.ts', contentHash: 'h-arrived' })],
+          totalAdditions: 5,
+          totalDeletions: 2,
+          isLiveRightSide: false,
+          expiredHead: false,
+        } satisfies TurnFilesResponse);
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const turnsTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (b) => b.textContent?.trim() === 'Turns',
+    )!;
+    await act(async () => {
+      turnsTab.click();
+    });
+    await flushMicrotasks();
+    expect(turnFilesReqs).toHaveLength(0);
+
+    // Push SSE delivering turn-1 while staying on empty Turns tab
+    await act(async () => {
+      activeStream!.pushEvent('snapshot', makeSnapshot({ etag: 'etag-empty-2', turns: [turn1] }));
+    });
+    await flushMicrotasks();
+
+    expect(turnFilesReqs).toHaveLength(1);
+    expect(turnFilesReqs[0].turnId).toBe('turn-1');
+    expect(container.textContent).toContain('Arriving turn');
+    // Cached turn stats appear in both turn header and turn sidebar card
+    expect(container.querySelector('aside')!.textContent).toContain('+5');
+    expect(container.querySelector('aside')!.textContent).toContain('-2');
+    expect(container.querySelector('section[aria-label="Turn details"]')!.textContent).toContain(
+      '+5',
+    );
+    expect(container.querySelector('section[aria-label="Turn details"]')!.textContent).toContain(
+      '-2',
+    );
   });
 });

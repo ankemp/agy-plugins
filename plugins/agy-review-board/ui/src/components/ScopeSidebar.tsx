@@ -35,6 +35,12 @@ export interface TurnsFilterProps {
   onToggleShowNoEditTurns: () => void;
 }
 
+export interface TurnCachedStats {
+  fileCount: number;
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
 export interface ScopeSidebarProps {
   pivot: PivotMode;
   snapshot: ReviewSnapshotDataResponse;
@@ -47,6 +53,7 @@ export interface ScopeSidebarProps {
   onJumpToPlanSection: (rosterName: string) => void;
   turnsFilter?: TurnsFilterProps;
   canToggleViewed?: boolean;
+  turnStatsById?: Record<string, TurnCachedStats>;
 }
 
 interface TreeFolderNode {
@@ -227,6 +234,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
   onJumpToPlanSection,
   turnsFilter,
   canToggleViewed = true,
+  turnStatsById,
 }: ScopeSidebarProps) {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [expandedBriefs, setExpandedBriefs] = useState<Set<string>>(() => new Set());
@@ -323,6 +331,16 @@ export const ScopeSidebar = memo(function ScopeSidebar({
         .length,
     [snapshot.viewed, visibleFiles],
   );
+
+  const visibleLineTotals = useMemo(() => {
+    let additions = 0;
+    let deletions = 0;
+    for (const file of visibleFiles) {
+      additions += file.additions;
+      deletions += file.deletions;
+    }
+    return { additions, deletions };
+  }, [visibleFiles]);
 
   const toggleFolder = (key: string) => {
     setCollapsedFolders((prev) => {
@@ -474,8 +492,8 @@ export const ScopeSidebar = memo(function ScopeSidebar({
             : `${visibleFiles.length} ${visibleFiles.length === 1 ? 'file' : 'files'}`}
         </span>
         <span className={styles.statTotals}>
-          <span className={styles.addCount}>+{snapshot.totalAdditions}</span>
-          <span className={styles.delCount}>-{snapshot.totalDeletions}</span>
+          <span className={styles.addCount}>+{visibleLineTotals.additions}</span>
+          <span className={styles.delCount}>-{visibleLineTotals.deletions}</span>
         </span>
       </div>
 
@@ -484,7 +502,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
               <span>Turns</span>
-              {turnFilterResult.hasOtherConversations && turnsFilter ? (
+              {turnFilterResult.canToggleChatScope && turnsFilter ? (
                 <button
                   type="button"
                   className={styles.linkBtn}
@@ -511,6 +529,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                   const relTime = formatRelativeTime(turn.endedAt || turn.startedAt);
                   const mode =
                     active && selectedScope.kind === 'turn' ? selectedScope.mode : 'turn';
+                  const cachedStats = turnStatsById?.[turn.turnId];
                   return (
                     <ScopeCard
                       key={turn.turnId}
@@ -539,6 +558,12 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                           <span>
                             {turn.changedFileCount} {turn.changedFileCount === 1 ? 'file' : 'files'}
                           </span>
+                          {cachedStats ? (
+                            <span className={styles.statTotals}>
+                              <span className={styles.addCount}>+{cachedStats.totalAdditions}</span>
+                              <span className={styles.delCount}>-{cachedStats.totalDeletions}</span>
+                            </span>
+                          ) : null}
                           {turn.hasImages ? (
                             <span className={styles.imgBadge} title="Includes image changes">
                               img

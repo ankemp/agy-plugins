@@ -2072,4 +2072,210 @@ describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
     expect(container.textContent).not.toContain('No textual changes to display.');
     expect(container.textContent?.toLowerCase()).toContain('expired');
   });
+
+  it('shows Comment on File while hiding Viewed checkbox when canComment is true and canToggleViewed is false', async () => {
+    const file = makeFile('src/since.ts');
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="base123"
+          files={[file]}
+          patchesByKey={{}}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          canComment={true}
+          canToggleViewed={false}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+        />,
+      );
+    });
+
+    const card = container.querySelector('section[aria-label="src/since.ts"]')!;
+    expect(card.textContent).toContain('Comment on File');
+    expect(card.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+  });
+
+  it('renders file count and +additions -deletions in turn header when provided on activeTurn', async () => {
+    await act(async () => {
+      root.render(
+        <DiffWorkspace
+          baseSha="base123"
+          files={[]}
+          patchesByKey={{}}
+          loadingKeys={new Set()}
+          onRequestPatch={vi.fn()}
+          viewStyle="split"
+          theme="light"
+          comments={[]}
+          viewedMap={{}}
+          onToggleViewed={vi.fn()}
+          onAddComment={vi.fn()}
+          onUpdateComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          activeFileKey={null}
+          activeBrief={null}
+          activeTurn={{
+            turn: {
+              turnId: 'turn-1',
+              index: 1,
+              conversationId: 'c1',
+              prompt: 'Update styles',
+              startedAt: '2026-12-29T10:00:00Z',
+              endedAt: '2026-12-29T10:01:00Z',
+              terminationReason: 'NO_TOOL_CALL',
+              roundId: null,
+              changedFileCount: 2,
+              hasImages: false,
+            },
+            mode: 'turn',
+            onChangeMode: vi.fn(),
+            onSwitchToAll: vi.fn(),
+            fileCount: 2,
+            totalAdditions: 12,
+            totalDeletions: 4,
+          }}
+          contributingCommits={[]}
+          onJumpToPlan={vi.fn()}
+        />,
+      );
+    });
+
+    const turnHeader = container.querySelector('section[aria-label="Turn details"]')!;
+    expect(turnHeader.textContent).toContain('2 files');
+    expect(turnHeader.textContent).toContain('+12');
+    expect(turnHeader.textContent).toContain('-4');
+  });
+
+  it('cancels pending IntersectionObserver rAF batch on scopeKey change so stale-scope files are not requested', async () => {
+    vi.useFakeTimers();
+    const originalIO = globalThis.IntersectionObserver;
+    const observers: Array<{
+      callback: IntersectionObserverCallback;
+      options?: IntersectionObserverInit;
+      observed: Element[];
+    }> = [];
+    class MockIO {
+      callback: IntersectionObserverCallback;
+      options?: IntersectionObserverInit;
+      observed: Element[] = [];
+      observe = vi.fn((el: Element) => {
+        if (!this.observed.includes(el)) this.observed.push(el);
+      });
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+      constructor(cb: IntersectionObserverCallback, opts?: IntersectionObserverInit) {
+        this.callback = cb;
+        this.options = opts;
+        observers.push(this);
+      }
+    }
+    globalThis.IntersectionObserver = MockIO as unknown as typeof IntersectionObserver;
+    try {
+      const file = makeFile('src/stale.ts');
+      const onRequestPatches = vi.fn();
+      const baseProps = {
+        files: [file],
+        patchesByKey: {},
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        onRequestPatches,
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        comments: [],
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeFileKey: null,
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+      };
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} baseSha="base-1" />);
+      });
+
+      const loaderObserver = observers.find((o) => o.options?.rootMargin === '300px 0px')!;
+      const target = loaderObserver.observed.find(
+        (el) => el.getAttribute('data-file-key') === getFileSelectionKey(file),
+      )!;
+      expect(target).toBeDefined();
+
+      // Queue file in rAF batch, then switch scopeKey before flush runs
+      await act(async () => {
+        loaderObserver.callback(
+          [{ isIntersecting: true, target } as IntersectionObserverEntry],
+          loaderObserver as unknown as IntersectionObserver,
+        );
+      });
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} baseSha="base-2" />);
+      });
+      await act(async () => {
+        vi.runAllTimers();
+      });
+
+      expect(onRequestPatches).not.toHaveBeenCalled();
+    } finally {
+      globalThis.IntersectionObserver = originalIO;
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-triggers expand and scrollIntoView when activeFileKey resets to null and back to the same key', async () => {
+    const file = makeFile('src/scroll.ts');
+    const selectionKey = getFileSelectionKey(file);
+    const scrollIntoViewMock = vi.fn();
+
+    const baseProps = {
+      baseSha: 'base123',
+      files: [file],
+      patchesByKey: {},
+      loadingKeys: new Set<string>(),
+      onRequestPatch: vi.fn(),
+      viewStyle: 'split' as const,
+      theme: 'light' as const,
+      comments: [],
+      viewedMap: {},
+      onToggleViewed: vi.fn(),
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+      activeBrief: null,
+      contributingCommits: [],
+      onJumpToPlan: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} activeFileKey={selectionKey} />);
+    });
+
+    const card = container.querySelector('section[aria-label="src/scroll.ts"]')!;
+    card.scrollIntoView = scrollIntoViewMock;
+
+    // Reset to null, then re-select the exact same key
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} activeFileKey={null} />);
+    });
+    scrollIntoViewMock.mockClear();
+
+    await act(async () => {
+      root.render(<DiffWorkspace {...baseProps} activeFileKey={selectionKey} />);
+    });
+
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+  });
 });

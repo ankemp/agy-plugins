@@ -75,6 +75,9 @@ export interface ActiveTurnInfo {
   loading?: boolean;
   error?: string | null;
   expiredHead?: boolean;
+  fileCount?: number;
+  totalAdditions?: number;
+  totalDeletions?: number;
 }
 
 export interface AddCommentInput {
@@ -115,6 +118,7 @@ export interface DiffWorkspaceProps {
   activeBrief: ActiveBriefInfo | null;
   activeTurn?: ActiveTurnInfo | null;
   canComment?: boolean;
+  canToggleViewed?: boolean;
   patchKeyScope?: PatchKeyScope;
   emptyMessage?: string;
   contributingCommits: CommitInfo[];
@@ -399,7 +403,7 @@ const CachedFileDiff = memo(function CachedFileDiff({
 
 function serializePatchKeyScope(scope?: PatchKeyScope): string {
   if (!scope) return '';
-  return `${scope.turnId ?? ''}|${scope.turnMode ?? ''}|${scope.headRef ?? ''}|${scope.includeUncommitted === false ? '0' : '1'}`;
+  return `${scope.branch ?? ''}|${scope.turnId ?? ''}|${scope.turnMode ?? ''}|${scope.headRef ?? ''}|${scope.includeUncommitted === false ? '0' : '1'}`;
 }
 
 function formatTurnTimestamp(iso: string): string {
@@ -419,6 +423,7 @@ interface FileDiffCardProps {
   baseSha: string | null;
   patchKeyScope?: PatchKeyScope;
   canComment: boolean;
+  canToggleViewed: boolean;
   file: DiffFileSummary;
   collapseReason: AutoCollapseReason | undefined;
   patchResponse: FileDiffResponse | undefined;
@@ -453,6 +458,8 @@ function areFileDiffCardPropsEqual(prev: FileDiffCardProps, next: FileDiffCardPr
   return (
     prev.baseSha === next.baseSha &&
     prev.canComment === next.canComment &&
+    prev.canToggleViewed === next.canToggleViewed &&
+    prev.patchKeyScope?.branch === next.patchKeyScope?.branch &&
     prev.patchKeyScope?.turnId === next.patchKeyScope?.turnId &&
     prev.patchKeyScope?.turnMode === next.patchKeyScope?.turnMode &&
     prev.patchKeyScope?.headRef === next.patchKeyScope?.headRef &&
@@ -486,6 +493,7 @@ const FileDiffCard = memo(function FileDiffCard({
   baseSha,
   patchKeyScope,
   canComment,
+  canToggleViewed,
   file,
   collapseReason,
   patchResponse,
@@ -872,25 +880,25 @@ const FileDiffCard = memo(function FileDiffCard({
           )}
 
           {canComment ? (
-            <>
-              <button
-                type="button"
-                className={`${controls.btn} ${controls.btnSm}`}
-                onClick={() => setFileComposerOpen((prev) => !prev)}
-              >
-                Comment on File
-              </button>
+            <button
+              type="button"
+              className={`${controls.btn} ${controls.btnSm}`}
+              onClick={() => setFileComposerOpen((prev) => !prev)}
+            >
+              Comment on File
+            </button>
+          ) : null}
 
-              <label className={styles.viewedLabel}>
-                <input
-                  type="checkbox"
-                  className={styles.viewedCheckbox}
-                  checked={isViewed}
-                  onChange={(e) => onToggleViewed(file, e.target.checked)}
-                />
-                <span>Viewed</span>
-              </label>
-            </>
+          {canToggleViewed ? (
+            <label className={styles.viewedLabel}>
+              <input
+                type="checkbox"
+                className={styles.viewedCheckbox}
+                checked={isViewed}
+                onChange={(e) => onToggleViewed(file, e.target.checked)}
+              />
+              <span>Viewed</span>
+            </label>
           ) : null}
         </div>
       </div>
@@ -1007,6 +1015,7 @@ const FileDiffCard = memo(function FileDiffCard({
           {showImagePreview ? (
             <ImageDiffViewer
               filePath={file.path}
+              fileStatus={file.status}
               viewStyle={viewStyle}
               imageDiff={imageDiff}
               isLoading={isImageLoading}
@@ -1097,6 +1106,7 @@ export function DiffWorkspace({
   activeBrief,
   activeTurn = null,
   canComment = true,
+  canToggleViewed = canComment,
   patchKeyScope,
   emptyMessage,
   contributingCommits,
@@ -1190,8 +1200,17 @@ export function DiffWorkspace({
 
   if (prevScopeKeyRef.current !== scopeKey) {
     prevScopeKeyRef.current = scopeKey;
+    if (flushTimerRef.current !== null) {
+      if (flushTimerRef.current.kind === 'raf' && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(flushTimerRef.current.id);
+      } else {
+        window.clearTimeout(flushTimerRef.current.id);
+      }
+      flushTimerRef.current = null;
+    }
     for (const kind of ['patch', 'image'] as const) {
       const channel = getObserveChannel(kind);
+      channel.pendingBatchRef.current.clear();
       channel.autoRequestedRef.current.clear();
       channel.everHadRef.current.clear();
     }
@@ -1424,7 +1443,11 @@ export function DiffWorkspace({
   // Expand and scroll when activeFileKey changes (e.g. sidebar click / keyboard nav).
   const lastScrolledKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!activeFileKey || activeFileKey === lastScrolledKeyRef.current) return;
+    if (!activeFileKey) {
+      lastScrolledKeyRef.current = null;
+      return;
+    }
+    if (activeFileKey === lastScrolledKeyRef.current) return;
     lastScrolledKeyRef.current = activeFileKey;
 
     const target = files.find((f) => getFileSelectionKey(f) === activeFileKey);
@@ -1474,6 +1497,18 @@ export function DiffWorkspace({
               >
                 {formatTurnTimestamp(activeTurn.turn.endedAt || activeTurn.turn.startedAt)}
               </span>
+              {typeof activeTurn.fileCount === 'number' ? (
+                <span className={styles.turnTimestamp}>
+                  {activeTurn.fileCount} {activeTurn.fileCount === 1 ? 'file' : 'files'}
+                </span>
+              ) : null}
+              {typeof activeTurn.totalAdditions === 'number' &&
+              typeof activeTurn.totalDeletions === 'number' ? (
+                <span className={styles.statCounts}>
+                  <span className={styles.addCount}>+{activeTurn.totalAdditions}</span>
+                  <span className={styles.delCount}>-{activeTurn.totalDeletions}</span>
+                </span>
+              ) : null}
             </div>
 
             <div className={styles.panelActions}>
@@ -1766,6 +1801,7 @@ export function DiffWorkspace({
               baseSha={baseSha}
               patchKeyScope={patchKeyScope}
               canComment={canComment}
+              canToggleViewed={canToggleViewed}
               file={file}
               collapseReason={collapseInfo?.reason}
               patchResponse={patchesByKey[patchKey]}
