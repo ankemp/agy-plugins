@@ -508,7 +508,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                   className={styles.linkBtn}
                   onClick={turnsFilter.onToggleScopeAllChats}
                 >
-                  {turnFilterResult.effectiveAllChats ? 'This chat' : 'All chats'}
+                  {turnFilterResult.effectiveAllChats ? 'Show this chat' : 'Show all chats'}
                 </button>
               ) : null}
             </div>
@@ -552,7 +552,11 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                           {relTime ? <span className={styles.turnTime}>{relTime}</span> : null}
                         </>
                       }
-                      subtitle={<span className={styles.turnPrompt}>{turn.prompt}</span>}
+                      subtitle={
+                        <span className={styles.turnPrompt}>
+                          {turn.prompt.trim() || '(Automated / subagent turn)'}
+                        </span>
+                      }
                       meta={
                         <>
                           <span>

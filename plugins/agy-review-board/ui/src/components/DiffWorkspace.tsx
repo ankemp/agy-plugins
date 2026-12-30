@@ -1539,7 +1539,9 @@ export function DiffWorkspace({
           </div>
 
           <div className={styles.panelBody}>
-            <pre className={styles.turnPromptPre}>{activeTurn.turn.prompt}</pre>
+            <pre className={styles.turnPromptPre}>
+              {activeTurn.turn.prompt.trim() || '(Automated / subagent turn)'}
+            </pre>
 
             {activeTurn.loading ? (
               <div className={styles.composerHint}>Loading turn diff&hellip;</div>

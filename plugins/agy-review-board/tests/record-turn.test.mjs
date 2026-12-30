@@ -855,4 +855,225 @@ exec "${realGit}" "$@"
     assert.ok(turnsFile);
     assert.equal(turnsFile.turns.length, 1);
   });
+
+  it('13. Mid-turn reactive wakeup preserves original pending beforeState, startedAt, and pendingId', () => {
+    initRepo(repoDir);
+    const transcriptPath = path.join(brainConvDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        step_index: 1,
+        created_at: '2026-12-30T15:00:00Z',
+        content: 'Implement feature',
+      })}\n`,
+      'utf8',
+    );
+
+    const pre1 = runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        transcriptPath,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: 'Implement feature',
+      }),
+    );
+    assert.equal(pre1.status, 0);
+    assert.equal(pre1.stdout, '{}\n');
+    const pending1 = JSON.parse(fs.readFileSync(pendingFilePath(), 'utf8'));
+    assert.ok(pending1.pendingId);
+    assert.equal(pending1.lastUserStepKey, '1:2026-12-30T15:00:00Z');
+
+    // Edit file mid-turn, then append reactive SYSTEM_MESSAGE wakeup to transcript.
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'modified mid-turn\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'new-file.txt'), 'created mid-turn\n', 'utf8');
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        type: 'SYSTEM_MESSAGE',
+        source: 'SYSTEM',
+        step_index: 5,
+        created_at: '2026-12-30T15:02:00Z',
+        content: 'Background task finished',
+      })}\n`,
+      'utf8',
+    );
+
+    // Track git invocations via a fake shim that fails if git is called during preserved wakeup.
+    const fakeBinDir = path.join(tmpRoot, 'no-git-wakeup');
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeBinDir, 'git'), '#!/bin/sh\necho unexpected >&2\nexit 99\n', {
+      mode: 0o755,
+    });
+
+    const pre2 = runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        transcriptPath,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: 'Implement feature',
+      }),
+      { PATH: `${fakeBinDir}:${process.env.PATH ?? ''}` },
+    );
+    assert.equal(pre2.status, 0);
+    assert.equal(pre2.stdout, '{}\n');
+
+    const pending2 = JSON.parse(fs.readFileSync(pendingFilePath(), 'utf8'));
+    assert.equal(pending2.pendingId, pending1.pendingId);
+    assert.equal(pending2.startedAt, pending1.startedAt);
+    assert.deepEqual(pending2.repos, pending1.repos);
+
+    const stopProc = runScript(
+      STOP_HOOK_SCRIPT,
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+    assert.equal(stopProc.status, 0);
+    assert.deepEqual(JSON.parse(stopProc.stdout), { decision: 'allow' });
+    assert.equal(fs.existsSync(pendingFilePath()), false);
+
+    const realRepo = tryRealpath(repoDir) ?? path.resolve(repoDir);
+    const turnsFile = loadTurnsJson(dataDir, realRepo, 'main');
+    assert.ok(turnsFile);
+    assert.equal(turnsFile.turns.length, 1);
+    assert.equal(turnsFile.turns[0].startedAt, pending1.startedAt);
+    assert.equal(turnsFile.turns[0].changedFileCount, 2);
+    assert.deepEqual(turnsFile.turns[0].files.map((f) => f.path).sort(), ['a.txt', 'new-file.txt']);
+  });
+
+  it('14. Subagent empty-prompt wakeup + mid-turn commit preserves baseline and captures commit', () => {
+    initRepo(repoDir);
+
+    const pre1 = runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: '',
+      }),
+    );
+    assert.equal(pre1.status, 0);
+    const pending1 = JSON.parse(fs.readFileSync(pendingFilePath(), 'utf8'));
+
+    fs.writeFileSync(path.join(repoDir, 'committed.txt'), 'subagent work\n', 'utf8');
+    // Wakeup with empty prompt must preserve baseline
+    const pre2 = runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: '',
+      }),
+    );
+    assert.equal(pre2.status, 0);
+    const pending2 = JSON.parse(fs.readFileSync(pendingFilePath(), 'utf8'));
+    assert.equal(pending2.pendingId, pending1.pendingId);
+
+    git(repoDir, 'add', 'committed.txt');
+    git(repoDir, 'commit', '-m', 'subagent commit');
+
+    const stopProc = runScript(
+      STOP_HOOK_SCRIPT,
+      JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        fullyIdle: true,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+    );
+    assert.equal(stopProc.status, 0);
+    assert.deepEqual(JSON.parse(stopProc.stdout), { decision: 'allow' });
+
+    const realRepo = tryRealpath(repoDir) ?? path.resolve(repoDir);
+    const turnsFile = loadTurnsJson(dataDir, realRepo, 'main');
+    assert.ok(turnsFile);
+    assert.equal(turnsFile.turns.length, 1);
+    assert.equal(turnsFile.turns[0].changedFileCount, 1);
+    assert.equal(turnsFile.turns[0].files[0].path, 'committed.txt');
+  });
+
+  it('15. Identical repeated prompt with a new USER_INPUT transcript step replaces stale pending turn', () => {
+    initRepo(repoDir);
+    const transcriptPath = path.join(brainConvDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        step_index: 1,
+        created_at: '2026-12-30T15:00:00Z',
+        content: 'retry',
+      })}\n`,
+      'utf8',
+    );
+
+    runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        transcriptPath,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: 'retry',
+      }),
+    );
+    const pending1 = JSON.parse(fs.readFileSync(pendingFilePath(), 'utf8'));
+
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'dirty before second retry\n', 'utf8');
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        step_index: 5,
+        created_at: '2026-12-30T15:10:00Z',
+        content: 'retry',
+      })}\n`,
+      'utf8',
+    );
+
+    runScript(
+      PRE_HOOK_SCRIPT,
+      JSON.stringify({
+        invocationNum: 0,
+        conversationId: convId,
+        artifactDirectoryPath: brainConvDir,
+        transcriptPath,
+        workspacePaths: [repoDir],
+        cwd: repoDir,
+        lastUserInput: 'retry',
+      }),
+    );
+    const pending2 = JSON.parse(fs.readFileSync(pendingFilePath(), 'utf8'));
+    assert.notEqual(pending2.pendingId, pending1.pendingId);
+    assert.equal(pending2.lastUserStepKey, '5:2026-12-30T15:10:00Z');
+    assert.ok(Object.keys(pending2.repos[0].beforeState.overlays).includes('a.txt'));
+  });
 });

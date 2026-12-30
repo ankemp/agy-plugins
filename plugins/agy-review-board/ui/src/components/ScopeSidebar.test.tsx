@@ -370,7 +370,7 @@ describe('ScopeSidebar accessibility & turns', () => {
     expect(container.textContent).not.toContain('Other chat edit');
 
     const chatToggleBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent?.includes('All chats'),
+      (b) => b.textContent?.includes('Show all chats'),
     )!;
     const noEditBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
       (b) => b.textContent?.includes('Show 1 no-edit turn'),
@@ -443,7 +443,7 @@ describe('ScopeSidebar accessibility & turns', () => {
     });
 
     const toggleBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent?.includes('This chat') || b.textContent?.includes('All chats'),
+      (b) => b.textContent?.includes('Show this chat') || b.textContent?.includes('Show all chats'),
     );
     expect(toggleBtn).toBeUndefined();
   });
@@ -474,5 +474,31 @@ describe('ScopeSidebar accessibility & turns', () => {
 
     expect(container.textContent).toContain('+14');
     expect(container.textContent).toContain('-5');
+  });
+
+  it('renders fallback label for empty or whitespace-only turn prompts', async () => {
+    const files = [makeFile('src/a.ts')];
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, turnId: 'turn-1', prompt: '', changedFileCount: 1 }),
+      makeTurn({ index: 2, turnId: 'turn-2', prompt: '   \n\t  ', changedFileCount: 2 }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+            },
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    const matches = container.textContent?.match(/\(Automated \/ subagent turn\)/g) ?? [];
+    expect(matches).toHaveLength(2);
   });
 });

@@ -15,12 +15,15 @@ import {
   EMPTY_TREE_SHA,
   getBranchStateDir,
   isImageFilePath,
+  MAX_PENDING_AGE_MS,
   MAX_TURN_AGE_MS,
   MAX_TURN_BLOB_BYTES,
   MAX_TURNS_PER_BRANCH,
   overlayIdentity,
   parseStatusPorcelainZ,
+  readLatestUserInputStepKey,
   reconcileSnapshotDiff,
+  shouldPreservePendingTurn,
 } from '../sidecars/review/lib/turns.mjs';
 
 const tempDirs = [];
@@ -737,5 +740,250 @@ describe('createTurnStore', () => {
 
     assert.equal(result.turn.turnId, 'turn-1');
     assert.equal(result.prunedCount, 1);
+  });
+
+  it('readLatestUserInputStepKey scans backwards across 64 KiB chunks without corrupting UTF-8 boundaries', () => {
+    const dir = makeTempDir('agy-transcript-');
+    assert.equal(readLatestUserInputStepKey(null), null);
+    assert.equal(readLatestUserInputStepKey(path.join(dir, 'missing.jsonl')), null);
+
+    // No explicit USER_INPUT entry
+    const noUserPath = path.join(dir, 'no-user.jsonl');
+    fs.writeFileSync(
+      noUserPath,
+      `${JSON.stringify({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM', step_index: 1, created_at: '2026-12-30T00:00:00Z' })}\n`,
+      'utf8',
+    );
+    assert.equal(readLatestUserInputStepKey(noUserPath), null);
+
+    // Normal transcript with multiple USER_INPUT and SYSTEM_MESSAGE lines
+    const normalPath = path.join(dir, 'normal.jsonl');
+    fs.writeFileSync(
+      normalPath,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          step_index: 0,
+          created_at: '2026-12-30T10:00:00Z',
+          content: 'first',
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          step_index: 7,
+          created_at: '2026-12-30T10:05:00Z',
+          content: 'second',
+        }),
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          source: 'SYSTEM',
+          step_index: 8,
+          created_at: '2026-12-30T10:06:00Z',
+          content: 'wakeup',
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'SYSTEM',
+          step_index: 9,
+          created_at: '2026-12-30T10:07:00Z',
+          content: 'not explicit',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(readLatestUserInputStepKey(normalPath), '7:2026-12-30T10:05:00Z');
+
+    // >64 KiB transcript with multi-byte UTF-8 characters straddling the 64 KiB boundary from EOF
+    const multiChunkPath = path.join(dir, 'multichunk.jsonl');
+    const userLine = `${JSON.stringify({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      step_index: 42,
+      created_at: '2026-12-30T11:00:00Z',
+      content: 'café 🚀 日本語',
+    })}\n`;
+    const fillerLine = `${JSON.stringify({
+      type: 'MODEL_RESPONSE',
+      source: 'MODEL',
+      step_index: 43,
+      content: '🚀'.repeat(250),
+    })}\n`;
+    const padCount = Math.ceil((64 * 1024 + 500) / Buffer.byteLength(fillerLine, 'utf8'));
+    fs.writeFileSync(multiChunkPath, userLine + fillerLine.repeat(padCount), 'utf8');
+    assert.equal(readLatestUserInputStepKey(multiChunkPath), '42:2026-12-30T11:00:00Z');
+  });
+
+  it('shouldPreservePendingTurn validates prompt, repos, age, clock skew, and transcript step key', () => {
+    const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+    const base = {
+      version: 1,
+      pendingId: 'p-1',
+      conversationId: 'conv-1',
+      prompt: 'Fix bug',
+      lastUserStepKey: '5:2026-12-30T11:55:00Z',
+      startedAt: '2026-12-30T11:55:00.000Z',
+      repos: [{ repoRoot: '/repo', branch: 'main', beforeState: { headSha: null, overlays: {} } }],
+    };
+
+    assert.equal(
+      shouldPreservePendingTurn(base, {
+        prompt: 'Fix bug',
+        lastUserStepKey: '5:2026-12-30T11:55:00Z',
+        nowMs,
+      }),
+      true,
+    );
+    // Backward compatibility when existing has no lastUserStepKey
+    assert.equal(
+      shouldPreservePendingTurn(
+        { ...base, lastUserStepKey: undefined },
+        { prompt: 'Fix bug', lastUserStepKey: '5:2026-12-30T11:55:00Z', nowMs },
+      ),
+      true,
+    );
+    // Rejects different prompt
+    assert.equal(
+      shouldPreservePendingTurn(base, {
+        prompt: 'New prompt',
+        lastUserStepKey: '5:2026-12-30T11:55:00Z',
+        nowMs,
+      }),
+      false,
+    );
+    // Rejects differing transcript step key even for identical prompt
+    assert.equal(
+      shouldPreservePendingTurn(base, {
+        prompt: 'Fix bug',
+        lastUserStepKey: '9:2026-12-30T11:59:00Z',
+        nowMs,
+      }),
+      false,
+    );
+    // Rejects empty repos
+    assert.equal(
+      shouldPreservePendingTurn({ ...base, repos: [] }, { prompt: 'Fix bug', nowMs }),
+      false,
+    );
+    // Rejects stale pending (>= MAX_PENDING_AGE_MS)
+    assert.equal(
+      shouldPreservePendingTurn(
+        { ...base, startedAt: new Date(nowMs - MAX_PENDING_AGE_MS).toISOString() },
+        { prompt: 'Fix bug', nowMs },
+      ),
+      false,
+    );
+    // Rejects future clock-skew (> 60s ahead)
+    assert.equal(
+      shouldPreservePendingTurn(
+        { ...base, startedAt: new Date(nowMs + 120_000).toISOString() },
+        { prompt: 'Fix bug', nowMs },
+      ),
+      false,
+    );
+  });
+
+  it('clearPendingTurn only unlinks when expectedPendingId matches or is omitted', () => {
+    const dataDir = makeTempDir('agy-clear-pending-');
+    const store = createTurnStore(dataDir);
+    const pendingPath = store.getPendingPath('conv-race');
+
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'new-id',
+      conversationId: 'conv-race',
+      prompt: 'turn 2',
+      startedAt: new Date().toISOString(),
+      repos: [],
+    });
+
+    // Stale Stop with old pendingId must NOT delete newer pending file
+    store.clearPendingTurn('conv-race', 'old-id');
+    assert.equal(fs.existsSync(pendingPath), true);
+
+    // Matching pendingId deletes it
+    store.clearPendingTurn('conv-race', 'new-id');
+    assert.equal(fs.existsSync(pendingPath), false);
+
+    // Omitting expectedPendingId deletes unconditionally
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'any-id',
+      conversationId: 'conv-race',
+      prompt: 'turn 3',
+      startedAt: new Date().toISOString(),
+      repos: [],
+    });
+    store.clearPendingTurn('conv-race');
+    assert.equal(fs.existsSync(pendingPath), false);
+  });
+
+  it('pruneUnreferencedBlobs expires abandoned pending files older than MAX_PENDING_AGE_MS', async () => {
+    const staleRepo = initRepo();
+    const freshRepo = initRepo();
+    const dataDir = makeTempDir('agy-pending-gc-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+
+    const staleContent = 'stale pending blob\n';
+    const freshContent = 'fresh pending blob\n';
+    fs.writeFileSync(path.join(staleRepo, 'stale.txt'), staleContent);
+    fs.writeFileSync(path.join(freshRepo, 'fresh.txt'), freshContent);
+    const staleSha = createHash('sha256').update(staleContent).digest('hex');
+    const freshSha = createHash('sha256').update(freshContent).digest('hex');
+
+    const staleCap = await captureRepoState(staleRepo, dataDir);
+    const freshCap = await captureRepoState(freshRepo, dataDir);
+
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'stale-pending',
+      conversationId: 'conv-stale',
+      prompt: 'abandoned',
+      startedAt: new Date(nowMs - MAX_PENDING_AGE_MS - 10_000).toISOString(),
+      repos: [
+        { repoRoot: staleCap.repoRoot, branch: staleCap.branch, beforeState: staleCap.state },
+      ],
+    });
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'fresh-pending',
+      conversationId: 'conv-fresh',
+      prompt: 'active',
+      startedAt: new Date(nowMs - 1_000).toISOString(),
+      repos: [
+        { repoRoot: freshCap.repoRoot, branch: freshCap.branch, beforeState: freshCap.state },
+      ],
+    });
+
+    const oldDate = new Date(nowMs - BLOB_GC_GRACE_MS - 120_000);
+    fs.utimesSync(store.getBlobPath(staleSha), oldDate, oldDate);
+    fs.utimesSync(store.getBlobPath(freshSha), oldDate, oldDate);
+
+    const gc = await store.pruneUnreferencedBlobs({ nowMs });
+    assert.equal(gc.removed, 1);
+    assert.equal(fs.existsSync(store.getPendingPath('conv-stale')), false);
+    assert.equal(fs.existsSync(store.getBlobPath(staleSha)), false);
+    assert.equal(fs.existsSync(store.getPendingPath('conv-fresh')), true);
+    assert.equal(fs.existsSync(store.getBlobPath(freshSha)), true);
+  });
+
+  it('reconcileSnapshotDiff ignores global/repo color.ui=always when diffing commits', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-color-ui-');
+    git(repoDir, ['config', 'color.ui', 'always']);
+
+    const before = await captureRepoState(repoDir, dataDir);
+    fs.writeFileSync(path.join(repoDir, 'colored.txt'), 'ansi test\n');
+    git(repoDir, ['add', 'colored.txt']);
+    git(repoDir, ['commit', '-m', 'add colored file']);
+    const after = await captureRepoState(repoDir, dataDir);
+
+    const { files, expiredHead } = await reconcileSnapshotDiff(repoDir, before.state, after.state);
+    assert.equal(expiredHead, false);
+    assert.deepEqual(
+      files.map((f) => ({ path: f.path, status: f.status })),
+      [{ path: 'colored.txt', status: 'A' }],
+    );
   });
 });
