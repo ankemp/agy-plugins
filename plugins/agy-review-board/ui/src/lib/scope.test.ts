@@ -583,6 +583,61 @@ describe('scope helpers', () => {
     expect(sinceKey).toBe('turn:turn-1:since:repo:src/a.ts:h123');
     expect(new Set([allKey, allCommittedKey, turnKey, sinceKey]).size).toBe(4);
   });
+
+  it('getFilePatchKey isolates turn cache keys across branches while preserving legacy format without branch', () => {
+    const file = makeFile({ path: 'src/a.ts', contentHash: 'h123' });
+    const legacyKey = getFilePatchKey('base123', file, {
+      turnId: 'turn-1',
+      turnMode: 'turn',
+    });
+    const featAKey = getFilePatchKey('base123', file, {
+      turnId: 'turn-1',
+      turnMode: 'turn',
+      branch: 'feat-a',
+    });
+    const featBKey = getFilePatchKey('base123', file, {
+      turnId: 'turn-1',
+      turnMode: 'turn',
+      branch: 'feat-b',
+    });
+
+    expect(legacyKey).toBe('turn:turn-1:turn:repo:src/a.ts:h123');
+    expect(featAKey).toBe('turn:feat-a:turn-1:turn:repo:src/a.ts:h123');
+    expect(featBKey).toBe('turn:feat-b:turn-1:turn:repo:src/a.ts:h123');
+    expect(new Set([legacyKey, featAKey, featBKey]).size).toBe(3);
+  });
+
+  it('filterTurnsForScope sets canToggleChatScope only when both active chat and another chat have turns', () => {
+    const turns = [
+      makeTurn({ turnId: 'turn-1', index: 1, conversationId: 'conv-1', changedFileCount: 1 }),
+      makeTurn({ turnId: 'turn-2', index: 2, conversationId: 'conv-2', changedFileCount: 1 }),
+    ];
+
+    const fallback = filterTurnsForScope(turns, {
+      activeConversationId: 'conv-empty',
+      scopeAllChats: false,
+      showNoEditTurns: false,
+    });
+    expect(fallback.hasOtherConversations).toBe(true);
+    expect(fallback.effectiveAllChats).toBe(true);
+    expect(fallback.canToggleChatScope).toBe(false);
+
+    const both = filterTurnsForScope(turns, {
+      activeConversationId: 'conv-1',
+      scopeAllChats: false,
+      showNoEditTurns: false,
+    });
+    expect(both.hasOtherConversations).toBe(true);
+    expect(both.canToggleChatScope).toBe(true);
+
+    const onlyActive = filterTurnsForScope([turns[0]], {
+      activeConversationId: 'conv-1',
+      scopeAllChats: false,
+      showNoEditTurns: false,
+    });
+    expect(onlyActive.hasOtherConversations).toBe(false);
+    expect(onlyActive.canToggleChatScope).toBe(false);
+  });
 });
 
 describe('format helpers', () => {

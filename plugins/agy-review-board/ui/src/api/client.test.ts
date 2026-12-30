@@ -1067,4 +1067,70 @@ describe('file blob & image diff client', () => {
     expect(addBody.branch).toBe('feat/turns');
     revokeImageDiffUrls(added);
   });
+
+  it('fetchFileImageDiff maps HTTP 410 BLOB_EXPIRED on either side to expired status', async () => {
+    const createObjectURL = vi.fn(() => 'blob:expired-side-ok');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ error: 'Image snapshot blob has expired', code: 'BLOB_EXPIRED' }),
+          { status: 410, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '3' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const diffOldExpired = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      branch: 'feat/turns',
+      baseSha: 'base1',
+      turnId: 'turn-1',
+      turnMode: 'turn',
+      file: makeImgFile({ status: 'M' }),
+    });
+    expect(diffOldExpired.old).toEqual({
+      status: 'expired',
+      message: 'Image snapshot blob has expired',
+    });
+    expect(diffOldExpired.new.status).toBe('ok');
+    revokeImageDiffUrls(diffOldExpired);
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'X-Blob-Byte-Length': '3' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ error: 'Image snapshot blob has expired', code: 'BLOB_EXPIRED' }),
+          { status: 410, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const diffNewExpired = await fetchFileImageDiff({
+      repoRoot: '/repo',
+      branch: 'feat/turns',
+      baseSha: 'base1',
+      turnId: 'turn-1',
+      turnMode: 'since',
+      file: makeImgFile({ status: 'M' }),
+    });
+    expect(diffNewExpired.old.status).toBe('ok');
+    expect(diffNewExpired.new).toEqual({
+      status: 'expired',
+      message: 'Image snapshot blob has expired',
+    });
+    revokeImageDiffUrls(diffNewExpired);
+  });
 });

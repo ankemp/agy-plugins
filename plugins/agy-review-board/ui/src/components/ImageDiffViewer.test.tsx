@@ -649,4 +649,96 @@ describe('ImageDiffViewer', () => {
     });
     expect(slider.value).toBe('30');
   });
+
+  it('renders side-by-side expiration notice for modified image with one expired side and never labels it Added/Deleted', async () => {
+    const onRetry = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <ImageDiffViewer
+          filePath="assets/modified.png"
+          fileStatus="M"
+          viewStyle="unified"
+          imageDiff={{
+            old: { status: 'expired', message: 'Image snapshot blob has expired' },
+            new: {
+              status: 'ok',
+              objectUrl: 'blob:mod-new',
+              byteLength: 1024,
+              mimeType: 'image/png',
+            },
+          }}
+          isLoading={false}
+          onRetry={onRetry}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Snapshot image expired');
+    expect(container.textContent).toContain('Image snapshot blob has expired');
+    expect(container.textContent).toContain('Before');
+    expect(container.textContent).toContain('After');
+    expect(container.textContent).not.toContain('Added');
+    expect(container.textContent).not.toContain('Deleted');
+    expect(container.querySelector('button')).toBeNull();
+    expect(container.querySelector('img[src="blob:mod-new"]')).not.toBeNull();
+  });
+
+  it('does not mislabel a modified image as Added or Deleted when one side is missing', async () => {
+    await act(async () => {
+      root.render(
+        <ImageDiffViewer
+          filePath="assets/mod-missing-old.png"
+          fileStatus="M"
+          viewStyle="split"
+          imageDiff={{
+            old: { status: 'missing' },
+            new: {
+              status: 'ok',
+              objectUrl: 'blob:mod-new-ok',
+              byteLength: 512,
+              mimeType: 'image/png',
+            },
+          }}
+          isLoading={false}
+          onRetry={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Before');
+    expect(container.textContent).toContain('After');
+    expect(container.textContent).not.toContain('Added');
+    expect(container.textContent).not.toContain('Deleted');
+    expect(container.querySelector('[data-testid="image-diff-pane-old"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="image-diff-pane-new"]')).not.toBeNull();
+
+    await act(async () => {
+      root.render(
+        <ImageDiffViewer
+          filePath="assets/mod-missing-new.png"
+          fileStatus="M"
+          viewStyle="split"
+          imageDiff={{
+            old: {
+              status: 'ok',
+              objectUrl: 'blob:mod-old-ok',
+              byteLength: 512,
+              mimeType: 'image/png',
+            },
+            new: { status: 'missing' },
+          }}
+          isLoading={false}
+          onRetry={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Before');
+    expect(container.textContent).toContain('After');
+    expect(container.textContent).not.toContain('Added');
+    expect(container.textContent).not.toContain('Deleted');
+    expect(container.querySelector('[data-testid="image-diff-pane-old"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="image-diff-pane-new"]')).not.toBeNull();
+  });
 });

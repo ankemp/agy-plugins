@@ -178,6 +178,7 @@ export interface PatchKeyScope {
   includeUncommitted?: boolean;
   turnId?: string | null;
   turnMode?: TurnCompareMode;
+  branch?: string | null;
 }
 
 export interface ViewedEntry {
@@ -298,6 +299,7 @@ export interface FileBlobResult {
 export type ImageSideState =
   | { status: 'ok'; objectUrl: string; byteLength: number; mimeType: string }
   | { status: 'missing' }
+  | { status: 'expired'; message: string }
   | { status: 'too_large'; byteLength: number; maxBytes: number; message: string }
   | { status: 'lfs_pointer'; message: string }
   | { status: 'unsupported'; message: string }
@@ -427,7 +429,7 @@ export function getFilePatchKey(
   scope?: PatchKeyScope,
 ): string {
   if (scope?.turnId) {
-    return `turn:${scope.turnId}:${scope.turnMode ?? 'turn'}:${file.worktreePath ?? 'repo'}:${file.path}:${file.contentHash}`;
+    return `turn:${scope.branch ? `${scope.branch}:` : ''}${scope.turnId}:${scope.turnMode ?? 'turn'}:${file.worktreePath ?? 'repo'}:${file.path}:${file.contentHash}`;
   }
   const head = scope?.headRef ?? 'HEAD';
   const wt = scope?.includeUncommitted === false ? 'committed' : 'wt';

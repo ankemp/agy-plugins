@@ -861,4 +861,84 @@ describe('snapshot key index helpers', () => {
     expect(onEvict2).toHaveBeenCalledTimes(1);
     expect(onEvict2).toHaveBeenCalledWith('c');
   });
+
+  it('isolates branch-scoped turn keys against the same snapshot reference without polluting unscoped cache', async () => {
+    const file = makeFile({ path: 'src/shared.ts', contentHash: 'h-shared' });
+    const snapshot = makeSnapshot([file], 'base-sha-1');
+    const scopeA = { turnId: 'turn-1', turnMode: 'turn' as const, branch: 'feat-a' };
+    const scopeB = { turnId: 'turn-1', turnMode: 'turn' as const, branch: 'feat-b' };
+    const keyA = getFilePatchKey('base-sha-1', file, scopeA);
+    const keyB = getFilePatchKey('base-sha-1', file, scopeB);
+    const unscopedKey = getFilePatchKey('base-sha-1', file);
+
+    expect(keyA).not.toBe(keyB);
+    expect(isPatchKeyActiveInSnapshot(snapshot, unscopedKey)).toBe(true);
+
+    const patchKeyScopeRef: { current: typeof scopeA | typeof scopeB | undefined } = {
+      current: scopeA,
+    };
+
+    const harnessContainer = document.createElement('div');
+    document.body.appendChild(harnessContainer);
+
+    const harness = mountQueueHarness<string>(harnessContainer, {
+      initialSnapshot: snapshot,
+      options: {
+        maxConcurrent: 2,
+        maxCacheEntries: 10,
+        batchSize: 5,
+        isEligible: () => true,
+        patchKeyScopeRef,
+        fetchBatch: async ({ items }) => {
+          const out: Record<string, string> = {};
+          for (const item of items) {
+            out[item.patchKey] = `patch:${item.patchKey}`;
+          }
+          return out;
+        },
+        formatError: () => 'err',
+        onError: vi.fn(),
+        onUnauthorized: vi.fn(),
+      },
+    });
+
+    try {
+      // Request under feat-a and keep on prune against the same snapshot object.
+      await act(async () => {
+        harness.getResult().request([file]);
+        await Promise.resolve();
+      });
+      expect(harness.getResult().cacheByKey[keyA]).toBe(`patch:${keyA}`);
+
+      act(() => {
+        harness.getResult().prune(snapshot);
+      });
+      expect(harness.getResult().cacheByKey[keyA]).toBe(`patch:${keyA}`);
+
+      // Switch scope to feat-b on the SAME snapshot object reference: feat-a key must be pruned.
+      patchKeyScopeRef.current = scopeB;
+      act(() => {
+        harness.getResult().prune(snapshot);
+      });
+      expect(harness.getResult().cacheByKey[keyA]).toBeUndefined();
+
+      // Request under feat-b stores under feat-b key.
+      await act(async () => {
+        harness.getResult().request([file]);
+        await Promise.resolve();
+      });
+      expect(harness.getResult().cacheByKey[keyB]).toBe(`patch:${keyB}`);
+
+      // Switch to unscoped (undefined) on the SAME snapshot reference: feat-b key is pruned, unscoped matches.
+      patchKeyScopeRef.current = undefined;
+      act(() => {
+        harness.getResult().prune(snapshot);
+      });
+      expect(harness.getResult().cacheByKey[keyB]).toBeUndefined();
+      expect(isPatchKeyActiveInSnapshot(snapshot, unscopedKey)).toBe(true);
+    } finally {
+      harness.unmount();
+      harnessContainer.remove();
+    }
+  });
 });

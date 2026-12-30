@@ -285,6 +285,9 @@ export async function fetchFileImageDiff(
         if (err.code === 'BLOB_MISSING' || err.status === 404) {
           return { status: 'missing' };
         }
+        if (err.code === 'BLOB_EXPIRED' || err.status === 410) {
+          return { status: 'expired', message: err.message };
+        }
         if (err.code === 'BLOB_TOO_LARGE' || err.status === 413) {
           const byteLength =
             typeof err.details?.byteLength === 'number' ? err.details.byteLength : 0;

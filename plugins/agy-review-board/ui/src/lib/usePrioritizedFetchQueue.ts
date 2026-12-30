@@ -15,16 +15,16 @@ interface SnapshotKeyIndex {
 
 const snapshotKeyIndexCache = new WeakMap<ReviewSnapshotDataResponse, SnapshotKeyIndex>();
 
-function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyIndex {
-  const cached = snapshotKeyIndexCache.get(snapshot);
-  if (cached) return cached;
-
+function buildSnapshotKeyIndex(
+  snapshot: ReviewSnapshotDataResponse,
+  scope?: PatchKeyScope,
+): SnapshotKeyIndex {
   const activePatchKeys = new Set<string>();
   const selectionToPatchKey = new Map<string, string>();
   const baseSha = snapshot.baseRefInfo.baseSha;
 
   for (const file of snapshot.files) {
-    const patchKey = getFilePatchKey(baseSha, file);
+    const patchKey = getFilePatchKey(baseSha, file, scope);
     activePatchKeys.add(patchKey);
     const selectionKey = getFileSelectionKey(file);
     if (!selectionToPatchKey.has(selectionKey)) {
@@ -38,12 +38,8 @@ function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyI
       const keyTarget =
         worktreePath === file.worktreePath
           ? file
-          : {
-              path: file.path,
-              contentHash: file.contentHash,
-              worktreePath,
-            };
-      const patchKey = getFilePatchKey(baseSha, keyTarget);
+          : { path: file.path, contentHash: file.contentHash, worktreePath };
+      const patchKey = getFilePatchKey(baseSha, keyTarget, scope);
       activePatchKeys.add(patchKey);
       const selectionKey = getFileSelectionKey(keyTarget);
       if (!selectionToPatchKey.has(selectionKey)) {
@@ -52,7 +48,14 @@ function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyI
     }
   }
 
-  const index: SnapshotKeyIndex = { activePatchKeys, selectionToPatchKey };
+  return { activePatchKeys, selectionToPatchKey };
+}
+
+function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyIndex {
+  const cached = snapshotKeyIndexCache.get(snapshot);
+  if (cached) return cached;
+
+  const index = buildSnapshotKeyIndex(snapshot);
   snapshotKeyIndexCache.set(snapshot, index);
   return index;
 }
@@ -80,33 +83,7 @@ function getScopedSnapshotKeyIndex(
   scope?: PatchKeyScope,
 ): SnapshotKeyIndex {
   if (!scope) return getSnapshotKeyIndex(snapshot);
-  const activePatchKeys = new Set<string>();
-  const selectionToPatchKey = new Map<string, string>();
-  const baseSha = snapshot.baseRefInfo.baseSha;
-  for (const file of snapshot.files) {
-    const patchKey = getFilePatchKey(baseSha, file, scope);
-    activePatchKeys.add(patchKey);
-    const selectionKey = getFileSelectionKey(file);
-    if (!selectionToPatchKey.has(selectionKey)) {
-      selectionToPatchKey.set(selectionKey, patchKey);
-    }
-  }
-  for (const wt of snapshot.worktrees) {
-    for (const file of wt.files) {
-      const worktreePath = file.worktreePath ?? wt.worktreePath;
-      const keyTarget =
-        worktreePath === file.worktreePath
-          ? file
-          : { path: file.path, contentHash: file.contentHash, worktreePath };
-      const patchKey = getFilePatchKey(baseSha, keyTarget, scope);
-      activePatchKeys.add(patchKey);
-      const selectionKey = getFileSelectionKey(keyTarget);
-      if (!selectionToPatchKey.has(selectionKey)) {
-        selectionToPatchKey.set(selectionKey, patchKey);
-      }
-    }
-  }
-  return { activePatchKeys, selectionToPatchKey };
+  return buildSnapshotKeyIndex(snapshot, scope);
 }
 
 function resolveActiveKeyIndex(

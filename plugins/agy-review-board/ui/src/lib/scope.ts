@@ -37,6 +37,7 @@ export interface TurnFilterResult {
   hiddenNoEditCount: number;
   hasOtherConversations: boolean;
   effectiveAllChats: boolean;
+  canToggleChatScope: boolean;
 }
 
 export interface ScopedViewResult {
@@ -251,6 +252,7 @@ export function filterTurnsForScope(
     ? sorted.filter((t) => t.conversationId === activeConversationId)
     : sorted;
   const effectiveAllChats = scopeAllChats || !activeConversationId || activeChatTurns.length === 0;
+  const canToggleChatScope = hasOtherConversations && activeChatTurns.length > 0;
   const scopedTurns = effectiveAllChats ? sorted : activeChatTurns;
   const hiddenNoEditCount = showNoEditTurns
     ? 0
@@ -264,6 +266,7 @@ export function filterTurnsForScope(
     hiddenNoEditCount,
     hasOtherConversations,
     effectiveAllChats,
+    canToggleChatScope,
   };
 }
 
