@@ -12,7 +12,9 @@ import {
 import {
   ApiError,
   addComment,
+  bulkTriageComments,
   deleteComment,
+  fetchContextFile,
   fetchFileDiffs,
   fetchFileImageDiff,
   fetchPlanArtifact,
@@ -25,11 +27,15 @@ import {
   sendReviewRound,
   setBaseRef,
   setFileViewed,
+  triageComment,
   updateComment,
   updateReviewRound,
 } from './api/client';
 import {
   getFileSelectionKey,
+  type CommentSeverity,
+  type CommentTriageStatus,
+  type ContextFileSummary,
   type DiffFileSummary,
   type DiffTheme,
   type DiffViewStyle,
@@ -39,16 +45,19 @@ import {
   type PatchKeyScope,
   type PivotMode,
   type PlanArtifactName,
+  type ReviewComment,
   type ReviewSnapshotDataResponse,
   type RoundMode,
   type ScopeSelection,
   type SendReviewRoundResponse,
+  type TriageAction,
   type TurnFilesResponse,
 } from './api/types';
 import {
   createSseReconnectLoop,
   type SseReconnectLoop,
 } from '../../sidecars/review/shared/sse-client';
+import type { ContextFileLoadState } from './components/ContextFileCard';
 import {
   DiffWorkspace,
   type ActiveTurnInfo,
@@ -57,6 +66,7 @@ import {
 import { ScopeSidebar, type TurnCachedStats } from './components/ScopeSidebar';
 import { TopBar } from './components/TopBar';
 import { MAX_EAGER_FILES, shouldAutoCollapse, shouldUseLazyLoading } from './lib/autoCollapse';
+import { getErrorMessage, isProposedComment, isSendableComment } from './lib/format';
 import { isPreviewableImagePath, isPreviewableRasterFile } from './lib/imageFiles';
 import { DiffWorkerProvider } from './lib/pierreConfig';
 import {
@@ -121,6 +131,17 @@ const MAX_BATCH_FILES = 10;
 const MAX_PATCH_CACHE_ENTRIES = 50;
 const MAX_IMAGE_CACHE_ENTRIES = 25;
 const MAX_CONCURRENT_IMAGE_LOADS = 4;
+const MAX_CONTEXT_FILE_BYTES = 1024 * 1024;
+const EMPTY_CONTEXT_FILES: ContextFileSummary[] = [];
+
+function isSameActiveRepoBranch(
+  snapshot: ReviewSnapshotDataResponse,
+  repo: { repoRoot: string; branch: string },
+): boolean {
+  return (
+    snapshot.activeRepo?.repoRoot === repo.repoRoot && snapshot.activeRepo?.branch === repo.branch
+  );
+}
 
 function detectInitialTheme(): DiffTheme {
   if (
@@ -234,6 +255,11 @@ export function App() {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [modalMode, setModalMode] = useState<'send' | 'reclassify'>('send');
+  const [showDismissed, setShowDismissed] = useState(false);
+  const [contextFilesByPath, setContextFilesByPath] = useState<
+    Record<string, ContextFileLoadState>
+  >({});
+  const [uiUpdateAvailable, setUiUpdateAvailable] = useState(false);
 
   // Refs for SSE stream lifecycle and avoiding stale closures / race conditions.
   const etagRef = useRef<string | undefined>(undefined);
@@ -242,6 +268,11 @@ export function App() {
   const streamLoopRef = useRef<SseReconnectLoop | null>(null);
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef<boolean>(true);
+  const inFlightContextPathsRef = useRef<Set<string>>(new Set());
+  const contextEpochRef = useRef<number>(0);
+  const initialUiBuildIdRef = useRef<string | null>(null);
+  const latestUiBuildIdRef = useRef<string | null>(null);
+  const dismissedUiBuildIdRef = useRef<string | null>(null);
 
   const planReqGenRef = useRef<number>(0);
   const planInFlightNameRef = useRef<PlanArtifactName | null>(null);
@@ -420,6 +451,19 @@ export function App() {
       streamLoopRef.current?.resetBackoff();
       setLiveStatus('live');
 
+      if (typeof res.uiBuildId === 'string' && res.uiBuildId.length > 0) {
+        latestUiBuildIdRef.current = res.uiBuildId;
+        if (initialUiBuildIdRef.current === null) {
+          initialUiBuildIdRef.current = res.uiBuildId;
+        }
+        if (
+          res.uiBuildId !== initialUiBuildIdRef.current &&
+          res.uiBuildId !== dismissedUiBuildIdRef.current
+        ) {
+          setUiUpdateAvailable(true);
+        }
+      }
+
       const prevRepoRoot = snapshotRef.current?.activeRepo?.repoRoot ?? null;
       const prevBranch = snapshotRef.current?.activeRepo?.branch ?? null;
       const prevBaseSha = snapshotRef.current?.baseRefInfo.baseSha ?? null;
@@ -427,11 +471,8 @@ export function App() {
       const nextBranch = res.activeRepo?.branch ?? null;
       const repoChanged = prevRepoRoot !== null && prevRepoRoot !== nextRepoRoot;
       const branchChanged = prevRepoRoot !== null && prevBranch !== nextBranch;
-      if (
-        repoChanged ||
-        branchChanged ||
-        (prevRepoRoot !== null && prevBaseSha !== res.baseRefInfo.baseSha)
-      ) {
+      const baseShaChanged = prevRepoRoot !== null && prevBaseSha !== res.baseRefInfo.baseSha;
+      if (repoChanged || branchChanged || baseShaChanged) {
         if (repoChanged || branchChanged) {
           turnFilesAbortRef.current?.abort();
           turnFilesAbortRef.current = null;
@@ -439,10 +480,42 @@ export function App() {
           setTurnFilesState({ key: null, data: null, loading: false, error: null });
           setTurnStatsById({});
         }
+        contextEpochRef.current += 1;
+        inFlightContextPathsRef.current.clear();
+        setContextFilesByPath({});
         cancelAllDiffRequests(true);
       } else {
         prunePatches(res);
         pruneImages(res);
+        const summaryByPath = new Map(
+          (res.contextFiles ?? EMPTY_CONTEXT_FILES).map((cf) => [cf.path, cf]),
+        );
+        setContextFilesByPath((prev) => {
+          let changed = false;
+          let next: Record<string, ContextFileLoadState> | null = null;
+          for (const [path, entry] of Object.entries(prev)) {
+            const summary = summaryByPath.get(path);
+            let shouldDrop = !summary;
+            if (!shouldDrop && summary && entry.status === 'loaded' && entry.data) {
+              const { data } = entry;
+              if (
+                !data.missing !== summary.exists ||
+                data.isBinary !== summary.isBinary ||
+                data.sizeBytes !== summary.sizeBytes ||
+                (summary.sizeBytes <= MAX_CONTEXT_FILE_BYTES && data.truncated)
+              ) {
+                shouldDrop = true;
+              }
+            }
+            if (shouldDrop) {
+              if (!next) next = { ...prev };
+              delete next[path];
+              inFlightContextPathsRef.current.delete(path);
+              changed = true;
+            }
+          }
+          return changed && next ? next : prev;
+        });
       }
 
       snapshotRef.current = res;
@@ -982,6 +1055,9 @@ export function App() {
       turnFilesReqGenRef.current += 1;
       setTurnFilesState({ key: null, data: null, loading: false, error: null });
       setTurnStatsById({});
+      contextEpochRef.current += 1;
+      inFlightContextPathsRef.current.clear();
+      setContextFilesByPath({});
       cancelAllDiffRequests(true);
       setSelectedRepoRoot(repoRoot);
       setStreamRepoRoot(repoRoot);
@@ -1114,20 +1190,240 @@ export function App() {
     if (!repo) {
       throw new Error('No active repository selected.');
     }
-    await deleteComment({
-      repoRoot: repo.repoRoot,
-      branch: repo.branch,
-      id,
-    });
+    const prevComments = snapshotRef.current?.comments ?? [];
+    const removed = prevComments.filter((c) => c.id === id || c.parentId === id);
+
     setSnapshot((prev) => {
       if (!prev) return prev;
       const next = {
         ...prev,
-        comments: prev.comments.filter((c) => c.id !== id),
+        comments: prev.comments.filter((c) => c.id !== id && c.parentId !== id),
       };
       snapshotRef.current = next;
       return next;
     });
+
+    try {
+      await deleteComment({
+        repoRoot: repo.repoRoot,
+        branch: repo.branch,
+        id,
+      });
+    } catch (err) {
+      if (removed.length > 0) {
+        setSnapshot((prev) => {
+          if (!prev || !isSameActiveRepoBranch(prev, repo)) return prev;
+          const existingIds = new Set(prev.comments.map((c) => c.id));
+          const toRestore = removed.filter((c) => !existingIds.has(c.id));
+          if (toRestore.length === 0) return prev;
+          const next = { ...prev, comments: [...prev.comments, ...toRestore] };
+          snapshotRef.current = next;
+          return next;
+        });
+      }
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorizedRef.current();
+      } else {
+        setActionError(getErrorMessage(err, 'Failed to delete comment.'));
+      }
+      throw err;
+    }
+  }, []);
+
+  const handleTriageComment = useCallback(
+    async (id: string, action: TriageAction, body?: string) => {
+      const repo = snapshotRef.current?.activeRepo;
+      if (!repo) {
+        throw new Error('No active repository selected.');
+      }
+      const prevComment = snapshotRef.current?.comments.find((c) => c.id === id) ?? null;
+      const optimisticStatus: CommentTriageStatus =
+        action === 'approve' ? 'approved' : action === 'dismiss' ? 'dismissed' : 'proposed';
+
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const next = {
+          ...prev,
+          comments: prev.comments.map((c) =>
+            c.id === id
+              ? {
+                  ...c,
+                  triageStatus: optimisticStatus,
+                  ...(body !== undefined ? { body } : {}),
+                }
+              : c,
+          ),
+        };
+        snapshotRef.current = next;
+        return next;
+      });
+
+      try {
+        const res = await triageComment({
+          repoRoot: repo.repoRoot,
+          branch: repo.branch,
+          id,
+          action,
+          ...(body !== undefined ? { body } : {}),
+        });
+        setSnapshot((prev) => {
+          if (!prev || !isSameActiveRepoBranch(prev, repo)) return prev;
+          const next = {
+            ...prev,
+            comments: prev.comments.map((c) => (c.id === id ? res.comment : c)),
+          };
+          snapshotRef.current = next;
+          return next;
+        });
+      } catch (err) {
+        if (prevComment) {
+          setSnapshot((prev) => {
+            if (!prev || !isSameActiveRepoBranch(prev, repo)) return prev;
+            const next = {
+              ...prev,
+              comments: prev.comments.map((c) => (c.id === id ? prevComment : c)),
+            };
+            snapshotRef.current = next;
+            return next;
+          });
+        }
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorizedRef.current();
+        } else {
+          setActionError(getErrorMessage(err, 'Failed to update finding triage status.'));
+        }
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const handleBulkTriageComments = useCallback(
+    async (action: 'approve' | 'dismiss', source?: string, severity?: CommentSeverity) => {
+      const repo = snapshotRef.current?.activeRepo;
+      if (!repo) {
+        throw new Error('No active repository selected.');
+      }
+      const optimisticStatus: CommentTriageStatus = action === 'approve' ? 'approved' : 'dismissed';
+      const prevById = new Map<string, ReviewComment>();
+      for (const c of snapshotRef.current?.comments ?? []) {
+        if (
+          isProposedComment(c) &&
+          (!source || c.source === source) &&
+          (!severity || c.severity === severity)
+        ) {
+          prevById.set(c.id, c);
+        }
+      }
+
+      if (prevById.size > 0) {
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const next = {
+            ...prev,
+            comments: prev.comments.map((c) =>
+              prevById.has(c.id) ? { ...c, triageStatus: optimisticStatus } : c,
+            ),
+          };
+          snapshotRef.current = next;
+          return next;
+        });
+      }
+
+      try {
+        const res = await bulkTriageComments({
+          repoRoot: repo.repoRoot,
+          branch: repo.branch,
+          action,
+          ...(source ? { source } : {}),
+          ...(severity ? { severity } : {}),
+        });
+        const updatedById = new Map(res.comments.map((c) => [c.id, c]));
+        setSnapshot((prev) => {
+          if (!prev || !isSameActiveRepoBranch(prev, repo)) return prev;
+          const next = {
+            ...prev,
+            comments: prev.comments.map((c) => {
+              const updated = updatedById.get(c.id);
+              if (updated) return updated;
+              const previous = prevById.get(c.id);
+              return previous ?? c;
+            }),
+          };
+          snapshotRef.current = next;
+          return next;
+        });
+      } catch (err) {
+        if (prevById.size > 0) {
+          setSnapshot((prev) => {
+            if (!prev || !isSameActiveRepoBranch(prev, repo)) return prev;
+            const next = {
+              ...prev,
+              comments: prev.comments.map((c) => prevById.get(c.id) ?? c),
+            };
+            snapshotRef.current = next;
+            return next;
+          });
+        }
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorizedRef.current();
+        } else {
+          setActionError(getErrorMessage(err, 'Failed to bulk triage findings.'));
+        }
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const requestContextFile = useCallback((filePath: string) => {
+    const repo = snapshotRef.current?.activeRepo;
+    if (!repo || !filePath) return;
+    if (inFlightContextPathsRef.current.has(filePath)) return;
+
+    const epoch = contextEpochRef.current;
+    inFlightContextPathsRef.current.add(filePath);
+    setContextFilesByPath((prev) => ({
+      ...prev,
+      [filePath]: { status: 'loading' },
+    }));
+
+    void (async () => {
+      try {
+        const data = await fetchContextFile({
+          repoRoot: repo.repoRoot,
+          branch: repo.branch,
+          filePath,
+        });
+        if (!mountedRef.current || contextEpochRef.current !== epoch) return;
+        setContextFilesByPath((prev) => ({
+          ...prev,
+          [filePath]: { status: 'loaded', data },
+        }));
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (!mountedRef.current || contextEpochRef.current !== epoch) return;
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorizedRef.current();
+          return;
+        }
+        setContextFilesByPath((prev) => ({
+          ...prev,
+          [filePath]: {
+            status: 'error',
+            error: err instanceof Error ? err.message : `Failed to load ${filePath}.`,
+          },
+        }));
+      } finally {
+        if (contextEpochRef.current === epoch) {
+          inFlightContextPathsRef.current.delete(filePath);
+        }
+      }
+    })();
+  }, []);
+
+  const handleToggleShowDismissed = useCallback(() => {
+    setShowDismissed((prev) => !prev);
   }, []);
 
   const handleJumpToPlan = useCallback((rosterName: string) => {
@@ -1323,10 +1619,16 @@ export function App() {
   }, []);
 
   const unresolvedCount = useMemo(
-    () =>
-      snapshot ? snapshot.comments.filter((c) => !c.resolved && c.roundId === null).length : 0,
+    () => (snapshot ? snapshot.comments.filter(isSendableComment).length : 0),
     [snapshot],
   );
+
+  const diffFilePaths = useMemo(
+    () => (snapshot ? new Set(snapshot.files.map((f) => f.path)) : undefined),
+    [snapshot],
+  );
+
+  const contextFiles = snapshot?.contextFiles ?? EMPTY_CONTEXT_FILES;
 
   const turnsFilter = useMemo(
     () => ({
@@ -1486,9 +1788,37 @@ export function App() {
             turnsFilter={turnsFilter}
             canToggleViewed={canToggleViewed}
             turnStatsById={turnStatsById}
+            contextFiles={contextFiles}
+            showDismissed={showDismissed}
           />
 
           <main className="app-main">
+            {uiUpdateAvailable ? (
+              <div className="banner-notice" role="status">
+                <span>Review Board was updated. Reload to get the latest UI.</span>
+                <div>
+                  <button
+                    type="button"
+                    className="banner-dismiss"
+                    onClick={() => window.location.reload()}
+                  >
+                    Reload
+                  </button>
+                  <button
+                    type="button"
+                    className="banner-dismiss"
+                    aria-label="Dismiss update notice"
+                    onClick={() => {
+                      dismissedUiBuildIdRef.current = latestUiBuildIdRef.current;
+                      setUiUpdateAvailable(false);
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
             {actionError ? (
               <div className="banner-error" role="alert">
                 <span>{actionError}</span>
@@ -1538,6 +1868,14 @@ export function App() {
               onAddComment={handleAddComment}
               onUpdateComment={handleUpdateComment}
               onDeleteComment={handleDeleteComment}
+              onTriageComment={handleTriageComment}
+              onBulkTriageComments={handleBulkTriageComments}
+              contextFiles={contextFiles}
+              contextFilesByPath={contextFilesByPath}
+              onRequestContextFile={requestContextFile}
+              showDismissed={showDismissed}
+              onToggleShowDismissed={handleToggleShowDismissed}
+              showContextFiles={pivot === 'all'}
               activeFileKey={selectedFileKey}
               activeBrief={scopedView.activeBrief}
               activeTurn={activeTurn}
@@ -1606,6 +1944,7 @@ export function App() {
                 conversationId={conversationId}
                 comments={snapshot.comments}
                 openRound={snapshot.openRound}
+                diffFilePaths={diffFilePaths}
                 onSubmitReview={handleSubmitReview}
               />
             </Suspense>

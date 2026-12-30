@@ -1,0 +1,136 @@
+.card {
+  border: 1px solid var(--ui-border);
+  border-radius: var(--r-lg);
+  background: var(--ui-surface);
+  box-shadow: var(--shadow-sm);
+  overflow: clip;
+  scroll-margin-top: var(--space-4);
+}
+
+.cardActive {
+  border-color: var(--ui-primary);
+  box-shadow:
+    0 0 0 1px var(--ui-ring),
+    var(--shadow-sm);
+}
+
+.header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--ui-surface-alt);
+  flex-wrap: nowrap;
+}
+
+.headerExpanded {
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.headerLeft {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.headerRight {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.contextBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-sm);
+  background: var(--ui-fill);
+  border: 1px solid var(--ui-border);
+  color: var(--ui-fg-2);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.filePath {
+  font-family: var(--ui-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ui-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.sizeLabel {
+  font-family: var(--ui-mono);
+  font-size: var(--text-2xs);
+  color: var(--ui-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.body {
+  border-bottom-left-radius: var(--r-lg);
+  border-bottom-right-radius: var(--r-lg);
+  overflow: hidden;
+}
+
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--text-xs);
+  color: var(--ui-fg-muted);
+  background: var(--ui-bg);
+}
+
+.errorNotice {
+  color: var(--ui-danger);
+  background: var(--ui-danger-soft);
+}
+
+.warningNotice {
+  color: var(--ui-warning);
+  background: var(--ui-warning-soft);
+}
+
+.expandBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ui-fg-muted);
+  flex-shrink: 0;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.expandBtn:hover {
+  background: var(--ui-hover);
+  color: var(--ui-fg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .expandBtn {
+    transition: none;
+  }
+}

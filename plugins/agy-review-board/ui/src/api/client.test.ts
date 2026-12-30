@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   apiPost,
+  bulkTriageComments,
+  fetchContextFile,
   fetchFileBlob,
   fetchFileDiffs,
   fetchFileImageDiff,
@@ -11,6 +13,7 @@ import {
   openReviewStream,
   resetAuthTokenForTests,
   revokeImageDiffUrls,
+  triageComment,
 } from './client';
 import { EMPTY_TREE_SHA, type DiffFileSummary, type ReviewSnapshotDataResponse } from './types';
 
@@ -1132,5 +1135,194 @@ describe('file blob & image diff client', () => {
       message: 'Image snapshot blob has expired',
     });
     revokeImageDiffUrls(diffNewExpired);
+  });
+});
+
+describe('triage and context-file client helpers', () => {
+  beforeEach(() => {
+    resetAuthTokenForTests();
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'triage-tok');
+    initAuthFromUrl();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('triageComment posts to /api/review/comments/triage with X-Sidecar-Token and propagates ApiError', async () => {
+    const comment = {
+      id: 'c-1',
+      filePath: 'src/a.ts',
+      side: 'additions' as const,
+      lineNumber: 4,
+      quote: 'const x = 1;',
+      anchor: { before: [], after: [] },
+      body: 'Edited finding',
+      createdAt: '2026-12-30T12:00:00Z',
+      resolved: false,
+      roundId: null,
+      author: 'agent' as const,
+      triageStatus: 'approved' as const,
+      source: 'blast-radius',
+      severity: 'critical' as const,
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ comment }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await triageComment({
+      repoRoot: '/repo',
+      branch: 'main',
+      id: 'c-1',
+      action: 'approve',
+      body: 'Edited finding',
+    });
+
+    expect(res).toEqual({ comment });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/comments/triage');
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('triage-tok');
+    expect(JSON.parse(String(init.body))).toEqual({
+      repoRoot: '/repo',
+      branch: 'main',
+      id: 'c-1',
+      action: 'approve',
+      body: 'Edited finding',
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ error: 'Invalid triage action', code: 'INVALID_TRIAGE_ACTION' }),
+        {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    );
+    await expect(
+      triageComment({
+        repoRoot: '/repo',
+        branch: 'main',
+        id: 'c-1',
+        action: 'dismiss',
+      }),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+      code: 'INVALID_TRIAGE_ACTION',
+      message: 'Invalid triage action',
+    });
+  });
+
+  it('bulkTriageComments posts source and severity filters to /api/review/comments/triage-bulk', async () => {
+    const payload = { updatedCount: 2, comments: [] };
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await bulkTriageComments({
+      repoRoot: '/repo',
+      branch: 'feat/triage',
+      action: 'dismiss',
+      source: 'code-review',
+      severity: 'suggestion',
+    });
+
+    expect(res).toEqual(payload);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/comments/triage-bulk');
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('triage-tok');
+    expect(JSON.parse(String(init.body))).toEqual({
+      repoRoot: '/repo',
+      branch: 'feat/triage',
+      action: 'dismiss',
+      source: 'code-review',
+      severity: 'suggestion',
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Forbidden' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(
+      bulkTriageComments({
+        repoRoot: '/repo',
+        branch: 'feat/triage',
+        action: 'approve',
+      }),
+    ).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it('fetchContextFile posts to /api/review/context-file with X-Sidecar-Token, AbortSignal, and ApiError handling', async () => {
+    const controller = new AbortController();
+    const expected = {
+      path: 'src/billing-worker.ts',
+      contents: 'export const run = () => {};\n',
+      sizeBytes: 29,
+      isBinary: false,
+      truncated: false,
+      missing: false,
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify(expected), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await fetchContextFile(
+      {
+        repoRoot: '/repo',
+        branch: 'main',
+        filePath: 'src/billing-worker.ts',
+      },
+      { signal: controller.signal },
+    );
+
+    expect(res).toEqual(expected);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/context-file');
+    expect(init.method).toBe('POST');
+    expect(init.signal).toBe(controller.signal);
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('triage-tok');
+    expect(JSON.parse(String(init.body))).toEqual({
+      repoRoot: '/repo',
+      branch: 'main',
+      filePath: 'src/billing-worker.ts',
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Path escapes repo', code: 'EACCES_PATH' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(
+      fetchContextFile({
+        repoRoot: '/repo',
+        branch: 'main',
+        filePath: '../secret.txt',
+      }),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 403,
+      code: 'EACCES_PATH',
+      message: 'Path escapes repo',
+    });
   });
 });

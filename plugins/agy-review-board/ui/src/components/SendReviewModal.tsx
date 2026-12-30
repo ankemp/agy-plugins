@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { ReviewComment, ReviewRound, RoundMode, SendReviewRoundResponse } from '../api/types';
-import { buildRoundMarkdownPreview, formatCommentLocation, getErrorMessage } from '../lib/format';
+import {
+  buildRoundMarkdownPreview,
+  formatCommentLocation,
+  getErrorMessage,
+  isProposedComment,
+  isRoundEligibleComment,
+  isSendableComment,
+} from '../lib/format';
 import { useSubmitGuard } from '../lib/useSubmitGuard';
 import controls from './controls.module.css';
 import { ModalDialog } from './ModalDialog';
@@ -13,6 +20,7 @@ export interface SendReviewModalProps {
   conversationId: string | null;
   comments: ReviewComment[];
   openRound: ReviewRound | null;
+  diffFilePaths?: ReadonlySet<string>;
   onSubmitReview: (payload: {
     mode: RoundMode;
     commentIds: string[];
@@ -37,6 +45,7 @@ export function SendReviewModal({
   onClose,
   conversationId,
   comments,
+  diffFilePaths,
   onSubmitReview,
 }: SendReviewModalProps) {
   const [selectedCommentIds, setSelectedCommentIds] = useState<Set<string>>(() => new Set());
@@ -52,16 +61,16 @@ export function SendReviewModal({
     if (!open) return;
     setError(null);
     setToast(null);
-    const defaults = comments.filter((c) => !c.resolved && c.roundId === null).map((c) => c.id);
+    const defaults = comments.filter(isSendableComment).map((c) => c.id);
     setSelectedCommentIds(new Set(defaults));
     setGeneralNote('');
     setShowOtherComments(false);
   }, [open]);
 
-  // Prune deleted/missing comment IDs when comments list changes.
+  // Prune deleted, missing, or ineligible comment IDs when comments list changes.
   useEffect(() => {
     if (!open) return;
-    const validIds = new Set(comments.map((c) => c.id));
+    const validIds = new Set(comments.filter(isRoundEligibleComment).map((c) => c.id));
     setSelectedCommentIds((prev) => {
       let changed = false;
       const next = new Set<string>();
@@ -75,12 +84,18 @@ export function SendReviewModal({
 
   if (!open) return null;
 
-  const unsentUnresolved = comments.filter((c) => !c.resolved && c.roundId === null);
-  const otherComments = comments.filter((c) => c.resolved || c.roundId !== null);
-  const selectedComments = comments.filter((c) => selectedCommentIds.has(c.id));
+  const unsentUnresolved = comments.filter(isSendableComment);
+  const otherComments = comments.filter(
+    (c) => isRoundEligibleComment(c) && (c.resolved || c.roundId !== null),
+  );
+  const proposedCount = comments.filter(isProposedComment).length;
+  const selectedComments = comments.filter(
+    (c) => isRoundEligibleComment(c) && selectedCommentIds.has(c.id),
+  );
   const markdownPreview = buildRoundMarkdownPreview({
     comments: selectedComments,
     generalNote,
+    diffFilePaths,
   });
   const noConversationTooltip =
     'No active conversation ID is attached to this review session. Open from the AGY Review Board launcher or use Copy Markdown.';
@@ -139,24 +154,31 @@ export function SendReviewModal({
       }
     });
 
-  const renderCommentRow = (comment: ReviewComment) => (
-    <label key={comment.id} className={modalStyles.commentItem}>
-      <input
-        type="checkbox"
-        className={modalStyles.checkbox}
-        checked={selectedCommentIds.has(comment.id)}
-        onChange={() => toggleComment(comment.id)}
-      />
-      <div className={modalStyles.itemContent}>
-        <div className={modalStyles.itemMeta}>
-          <span>{formatCommentLocation(comment)}</span>
-          {comment.resolved ? <span>[resolved]</span> : null}
-          {comment.roundId ? <span>[{comment.roundId}]</span> : null}
+  const renderCommentRow = (comment: ReviewComment) => {
+    const isOutsideDiff = Boolean(
+      diffFilePaths && comment.filePath && !diffFilePaths.has(comment.filePath),
+    );
+    return (
+      <label key={comment.id} className={modalStyles.commentItem}>
+        <input
+          type="checkbox"
+          className={modalStyles.checkbox}
+          checked={selectedCommentIds.has(comment.id)}
+          onChange={() => toggleComment(comment.id)}
+        />
+        <div className={modalStyles.itemContent}>
+          <div className={modalStyles.itemMeta}>
+            <span>{formatCommentLocation(comment, { isOutsideDiff })}</span>
+            {comment.resolved ? (
+              <span>{comment.resolvedBy === 'agent' ? '[agent resolved]' : '[resolved]'}</span>
+            ) : null}
+            {comment.roundId ? <span>[{comment.roundId}]</span> : null}
+          </div>
+          <div className={modalStyles.itemBody}>{comment.body}</div>
         </div>
-        <div className={modalStyles.itemBody}>{comment.body}</div>
-      </div>
-    </label>
-  );
+      </label>
+    );
+  };
 
   return (
     <ModalDialog
@@ -212,6 +234,14 @@ export function SendReviewModal({
 
       {conversationId === null ? (
         <div className={styles.noticeBox}>{noConversationTooltip}</div>
+      ) : null}
+
+      {proposedCount > 0 ? (
+        <div className={styles.noticeBox} role="note">
+          {proposedCount === 1
+            ? '1 proposed finding not yet reviewed (excluded from Send Review)'
+            : `${proposedCount} proposed findings not yet reviewed (excluded from Send Review)`}
+        </div>
       ) : null}
 
       <div className={modalStyles.section}>

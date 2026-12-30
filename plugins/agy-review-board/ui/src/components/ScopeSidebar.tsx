@@ -9,13 +9,21 @@ import {
 } from 'react';
 import {
   getFileSelectionKey,
+  type ContextFileSummary,
   type DiffFileSummary,
   type PivotMode,
   type ReviewSnapshotDataResponse,
   type ScopeSelection,
 } from '../api/types';
 import { formatAutoCollapseLabel, shouldAutoCollapse } from '../lib/autoCollapse';
-import { formatTurnPrompt, statusBadgeKey } from '../lib/format';
+import {
+  formatTurnPrompt,
+  isActiveUnresolvedComment,
+  isDismissedComment,
+  isProposedComment,
+  isTopLevelComment,
+  statusBadgeKey,
+} from '../lib/format';
 import { isPreviewableRasterFile } from '../lib/imageFiles';
 import {
   buildWaveGroups,
@@ -54,6 +62,8 @@ export interface ScopeSidebarProps {
   turnsFilter?: TurnsFilterProps;
   canToggleViewed?: boolean;
   turnStatsById?: Record<string, TurnCachedStats>;
+  contextFiles?: ContextFileSummary[];
+  showDismissed?: boolean;
 }
 
 interface TreeFolderNode {
@@ -235,22 +245,37 @@ export const ScopeSidebar = memo(function ScopeSidebar({
   turnsFilter,
   canToggleViewed = true,
   turnStatsById,
+  contextFiles,
+  showDismissed = false,
 }: ScopeSidebarProps) {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [expandedBriefs, setExpandedBriefs] = useState<Set<string>>(() => new Set());
   const fileBtnRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
 
   const commentStatsByFile = useMemo(() => {
-    const map = new Map<string, { total: number; unresolved: number }>();
+    const map = new Map<string, { total: number; unresolved: number; proposed: number }>();
     for (const comment of snapshot.comments) {
-      if (!comment.filePath) continue;
-      const prev = map.get(comment.filePath) ?? { total: 0, unresolved: 0 };
+      if (!comment.filePath || !isTopLevelComment(comment)) continue;
+      if (isDismissedComment(comment) && !showDismissed) continue;
+      const prev = map.get(comment.filePath) ?? { total: 0, unresolved: 0, proposed: 0 };
       prev.total += 1;
-      if (!comment.resolved) prev.unresolved += 1;
+      if (isActiveUnresolvedComment(comment)) prev.unresolved += 1;
+      if (isProposedComment(comment)) prev.proposed += 1;
       map.set(comment.filePath, prev);
     }
     return map;
-  }, [snapshot.comments]);
+  }, [showDismissed, snapshot.comments]);
+
+  const effectiveContextFiles = contextFiles ?? snapshot.contextFiles ?? [];
+  const visibleContextFiles = useMemo(() => {
+    if (pivot !== 'all' || effectiveContextFiles.length === 0) return [];
+    const diffPathSet = new Set(snapshot.files.map((f) => f.path));
+    return effectiveContextFiles.filter((cf) => {
+      if (!cf.exists || diffPathSet.has(cf.path)) return false;
+      const stats = commentStatsByFile.get(cf.path);
+      return Boolean(stats && stats.total > 0);
+    });
+  }, [commentStatsByFile, effectiveContextFiles, pivot, snapshot.files]);
 
   const roundIndexById = useMemo(() => {
     const map = new Map<string, number>();
@@ -298,31 +323,35 @@ export const ScopeSidebar = memo(function ScopeSidebar({
     () => collectVisibleFileKeys(tree, collapsedFolders),
     [collapsedFolders, tree],
   );
+  const allVisibleNavKeys = useMemo(
+    () => [...visibleFileKeys, ...visibleContextFiles.map((cf) => `context:${cf.path}`)],
+    [visibleContextFiles, visibleFileKeys],
+  );
 
   const handleFileRowKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>, fileKey: string) => {
-      if (visibleFileKeys.length === 0) return;
-      const idx = visibleFileKeys.indexOf(fileKey);
+      if (allVisibleNavKeys.length === 0) return;
+      const idx = allVisibleNavKeys.indexOf(fileKey);
       if (idx === -1) return;
 
       let nextIdx = -1;
       if (e.key === 'ArrowDown') {
-        nextIdx = Math.min(idx + 1, visibleFileKeys.length - 1);
+        nextIdx = Math.min(idx + 1, allVisibleNavKeys.length - 1);
       } else if (e.key === 'ArrowUp') {
         nextIdx = Math.max(idx - 1, 0);
       } else if (e.key === 'Home') {
         nextIdx = 0;
       } else if (e.key === 'End') {
-        nextIdx = visibleFileKeys.length - 1;
+        nextIdx = allVisibleNavKeys.length - 1;
       } else {
         return;
       }
 
       e.preventDefault();
-      const nextKey = visibleFileKeys[nextIdx];
+      const nextKey = allVisibleNavKeys[nextIdx];
       fileBtnRefs.current.get(nextKey)?.focus();
     },
-    [visibleFileKeys],
+    [allVisibleNavKeys],
   );
 
   const viewedCount = useMemo(
@@ -452,7 +481,17 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                   wt
                 </span>
               ) : null}
-              {commentStats && commentStats.total > 0 ? (
+              {commentStats && commentStats.proposed > 0 ? (
+                <span
+                  className={styles.proposedBadge}
+                  title={`${commentStats.proposed} proposed ${commentStats.proposed === 1 ? 'finding' : 'findings'}`}
+                >
+                  {commentStats.proposed} proposed
+                </span>
+              ) : null}
+              {commentStats &&
+              (commentStats.unresolved > 0 ||
+                (commentStats.total > 0 && commentStats.proposed === 0)) ? (
                 <span
                   className={`${styles.commentBadge} ${
                     commentStats.unresolved === 0 ? styles.commentBadgeResolved : ''
@@ -733,6 +772,70 @@ export const ScopeSidebar = memo(function ScopeSidebar({
         ) : (
           renderTreeNodes(tree, 0)
         )}
+
+        {visibleContextFiles.length > 0 ? (
+          <section className={styles.contextSection} aria-label="Outside Diff (Context)">
+            <div className={styles.treeHeader}>
+              <span>Outside Diff (Context)</span>
+              <span>{visibleContextFiles.length}</span>
+            </div>
+            {visibleContextFiles.map((cf) => {
+              const ctxKey = `context:${cf.path}`;
+              const isSelected = selectedFileKey === ctxKey;
+              const stats = commentStatsByFile.get(cf.path);
+              const normalized = cf.path.replaceAll('\\', '/');
+              const slash = normalized.lastIndexOf('/');
+              const baseName = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+              return (
+                <div
+                  key={ctxKey}
+                  className={`${styles.fileRow} ${isSelected ? styles.fileRowSelected : ''}`}
+                  style={{ paddingLeft: 8 }}
+                >
+                  <button
+                    ref={(el) => {
+                      if (el) {
+                        fileBtnRefs.current.set(ctxKey, el);
+                      } else {
+                        fileBtnRefs.current.delete(ctxKey);
+                      }
+                    }}
+                    type="button"
+                    className={styles.fileSelectBtn}
+                    title={cf.path}
+                    aria-current={isSelected ? 'true' : undefined}
+                    onClick={() => onSelectFile(ctxKey)}
+                    onKeyDown={(e) => handleFileRowKeyDown(e, ctxKey)}
+                  >
+                    <span className={styles.contextBadge}>ctx</span>
+                    <span className={styles.fileName}>{baseName}</span>
+                    <span className={styles.fileIndicators}>
+                      {stats && stats.proposed > 0 ? (
+                        <span
+                          className={styles.proposedBadge}
+                          title={`${stats.proposed} proposed ${stats.proposed === 1 ? 'finding' : 'findings'}`}
+                        >
+                          {stats.proposed} proposed
+                        </span>
+                      ) : null}
+                      {stats &&
+                      (stats.unresolved > 0 || (stats.total > 0 && stats.proposed === 0)) ? (
+                        <span
+                          className={`${styles.commentBadge} ${
+                            stats.unresolved === 0 ? styles.commentBadgeResolved : ''
+                          }`}
+                          title={`${stats.unresolved} unresolved / ${stats.total} total comments`}
+                        >
+                          {stats.unresolved > 0 ? stats.unresolved : stats.total}
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+          </section>
+        ) : null}
       </div>
     </aside>
   );

@@ -9,6 +9,7 @@ import { SendReviewModal } from './SendReviewModal';
 
 function makeComment(overrides: Partial<ReviewComment> = {}): ReviewComment {
   return {
+    ...overrides,
     id: overrides.id ?? 'c-1',
     filePath: overrides.filePath ?? 'src/app.ts',
     side: overrides.side ?? 'additions',
@@ -776,5 +777,157 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     });
 
     expect(container.textContent).toContain('No open review round to close.');
+  });
+
+  it('excludes proposed, dismissed, and agent replies from selection and otherComments while showing unreviewed notice', async () => {
+    const comments = [
+      makeComment({ id: 'c-human', body: 'Human open comment', filePath: 'src/app.ts' }),
+      makeComment({
+        id: 'c-approved',
+        body: 'Approved outside-diff finding',
+        filePath: 'src/billing-worker.ts',
+        author: 'agent',
+        triageStatus: 'approved',
+        source: 'blast-radius',
+        severity: 'critical',
+        lineNumber: 5,
+      }),
+      makeComment({
+        id: 'c-resolved',
+        body: 'Human resolved comment',
+        resolved: true,
+        lineNumber: 20,
+      }),
+      makeComment({
+        id: 'c-sent',
+        body: 'Previously sent approved finding',
+        roundId: 'round-1',
+        author: 'agent',
+        triageStatus: 'approved',
+        lineNumber: 30,
+      }),
+      makeComment({
+        id: 'p-1',
+        body: 'Unreviewed proposed finding 1',
+        author: 'agent',
+        triageStatus: 'proposed',
+        lineNumber: 40,
+      }),
+      makeComment({
+        id: 'p-2',
+        body: 'Unreviewed proposed finding 2',
+        author: 'agent',
+        triageStatus: 'proposed',
+        lineNumber: 41,
+      }),
+      makeComment({
+        id: 'd-1',
+        body: 'Dismissed finding should never appear',
+        author: 'agent',
+        triageStatus: 'dismissed',
+        lineNumber: 50,
+      }),
+      makeComment({
+        id: 'r-agent',
+        parentId: 'c-human',
+        author: 'agent',
+        body: 'Agent reply note should never appear',
+        lineNumber: 10,
+      }),
+    ];
+
+    const onSubmitReview = vi.fn().mockResolvedValue(null);
+    const diffFilePaths = new Set(['src/app.ts']);
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={comments}
+          openRound={null}
+          diffFilePaths={diffFilePaths}
+          onSubmitReview={onSubmitReview}
+        />,
+      );
+    });
+
+    // Only human + approved unsent unresolved comments are selectable by default.
+    const initialLabels = Array.from(container.querySelectorAll<HTMLLabelElement>('label')).filter(
+      (label) => label.querySelector('input[type="checkbox"]') !== null,
+    );
+    expect(initialLabels).toHaveLength(2);
+    expect(container.textContent).toContain('(2 selected)');
+    expect(container.textContent).toContain(
+      '2 proposed findings not yet reviewed (excluded from Send Review)',
+    );
+    expect(container.textContent).not.toContain('Dismissed finding should never appear');
+    expect(container.textContent).not.toContain('Agent reply note should never appear');
+
+    // (outside diff) appears for src/billing-worker.ts and not src/app.ts in row & preview.
+    expect(initialLabels[0].textContent).not.toContain('(outside diff)');
+    expect(initialLabels[1].textContent).toContain('(outside diff)');
+    const preview = container.querySelector('pre')?.textContent ?? '';
+    expect(preview).toContain('src/billing-worker.ts:5 (additions) (outside diff)');
+    expect(preview).not.toContain('src/app.ts:10 (additions) (outside diff)');
+
+    // Reveal otherComments — only resolved human & previously sent approved appear (count = 2).
+    const toggleOtherBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Show 2 resolved / sent',
+    );
+    expect(toggleOtherBtn).toBeDefined();
+
+    await act(async () => {
+      toggleOtherBtn?.click();
+    });
+
+    const allLabels = Array.from(container.querySelectorAll<HTMLLabelElement>('label')).filter(
+      (label) => label.querySelector('input[type="checkbox"]') !== null,
+    );
+    expect(allLabels).toHaveLength(4);
+    expect(container.textContent).not.toContain('Unreviewed proposed finding 1');
+    expect(container.textContent).not.toContain('Dismissed finding should never appear');
+    expect(container.textContent).not.toContain('Agent reply note should never appear');
+
+    // Submitting sends only the 2 eligible selected IDs.
+    const quickFixBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Quick Fix (Send to Agent)',
+    )!;
+    await act(async () => {
+      quickFixBtn.click();
+    });
+
+    expect(onSubmitReview).toHaveBeenCalledWith({
+      mode: 'quick-fix',
+      commentIds: ['c-human', 'c-approved'],
+      generalNote: '',
+    });
+  });
+
+  it('uses singular wording when exactly 1 proposed finding is unreviewed', async () => {
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={[
+            makeComment({
+              id: 'p-solo',
+              author: 'agent',
+              triageStatus: 'proposed',
+              body: 'Single proposed',
+            }),
+          ]}
+          openRound={null}
+          onSubmitReview={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain(
+      '1 proposed finding not yet reviewed (excluded from Send Review)',
+    );
   });
 });

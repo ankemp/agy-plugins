@@ -3,6 +3,10 @@ import {
   EMPTY_TREE_SHA,
   type AddCommentRequest,
   type AddCommentResponse,
+  type BulkTriageRequest,
+  type BulkTriageResponse,
+  type ContextFileRequest,
+  type ContextFileResponse,
   type DeleteCommentRequest,
   type DeleteCommentResponse,
   type DiffFileSummary,
@@ -25,6 +29,8 @@ import {
   type SetBaseRefResponse,
   type SetFileViewedRequest,
   type SetFileViewedResponse,
+  type TriageCommentRequest,
+  type TriageCommentResponse,
   type TurnCompareMode,
   type TurnFilesRequest,
   type TurnFilesResponse,
@@ -475,6 +481,21 @@ export function updateComment(req: UpdateCommentRequest): Promise<UpdateCommentR
 
 export function deleteComment(req: DeleteCommentRequest): Promise<DeleteCommentResponse> {
   return apiPost<DeleteCommentRequest, DeleteCommentResponse>('/api/review/comments/delete', req);
+}
+
+export function triageComment(req: TriageCommentRequest): Promise<TriageCommentResponse> {
+  return apiPost<TriageCommentRequest, TriageCommentResponse>('/api/review/comments/triage', req);
+}
+
+export function bulkTriageComments(req: BulkTriageRequest): Promise<BulkTriageResponse> {
+  return apiPost<BulkTriageRequest, BulkTriageResponse>('/api/review/comments/triage-bulk', req);
+}
+
+export function fetchContextFile(
+  req: ContextFileRequest,
+  opts?: ApiRequestOptions,
+): Promise<ContextFileResponse> {
+  return apiPost<ContextFileRequest, ContextFileResponse>('/api/review/context-file', req, opts);
 }
 
 export function sendReviewRound(req: SendReviewRoundRequest): Promise<SendReviewRoundResponse> {

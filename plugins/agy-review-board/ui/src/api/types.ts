@@ -1,3 +1,13 @@
+import type {
+  CommentAuthor,
+  CommentSeverity,
+  CommentTriageStatus,
+} from '../../../sidecars/review/shared/comment-rules';
+
+export type { CommentAuthor, CommentSeverity, CommentTriageStatus };
+
+export type TriageAction = 'approve' | 'dismiss' | 'reopen_proposed';
+
 export type PivotMode = 'all' | 'turns' | 'wave' | 'worker';
 export type TurnCompareMode = 'turn' | 'since';
 export type DiffViewStyle = 'split' | 'unified';
@@ -120,6 +130,36 @@ export interface ReviewComment {
   createdAt: string;
   resolved: boolean;
   roundId: string | null;
+  author?: CommentAuthor;
+  triageStatus?: CommentTriageStatus;
+  source?: string;
+  severity?: CommentSeverity;
+  category?: string;
+  fingerprint?: string;
+  parentId?: string | null;
+  resolvedBy?: CommentAuthor | null;
+}
+
+export interface ContextFileSummary {
+  path: string;
+  exists: boolean;
+  isBinary: boolean;
+  sizeBytes: number;
+}
+
+export interface ContextFileRequest {
+  repoRoot: string;
+  branch: string;
+  filePath: string;
+}
+
+export interface ContextFileResponse {
+  path: string;
+  contents: string | null;
+  sizeBytes: number;
+  isBinary: boolean;
+  truncated: boolean;
+  missing: boolean;
 }
 
 export interface AnchoredComment extends ReviewComment {
@@ -212,10 +252,12 @@ export interface ReviewSnapshotDataResponse {
   swarm: SwarmSnapshot | null;
   turns: TurnSummary[];
   comments: ReviewComment[];
+  contextFiles?: ContextFileSummary[];
   rounds: ReviewRound[];
   openRound: ReviewRound | null;
   viewed: Record<string, ViewedEntry>;
   artifacts: PlanArtifactFlags;
+  uiBuildId?: string | null;
 }
 
 export type ReviewSnapshotResponse = ReviewSnapshotUnchangedResponse | ReviewSnapshotDataResponse;
@@ -381,6 +423,31 @@ export interface DeleteCommentRequest {
 
 export interface DeleteCommentResponse {
   ok: true;
+}
+
+export interface TriageCommentRequest {
+  repoRoot: string;
+  branch: string;
+  id: string;
+  action: TriageAction;
+  body?: string;
+}
+
+export interface TriageCommentResponse {
+  comment: ReviewComment;
+}
+
+export interface BulkTriageRequest {
+  repoRoot: string;
+  branch: string;
+  action: 'approve' | 'dismiss';
+  source?: string;
+  severity?: CommentSeverity;
+}
+
+export interface BulkTriageResponse {
+  updatedCount: number;
+  comments: ReviewComment[];
 }
 
 export interface SendReviewRoundRequest {

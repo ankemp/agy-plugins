@@ -1,13 +1,4 @@
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type ReactNode,
-} from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { parsePatchFiles, type FileDiffMetadata } from '@pierre/diffs';
 import {
   FileDiff,
@@ -20,8 +11,10 @@ import {
   getFilePatchKey,
   getFileSelectionKey,
   type CommentAnchor,
+  type CommentSeverity,
   type CommentSide,
   type CommitInfo,
+  type ContextFileSummary,
   type DiffFileSummary,
   type DiffTheme,
   type DiffViewStyle,
@@ -30,6 +23,7 @@ import {
   type PatchKeyScope,
   type ReviewComment,
   type ReviewRound,
+  type TriageAction,
   type TurnCompareMode,
   type TurnSummary,
   type ViewedEntry,
@@ -39,6 +33,7 @@ import {
   groupAnnotationsByLine,
   parsePatchLines,
   reanchorComments,
+  splitTopLevelAndReplies,
   type AnnotationLineGroup,
 } from '../lib/anchor';
 import {
@@ -47,12 +42,22 @@ import {
   shouldUseLazyLoading,
   type AutoCollapseReason,
 } from '../lib/autoCollapse';
-import { formatTurnPrompt, getErrorMessage, statusBadgeKey } from '../lib/format';
+import {
+  formatTurnPrompt,
+  getErrorMessage,
+  isActiveUnresolvedComment,
+  isDismissedComment,
+  isProposedComment,
+  isRoundEligibleComment,
+  statusBadgeKey,
+} from '../lib/format';
 import { isPreviewableRasterFile, isToggleableSvgFile } from '../lib/imageFiles';
 import { buildBaseDiffOptions } from '../lib/pierreConfig';
+import { CommentComposer } from './CommentComposer';
 import { CommentItem } from './CommentItem';
 import commentStyles from './commentPrimitives.module.css';
 import { CommentThread } from './CommentThread';
+import { ContextFileCard, type ContextFileLoadState } from './ContextFileCard';
 import controls from './controls.module.css';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
 import styles from './DiffWorkspace.module.css';
@@ -114,6 +119,18 @@ export interface DiffWorkspaceProps {
     patch: { body?: string; resolved?: boolean },
   ) => Promise<void> | void;
   onDeleteComment: (id: string) => Promise<void> | void;
+  onTriageComment?: (id: string, action: TriageAction, body?: string) => Promise<void> | void;
+  onBulkTriageComments?: (
+    action: 'approve' | 'dismiss',
+    source?: string,
+    severity?: CommentSeverity,
+  ) => Promise<void> | void;
+  contextFiles?: ContextFileSummary[];
+  contextFilesByPath?: Record<string, ContextFileLoadState>;
+  onRequestContextFile?: (filePath: string) => void;
+  showDismissed?: boolean;
+  onToggleShowDismissed?: () => void;
+  showContextFiles?: boolean;
   activeFileKey: string | null;
   activeBrief: ActiveBriefInfo | null;
   activeTurn?: ActiveTurnInfo | null;
@@ -203,102 +220,18 @@ function renderStandardCommentMeta(comment: ReviewComment, showOrphanInfo = fals
       {comment.roundId ? (
         <span className={`${styles.pill} ${styles.pillPurple}`}>{comment.roundId}</span>
       ) : null}
-      {comment.resolved ? (
+      {comment.resolved && comment.resolvedBy !== 'agent' ? (
         <span className={`${styles.pill} ${styles.pillSuccess}`}>Resolved</span>
       ) : null}
     </>
   );
 }
 
-interface CommentComposerProps {
-  label: string;
-  placeholder: string;
-  submitLabel?: string;
-  onSubmit: (body: string) => Promise<void> | void;
-  onCancel: () => void;
-  className?: string;
-}
-
-function CommentComposer({
-  label,
-  placeholder,
-  submitLabel = 'Add comment',
-  onSubmit,
-  onCancel,
-  className,
-}: CommentComposerProps) {
-  const [body, setBody] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const handleSubmit = async () => {
-    const trimmed = body.trim();
-    if (!trimmed) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await onSubmit(trimmed);
-      setBody('');
-    } catch (err) {
-      setError(getErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onCancel();
-    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      void handleSubmit();
-    }
-  };
-
-  return (
-    <div className={`${styles.composerCard} ${className ?? ''}`}>
-      <div className={styles.composerHeader}>{label}</div>
-      <textarea
-        className={`${commentStyles.textarea} ${commentStyles.textareaComposer}`}
-        placeholder={placeholder}
-        aria-label={label}
-        value={body}
-        disabled={busy}
-        // biome-ignore lint/a11y/noAutofocus: focuses inline comment composer immediately after user selects lines
-        autoFocus
-        onChange={(e) => setBody(e.target.value)}
-        onKeyDown={handleKeyDown}
-      />
-      {error ? (
-        <div className={styles.errorText} role="alert">
-          {error}
-        </div>
-      ) : null}
-      <div className={styles.composerFooter}>
-        <span className={styles.composerHint}>Cmd/Ctrl+Enter to submit &middot; Esc to cancel</span>
-        <div className={styles.composerActions}>
-          <button
-            type="button"
-            className={`${controls.btn} ${controls.btnSm}`}
-            disabled={busy}
-            onClick={onCancel}
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
-            disabled={busy || !body.trim()}
-            onClick={() => void handleSubmit()}
-          >
-            {busy ? 'Saving\u2026' : submitLabel}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
+const ALL_SEVERITIES: readonly CommentSeverity[] = ['critical', 'warning', 'suggestion', 'note'];
+const IDLE_CONTEXT_LOAD_STATE: ContextFileLoadState = { status: 'idle' };
+const NOOP_REQUEST_CONTEXT_FILE = (_filePath: string) => {};
+const EMPTY_CONTEXT_FILES: ContextFileSummary[] = [];
+const EMPTY_CONTEXT_FILES_BY_PATH: Record<string, ContextFileLoadState> = {};
 
 const EMPTY_COMMENTS: ReviewComment[] = [];
 const EMPTY_IMAGES_BY_KEY: Record<string, FileImageDiffState | undefined> = {};
@@ -360,10 +293,18 @@ function areCommentArraysShallowEqual(prev: ReviewComment[], next: ReviewComment
       a.id !== b.id ||
       a.body !== b.body ||
       a.resolved !== b.resolved ||
+      a.resolvedBy !== b.resolvedBy ||
       a.roundId !== b.roundId ||
       a.lineNumber !== b.lineNumber ||
+      a.endLineNumber !== b.endLineNumber ||
       a.side !== b.side ||
-      a.quote !== b.quote
+      a.quote !== b.quote ||
+      a.triageStatus !== b.triageStatus ||
+      a.author !== b.author ||
+      a.source !== b.source ||
+      a.severity !== b.severity ||
+      a.category !== b.category ||
+      a.parentId !== b.parentId
     ) {
       return false;
     }
@@ -437,6 +378,7 @@ interface FileDiffCardProps {
   viewStyle: DiffViewStyle;
   theme: DiffTheme;
   fileComments: ReviewComment[];
+  fileReplies: ReviewComment[];
   onToggleExpand: (selectionKey: string, nextExpanded: boolean) => void;
   onRequestPatch: (file: DiffFileSummary) => void;
   onRequestImage?: (file: DiffFileSummary, opts?: { force?: boolean }) => void;
@@ -452,6 +394,7 @@ interface FileDiffCardProps {
     patch: { body?: string; resolved?: boolean },
   ) => Promise<void> | void;
   onDeleteComment: (id: string) => Promise<void> | void;
+  onTriageComment?: (id: string, action: TriageAction, body?: string) => Promise<void> | void;
 }
 
 function areFileDiffCardPropsEqual(prev: FileDiffCardProps, next: FileDiffCardProps): boolean {
@@ -478,6 +421,8 @@ function areFileDiffCardPropsEqual(prev: FileDiffCardProps, next: FileDiffCardPr
     prev.theme === next.theme &&
     (prev.fileComments === next.fileComments ||
       areCommentArraysShallowEqual(prev.fileComments, next.fileComments)) &&
+    (prev.fileReplies === next.fileReplies ||
+      areCommentArraysShallowEqual(prev.fileReplies, next.fileReplies)) &&
     prev.onToggleExpand === next.onToggleExpand &&
     prev.onRequestPatch === next.onRequestPatch &&
     prev.onRequestImage === next.onRequestImage &&
@@ -485,7 +430,8 @@ function areFileDiffCardPropsEqual(prev: FileDiffCardProps, next: FileDiffCardPr
     prev.onToggleViewed === next.onToggleViewed &&
     prev.onAddComment === next.onAddComment &&
     prev.onUpdateComment === next.onUpdateComment &&
-    prev.onDeleteComment === next.onDeleteComment
+    prev.onDeleteComment === next.onDeleteComment &&
+    prev.onTriageComment === next.onTriageComment
   );
 }
 
@@ -507,6 +453,7 @@ const FileDiffCard = memo(function FileDiffCard({
   viewStyle,
   theme,
   fileComments,
+  fileReplies,
   onToggleExpand,
   onRequestPatch,
   onRequestImage,
@@ -515,6 +462,7 @@ const FileDiffCard = memo(function FileDiffCard({
   onAddComment,
   onUpdateComment,
   onDeleteComment,
+  onTriageComment,
 }: FileDiffCardProps) {
   const cardRef = useRef<HTMLElement | null>(null);
   const [fileComposerOpen, setFileComposerOpen] = useState(false);
@@ -670,12 +618,28 @@ const FileDiffCard = memo(function FileDiffCard({
     onAddComment,
     onUpdateComment,
     onDeleteComment,
+    onTriageComment,
   });
   commentHandlersRef.current = {
     onAddComment,
     onUpdateComment,
     onDeleteComment,
+    onTriageComment,
   };
+
+  const localRepliesByParentId = useMemo(() => {
+    const map = new Map<string, ReviewComment[]>();
+    for (const reply of fileReplies) {
+      if (!reply.parentId) continue;
+      let list = map.get(reply.parentId);
+      if (!list) {
+        list = [];
+        map.set(reply.parentId, list);
+      }
+      list.push(reply);
+    }
+    return map;
+  }, [fileReplies]);
 
   const renderAnnotation = useCallback(
     (annotation: DiffLineAnnotation<MergedAnnotationPayload>) => {
@@ -688,6 +652,15 @@ const FileDiffCard = memo(function FileDiffCard({
             <CommentThread
               key={`${thread.side}:${thread.lineNumber}`}
               thread={thread}
+              repliesByParentId={localRepliesByParentId}
+              onTriage={
+                commentHandlersRef.current.onTriageComment
+                  ? (id, action, body) =>
+                      body !== undefined
+                        ? commentHandlersRef.current.onTriageComment?.(id, action, body)
+                        : commentHandlersRef.current.onTriageComment?.(id, action)
+                  : undefined
+              }
               onReply={async (body) => {
                 if (!anchorComment) return;
                 await commentHandlersRef.current.onAddComment({
@@ -738,13 +711,27 @@ const FileDiffCard = memo(function FileDiffCard({
         </div>
       );
     },
-    [file.path],
+    [file.path, localRepliesByParentId],
   );
 
-  const unresolvedFileCount = useMemo(
-    () => fileComments.filter((c) => !c.resolved).length,
+  const proposedFileCount = useMemo(
+    () => fileComments.filter(isProposedComment).length,
     [fileComments],
   );
+  const unresolvedFileCount = useMemo(
+    () => fileComments.filter(isActiveUnresolvedComment).length,
+    [fileComments],
+  );
+  const eligibleFileComments = useMemo(
+    () => fileComments.filter(isRoundEligibleComment),
+    [fileComments],
+  );
+  const allEligibleResolved =
+    eligibleFileComments.length > 0 &&
+    proposedFileCount === 0 &&
+    eligibleFileComments.every((c) => c.resolved);
+  const allAgentResolved =
+    allEligibleResolved && eligibleFileComments.every((c) => c.resolvedBy === 'agent');
 
   const displayPath = file.oldPath ? `${file.oldPath} \u2192 ${file.path}` : file.path;
 
@@ -811,17 +798,32 @@ const FileDiffCard = memo(function FileDiffCard({
             <span className={styles.pill}>{formatAutoCollapseLabel(collapseReason)}</span>
           ) : null}
 
-          {fileComments.length > 0 ? (
+          {proposedFileCount > 0 ? (
+            <span className={`${commentStyles.badge} ${commentStyles.proposedBadge}`}>
+              {proposedFileCount} proposed
+            </span>
+          ) : null}
+
+          {unresolvedFileCount > 0 ? (
             <span
-              className={`${styles.pill} ${
-                unresolvedFileCount > 0 ? styles.pillWarning : styles.pillSuccess
-              }`}
+              className={`${styles.pill} ${styles.pillWarning}`}
               title={`${unresolvedFileCount} unresolved / ${fileComments.length} total comments`}
             >
-              {unresolvedFileCount > 0
-                ? `${unresolvedFileCount} open`
-                : `${fileComments.length} resolved`}
+              {unresolvedFileCount} open
             </span>
+          ) : allEligibleResolved ? (
+            allAgentResolved ? (
+              <span className={`${commentStyles.badge} ${commentStyles.agentResolvedBadge}`}>
+                Agent resolved
+              </span>
+            ) : (
+              <span
+                className={`${styles.pill} ${styles.pillSuccess}`}
+                title={`${eligibleFileComments.length} resolved comments`}
+              >
+                {eligibleFileComments.length} resolved
+              </span>
+            )
           ) : null}
         </div>
 
@@ -912,6 +914,8 @@ const FileDiffCard = memo(function FileDiffCard({
                   key={comment.id}
                   comment={comment}
                   variant="card"
+                  replies={localRepliesByParentId.get(comment.id)}
+                  onTriage={onTriageComment}
                   meta={renderStandardCommentMeta(comment)}
                   onUpdate={onUpdateComment}
                   onDelete={onDeleteComment}
@@ -967,6 +971,8 @@ const FileDiffCard = memo(function FileDiffCard({
                   key={comment.id}
                   comment={comment}
                   variant="orphan"
+                  replies={localRepliesByParentId.get(comment.id)}
+                  onTriage={onTriageComment}
                   meta={renderStandardCommentMeta(comment, true)}
                   beforeBody={
                     comment.quote ? <pre className={styles.quotePre}>{comment.quote}</pre> : null
@@ -1102,6 +1108,14 @@ export function DiffWorkspace({
   onAddComment,
   onUpdateComment,
   onDeleteComment,
+  onTriageComment,
+  onBulkTriageComments,
+  contextFiles = EMPTY_CONTEXT_FILES,
+  contextFilesByPath = EMPTY_CONTEXT_FILES_BY_PATH,
+  onRequestContextFile,
+  showDismissed,
+  onToggleShowDismissed,
+  showContextFiles = true,
   activeFileKey,
   activeBrief,
   activeTurn = null,
@@ -1117,6 +1131,21 @@ export function DiffWorkspace({
   const [scopeExpanded, setScopeExpanded] = useState(false);
   const [missingOrphansExpanded, setMissingOrphansExpanded] = useState(true);
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
+  const [activeSource, setActiveSource] = useState('');
+  const [activeSeverity, setActiveSeverity] = useState<CommentSeverity | ''>('');
+  const [agentResolvedOnly, setAgentResolvedOnly] = useState(false);
+  const [internalShowDismissed, setInternalShowDismissed] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+
+  const effectiveShowDismissed = showDismissed ?? internalShowDismissed;
+  const handleToggleDismissed = useCallback(() => {
+    if (onToggleShowDismissed) {
+      onToggleShowDismissed();
+    } else {
+      setInternalShowDismissed((prev) => !prev);
+    }
+  }, [onToggleShowDismissed]);
 
   const lazyMode = useMemo(() => shouldUseLazyLoading(files), [files]);
 
@@ -1375,12 +1404,112 @@ export function DiffWorkspace({
     [],
   );
 
-  const generalComments = useMemo(
-    () => comments.filter((c) => c.filePath === '' && c.lineNumber === 0),
+  const { topLevel: topLevelComments, repliesByParentId } = useMemo(
+    () => splitTopLevelAndReplies(comments),
     [comments],
   );
+
+  const hasTriageableComments = useMemo(
+    () =>
+      topLevelComments.some(
+        (c) =>
+          isProposedComment(c) ||
+          isDismissedComment(c) ||
+          Boolean(c.resolved && c.resolvedBy === 'agent'),
+      ),
+    [topLevelComments],
+  );
+
+  const availableSources = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of topLevelComments) {
+      if (c.source) set.add(c.source);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [topLevelComments]);
+
+  useEffect(() => {
+    if (!hasTriageableComments) {
+      setActiveSource('');
+      setActiveSeverity('');
+      setAgentResolvedOnly(false);
+      return;
+    }
+    if (activeSource && !availableSources.includes(activeSource)) {
+      setActiveSource('');
+    }
+  }, [activeSource, availableSources, hasTriageableComments]);
+
+  const allProposedCount = useMemo(
+    () => topLevelComments.filter(isProposedComment).length,
+    [topLevelComments],
+  );
+
+  const dismissedCount = useMemo(
+    () => topLevelComments.filter(isDismissedComment).length,
+    [topLevelComments],
+  );
+
+  const matchingProposedCount = useMemo(
+    () =>
+      topLevelComments.filter(
+        (c) =>
+          isProposedComment(c) &&
+          (!activeSource || c.source === activeSource) &&
+          (!activeSeverity || c.severity === activeSeverity),
+      ).length,
+    [activeSeverity, activeSource, topLevelComments],
+  );
+
+  const visibleTopLevelComments = useMemo(() => {
+    return topLevelComments.filter((comment) => {
+      if (isDismissedComment(comment) && !effectiveShowDismissed) return false;
+      if (!hasTriageableComments) return true;
+      if (agentResolvedOnly && !(comment.resolved && comment.resolvedBy === 'agent')) {
+        return false;
+      }
+      if (activeSource || activeSeverity) {
+        const isAiImported = Boolean(
+          comment.triageStatus || comment.source || comment.author === 'agent',
+        );
+        if (isAiImported) {
+          if (activeSource && comment.source !== activeSource) return false;
+          if (activeSeverity && comment.severity !== activeSeverity) return false;
+        }
+      }
+      return true;
+    });
+  }, [
+    activeSeverity,
+    activeSource,
+    agentResolvedOnly,
+    effectiveShowDismissed,
+    hasTriageableComments,
+    topLevelComments,
+  ]);
+
+  const handleBulkTriage = useCallback(
+    async (action: 'approve' | 'dismiss') => {
+      if (!onBulkTriageComments || matchingProposedCount === 0) return;
+      setBulkBusy(true);
+      setBulkError(null);
+      try {
+        await onBulkTriageComments(action, activeSource || undefined, activeSeverity || undefined);
+      } catch (err) {
+        setBulkError(getErrorMessage(err));
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [activeSeverity, activeSource, matchingProposedCount, onBulkTriageComments],
+  );
+
+  const generalComments = useMemo(
+    () => visibleTopLevelComments.filter((c) => c.filePath === '' && c.lineNumber === 0),
+    [visibleTopLevelComments],
+  );
   const unresolvedGeneralCount = useMemo(
-    () => generalComments.filter((c) => !c.resolved).length,
+    () => generalComments.filter(isActiveUnresolvedComment).length,
     [generalComments],
   );
 
@@ -1395,10 +1524,28 @@ export function DiffWorkspace({
     return set;
   }, [allBranchFiles, files]);
 
+  const existingContextFilePathSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const cf of contextFiles) {
+      if (cf.exists) set.add(cf.path);
+    }
+    return set;
+  }, [contextFiles]);
+
   const missingFileComments = useMemo(() => {
     if (!showMissingFileOrphans) return [];
-    return comments.filter((c) => c.filePath !== '' && !allBranchFilePathSet.has(c.filePath));
-  }, [allBranchFilePathSet, comments, showMissingFileOrphans]);
+    return visibleTopLevelComments.filter(
+      (c) =>
+        c.filePath !== '' &&
+        !allBranchFilePathSet.has(c.filePath) &&
+        !existingContextFilePathSet.has(c.filePath),
+    );
+  }, [
+    allBranchFilePathSet,
+    existingContextFilePathSet,
+    showMissingFileOrphans,
+    visibleTopLevelComments,
+  ]);
 
   const missingFileCommentsByPath = useMemo(() => {
     const map = new Map<string, ReviewComment[]>();
@@ -1416,7 +1563,7 @@ export function DiffWorkspace({
   const stableCommentsByFileRef = useRef<Map<string, ReviewComment[]>>(new Map());
   const commentsByFile = useMemo(() => {
     const grouped = new Map<string, ReviewComment[]>();
-    for (const comment of comments) {
+    for (const comment of visibleTopLevelComments) {
       if (!comment.filePath) continue;
       let list = grouped.get(comment.filePath);
       if (!list) {
@@ -1438,7 +1585,47 @@ export function DiffWorkspace({
     }
     stableCommentsByFileRef.current = nextMap;
     return nextMap;
-  }, [comments]);
+  }, [visibleTopLevelComments]);
+
+  const stableRepliesByFileRef = useRef<Map<string, ReviewComment[]>>(new Map());
+  const repliesByFile = useMemo(() => {
+    const grouped = new Map<string, ReviewComment[]>();
+    for (const list of repliesByParentId.values()) {
+      for (const reply of list) {
+        if (!reply.filePath) continue;
+        let fileList = grouped.get(reply.filePath);
+        if (!fileList) {
+          fileList = [];
+          grouped.set(reply.filePath, fileList);
+        }
+        fileList.push(reply);
+      }
+    }
+
+    const prevMap = stableRepliesByFileRef.current;
+    const nextMap = new Map<string, ReviewComment[]>();
+    for (const [filePath, list] of grouped.entries()) {
+      const prev = prevMap.get(filePath);
+      if (prev && areCommentArraysShallowEqual(prev, list)) {
+        nextMap.set(filePath, prev);
+      } else {
+        nextMap.set(filePath, list);
+      }
+    }
+    stableRepliesByFileRef.current = nextMap;
+    return nextMap;
+  }, [repliesByParentId]);
+
+  const currentDiffFilePathSet = useMemo(() => new Set(files.map((f) => f.path)), [files]);
+
+  const visibleContextFiles = useMemo(() => {
+    if (!showContextFiles || contextFiles.length === 0) return [];
+    return contextFiles.filter((cf) => {
+      if (!cf.exists || currentDiffFilePathSet.has(cf.path)) return false;
+      const list = commentsByFile.get(cf.path);
+      return Boolean(list && list.length > 0);
+    });
+  }, [commentsByFile, contextFiles, currentDiffFilePathSet, showContextFiles]);
 
   // Expand and scroll when activeFileKey changes (e.g. sidebar click / keyboard nav).
   const lastScrolledKeyRef = useRef<string | null>(null);
@@ -1448,20 +1635,26 @@ export function DiffWorkspace({
       return;
     }
     if (activeFileKey === lastScrolledKeyRef.current) return;
+
+    const isDiffTarget = files.some((f) => getFileSelectionKey(f) === activeFileKey);
+    const isContextTarget = visibleContextFiles.some(
+      (cf) => `context:${cf.path}` === activeFileKey,
+    );
+    if (!isDiffTarget && !isContextTarget) return;
+
     lastScrolledKeyRef.current = activeFileKey;
 
-    const target = files.find((f) => getFileSelectionKey(f) === activeFileKey);
-    if (!target) return;
-
-    setExpandedOverrides((prev) =>
-      prev[activeFileKey] === true ? prev : { ...prev, [activeFileKey]: true },
-    );
+    if (isDiffTarget) {
+      setExpandedOverrides((prev) =>
+        prev[activeFileKey] === true ? prev : { ...prev, [activeFileKey]: true },
+      );
+    }
 
     const el = document.getElementById(fileCardDomId(activeFileKey));
     if (el && typeof el.scrollIntoView === 'function') {
       el.scrollIntoView({ behavior: 'auto', block: 'start' });
     }
-  }, [activeFileKey, files]);
+  }, [activeFileKey, files, visibleContextFiles]);
 
   const toggleFileExpanded = useCallback((selectionKey: string, nextExpanded: boolean) => {
     setExpandedOverrides((prev) =>
@@ -1575,6 +1768,95 @@ export function DiffWorkspace({
         </section>
       ) : null}
 
+      {/* AI Findings Triage Bar */}
+      {canComment && hasTriageableComments ? (
+        <section className={styles.triageBar} aria-label="AI findings triage">
+          <div className={styles.triageBarLeft}>
+            <span className={styles.triageTitle}>AI Findings</span>
+            <span className={`${commentStyles.badge} ${commentStyles.proposedBadge}`}>
+              {allProposedCount} proposed
+            </span>
+
+            {availableSources.length > 0 ? (
+              <select
+                className={styles.triageSelect}
+                aria-label="Filter by source"
+                value={activeSource}
+                onChange={(e) => setActiveSource(e.target.value)}
+              >
+                <option value="">All sources</option>
+                {availableSources.map((src) => (
+                  <option key={src} value={src}>
+                    {src}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+
+            <select
+              className={styles.triageSelect}
+              aria-label="Filter by severity"
+              value={activeSeverity}
+              onChange={(e) => setActiveSeverity(e.target.value as CommentSeverity | '')}
+            >
+              <option value="">All severities</option>
+              {ALL_SEVERITIES.map((sev) => (
+                <option key={sev} value={sev}>
+                  {sev}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              className={`${styles.triageChip} ${
+                agentResolvedOnly ? styles.triageChipAgentActive : ''
+              }`}
+              aria-pressed={agentResolvedOnly}
+              onClick={() => setAgentResolvedOnly((prev) => !prev)}
+            >
+              Agent resolved only
+            </button>
+
+            <button
+              type="button"
+              className={`${styles.triageChip} ${
+                effectiveShowDismissed ? styles.triageChipActive : ''
+              }`}
+              aria-pressed={effectiveShowDismissed}
+              onClick={handleToggleDismissed}
+            >
+              Show dismissed{dismissedCount > 0 ? ` (${dismissedCount})` : ''}
+            </button>
+          </div>
+
+          <div className={styles.triageBarRight}>
+            <button
+              type="button"
+              className={`${controls.btn} ${controls.btnSm}`}
+              disabled={!onBulkTriageComments || bulkBusy || matchingProposedCount === 0}
+              onClick={() => void handleBulkTriage('dismiss')}
+            >
+              Dismiss All{matchingProposedCount > 0 ? ` (${matchingProposedCount})` : ''}
+            </button>
+            <button
+              type="button"
+              className={`${controls.btn} ${controls.btnSm} ${controls.btnPrimary}`}
+              disabled={!onBulkTriageComments || bulkBusy || matchingProposedCount === 0}
+              onClick={() => void handleBulkTriage('approve')}
+            >
+              Approve All{matchingProposedCount > 0 ? ` (${matchingProposedCount})` : ''}
+            </button>
+          </div>
+
+          {bulkError ? (
+            <div className={styles.errorText} role="alert" style={{ width: '100%' }}>
+              {bulkError}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
       {/* General Review Comments Panel */}
       {canComment ? (
         <section className={styles.panel} aria-label="General review comments">
@@ -1644,6 +1926,8 @@ export function DiffWorkspace({
                       key={comment.id}
                       comment={comment}
                       variant="card"
+                      replies={repliesByParentId.get(comment.id)}
+                      onTriage={onTriageComment}
                       meta={renderStandardCommentMeta(comment)}
                       onUpdate={onUpdateComment}
                       onDelete={onDeleteComment}
@@ -1763,6 +2047,8 @@ export function DiffWorkspace({
                       key={comment.id}
                       comment={comment}
                       variant="orphan"
+                      replies={repliesByParentId.get(comment.id)}
+                      onTriage={onTriageComment}
                       meta={renderStandardCommentMeta(comment, true)}
                       beforeBody={
                         comment.quote ? (
@@ -1781,7 +2067,7 @@ export function DiffWorkspace({
       ) : null}
 
       {/* File Diff Cards */}
-      {files.length === 0 ? (
+      {files.length === 0 && visibleContextFiles.length === 0 ? (
         <div className={styles.emptyState}>
           {emptyMessage ?? 'No changed files in the current scope.'}
         </div>
@@ -1795,6 +2081,9 @@ export function DiffWorkspace({
           const isViewed = viewedMap[file.path]?.shaOrHash === file.contentHash;
           const fileComments = canComment
             ? (commentsByFile.get(file.path) ?? EMPTY_COMMENTS)
+            : EMPTY_COMMENTS;
+          const fileReplies = canComment
+            ? (repliesByFile.get(file.path) ?? EMPTY_COMMENTS)
             : EMPTY_COMMENTS;
 
           return (
@@ -1817,6 +2106,7 @@ export function DiffWorkspace({
               viewStyle={viewStyle}
               theme={theme}
               fileComments={fileComments}
+              fileReplies={fileReplies}
               onToggleExpand={toggleFileExpanded}
               onRequestPatch={onRequestPatch}
               onRequestImage={onRequestImage}
@@ -1825,10 +2115,42 @@ export function DiffWorkspace({
               onAddComment={onAddComment}
               onUpdateComment={onUpdateComment}
               onDeleteComment={onDeleteComment}
+              onTriageComment={onTriageComment}
             />
           );
         })
       )}
+
+      {/* Outside Diff (Context) File Cards */}
+      {canComment && visibleContextFiles.length > 0 ? (
+        <section className={styles.contextSection} aria-label="Outside Diff (Context)">
+          <div className={styles.contextSectionHeader}>
+            <span>Outside Diff (Context)</span>
+            <span className={styles.pill}>{visibleContextFiles.length}</span>
+          </div>
+          {visibleContextFiles.map((cf) => {
+            const ctxKey = `context:${cf.path}`;
+            return (
+              <ContextFileCard
+                key={ctxKey}
+                domId={fileCardDomId(ctxKey)}
+                summary={cf}
+                loadState={contextFilesByPath[cf.path] ?? IDLE_CONTEXT_LOAD_STATE}
+                onRequestLoad={onRequestContextFile ?? NOOP_REQUEST_CONTEXT_FILE}
+                theme={theme}
+                comments={commentsByFile.get(cf.path) ?? EMPTY_COMMENTS}
+                repliesByParentId={repliesByParentId}
+                canComment={canComment}
+                isActive={activeFileKey === ctxKey}
+                onAddComment={onAddComment}
+                onUpdateComment={onUpdateComment}
+                onDeleteComment={onDeleteComment}
+                onTriageComment={onTriageComment}
+              />
+            );
+          })}
+        </section>
+      ) : null}
     </Virtualizer>
   );
 }

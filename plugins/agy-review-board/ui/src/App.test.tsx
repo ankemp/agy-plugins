@@ -51,6 +51,22 @@ vi.mock('@pierre/diffs/react', async (importOriginal) => {
         </div>
       );
     },
+    File: (props: {
+      file: { name: string; contents: string };
+      lineAnnotations?: Array<{ lineNumber: number; metadata: unknown }>;
+      renderAnnotation?: (
+        annotation: { lineNumber: number; metadata: unknown },
+        file: { name: string; contents: string },
+      ) => ReactNode;
+    }) => (
+      <div data-testid="mock-pierre-file" data-file-name={props.file.name}>
+        {(props.lineAnnotations ?? []).map((ann) => (
+          <div key={`ctx:${ann.lineNumber}`} data-testid={`ctx-ann-${ann.lineNumber}`}>
+            {props.renderAnnotation?.(ann, props.file)}
+          </div>
+        ))}
+      </div>
+    ),
   };
 });
 
@@ -84,6 +100,14 @@ function makeComment(overrides: Partial<ReviewComment> = {}): ReviewComment {
     createdAt: overrides.createdAt ?? '2026-12-23T20:00:00Z',
     resolved: overrides.resolved ?? false,
     roundId: overrides.roundId ?? null,
+    ...(overrides.author !== undefined ? { author: overrides.author } : {}),
+    ...(overrides.triageStatus !== undefined ? { triageStatus: overrides.triageStatus } : {}),
+    ...(overrides.source !== undefined ? { source: overrides.source } : {}),
+    ...(overrides.severity !== undefined ? { severity: overrides.severity } : {}),
+    ...(overrides.category !== undefined ? { category: overrides.category } : {}),
+    ...(overrides.fingerprint !== undefined ? { fingerprint: overrides.fingerprint } : {}),
+    ...(overrides.parentId !== undefined ? { parentId: overrides.parentId } : {}),
+    ...(overrides.resolvedBy !== undefined ? { resolvedBy: overrides.resolvedBy } : {}),
   };
 }
 
@@ -124,6 +148,8 @@ function makeSnapshot(
     worktrees: overrides.worktrees ?? [],
     swarm: overrides.swarm ?? null,
     comments: overrides.comments ?? [],
+    ...(overrides.contextFiles !== undefined ? { contextFiles: overrides.contextFiles } : {}),
+    ...(overrides.uiBuildId !== undefined ? { uiBuildId: overrides.uiBuildId } : {}),
     viewed: overrides.viewed ?? {},
     rounds: overrides.rounds ?? [],
     turns: overrides.turns ?? [],
@@ -3565,5 +3591,751 @@ describe('App SSE diff memoization & stable callbacks', () => {
     expect(container.querySelector('section[aria-label="Turn details"]')!.textContent).toContain(
       '-2',
     );
+  });
+
+  describe('Triage loop, cascade delete, context files & Send Review parity', () => {
+    it('approves a proposed finding via triageComment and updates TopBar Send Review badge from 0 to 1, and forwards source+severity on bulkTriageComments', async () => {
+      const triageBodies: unknown[] = [];
+      const bulkBodies: unknown[] = [];
+      const proposed = makeComment({
+        id: 'c-prop-1',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'AI proposed bug',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'software-review',
+        severity: 'critical',
+      });
+      const proposed2 = makeComment({
+        id: 'c-prop-2',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'AI proposed nit',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'blast-radius',
+        severity: 'note',
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments: [proposed, proposed2] }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/comments/triage') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            id: string;
+            action: string;
+          };
+          triageBodies.push(body);
+          return jsonResponse({
+            comment: { ...proposed, triageStatus: 'approved' },
+          });
+        }
+        if (url === '/api/review/comments/triage-bulk') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            action: string;
+            source?: string;
+            severity?: string;
+          };
+          bulkBodies.push(body);
+          return jsonResponse({
+            updatedCount: 1,
+            comments: [{ ...proposed2, triageStatus: 'dismissed' }],
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const sendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Send Review'),
+      )!;
+      // Proposed findings are NOT counted in Send Review badge (no badge or 0)
+      expect(sendBtn.textContent?.trim()).toBe('Send Review');
+
+      // Click Approve on c-prop-1
+      const propCard = container.querySelector('[data-comment-id="c-prop-1"]')!;
+      const approveBtn = Array.from(propCard.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Approve',
+      )!;
+      await act(async () => {
+        approveBtn.click();
+      });
+      await flushMicrotasks();
+
+      expect(triageBodies).toHaveLength(1);
+      expect(triageBodies[0]).toMatchObject({ id: 'c-prop-1', action: 'approve' });
+      expect(sendBtn.textContent).toContain('1');
+
+      // Filter triage bar by source = blast-radius and severity = note, then Dismiss All
+      const triageBar = container.querySelector('[aria-label="AI findings triage"]')!;
+      const sourceSelect = triageBar.querySelector<HTMLSelectElement>(
+        'select[aria-label="Filter by source"]',
+      )!;
+      const severitySelect = triageBar.querySelector<HTMLSelectElement>(
+        'select[aria-label="Filter by severity"]',
+      )!;
+      await act(async () => {
+        sourceSelect.value = 'blast-radius';
+        sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        severitySelect.value = 'note';
+        severitySelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const dismissAllBtn = Array.from(
+        triageBar.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.includes('Dismiss All'))!;
+      await act(async () => {
+        dismissAllBtn.click();
+      });
+      await flushMicrotasks();
+
+      expect(bulkBodies).toHaveLength(1);
+      expect(bulkBodies[0]).toMatchObject({
+        action: 'dismiss',
+        source: 'blast-radius',
+        severity: 'note',
+      });
+    });
+
+    it('cascade-removes linked parentId replies optimistically on handleDeleteComment', async () => {
+      const parent = makeComment({
+        id: 'c-parent',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'Parent comment',
+      });
+      const reply = makeComment({
+        id: 'c-child',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'Child agent reply',
+        author: 'agent',
+        parentId: 'c-parent',
+      });
+      const deleteDef = deferred<Response>();
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments: [parent, reply] }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/comments/delete') {
+          return deleteDef.promise;
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      expect(container.textContent).toContain('Parent comment');
+      expect(container.textContent).toContain('Child agent reply');
+
+      const parentCard = container.querySelector('[data-comment-id="c-parent"]')!;
+      const delBtn = Array.from(parentCard.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Delete',
+      )!;
+      await act(async () => {
+        delBtn.click();
+      });
+      const confirmBtn = Array.from(parentCard.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Confirm',
+      )!;
+      await act(async () => {
+        confirmBtn.click();
+      });
+      await flushMicrotasks(4);
+
+      // Optimistically removed BEFORE server responds
+      expect(container.textContent).not.toContain('Parent comment');
+      expect(container.textContent).not.toContain('Child agent reply');
+
+      await act(async () => {
+        deleteDef.resolve(jsonResponse({ ok: true }));
+      });
+      await flushMicrotasks();
+    });
+
+    it('lazy-loads context file with error retry, syncs showDismissed between DiffWorkspace and ScopeSidebar, and passes diffFilePaths to SendReviewModal', async () => {
+      let contextCalls = 0;
+      const contextFiles = [
+        { path: 'src/caller.ts', exists: true, isBinary: false, sizeBytes: 120 },
+        { path: 'src/dismissed.ts', exists: true, isBinary: false, sizeBytes: 90 },
+      ];
+      const comments = [
+        makeComment({
+          id: 'c-ctx-approved',
+          filePath: 'src/caller.ts',
+          lineNumber: 1,
+          quote: 'run();',
+          body: 'Approved outside-diff finding',
+          author: 'agent',
+          triageStatus: 'approved',
+          source: 'blast-radius',
+          severity: 'warning',
+        }),
+        makeComment({
+          id: 'c-ctx-dismissed',
+          filePath: 'src/dismissed.ts',
+          lineNumber: 1,
+          quote: 'skip();',
+          body: 'Dismissed outside-diff finding',
+          author: 'agent',
+          triageStatus: 'dismissed',
+          source: 'blast-radius',
+        }),
+      ];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments, contextFiles }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/context-file') {
+          contextCalls += 1;
+          if (contextCalls === 1) {
+            return jsonResponse({ error: 'Temporary read failure' }, 500);
+          }
+          return jsonResponse({
+            path: 'src/caller.ts',
+            contents: 'run();\n',
+            sizeBytes: 7,
+            isBinary: false,
+            truncated: false,
+            missing: false,
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      // Context file failed on first attempt -> shows Retry
+      expect(contextCalls).toBe(1);
+      expect(container.textContent).toContain('Temporary read failure');
+      const retryBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Retry',
+      )!;
+      await act(async () => {
+        retryBtn.click();
+      });
+      await flushMicrotasks();
+      expect(contextCalls).toBe(2);
+      expect(container.querySelector('[data-testid="mock-pierre-file"]')).not.toBeNull();
+
+      // Dismissed context file hidden in both sidebar and workspace initially
+      expect(container.querySelector('aside button[title="src/dismissed.ts"]')).toBeNull();
+      expect(container.querySelector('[data-context-file="src/dismissed.ts"]')).toBeNull();
+
+      // Toggle Show dismissed in triage bar -> updates BOTH DiffWorkspace and ScopeSidebar
+      const showDismissedBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.includes('Show dismissed'))!;
+      await act(async () => {
+        showDismissedBtn.click();
+      });
+      await flushMicrotasks();
+
+      expect(container.querySelector('aside button[title="src/dismissed.ts"]')).not.toBeNull();
+      expect(container.querySelector('[data-context-file="src/dismissed.ts"]')).not.toBeNull();
+
+      // Open SendReviewModal -> verifies diffFilePaths marks outside-diff approved comment
+      await import('./components/SendReviewModal');
+      const sendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Send Review'),
+      )!;
+      await act(async () => {
+        sendBtn.click();
+      });
+      await flushMicrotasks(25);
+
+      expect(container.textContent).toContain('src/caller.ts:1 (additions) (outside diff)');
+    });
+
+    it('restores comment and surfaces actionError on failed deleteComment or triageComment(dismiss), and sets authError on 401', async () => {
+      const target = makeComment({
+        id: 'c-del-fail',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'Will fail to delete',
+      });
+      const proposed = makeComment({
+        id: 'c-dismiss-fail',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'Will fail to dismiss',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'software-review',
+      });
+      let failStatus = 500;
+      const deleteDef = deferred<Response>();
+      const triageDef = deferred<Response>();
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments: [target, proposed] }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/comments/delete') {
+          return deleteDef.promise;
+        }
+        if (url === '/api/review/comments/triage') {
+          return triageDef.promise;
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      // Trigger delete failure -> comment disappears optimistically, then restores + shows alert
+      const delCard = container.querySelector('[data-comment-id="c-del-fail"]')!;
+      const delBtn = Array.from(delCard.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Delete',
+      )!;
+      await act(async () => {
+        delBtn.click();
+      });
+      const confirmBtn = Array.from(delCard.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Confirm',
+      )!;
+      await act(async () => {
+        confirmBtn.click();
+      });
+      await flushMicrotasks(4);
+      expect(container.textContent).not.toContain('Will fail to delete');
+
+      await act(async () => {
+        deleteDef.resolve(jsonResponse({ error: 'Delete exploded' }, failStatus));
+      });
+      await flushMicrotasks();
+
+      expect(container.textContent).toContain('Will fail to delete');
+      expect(container.querySelector('.banner-error[role="alert"]')?.textContent).toContain(
+        'Delete exploded',
+      );
+
+      // Dismiss the error banner before triggering triage dismiss failure
+      await act(async () => {
+        (
+          container.querySelector('button[aria-label="Dismiss error"]') as HTMLButtonElement
+        ).click();
+      });
+
+      // Trigger triage('dismiss') 401 -> restores comment + triggers authError screen
+      const propCard = container.querySelector('[data-comment-id="c-dismiss-fail"]')!;
+      const dismissBtn = Array.from(propCard.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Dismiss',
+      )!;
+      await act(async () => {
+        dismissBtn.click();
+      });
+      await flushMicrotasks(4);
+      expect(container.textContent).not.toContain('Will fail to dismiss');
+
+      failStatus = 401;
+      await act(async () => {
+        triageDef.resolve(jsonResponse({ error: 'Token expired' }, failStatus));
+      });
+      await flushMicrotasks();
+
+      expect(container.querySelector('.status-card[role="alert"]')?.textContent).toContain('401');
+    });
+
+    it('does not inject old-repo comments into newly active repo when failing delete/triage/bulkTriage resolves after repo switch', async () => {
+      let activeStream: MockSseStream | null = null;
+      const oldDelete = deferred<Response>();
+      const oldTriage = deferred<Response>();
+      const oldBulk = deferred<Response>();
+
+      const oldComment = makeComment({
+        id: 'c-old-del',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'Old repo delete target',
+      });
+      const oldProposed = makeComment({
+        id: 'c-old-prop',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'Old repo proposed target',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'software-review',
+      });
+      const newComment = makeComment({
+        id: 'c-new',
+        filePath: 'src/b.ts',
+        lineNumber: 0,
+        body: 'New repo comment',
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-repo-1',
+              comments: [oldComment, oldProposed],
+            }),
+          );
+          return activeStream.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/comments/delete') {
+          return oldDelete.promise;
+        }
+        if (url === '/api/review/comments/triage') {
+          return oldTriage.promise;
+        }
+        if (url === '/api/review/comments/triage-bulk') {
+          return oldBulk.promise;
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      // Start delete, triage, and bulkTriage while on /repo
+      const delCard = container.querySelector('[data-comment-id="c-old-del"]')!;
+      await act(async () => {
+        Array.from(delCard.querySelectorAll<HTMLButtonElement>('button'))
+          .find((b) => b.textContent?.trim() === 'Delete')!
+          .click();
+      });
+      await act(async () => {
+        Array.from(delCard.querySelectorAll<HTMLButtonElement>('button'))
+          .find((b) => b.textContent?.trim() === 'Confirm')!
+          .click();
+      });
+
+      const propCard = container.querySelector('[data-comment-id="c-old-prop"]')!;
+      await act(async () => {
+        Array.from(propCard.querySelectorAll<HTMLButtonElement>('button'))
+          .find((b) => b.textContent?.trim() === 'Approve')!
+          .click();
+      });
+
+      // Switch active repo via SSE before those 3 requests reject
+      await act(async () => {
+        activeStream!.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            etag: 'etag-repo-2',
+            activeRepo: {
+              name: 'repo-2',
+              repoRoot: '/repo-2',
+              branch: 'main',
+              headSha: 'ccccccc333333333333333333333333333333333',
+            },
+            files: [makeFile({ path: 'src/b.ts', contentHash: 'hash-b' })],
+            comments: [newComment],
+          }),
+        );
+      });
+      await flushMicrotasks();
+
+      expect(container.textContent).toContain('New repo comment');
+      expect(container.textContent).not.toContain('Old repo delete target');
+      expect(container.textContent).not.toContain('Old repo proposed target');
+
+      // Reject old requests
+      await act(async () => {
+        oldDelete.resolve(jsonResponse({ error: 'Old delete failed' }, 500));
+        oldTriage.resolve(jsonResponse({ error: 'Old triage failed' }, 500));
+        oldBulk.resolve(jsonResponse({ error: 'Old bulk failed' }, 500));
+      });
+      await flushMicrotasks();
+
+      // Must NOT leak old-repo comments into /repo-2
+      expect(container.textContent).toContain('New repo comment');
+      expect(container.textContent).not.toContain('Old repo delete target');
+      expect(container.textContent).not.toContain('Old repo proposed target');
+    });
+
+    it('rolls back unconfirmed optimistic bulkTriageComments items when server returns fewer updated comments', async () => {
+      const p1 = makeComment({
+        id: 'c-bulk-1',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'Bulk finding 1',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'software-review',
+        severity: 'warning',
+      });
+      const p2 = makeComment({
+        id: 'c-bulk-2',
+        filePath: 'src/a.ts',
+        lineNumber: 0,
+        body: 'Bulk finding 2',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'software-review',
+        severity: 'warning',
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments: [p1, p2] }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/comments/triage-bulk') {
+          // Server confirms 0 updated comments (e.g., stale state on disk)
+          return jsonResponse({ updatedCount: 0, comments: [] });
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const triageBar = container.querySelector('[aria-label="AI findings triage"]')!;
+      const approveAllBtn = Array.from(
+        triageBar.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.includes('Approve All'))!;
+      await act(async () => {
+        approveAllBtn.click();
+      });
+      await flushMicrotasks();
+
+      // Both items must be rolled back to proposed (Send Review badge stays empty)
+      const sendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Send Review'),
+      )!;
+      expect(sendBtn.textContent?.trim()).toBe('Send Review');
+      expect(container.querySelector('[aria-label="AI findings triage"]')?.textContent).toContain(
+        '2 proposed',
+      );
+    });
+
+    it('invalidates cached contextFilesByPath entries when baseSha or context file metadata changes', async () => {
+      let activeStream: MockSseStream | null = null;
+      let contextCalls = 0;
+      const comment = makeComment({
+        id: 'c-ctx-inv',
+        filePath: 'src/caller.ts',
+        lineNumber: 1,
+        quote: 'run();',
+        body: 'Outside diff finding',
+        author: 'agent',
+        triageStatus: 'approved',
+        source: 'blast-radius',
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-ctx-1',
+              comments: [comment],
+              contextFiles: [
+                { path: 'src/caller.ts', exists: true, isBinary: false, sizeBytes: 100 },
+              ],
+            }),
+          );
+          return activeStream.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/context-file') {
+          contextCalls += 1;
+          return jsonResponse({
+            path: 'src/caller.ts',
+            contents: `run(); // v${contextCalls}\n`,
+            sizeBytes: contextCalls === 1 ? 100 : 120,
+            isBinary: false,
+            truncated: false,
+            missing: false,
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+      expect(contextCalls).toBe(1);
+
+      // Change sizeBytes in snapshot metadata -> should invalidate cache and re-fetch
+      await act(async () => {
+        activeStream!.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            etag: 'etag-ctx-2',
+            comments: [comment],
+            contextFiles: [
+              { path: 'src/caller.ts', exists: true, isBinary: false, sizeBytes: 120 },
+            ],
+          }),
+        );
+      });
+      await flushMicrotasks();
+      expect(contextCalls).toBe(2);
+
+      // Change baseSha with identical contextFiles metadata -> should also invalidate cache and re-fetch
+      await act(async () => {
+        activeStream!.pushEvent(
+          'snapshot',
+          makeSnapshot({
+            etag: 'etag-ctx-3',
+            baseRefInfo: {
+              baseRef: 'main',
+              baseSha: 'ddddddd444444444444444444444444444444444',
+              source: 'merge-base',
+              availableRefs: ['main'],
+            },
+            comments: [comment],
+            contextFiles: [
+              { path: 'src/caller.ts', exists: true, isBinary: false, sizeBytes: 120 },
+            ],
+          }),
+        );
+      });
+      await flushMicrotasks();
+      expect(contextCalls).toBe(3);
+    });
+
+    it('renders dismissible version-skew reload banner when uiBuildId changes, stays dismissed for same build, and re-opens on newer build', async () => {
+      let activeStream: MockSseStream | null = null;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          activeStream = createMockSseStream(init?.signal);
+          activeStream.pushEvent(
+            'snapshot',
+            makeSnapshot({ etag: 'etag-ui-1', uiBuildId: 'build-v1' }),
+          );
+          return activeStream.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      expect(container.textContent).not.toContain('Review Board was updated');
+
+      // Subsequent snapshot with a different non-null uiBuildId -> shows reload banner
+      await act(async () => {
+        activeStream!.pushEvent(
+          'snapshot',
+          makeSnapshot({ etag: 'etag-ui-2', uiBuildId: 'build-v2' }),
+        );
+      });
+      await flushMicrotasks();
+
+      expect(container.textContent).toContain('Review Board was updated');
+      const banner = container.querySelector('.banner-notice[role="status"]')!;
+      expect(banner).not.toBeNull();
+      const reloadBtn = Array.from(banner.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Reload',
+      );
+      expect(reloadBtn).toBeDefined();
+
+      // Dismiss hides banner and keeps it hidden for subsequent snapshots with build-v2
+      const dismissBtn = banner.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dismiss update notice"]',
+      )!;
+      expect(dismissBtn).not.toBeNull();
+      await act(async () => {
+        dismissBtn.click();
+      });
+      await flushMicrotasks();
+      expect(container.textContent).not.toContain('Review Board was updated');
+
+      await act(async () => {
+        activeStream!.pushEvent(
+          'snapshot',
+          makeSnapshot({ etag: 'etag-ui-3', uiBuildId: 'build-v2' }),
+        );
+      });
+      await flushMicrotasks();
+      expect(container.textContent).not.toContain('Review Board was updated');
+
+      // Even newer uiBuildId re-opens the banner
+      await act(async () => {
+        activeStream!.pushEvent(
+          'snapshot',
+          makeSnapshot({ etag: 'etag-ui-4', uiBuildId: 'build-v3' }),
+        );
+      });
+      await flushMicrotasks();
+      expect(container.textContent).toContain('Review Board was updated');
+    });
   });
 });

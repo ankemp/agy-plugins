@@ -44,6 +44,21 @@ export function getErrorMessage(
   return fallback;
 }
 
+export function formatShortTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+export {
+  isActiveUnresolvedComment,
+  isAgentReply,
+  isDismissedComment,
+  isProposedComment,
+  isRoundEligibleComment,
+  isSendableComment,
+  isTopLevelComment,
+} from '../../../sidecars/review/shared/comment-rules';
 export {
   buildCodeFence,
   buildRoundMarkdownPreview,
@@ -51,14 +66,16 @@ export {
 
 export function formatCommentLocation(
   comment: Pick<ReviewComment, 'filePath' | 'side' | 'lineNumber' | 'endLineNumber'>,
+  options: { isOutsideDiff?: boolean } = {},
 ): string {
   if (!comment.filePath) return 'General comment';
-  if (comment.lineNumber <= 0) return `${comment.filePath} (file)`;
+  const outsideSuffix = options.isOutsideDiff ? ' (outside diff)' : '';
+  if (comment.lineNumber <= 0) return `${comment.filePath} (file)${outsideSuffix}`;
   const range =
     comment.endLineNumber && comment.endLineNumber > comment.lineNumber
       ? `${comment.lineNumber}-${comment.endLineNumber}`
       : `${comment.lineNumber}`;
-  return `${comment.filePath}:${range} (${comment.side})`;
+  return `${comment.filePath}:${range} (${comment.side})${outsideSuffix}`;
 }
 
 export const EMPTY_TURN_PROMPT_LABEL = '(Automated / subagent turn)';

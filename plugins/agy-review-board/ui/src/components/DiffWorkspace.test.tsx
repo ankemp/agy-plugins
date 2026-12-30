@@ -33,10 +33,42 @@ vi.mock('@pierre/diffs/react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@pierre/diffs/react')>();
   return {
     ...actual,
-    FileDiff: (props: { fileDiff: { cacheKey?: string; name?: string } }) => {
+    FileDiff: (props: {
+      fileDiff: { cacheKey?: string; name?: string };
+      lineAnnotations?: Array<{ side: string; lineNumber: number; metadata: unknown }>;
+      renderAnnotation?: (annotation: {
+        side: string;
+        lineNumber: number;
+        metadata: unknown;
+      }) => React.ReactNode;
+    }) => {
       fileDiffRenderSpy(props);
-      return <div data-testid="mock-file-diff" data-cache-key={props.fileDiff?.cacheKey ?? ''} />;
+      return (
+        <div data-testid="mock-file-diff" data-cache-key={props.fileDiff?.cacheKey ?? ''}>
+          {props.lineAnnotations?.map((ann) => (
+            <div key={`${ann.side}:${ann.lineNumber}`} data-testid="mock-line-annotation">
+              {props.renderAnnotation?.(ann)}
+            </div>
+          ))}
+        </div>
+      );
     },
+    File: (props: {
+      file: { name: string; contents: string };
+      lineAnnotations?: Array<{ lineNumber: number; metadata: unknown }>;
+      renderAnnotation?: (
+        annotation: { lineNumber: number; metadata: unknown },
+        file: { name: string; contents: string },
+      ) => React.ReactNode;
+    }) => (
+      <div data-testid="mock-pierre-file" data-file-name={props.file.name}>
+        {(props.lineAnnotations ?? []).map((ann) => (
+          <div key={`ctx-ann:${ann.lineNumber}`} data-testid={`ctx-ann-${ann.lineNumber}`}>
+            {props.renderAnnotation?.(ann, props.file)}
+          </div>
+        ))}
+      </div>
+    ),
   };
 });
 
@@ -2373,5 +2405,893 @@ describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
     });
 
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe('AI Findings Triage Bar, Agent Replies & Outside-Diff Context Files', () => {
+    it('shows triage bar with pending count, filters AI findings by source + severity while keeping human comments visible, and passes both filters to onBulkTriageComments', async () => {
+      const file = makeFile('src/app.ts');
+      const onBulkTriageComments = vi.fn().mockResolvedValue(undefined);
+      const onTriageComment = vi.fn().mockResolvedValue(undefined);
+
+      const comments: ReviewComment[] = [
+        makeComment('c-human', 'src/app.ts', {
+          lineNumber: 0,
+          body: 'Human file comment',
+          author: 'human',
+        }),
+        makeComment('c-sw-crit', 'src/app.ts', {
+          lineNumber: 0,
+          body: 'SW critical finding',
+          author: 'agent',
+          triageStatus: 'proposed',
+          source: 'software-review',
+          severity: 'critical',
+        }),
+        makeComment('c-sw-warn', 'src/app.ts', {
+          lineNumber: 0,
+          body: 'SW warning finding',
+          author: 'agent',
+          triageStatus: 'proposed',
+          source: 'software-review',
+          severity: 'warning',
+        }),
+        makeComment('c-br-crit', 'src/app.ts', {
+          lineNumber: 0,
+          body: 'BR critical finding',
+          author: 'agent',
+          triageStatus: 'proposed',
+          source: 'blast-radius',
+          severity: 'critical',
+        }),
+      ];
+
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            baseSha="abc123"
+            files={[file]}
+            patchesByKey={{}}
+            loadingKeys={new Set()}
+            onRequestPatch={vi.fn()}
+            viewStyle="split"
+            theme="light"
+            comments={comments}
+            viewedMap={{}}
+            onToggleViewed={vi.fn()}
+            onAddComment={vi.fn()}
+            onUpdateComment={vi.fn()}
+            onDeleteComment={vi.fn()}
+            onTriageComment={onTriageComment}
+            onBulkTriageComments={onBulkTriageComments}
+            activeFileKey={null}
+            activeBrief={null}
+            contributingCommits={[]}
+            onJumpToPlan={vi.fn()}
+          />,
+        );
+      });
+
+      const triageBar = container.querySelector('[aria-label="AI findings triage"]');
+      expect(triageBar).not.toBeNull();
+      expect(triageBar?.textContent).toContain('3 proposed');
+
+      // Filter by source = software-review
+      const sourceSelect = triageBar!.querySelector<HTMLSelectElement>(
+        'select[aria-label="Filter by source"]',
+      );
+      expect(sourceSelect).not.toBeNull();
+      await act(async () => {
+        sourceSelect!.value = 'software-review';
+        sourceSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      // Human comment stays visible; BR finding hidden; both SW findings visible
+      expect(container.textContent).toContain('Human file comment');
+      expect(container.textContent).toContain('SW critical finding');
+      expect(container.textContent).toContain('SW warning finding');
+      expect(container.textContent).not.toContain('BR critical finding');
+
+      // Also filter by severity = critical
+      const severitySelect = triageBar!.querySelector<HTMLSelectElement>(
+        'select[aria-label="Filter by severity"]',
+      );
+      expect(severitySelect).not.toBeNull();
+      await act(async () => {
+        severitySelect!.value = 'critical';
+        severitySelect!.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      expect(container.textContent).toContain('Human file comment');
+      expect(container.textContent).toContain('SW critical finding');
+      expect(container.textContent).not.toContain('SW warning finding');
+      expect(container.textContent).not.toContain('BR critical finding');
+
+      // Bulk Approve All passes BOTH active source and severity
+      const approveAllBtn = Array.from(
+        triageBar!.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.includes('Approve All'));
+      expect(approveAllBtn).toBeDefined();
+      await act(async () => {
+        approveAllBtn!.click();
+      });
+      expect(onBulkTriageComments).toHaveBeenCalledWith('approve', 'software-review', 'critical');
+
+      // Bulk Dismiss All passes BOTH active source and severity
+      const dismissAllBtn = Array.from(
+        triageBar!.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.includes('Dismiss All'));
+      expect(dismissAllBtn).toBeDefined();
+      await act(async () => {
+        dismissAllBtn!.click();
+      });
+      expect(onBulkTriageComments).toHaveBeenCalledWith('dismiss', 'software-review', 'critical');
+    });
+
+    it('keeps Agent resolved comments visible by default, filters ALL top-level comments on Agent resolved only toggle, and controls dismissed visibility', async () => {
+      const file = makeFile('src/app.ts');
+      const onToggleShowDismissed = vi.fn();
+      const comments: ReviewComment[] = [
+        makeComment('c-human-open', 'src/app.ts', {
+          lineNumber: 0,
+          body: 'Human open note',
+          author: 'human',
+        }),
+        makeComment('c-human-agent-resolved', 'src/app.ts', {
+          lineNumber: 0,
+          body: 'Human fixed by agent',
+          author: 'human',
+          resolved: true,
+          resolvedBy: 'agent',
+        }),
+        makeComment('c-ai-agent-resolved', 'src/app.ts', {
+          lineNumber: 0,
+          body: 'AI fixed by agent',
+          author: 'agent',
+          triageStatus: 'approved',
+          source: 'code-review',
+          resolved: true,
+          resolvedBy: 'agent',
+        }),
+        makeComment('c-dismissed', 'src/app.ts', {
+          lineNumber: 0,
+          body: 'Dismissed AI nit',
+          author: 'agent',
+          triageStatus: 'dismissed',
+          source: 'code-review',
+        }),
+      ];
+
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            baseSha="abc123"
+            files={[file]}
+            patchesByKey={{}}
+            loadingKeys={new Set()}
+            onRequestPatch={vi.fn()}
+            viewStyle="split"
+            theme="light"
+            comments={comments}
+            viewedMap={{}}
+            onToggleViewed={vi.fn()}
+            onAddComment={vi.fn()}
+            onUpdateComment={vi.fn()}
+            onDeleteComment={vi.fn()}
+            showDismissed={false}
+            onToggleShowDismissed={onToggleShowDismissed}
+            activeFileKey={null}
+            activeBrief={null}
+            contributingCommits={[]}
+            onJumpToPlan={vi.fn()}
+          />,
+        );
+      });
+
+      // Agent resolved visible by default; dismissed hidden by default
+      expect(container.textContent).toContain('Human open note');
+      expect(container.textContent).toContain('Human fixed by agent');
+      expect(container.textContent).toContain('AI fixed by agent');
+      expect(container.textContent).not.toContain('Dismissed AI nit');
+
+      // Does not duplicate "Resolved" alongside "Agent resolved"
+      const agentResolvedCard = container.querySelector(
+        '[data-comment-id="c-human-agent-resolved"]',
+      );
+      expect(agentResolvedCard?.textContent).toContain('Agent resolved');
+      expect(agentResolvedCard?.textContent?.match(/\bResolved\b/g) ?? []).toHaveLength(0);
+
+      // Click Agent resolved only chip
+      const agentResolvedBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.includes('Agent resolved only'));
+      expect(agentResolvedBtn).toBeDefined();
+      await act(async () => {
+        agentResolvedBtn!.click();
+      });
+
+      expect(container.textContent).not.toContain('Human open note');
+      expect(container.textContent).toContain('Human fixed by agent');
+      expect(container.textContent).toContain('AI fixed by agent');
+
+      // Toggle off and click Show dismissed
+      await act(async () => {
+        agentResolvedBtn!.click();
+      });
+      const showDismissedBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.includes('Show dismissed'));
+      expect(showDismissedBtn).toBeDefined();
+      await act(async () => {
+        showDismissedBtn!.click();
+      });
+      expect(onToggleShowDismissed).toHaveBeenCalledTimes(1);
+
+      // Re-render with showDismissed={true}
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            baseSha="abc123"
+            files={[file]}
+            patchesByKey={{}}
+            loadingKeys={new Set()}
+            onRequestPatch={vi.fn()}
+            viewStyle="split"
+            theme="light"
+            comments={comments}
+            viewedMap={{}}
+            onToggleViewed={vi.fn()}
+            onAddComment={vi.fn()}
+            onUpdateComment={vi.fn()}
+            onDeleteComment={vi.fn()}
+            showDismissed={true}
+            onToggleShowDismissed={onToggleShowDismissed}
+            activeFileKey={null}
+            activeBrief={null}
+            contributingCommits={[]}
+            onJumpToPlan={vi.fn()}
+          />,
+        );
+      });
+      expect(container.textContent).toContain('Dismissed AI nit');
+      expect(container.textContent).toContain('Restore');
+    });
+
+    it('re-renders FileDiffCard immediately when triageStatus/resolvedBy changes or an agent reply arrives, and keeps proposed-only header out of open/resolved counts', async () => {
+      const file = makeFile('src/live-card.ts');
+      const patchKey = getFilePatchKey('abc123', file);
+      const patch = [
+        'diff --git a/src/live-card.ts b/src/live-card.ts',
+        '--- a/src/live-card.ts',
+        '+++ b/src/live-card.ts',
+        '@@ -1,3 +1,3 @@',
+        ' const a = 1;',
+        '-const b = 2;',
+        '+const b = 3;',
+        ' const c = 4;',
+      ].join('\n');
+
+      const proposedComment = makeComment('c-p1', 'src/live-card.ts', {
+        lineNumber: 2,
+        quote: 'const b = 3;',
+        body: 'Proposed inline finding',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'software-review',
+        severity: 'warning',
+      });
+
+      const baseProps = {
+        baseSha: 'abc123',
+        files: [file],
+        patchesByKey: {
+          [patchKey]: {
+            path: file.path,
+            worktreePath: null,
+            patch,
+            isBinary: false,
+            truncated: false,
+          },
+        },
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        onTriageComment: vi.fn(),
+        activeFileKey: null,
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+      };
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[proposedComment]} />);
+      });
+
+      const card = container.querySelector(`section[aria-label="${file.path}"]`)!;
+      expect(card.textContent).toContain('1 proposed');
+      expect(card.textContent).not.toContain('1 open');
+      expect(card.textContent).not.toContain('1 resolved');
+      expect(card.textContent).toContain('Approve');
+
+      // Transition triageStatus to approved
+      const approvedComment: ReviewComment = { ...proposedComment, triageStatus: 'approved' };
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[approvedComment]} />);
+      });
+      expect(card.textContent).toContain('1 open');
+      expect(card.textContent).not.toContain('1 proposed');
+
+      // Add agent reply + mark Agent resolved
+      const resolvedComment: ReviewComment = {
+        ...approvedComment,
+        resolved: true,
+        resolvedBy: 'agent',
+      };
+      const agentReply = makeComment('c-r1', 'src/live-card.ts', {
+        lineNumber: 2,
+        quote: 'const b = 3;',
+        body: 'Fixed by tightening guard',
+        author: 'agent',
+        parentId: 'c-p1',
+      });
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[resolvedComment, agentReply]} />);
+      });
+      expect(card.textContent).toContain('Agent resolved');
+      expect(card.textContent).toContain('Fixed by tightening guard');
+      expect(card.textContent).toContain('Agent');
+    });
+
+    it('renders nested parentId agent replies in general review comments and file-level strips', async () => {
+      const file = makeFile('src/file-level.ts');
+      const comments: ReviewComment[] = [
+        makeComment('c-gen', '', {
+          lineNumber: 0,
+          body: 'General top-level comment',
+        }),
+        makeComment('c-gen-reply', '', {
+          lineNumber: 0,
+          body: 'Agent general reply',
+          author: 'agent',
+          parentId: 'c-gen',
+        }),
+        makeComment('c-fl', 'src/file-level.ts', {
+          lineNumber: 0,
+          body: 'File-level comment',
+        }),
+        makeComment('c-fl-reply', 'src/file-level.ts', {
+          lineNumber: 0,
+          body: 'Agent file-level reply',
+          author: 'agent',
+          parentId: 'c-fl',
+        }),
+      ];
+
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            baseSha="abc123"
+            files={[file]}
+            patchesByKey={{}}
+            loadingKeys={new Set()}
+            onRequestPatch={vi.fn()}
+            viewStyle="split"
+            theme="light"
+            comments={comments}
+            viewedMap={{}}
+            onToggleViewed={vi.fn()}
+            onAddComment={vi.fn()}
+            onUpdateComment={vi.fn()}
+            onDeleteComment={vi.fn()}
+            activeFileKey={null}
+            activeBrief={null}
+            contributingCommits={[]}
+            onJumpToPlan={vi.fn()}
+          />,
+        );
+      });
+
+      // Expand General Review Comments
+      const generalSection = container.querySelector(
+        'section[aria-label="General review comments"]',
+      )!;
+      expect(generalSection.textContent).toContain('1 (1 open)');
+      const expandBtn = generalSection.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      await act(async () => {
+        expandBtn.click();
+      });
+      expect(generalSection.textContent).toContain('General top-level comment');
+      expect(generalSection.textContent).toContain('Agent general reply');
+
+      const fileCard = container.querySelector('section[aria-label="src/file-level.ts"]')!;
+      expect(fileCard.textContent).toContain('File-level comment');
+      expect(fileCard.textContent).toContain('Agent file-level reply');
+    });
+
+    it('renders existing contextFiles under Outside Diff (NOT Orphaned), respects showDismissed and showContextFiles, and scrolls on activeFileKey="context:<path>"', async () => {
+      const diffFile = makeFile('src/in-diff.ts');
+      const onRequestContextFile = vi.fn();
+      const contextFiles = [
+        { path: 'src/caller.ts', exists: true, isBinary: false, sizeBytes: 120 },
+        { path: 'src/resolved-only.ts', exists: true, isBinary: false, sizeBytes: 90 },
+        { path: 'src/dismissed-only.ts', exists: true, isBinary: false, sizeBytes: 80 },
+      ];
+      const comments: ReviewComment[] = [
+        makeComment('c-ctx', 'src/caller.ts', {
+          lineNumber: 1,
+          quote: 'call();',
+          body: 'Caller impact finding',
+          author: 'agent',
+          triageStatus: 'proposed',
+          source: 'blast-radius',
+          severity: 'warning',
+        }),
+        makeComment('c-ctx-res', 'src/resolved-only.ts', {
+          lineNumber: 1,
+          quote: 'ok();',
+          body: 'Already fixed caller',
+          resolved: true,
+          resolvedBy: 'agent',
+        }),
+        makeComment('c-ctx-dis', 'src/dismissed-only.ts', {
+          lineNumber: 1,
+          quote: 'nit();',
+          body: 'Dismissed caller nit',
+          author: 'agent',
+          triageStatus: 'dismissed',
+          source: 'blast-radius',
+        }),
+      ];
+
+      const baseProps = {
+        baseSha: 'abc123',
+        files: [diffFile],
+        patchesByKey: {},
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        comments,
+        contextFiles,
+        contextFilesByPath: {
+          'src/caller.ts': {
+            status: 'loaded' as const,
+            data: {
+              path: 'src/caller.ts',
+              contents: 'call();\n',
+              sizeBytes: 8,
+              isBinary: false,
+              truncated: false,
+              missing: false,
+            },
+          },
+          'src/resolved-only.ts': {
+            status: 'loaded' as const,
+            data: {
+              path: 'src/resolved-only.ts',
+              contents: 'ok();\n',
+              sizeBytes: 6,
+              isBinary: false,
+              truncated: false,
+              missing: false,
+            },
+          },
+          'src/dismissed-only.ts': {
+            status: 'loaded' as const,
+            data: {
+              path: 'src/dismissed-only.ts',
+              contents: 'nit();\n',
+              sizeBytes: 7,
+              isBinary: false,
+              truncated: false,
+              missing: false,
+            },
+          },
+        },
+        onRequestContextFile,
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+      };
+
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            {...baseProps}
+            showContextFiles={true}
+            showDismissed={false}
+            activeFileKey={null}
+          />,
+        );
+      });
+
+      // None of the existing contextFiles should appear in Orphaned Comments
+      expect(
+        container.querySelector('[aria-label="Orphaned Comments (Removed / Reverted Files)"]'),
+      ).toBeNull();
+
+      // Caller + Agent resolved context files render; dismissed-only hidden
+      expect(container.querySelector('[data-context-file="src/caller.ts"]')).not.toBeNull();
+      expect(container.querySelector('[data-context-file="src/resolved-only.ts"]')).not.toBeNull();
+      expect(container.querySelector('[data-context-file="src/dismissed-only.ts"]')).toBeNull();
+
+      // Scroll on activeFileKey="context:src/caller.ts"
+      const callerCard = container.querySelector('[data-context-file="src/caller.ts"]')!;
+      const scrollSpy = vi.fn();
+      callerCard.scrollIntoView = scrollSpy;
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            {...baseProps}
+            showContextFiles={true}
+            showDismissed={false}
+            activeFileKey="context:src/caller.ts"
+          />,
+        );
+      });
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+
+      // Showing dismissed reveals src/dismissed-only.ts
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            {...baseProps}
+            showContextFiles={true}
+            showDismissed={true}
+            activeFileKey={null}
+          />,
+        );
+      });
+      expect(container.querySelector('[data-context-file="src/dismissed-only.ts"]')).not.toBeNull();
+
+      // Hidden when showContextFiles={false} (turns / worker pivot)
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            {...baseProps}
+            showContextFiles={false}
+            showDismissed={true}
+            activeFileKey={null}
+          />,
+        );
+      });
+      expect(container.querySelector('[data-context-file="src/caller.ts"]')).toBeNull();
+    });
+
+    it('re-renders inline CommentThread immediately when a new reply arrives for an unchanged parent comment', async () => {
+      const file = makeFile('src/app.ts');
+      const patchKey = getFilePatchKey('abc123', file);
+      const patch = [
+        'diff --git a/src/app.ts b/src/app.ts',
+        '--- a/src/app.ts',
+        '+++ b/src/app.ts',
+        '@@ -1,4 +1,4 @@',
+        ' line 1',
+        ' line 2',
+        '-const x = 0;',
+        '+const x = 1;',
+        ' line 4',
+      ].join('\n');
+
+      const parentComment = makeComment('c-parent', 'src/app.ts', {
+        lineNumber: 3,
+        quote: 'const x = 1;',
+        body: 'Parent inline comment',
+      });
+
+      const baseProps = {
+        baseSha: 'abc123',
+        files: [file],
+        patchesByKey: {
+          [patchKey]: {
+            path: 'src/app.ts',
+            worktreePath: null,
+            patch,
+            isBinary: false,
+            truncated: false,
+          },
+        },
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+        activeFileKey: null,
+      };
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[parentComment]} />);
+      });
+      expect(container.textContent).toContain('Parent inline comment');
+      expect(container.textContent).not.toContain('Fresh agent reply');
+
+      const replyComment = makeComment('c-reply', 'src/app.ts', {
+        parentId: 'c-parent',
+        author: 'agent',
+        lineNumber: 3,
+        quote: 'const x = 1;',
+        body: 'Fresh agent reply',
+      });
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[parentComment, replyComment]} />);
+      });
+      expect(container.textContent).toContain('Parent inline comment');
+      expect(container.textContent).toContain('Fresh agent reply');
+    });
+
+    it('clears active triage filters when the triage bar unmounts and resets removed activeSource', async () => {
+      const file = makeFile('src/app.ts');
+      const humanComment = makeComment('c-human', 'src/app.ts', {
+        filePath: '',
+        lineNumber: 0,
+        body: 'Human general comment',
+      });
+      const agentResolvedComment = makeComment('c-agent-res', 'src/app.ts', {
+        filePath: '',
+        lineNumber: 0,
+        body: 'Agent resolved finding',
+        author: 'agent',
+        resolved: true,
+        resolvedBy: 'agent',
+        source: 'code-review',
+        severity: 'warning',
+      });
+
+      const baseProps = {
+        baseSha: 'abc123',
+        files: [file],
+        patchesByKey: {},
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+        activeFileKey: null,
+      };
+
+      // Step 1: Toggle "Agent resolved only" -> human comment hidden
+      await act(async () => {
+        root.render(
+          <DiffWorkspace {...baseProps} comments={[humanComment, agentResolvedComment]} />,
+        );
+      });
+      const agentResolvedBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
+        btn.textContent?.includes('Agent resolved only'),
+      )!;
+      expect(agentResolvedBtn).toBeDefined();
+      await act(async () => {
+        agentResolvedBtn.click();
+      });
+      // Expand general comments panel to verify visibility
+      const generalBtn = container.querySelector<HTMLButtonElement>(
+        '[aria-label="General review comments"] button[aria-expanded]',
+      )!;
+      await act(async () => {
+        generalBtn.click();
+      });
+      expect(container.textContent).not.toContain('Human general comment');
+      expect(container.textContent).toContain('Agent resolved finding');
+
+      // Reopen the sole agent-resolved comment -> Triage Bar unmounts, filter resets, human comment visible
+      const reopened = { ...agentResolvedComment, resolved: false, resolvedBy: null };
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[humanComment, reopened]} />);
+      });
+      expect(container.querySelector('[aria-label="AI findings triage"]')).toBeNull();
+      expect(container.textContent).toContain('Human general comment');
+      expect(container.textContent).toContain('Agent resolved finding');
+
+      // Step 2: Select a source filter, then remove that source from comments -> activeSource resets to ''
+      const proposedA = makeComment('c-prop-a', 'src/app.ts', {
+        filePath: '',
+        lineNumber: 0,
+        body: 'Finding A',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'alpha-review',
+        severity: 'warning',
+      });
+      const proposedB = makeComment('c-prop-b', 'src/app.ts', {
+        filePath: '',
+        lineNumber: 0,
+        body: 'Finding B',
+        author: 'agent',
+        triageStatus: 'proposed',
+        source: 'beta-review',
+        severity: 'suggestion',
+      });
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[proposedA, proposedB]} />);
+      });
+      const sourceSelect = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Filter by source"]',
+      )!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+        setter?.call(sourceSelect, 'alpha-review');
+        sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(sourceSelect.value).toBe('alpha-review');
+      expect(container.textContent).toContain('Finding A');
+      expect(container.textContent).not.toContain('Finding B');
+
+      // Remove alpha-review finding -> source filter resets to '' and Finding B becomes visible
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[proposedB]} />);
+      });
+      const updatedSelect = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Filter by source"]',
+      )!;
+      expect(updatedSelect.value).toBe('');
+      expect(container.textContent).toContain('Finding B');
+    });
+
+    it('scrolls to activeFileKey once it becomes visible after clearing a triage filter', async () => {
+      const diffFile = makeFile('src/diff.ts');
+      const contextFiles = [
+        { path: 'src/hidden-ctx.ts', exists: true, isBinary: false, sizeBytes: 10 },
+      ];
+      const dismissedCtxComment = makeComment('c-dis-ctx', 'src/hidden-ctx.ts', {
+        lineNumber: 1,
+        quote: 'x();',
+        body: 'Dismissed ctx finding',
+        author: 'agent',
+        triageStatus: 'dismissed',
+        source: 'blast-radius',
+      });
+
+      const baseProps = {
+        baseSha: 'abc123',
+        files: [diffFile],
+        patchesByKey: {},
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        comments: [dismissedCtxComment],
+        contextFiles,
+        contextFilesByPath: {
+          'src/hidden-ctx.ts': {
+            status: 'loaded' as const,
+            data: {
+              path: 'src/hidden-ctx.ts',
+              contents: 'x();\n',
+              sizeBytes: 5,
+              isBinary: false,
+              truncated: false,
+              missing: false,
+            },
+          },
+        },
+        onRequestContextFile: vi.fn(),
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+        showContextFiles: true,
+      };
+
+      const scrollSpy = vi.fn();
+      const origGetById = document.getElementById.bind(document);
+      vi.spyOn(document, 'getElementById').mockImplementation((id) => {
+        const el = origGetById(id);
+        if (el && id.includes('hidden-ctx')) {
+          el.scrollIntoView = scrollSpy;
+        }
+        return el;
+      });
+
+      // Set activeFileKey while the context file is hidden (showDismissed=false)
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            {...baseProps}
+            showDismissed={false}
+            activeFileKey="context:src/hidden-ctx.ts"
+          />,
+        );
+      });
+      expect(container.querySelector('[data-context-file="src/hidden-ctx.ts"]')).toBeNull();
+      expect(scrollSpy).not.toHaveBeenCalled();
+
+      // Now clear the filter (showDismissed=true) -> card appears and scrolls into view
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            {...baseProps}
+            showDismissed={true}
+            activeFileKey="context:src/hidden-ctx.ts"
+          />,
+        );
+      });
+      expect(container.querySelector('[data-context-file="src/hidden-ctx.ts"]')).not.toBeNull();
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('renders a context file present in allBranchFiles but absent from current files', async () => {
+      const diffFile = makeFile('src/diff.ts');
+      const liveOnlyFile = makeFile('src/live-only.ts');
+      const contextFiles = [
+        { path: 'src/live-only.ts', exists: true, isBinary: false, sizeBytes: 12 },
+      ];
+      const liveComment = makeComment('c-live', 'src/live-only.ts', {
+        lineNumber: 1,
+        quote: 'live();',
+        body: 'Comment on live-only branch file',
+      });
+
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            baseSha="abc123"
+            files={[diffFile]}
+            allBranchFiles={[diffFile, liveOnlyFile]}
+            patchesByKey={{}}
+            loadingKeys={new Set<string>()}
+            onRequestPatch={vi.fn()}
+            viewStyle="split"
+            theme="light"
+            comments={[liveComment]}
+            contextFiles={contextFiles}
+            contextFilesByPath={{
+              'src/live-only.ts': {
+                status: 'loaded',
+                data: {
+                  path: 'src/live-only.ts',
+                  contents: 'live();\n',
+                  sizeBytes: 8,
+                  isBinary: false,
+                  truncated: false,
+                  missing: false,
+                },
+              },
+            }}
+            onRequestContextFile={vi.fn()}
+            viewedMap={{}}
+            onToggleViewed={vi.fn()}
+            onAddComment={vi.fn()}
+            onUpdateComment={vi.fn()}
+            onDeleteComment={vi.fn()}
+            activeBrief={null}
+            contributingCommits={[]}
+            onJumpToPlan={vi.fn()}
+            activeFileKey={null}
+            showContextFiles={true}
+          />,
+        );
+      });
+
+      expect(container.querySelector('[data-context-file="src/live-only.ts"]')).not.toBeNull();
+    });
   });
 });
