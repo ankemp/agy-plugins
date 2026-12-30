@@ -1,8 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { mapPool } from '@agy/plugin-utils';
 import { assertSafeContainedPathAsync, tryRealpath } from './paths.mjs';
-import { mapPool } from './async-utils.mjs';
 
 export { mapPool };
 

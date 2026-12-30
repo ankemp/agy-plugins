@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sha256Prefix } from '@agy/plugin-utils';
+import { mapWithConcurrency, sha256Prefix } from '@agy/plugin-utils';
 import { tryRealpath } from './env.mjs';
 import { lruGet, lruSet } from './lru.mjs';
 import {
@@ -87,23 +87,6 @@ function releaseGitSlot() {
     return;
   }
   activeGitSlots = Math.max(0, activeGitSlots - 1);
-}
-
-async function mapWithConcurrency(items, limit, fn) {
-  if (items.length === 0) return [];
-  const results = new Array(items.length);
-  let nextIdx = 0;
-  const workerCount = Math.min(limit, items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
-        const idx = nextIdx;
-        nextIdx += 1;
-        results[idx] = await fn(items[idx], idx);
-      }
-    }),
-  );
-  return results;
 }
 
 function makeInvalidRefError(label, value) {

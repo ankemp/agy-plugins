@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { normalizeConcurrency, mapWithConcurrency } from './async-utils.mjs';
+import { mapWithConcurrency, normalizeConcurrency } from '@agy/plugin-utils';
 import { resolveRealOrResolved, tryRealpath } from './paths.mjs';
 import { inspectWorktree, createRepoPathIndex, isRepoPathIndex } from './git-worktree.mjs';
 

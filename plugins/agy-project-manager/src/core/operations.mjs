@@ -1,12 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { mapPool } from '@agy/plugin-utils';
 import {
   fileUriToPath,
   assertSafeContainedPathAsync,
   resolveRealOrResolved,
   tryRealpath,
 } from './paths.mjs';
-import { mapPool } from './async-utils.mjs';
 import {
   loadProjectsAndReferencedPaths,
   listUserProjects,
