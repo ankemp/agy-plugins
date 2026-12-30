@@ -568,6 +568,18 @@ async function auditSidecarSurface() {
       minRatio: TEXT_AA,
     },
     {
+      label: '.file-name:hover (over .file-row:hover)',
+      fgSelector: '.file-name:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.file-row:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.file-name:hover (over --ui-bg)',
+      fgSelector: '.file-name:hover',
+      bgSelectors: [{ token: '--ui-bg' }],
+      minRatio: TEXT_AA,
+    },
+    {
       label: '.notes-editor .cm-md-link (over --ui-bg)',
       fgSelector: '.notes-editor .cm-md-link',
       bgSelectors: [{ token: '--ui-bg' }],

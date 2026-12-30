@@ -1657,7 +1657,7 @@
 }
 
 .file-name:hover {
-  color: var(--ui-primary);
+  color: color-mix(in srgb, var(--ui-primary) 80%, var(--ui-fg));
   text-decoration: underline;
   text-underline-offset: 2px;
 }
