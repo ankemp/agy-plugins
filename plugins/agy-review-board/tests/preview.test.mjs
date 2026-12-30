@@ -105,6 +105,74 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
       Array.isArray(snapshot.rounds) && snapshot.rounds.length >= 1,
       'expected at least 1 review round',
     );
+    assert.ok(
+      Array.isArray(snapshot.turns) && snapshot.turns.length >= 4,
+      'expected at least 4 seeded turns',
+    );
+    assert.ok(
+      snapshot.turns.some((turn) => turn.hasImages === true),
+      'expected at least 1 turn with hasImages: true',
+    );
+    assert.ok(
+      snapshot.turns.some((turn) => turn.changedFileCount === 0),
+      'expected at least 1 no-edit turn with changedFileCount === 0',
+    );
+    assert.ok(
+      snapshot.turns.some((turn) => turn.roundId !== null),
+      'expected at least 1 turn linked to a review round (roundId !== null)',
+    );
+
+    const turnFilesRes = await fetch(`${baseUrl}/api/review/turn-files`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoRoot: preview.repoDir,
+        turnId: 'turn-2',
+        mode: 'turn',
+      }),
+    });
+    assert.equal(turnFilesRes.status, 200);
+    const turnFilesPayload = await turnFilesRes.json();
+    const emblemFile = turnFilesPayload.files?.find((f) => f.path === 'assets/boss-emblem.png');
+    assert.ok(emblemFile, 'expected turn-2 to include assets/boss-emblem.png');
+    assert.equal(emblemFile.status, 'M', 'expected assets/boss-emblem.png status to be M');
+
+    const oldBlobRes = await fetch(`${baseUrl}/api/review/file-blob`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoRoot: preview.repoDir,
+        filePath: 'assets/boss-emblem.png',
+        side: 'old',
+        turnId: 'turn-2',
+        turnMode: 'turn',
+      }),
+    });
+    assert.equal(oldBlobRes.status, 200);
+    assert.match(oldBlobRes.headers.get('content-type') || '', /image\/png/i);
+    const oldBytes = Buffer.from(await oldBlobRes.arrayBuffer());
+
+    const newBlobRes = await fetch(`${baseUrl}/api/review/file-blob`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoRoot: preview.repoDir,
+        filePath: 'assets/boss-emblem.png',
+        side: 'new',
+        turnId: 'turn-2',
+        turnMode: 'turn',
+      }),
+    });
+    assert.equal(newBlobRes.status, 200);
+    assert.match(newBlobRes.headers.get('content-type') || '', /image\/png/i);
+    const newBytes = Buffer.from(await newBlobRes.arrayBuffer());
+
+    assert.ok(oldBytes.length > 0 && newBytes.length > 0, 'expected non-empty PNG blobs');
+    assert.equal(
+      oldBytes.equals(newBytes),
+      false,
+      'expected distinct PNG bytes for side=old (v1) vs side=new (v2)',
+    );
   } finally {
     await preview.close();
   }
