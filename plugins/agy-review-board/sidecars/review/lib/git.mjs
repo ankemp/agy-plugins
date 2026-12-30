@@ -10,6 +10,7 @@ import {
   MAX_TURN_BLOB_BYTES,
   captureRepoState,
   createTurnStore,
+  overlayIdentity,
   parseStatusPorcelainZ,
   reconcileSnapshotDiff,
 } from './turns.mjs';
@@ -2723,27 +2724,11 @@ export async function readFileBlob(repoRoot, baseSha, headRef, filePath, opts = 
   throw new Error(`Invalid blob side: ${String(side)}`);
 }
 
-function snapshotOverlayIdentity(entry) {
-  if (!entry || entry.kind === 'deleted' || entry.kind === 'missing') {
-    return 'missing';
-  }
-  if (entry.kind === 'blob' || entry.kind === 'live' || entry.kind === 'git') {
-    return entry.gitBlobSha;
-  }
-  if (entry.kind === 'oversized') {
-    return `oversized:${entry.size}`;
-  }
-  if (entry.kind === 'symlink') {
-    return `symlink:${entry.target}`;
-  }
-  return 'missing';
-}
-
 function snapshotSideCacheId(state, filePath) {
   if (!state) return 'LIVE';
   const overlays = state.overlays;
   if (overlays && Object.hasOwn(overlays, filePath)) {
-    return `overlay:${snapshotOverlayIdentity(overlays[filePath])}`;
+    return `overlay:${overlayIdentity(overlays[filePath])}`;
   }
   return `git:${state.headSha ?? EMPTY_TREE_SHA}`;
 }
@@ -2828,6 +2813,52 @@ async function resolveSnapshotSide(repoRoot, turnStore, state, filePath, maxByte
   return { kind: 'non_regular' };
 }
 
+async function runNoIndexSnapshotDiff(
+  repoRoot,
+  beforeSide,
+  afterSide,
+  diffArgs,
+  { maxBuffer, signal } = {},
+) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-snap-diff-'));
+  try {
+    const oldArg = beforeSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'old');
+    const newArg = afterSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'new');
+    if (beforeSide.kind === 'buffer') fs.writeFileSync(oldArg, beforeSide.buffer);
+    if (afterSide.kind === 'buffer') fs.writeFileSync(newArg, afterSide.buffer);
+
+    const gitOpts = maxBuffer !== undefined ? { maxBuffer, signal } : { signal };
+    try {
+      const res = await runGit(
+        repoRoot,
+        [
+          '-c',
+          'core.quotepath=false',
+          'diff',
+          '--no-index',
+          '--no-ext-diff',
+          ...diffArgs,
+          '--',
+          oldArg,
+          newArg,
+        ],
+        gitOpts,
+      );
+      return { stdout: res.stdout, truncated: false };
+    } catch (err) {
+      if (err && err.code === 1 && typeof err.stdout === 'string') {
+        return { stdout: err.stdout, truncated: false };
+      }
+      if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && maxBuffer !== undefined) {
+        return { stdout: err.stdout || '', truncated: true };
+      }
+      throw err;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function computeSnapshotFileNumstat(
   repoRoot,
   turnStore,
@@ -2840,12 +2871,19 @@ async function computeSnapshotFileNumstat(
     return { additions: 0, deletions: 0, isBinary: Boolean(file.isBinary) };
   }
 
+  const isLive =
+    afterState === null ||
+    beforeState?.overlays?.[file.path]?.kind === 'live' ||
+    afterState?.overlays?.[file.path]?.kind === 'live';
+
   const beforeId = snapshotSideCacheId(beforeState, file.path);
   const afterId = snapshotSideCacheId(afterState, file.path);
   const cacheKey = `${repoRoot}\0${beforeId}\0${afterId}\0${file.path}`;
-  const cached = lruGet(snapshotNumstatCache, cacheKey);
-  if (cached !== undefined) {
-    return { ...cached };
+  if (!isLive) {
+    const cached = lruGet(snapshotNumstatCache, cacheKey);
+    if (cached !== undefined) {
+      return { ...cached };
+    }
   }
 
   const beforeInOverlay = Boolean(
@@ -2856,6 +2894,7 @@ async function computeSnapshotFileNumstat(
   );
 
   let stat = { additions: 0, deletions: 0, isBinary: Boolean(file.isBinary) };
+  let failed = false;
 
   if (!beforeInOverlay && !afterInOverlay && !expiredHead) {
     const beforeTree = beforeState?.headSha ?? EMPTY_TREE_SHA;
@@ -2882,8 +2921,10 @@ async function computeSnapshotFileNumstat(
         );
         const parsed = parseSingleNumstatZ(stdout);
         if (parsed) stat = parsed;
-      } catch {
-        // Keep reconciled fallback flags on git failure
+      } catch (err) {
+        if (isAbortError(err, signal)) throw err;
+        failed = true;
+        // Keep reconciled fallback flags on non-abort git failure
       }
     }
   } else if (!file.isBinary) {
@@ -2897,48 +2938,21 @@ async function computeSnapshotFileNumstat(
       (afterSide.kind === 'buffer' || afterSide.kind === 'missing') &&
       !(beforeSide.kind === 'missing' && afterSide.kind === 'missing')
     ) {
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-snap-diff-'));
-      try {
-        const oldArg = beforeSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'old');
-        const newArg = afterSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'new');
-        if (beforeSide.kind === 'buffer') fs.writeFileSync(oldArg, beforeSide.buffer);
-        if (afterSide.kind === 'buffer') fs.writeFileSync(newArg, afterSide.buffer);
-
-        let stdout = '';
-        try {
-          const res = await runGit(
-            repoRoot,
-            [
-              '-c',
-              'core.quotepath=false',
-              'diff',
-              '--no-index',
-              '--no-ext-diff',
-              '--numstat',
-              '-z',
-              '--',
-              oldArg,
-              newArg,
-            ],
-            { signal },
-          );
-          stdout = res.stdout;
-        } catch (err) {
-          if (err && err.code === 1 && typeof err.stdout === 'string') {
-            stdout = err.stdout;
-          } else {
-            throw err;
-          }
-        }
-        const parsed = parseSingleNumstatZ(stdout);
-        if (parsed) stat = parsed;
-      } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      }
+      const { stdout } = await runNoIndexSnapshotDiff(
+        repoRoot,
+        beforeSide,
+        afterSide,
+        ['--numstat', '-z'],
+        { signal },
+      );
+      const parsed = parseSingleNumstatZ(stdout);
+      if (parsed) stat = parsed;
     }
   }
 
-  lruSet(snapshotNumstatCache, cacheKey, { ...stat }, MAX_PATCH_CACHE);
+  if (!failed && !expiredHead && !isLive) {
+    lruSet(snapshotNumstatCache, cacheKey, { ...stat }, MAX_PATCH_CACHE);
+  }
   return stat;
 }
 
@@ -3181,38 +3195,14 @@ export async function getSnapshotFilePatch(
     return result;
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-snap-diff-'));
-  let rawPatch = '';
-  let bufferOverflowTruncated = false;
-
-  try {
-    const oldArg = beforeSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'old');
-    const newArg = afterSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'new');
-    if (beforeSide.kind === 'buffer') fs.writeFileSync(oldArg, beforeSide.buffer);
-    if (afterSide.kind === 'buffer') fs.writeFileSync(newArg, afterSide.buffer);
-
-    try {
-      const res = await runGit(
-        repoRoot,
-        ['-c', 'core.quotepath=false', 'diff', '--no-index', '--no-ext-diff', '--', oldArg, newArg],
-        { maxBuffer, signal },
-      );
-      rawPatch = res.stdout;
-    } catch (err) {
-      if (err && err.code === 1 && typeof err.stdout === 'string') {
-        rawPatch = err.stdout;
-      } else if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-        rawPatch = err.stdout || '';
-        bufferOverflowTruncated = true;
-      } else {
-        throw err;
-      }
-    }
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-
-  rawPatch = normalizeNoIndexPatchHeader(rawPatch, filePath);
+  const { stdout: rawPatchRaw, truncated: bufferOverflowTruncated } = await runNoIndexSnapshotDiff(
+    repoRoot,
+    beforeSide,
+    afterSide,
+    [],
+    { maxBuffer, signal },
+  );
+  const rawPatch = normalizeNoIndexPatchHeader(rawPatchRaw, filePath);
   const isBinary = detectBinaryPatch(rawPatch);
   const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
   const result = {
@@ -3275,6 +3265,7 @@ export async function getSnapshotFilePatchesBatch(
  * @returns {Promise<
  *   | { status: 'ok', buffer: Buffer, byteLength: number }
  *   | { status: 'missing' }
+ *   | { status: 'expired' }
  *   | { status: 'too_large', byteLength: number, maxBytes: number }
  *   | { status: 'non_regular' }
  * >}
@@ -3287,45 +3278,20 @@ export async function readSnapshotFileBlob(repoRoot, dataDir, state, filePath, o
     return { status: 'missing' };
   }
 
-  if (state === null) {
-    return readWorkingTreeBlob(repoRoot, filePath, maxBytes);
+  const turnStore =
+    typeof dataDir === 'string' && dataDir.length > 0 ? createTurnStore(dataDir) : null;
+  const side = await resolveSnapshotSide(repoRoot, turnStore, state, filePath, maxBytes, signal);
+  if (side.kind === 'buffer') {
+    return { status: 'ok', buffer: side.buffer, byteLength: side.buffer.byteLength };
   }
-
-  const overlays = state.overlays;
-  if (overlays && Object.hasOwn(overlays, filePath)) {
-    const entry = overlays[filePath];
-    if (!entry || entry.kind === 'deleted') {
-      return { status: 'missing' };
-    }
-    if (entry.kind === 'oversized') {
-      return { status: 'too_large', byteLength: entry.size ?? maxBytes + 1, maxBytes };
-    }
-    if (entry.kind === 'symlink') {
-      return { status: 'non_regular' };
-    }
-    if (entry.kind === 'live') {
-      return readWorkingTreeBlob(repoRoot, filePath, maxBytes);
-    }
-    if (entry.kind === 'blob') {
-      if (typeof dataDir !== 'string' || dataDir.length === 0 || typeof entry.sha256 !== 'string') {
-        return { status: 'missing' };
-      }
-      const turnStore = createTurnStore(dataDir);
-      const buffer = turnStore.readBlobBuffer(entry.sha256);
-      if (!buffer) {
-        return { status: 'missing' };
-      }
-      if (buffer.byteLength > maxBytes) {
-        return { status: 'too_large', byteLength: buffer.byteLength, maxBytes };
-      }
-      return { status: 'ok', buffer, byteLength: buffer.byteLength };
-    }
-    return { status: 'missing' };
+  if (side.kind === 'oversized') {
+    return { status: 'too_large', byteLength: side.size, maxBytes };
   }
-
-  if (!state.headSha) {
-    return { status: 'missing' };
+  if (side.kind === 'symlink' || side.kind === 'non_regular') {
+    return { status: 'non_regular' };
   }
-
-  return readCommittedBlob(repoRoot, state.headSha, filePath, maxBytes, signal);
+  if (side.kind === 'expired') {
+    return { status: 'expired' };
+  }
+  return { status: 'missing' };
 }

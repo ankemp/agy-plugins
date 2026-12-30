@@ -6802,6 +6802,109 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
       assert.equal(newBlobRes.status, 200);
       assert.equal(newBlobRes.headers.get('content-type'), 'image/png');
       assert.deepEqual(Buffer.from(await newBlobRes.arrayBuffer()), pngV2);
+
+      // Reject non-empty worktreePath with HTTP 400 on all turn-scoped endpoints
+      const wtSingleRes = await postJson(
+        url,
+        '/api/review/file-diff',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'notes.txt',
+          worktreePath: '/tmp/some-worktree',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(wtSingleRes.status, 400);
+
+      const wtBatchRes = await postJson(
+        url,
+        '/api/review/file-diffs',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+          files: [{ key: 'notes', filePath: 'notes.txt', worktreePath: '/tmp/some-worktree' }],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(wtBatchRes.status, 400);
+
+      const wtBlobRes = await fetch(`${url}/api/review/file-blob`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'preview.png',
+          worktreePath: '/tmp/some-worktree',
+          side: 'new',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        }),
+      });
+      assert.equal(wtBlobRes.status, 400);
+
+      // Pruned overlay blob returns 410 BLOB_EXPIRED
+      const prunedBlobHash = afterCap.state.overlays['preview.png'].sha256;
+      const prunedBlobFile = path.join(
+        turnDataDir,
+        'blobs',
+        prunedBlobHash.slice(0, 2),
+        prunedBlobHash,
+      );
+      fs.rmSync(prunedBlobFile, { force: true });
+      const expiredBlobRes = await fetch(`${url}/api/review/file-blob`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'preview.png',
+          side: 'new',
+          baseSha: null,
+          turnId: 'turn-1',
+          turnMode: 'turn',
+        }),
+      });
+      assert.equal(expiredBlobRes.status, 410);
+      const expiredBlobJson = await expiredBlobRes.json();
+      assert.equal(expiredBlobJson.code, 'BLOB_EXPIRED');
+
+      // Pruned headSha returns 410 BLOB_EXPIRED
+      await turnStore.appendTurn(realTurnRepo, afterCap.branch, {
+        conversationId: CONV_ID,
+        prompt: 'Turn with pruned headSha',
+        startedAt: new Date(Date.now() - 2_000).toISOString(),
+        endedAt: new Date().toISOString(),
+        terminationReason: 'NO_TOOL_CALL',
+        roundId: null,
+        beforeState: { headSha: 'f'.repeat(40), overlays: {} },
+        afterState: { headSha: 'f'.repeat(40), overlays: {} },
+        files: [],
+      });
+      const expiredHeadRes = await fetch(`${url}/api/review/file-blob`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
+        body: JSON.stringify({
+          conversationId: CONV_ID,
+          repoRoot: realTurnRepo,
+          filePath: 'preview.png',
+          side: 'old',
+          baseSha: null,
+          turnId: 'turn-2',
+          turnMode: 'turn',
+        }),
+      });
+      assert.equal(expiredHeadRes.status, 410);
+      const expiredHeadJson = await expiredHeadRes.json();
+      assert.equal(expiredHeadJson.code, 'BLOB_EXPIRED');
     } finally {
       router.close();
       await new Promise((resolve) => srv.close(resolve));

@@ -2408,7 +2408,7 @@ describe('git.mjs', () => {
       const delRes = await readSnapshotFileBlob(snapRepo, snapDataDir, delState, 'del.txt');
       assert.deepEqual(delRes, { status: 'missing' });
 
-      // missing for pruned blob
+      // expired for pruned blob
       const prunedBlobState = {
         headSha: initialHead,
         overlays: {
@@ -2428,9 +2428,9 @@ describe('git.mjs', () => {
         prunedBlobState,
         'icon.png',
       );
-      assert.deepEqual(prunedBlobRes, { status: 'missing' });
+      assert.deepEqual(prunedBlobRes, { status: 'expired' });
 
-      // missing for pruned headSha
+      // expired for pruned headSha
       const prunedHeadState = { headSha: 'e'.repeat(40), overlays: {} };
       const prunedHeadRes = await readSnapshotFileBlob(
         snapRepo,
@@ -2438,11 +2438,98 @@ describe('git.mjs', () => {
         prunedHeadState,
         'code.txt',
       );
-      assert.deepEqual(prunedHeadRes, { status: 'missing' });
+      assert.deepEqual(prunedHeadRes, { status: 'expired' });
 
       // Clean up untracked icon.png
       fs.rmSync(path.join(snapRepo, 'icon.png'), { force: true });
       assert.ok(snapStore);
+    });
+
+    it('aborted getSnapshotDiffSummary rejects with AbortError and does not poison numstat cache', async () => {
+      fs.writeFileSync(path.join(snapRepo, 'abort-test.txt'), 'line1\nline2\n', 'utf8');
+      gitSync(snapRepo, ['add', 'abort-test.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'add abort-test.txt']);
+      const beforeCap = await captureRepoState(snapRepo, snapDataDir);
+
+      fs.writeFileSync(path.join(snapRepo, 'abort-test.txt'), 'line1\nline2-mod\nline3\n', 'utf8');
+      gitSync(snapRepo, ['add', 'abort-test.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'modify abort-test.txt']);
+      const afterCap = await captureRepoState(snapRepo, snapDataDir);
+
+      const abortedCtrl = new AbortController();
+      abortedCtrl.abort();
+      await assert.rejects(
+        () =>
+          getSnapshotDiffSummary(snapRepo, snapDataDir, beforeCap.state, afterCap.state, {
+            signal: abortedCtrl.signal,
+          }),
+        (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+      );
+
+      const freshSummary = await getSnapshotDiffSummary(
+        snapRepo,
+        snapDataDir,
+        beforeCap.state,
+        afterCap.state,
+      );
+      const entry = freshSummary.files.find((f) => f.path === 'abort-test.txt');
+      assert.ok(entry);
+      assert.equal(entry.additions, 2);
+      assert.equal(entry.deletions, 1);
+    });
+
+    it('getSnapshotDiffSummary in since mode bypasses numstat cache on live working-tree edits', async () => {
+      const target = path.join(snapRepo, 'live-stat.txt');
+      fs.writeFileSync(target, 'a\nb\n', 'utf8');
+      gitSync(snapRepo, ['add', 'live-stat.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'add live-stat.txt']);
+      const beforeCap = await captureRepoState(snapRepo, snapDataDir);
+
+      // Edit once and compute live numstat
+      fs.writeFileSync(target, 'a\nb\nc\n', 'utf8');
+      const first = await getSnapshotDiffSummary(snapRepo, snapDataDir, beforeCap.state, null);
+      const firstEntry = first.files.find((f) => f.path === 'live-stat.txt');
+      assert.ok(firstEntry);
+      assert.equal(firstEntry.additions, 1);
+      assert.equal(firstEntry.deletions, 0);
+
+      // Edit again in place (same git state if only cache were checked with LIVE key)
+      fs.writeFileSync(target, 'a\nb\nc\nd\ne\n', 'utf8');
+      const second = await getSnapshotDiffSummary(snapRepo, snapDataDir, beforeCap.state, null);
+      const secondEntry = second.files.find((f) => f.path === 'live-stat.txt');
+      assert.ok(secondEntry);
+      assert.equal(secondEntry.additions, 3);
+      assert.equal(secondEntry.deletions, 0);
+
+      fs.rmSync(target, { force: true });
+      gitSync(snapRepo, ['checkout', '--', 'live-stat.txt']);
+    });
+
+    it('deleted committed .svg in working tree reports isBinary: false, isImage: true, and nonzero deletions', async () => {
+      const svgPath = path.join(snapRepo, 'deleted-icon.svg');
+      fs.writeFileSync(
+        svgPath,
+        '<svg xmlns="http://www.w3.org/2000/svg">\n  <circle cx="5" cy="5" r="4"/>\n</svg>\n',
+        'utf8',
+      );
+      gitSync(snapRepo, ['add', 'deleted-icon.svg']);
+      gitSync(snapRepo, ['commit', '-m', 'add deleted-icon.svg']);
+      const beforeCap = await captureRepoState(snapRepo, snapDataDir);
+
+      fs.rmSync(svgPath);
+      const afterCap = await captureRepoState(snapRepo, snapDataDir);
+      const summary = await getSnapshotDiffSummary(
+        snapRepo,
+        snapDataDir,
+        beforeCap.state,
+        afterCap.state,
+      );
+      const entry = summary.files.find((f) => f.path === 'deleted-icon.svg');
+      assert.ok(entry);
+      assert.equal(entry.status, 'D');
+      assert.equal(entry.isBinary, false);
+      assert.equal(entry.isImage, true);
+      assert.equal(entry.deletions, 3);
     });
   });
 });

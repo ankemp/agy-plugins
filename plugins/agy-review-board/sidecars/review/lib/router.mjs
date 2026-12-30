@@ -1925,10 +1925,93 @@ export function createReviewRouter({
     };
   });
 
+  function rejectTurnWorktreePath(item) {
+    if (typeof item?.worktreePath === 'string' && item.worktreePath.trim().length > 0) {
+      throw new HttpError(400, 'worktreePath is not supported for turn-scoped requests');
+    }
+  }
+
+  async function validateBatchFileDiffItems(
+    realRepoRoot,
+    conversationId,
+    files,
+    { rejectWorktreePath = false } = {},
+  ) {
+    const sharedContext = {};
+    const seenKeys = new Set();
+    const diffs = {};
+    const validatedItems = [];
+
+    const validationOutcomes = await Promise.all(
+      files.map(async (rawItem) => {
+        if (!rawItem || typeof rawItem !== 'object') {
+          return {
+            ok: false,
+            rawItem,
+            err: new HttpError(400, 'Each file entry must be an object'),
+          };
+        }
+        try {
+          if (rejectWorktreePath) {
+            rejectTurnWorktreePath(rawItem);
+          }
+          const validated = await resolveValidatedFileDiffItem(
+            realRepoRoot,
+            conversationId,
+            rawItem,
+            sharedContext,
+          );
+          return { ok: true, rawItem, validated };
+        } catch (err) {
+          return { ok: false, rawItem, err };
+        }
+      }),
+    );
+
+    for (const outcome of validationOutcomes) {
+      if (!outcome.ok) {
+        const { rawItem, err } = outcome;
+        if (err instanceof HttpError && err.status === 404) {
+          const fallbackFilePath =
+            typeof rawItem.filePath === 'string' ? rawItem.filePath.trim() : '';
+          const fallbackKey =
+            typeof rawItem.key === 'string' && rawItem.key.length > 0
+              ? rawItem.key
+              : fallbackFilePath;
+          if (seenKeys.has(fallbackKey)) {
+            throw new HttpError(400, `Duplicate file diff key: ${fallbackKey}`);
+          }
+          seenKeys.add(fallbackKey);
+          diffs[fallbackKey] = {
+            path: fallbackFilePath,
+            worktreePath: null,
+            patch: '',
+            isBinary: false,
+            truncated: false,
+          };
+          continue;
+        }
+        throw err;
+      }
+
+      const { validated } = outcome;
+      if (seenKeys.has(validated.key)) {
+        throw new HttpError(400, `Duplicate file diff key: ${validated.key}`);
+      }
+      seenKeys.add(validated.key);
+      validatedItems.push(validated);
+    }
+
+    return { validatedItems, diffs };
+  }
+
   // 5. POST /api/review/file-diff
   registerPost('/api/review/file-diff', async (data, reqCtx) => {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
+    if (hasTurnId(data)) {
+      rejectTurnWorktreePath(data);
+    }
     const validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, data);
 
     if (hasTurnId(data)) {
@@ -1986,6 +2069,9 @@ export function createReviewRouter({
     }
     const side = data.side;
     const isTurnScoped = hasTurnId(data);
+    if (isTurnScoped) {
+      rejectTurnWorktreePath(data);
+    }
     const diffOptions = isTurnScoped ? null : parseDiffOptions(data, { validateRefs: true });
 
     let validated;
@@ -2045,6 +2131,9 @@ export function createReviewRouter({
       }
     }
 
+    if (blobRes.status === 'expired') {
+      throw new HttpError(410, 'Image snapshot blob has expired', { code: 'BLOB_EXPIRED' });
+    }
     if (blobRes.status === 'missing') {
       throw new HttpError(404, 'Image blob not found', { code: 'BLOB_MISSING' });
     }
@@ -2107,66 +2196,16 @@ export function createReviewRouter({
 
     if (hasTurnId(data)) {
       const turnCtx = await resolveTurnContext(realRepoRoot, data, { modeField: 'turnMode' });
-      const sharedContext = {};
-      const seenKeys = new Set();
-      const diffs = {};
-      const items = [];
-
-      const validationOutcomes = await Promise.all(
-        data.files.map(async (rawItem) => {
-          if (!rawItem || typeof rawItem !== 'object') {
-            return {
-              ok: false,
-              rawItem,
-              err: new HttpError(400, 'Each file entry must be an object'),
-            };
-          }
-          try {
-            const validated = await resolveValidatedFileDiffItem(
-              realRepoRoot,
-              conversationId,
-              rawItem,
-              sharedContext,
-            );
-            return { ok: true, rawItem, validated };
-          } catch (err) {
-            return { ok: false, rawItem, err };
-          }
-        }),
+      const { validatedItems, diffs } = await validateBatchFileDiffItems(
+        realRepoRoot,
+        conversationId,
+        data.files,
+        { rejectWorktreePath: true },
       );
-
-      for (const outcome of validationOutcomes) {
-        if (!outcome.ok) {
-          const { rawItem, err } = outcome;
-          if (err instanceof HttpError && err.status === 404) {
-            const fallbackFilePath =
-              typeof rawItem.filePath === 'string' ? rawItem.filePath.trim() : '';
-            const fallbackKey =
-              typeof rawItem.key === 'string' && rawItem.key.length > 0
-                ? rawItem.key
-                : fallbackFilePath;
-            if (seenKeys.has(fallbackKey)) {
-              throw new HttpError(400, `Duplicate file diff key: ${fallbackKey}`);
-            }
-            seenKeys.add(fallbackKey);
-            diffs[fallbackKey] = {
-              path: fallbackFilePath,
-              worktreePath: null,
-              patch: '',
-              isBinary: false,
-              truncated: false,
-            };
-            continue;
-          }
-          throw err;
-        }
-        const { validated } = outcome;
-        if (seenKeys.has(validated.key)) {
-          throw new HttpError(400, `Duplicate file diff key: ${validated.key}`);
-        }
-        seenKeys.add(validated.key);
-        items.push({ key: validated.key, filePath: validated.filePath });
-      }
+      const items = validatedItems.map((validated) => ({
+        key: validated.key,
+        filePath: validated.filePath,
+      }));
 
       if (items.length > 0) {
         const batchRes = await git.getSnapshotFilePatchesBatch(
@@ -2195,67 +2234,14 @@ export function createReviewRouter({
     }
 
     const { baseSha, headRef, includeUncommitted } = parseDiffOptions(data);
-
-    const sharedContext = {};
-    const groups = new Map();
-    const seenKeys = new Set();
-    const diffs = {};
-
-    const validationOutcomes = await Promise.all(
-      data.files.map(async (rawItem) => {
-        if (!rawItem || typeof rawItem !== 'object') {
-          return {
-            ok: false,
-            rawItem,
-            err: new HttpError(400, 'Each file entry must be an object'),
-          };
-        }
-        try {
-          const validated = await resolveValidatedFileDiffItem(
-            realRepoRoot,
-            conversationId,
-            rawItem,
-            sharedContext,
-          );
-          return { ok: true, rawItem, validated };
-        } catch (err) {
-          return { ok: false, rawItem, err };
-        }
-      }),
+    const { validatedItems, diffs } = await validateBatchFileDiffItems(
+      realRepoRoot,
+      conversationId,
+      data.files,
     );
+    const groups = new Map();
 
-    for (const outcome of validationOutcomes) {
-      if (!outcome.ok) {
-        const { rawItem, err } = outcome;
-        if (err instanceof HttpError && err.status === 404) {
-          const fallbackFilePath =
-            typeof rawItem.filePath === 'string' ? rawItem.filePath.trim() : '';
-          const fallbackKey =
-            typeof rawItem.key === 'string' && rawItem.key.length > 0
-              ? rawItem.key
-              : fallbackFilePath;
-          if (seenKeys.has(fallbackKey)) {
-            throw new HttpError(400, `Duplicate file diff key: ${fallbackKey}`);
-          }
-          seenKeys.add(fallbackKey);
-          diffs[fallbackKey] = {
-            path: fallbackFilePath,
-            worktreePath: null,
-            patch: '',
-            isBinary: false,
-            truncated: false,
-          };
-          continue;
-        }
-        throw err;
-      }
-
-      const { validated } = outcome;
-      if (seenKeys.has(validated.key)) {
-        throw new HttpError(400, `Duplicate file diff key: ${validated.key}`);
-      }
-      seenKeys.add(validated.key);
-
+    for (const validated of validatedItems) {
       const groupKey = `${validated.targetRoot}\0${baseSha ?? ''}\0${headRef}\0${includeUncommitted ? 1 : 0}`;
       let group = groups.get(groupKey);
       if (!group) {
