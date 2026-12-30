@@ -11,9 +11,6 @@ importers:
       '@biomejs/biome':
         specifier: 2.6.12
         version: 2.6.12
-      esbuild:
-        specifier: 0.28.2
-        version: 0.28.2
       typescript:
         specifier: 7.1.2
         version: 7.1.2
@@ -88,9 +85,6 @@ importers:
       '@pierre/highlights':
         specifier: 0.7.0
         version: 0.7.0
-      '@types/dompurify':
-        specifier: 3.2.0
-        version: 3.2.0
       '@types/react':
         specifier: 19.3.4
         version: 19.3.4
@@ -703,10 +697,6 @@ packages:
 
   '@types/deep-eql@4.0.2':
     resolution: {integrity: sha512-c9h9dVVMigMPc4bwTvC5dxqtqJZwQPePsWjPlpSOnojbor6pGqdk541lfA7AqFQr5pB1BRdq0juY9db81BwyFw==}
-
-  '@types/dompurify@3.2.0':
-    resolution: {integrity: sha512-Fgg31wv9QbLDA0SpTOXO3MaxySc4DKGLi8sna4/Utjo4r3ZRPdCt4UQee8BWr+Q5z21yifghREPJGYaEOEIACg==}
-    deprecated: This is a stub types definition. dompurify provides its own type definitions, so you do not need this installed.
 
   '@types/estree@1.0.11':
     resolution: {integrity: sha512-YBdNe5JcjYR0sPhJW1QIeRCmI11YhYvaRuGCs9+WCeTTb+Yhb2BE2XMe5/wAqF10FK5g3+q1PDhQABfT7aX0gg==}
@@ -2224,10 +2214,6 @@ snapshots:
       assertion-error: 2.0.1
 
   '@types/deep-eql@4.0.2': {}
-
-  '@types/dompurify@3.2.0':
-    dependencies:
-      dompurify: 3.5.2
 
   '@types/estree@1.0.11': {}
 
