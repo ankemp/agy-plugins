@@ -1704,6 +1704,21 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
     }
   }
 
+  const finalizePatchResult = (patchText, overflowTruncated) => {
+    const isBinary = detectBinaryPatch(patchText);
+    const truncatedResult = truncateUtf8(patchText, maxPatchBytes);
+    const result = {
+      path: filePath,
+      patch: truncatedResult.text,
+      isBinary,
+      truncated: overflowTruncated || truncatedResult.truncated,
+    };
+    if (patchCacheKey !== null) {
+      lruSet(patchCache, patchCacheKey, { ...result }, MAX_PATCH_CACHE);
+    }
+    return result;
+  };
+
   let rawPatch = '';
   let bufferOverflowTruncated = false;
 
@@ -1755,18 +1770,7 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
         }
       }
       rawPatch = normalizeNoIndexPatchHeader(rawPatch, filePath);
-      const isBinary = detectBinaryPatch(rawPatch);
-      const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
-      const result = {
-        path: filePath,
-        patch: truncatedResult.text,
-        isBinary,
-        truncated: bufferOverflowTruncated || truncatedResult.truncated,
-      };
-      if (patchCacheKey !== null) {
-        lruSet(patchCache, patchCacheKey, { ...result }, MAX_PATCH_CACHE);
-      }
-      return result;
+      return finalizePatchResult(rawPatch, bufferOverflowTruncated);
     }
   } else {
     const headSha = await resolveCommitOrNull(repoRoot, effectiveHeadRef, { signal });
@@ -1778,28 +1782,17 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
   const diffBase = !baseSha || baseSha === EMPTY_TREE_SHA ? EMPTY_TREE_SHA : baseSha;
   const renameArgs = !oldPath || diffBase === EMPTY_TREE_SHA ? ['--no-renames'] : ['-M', '-l200'];
   const pathspecs = oldPath ? [oldPath, filePath] : [filePath];
-  const args = includeUncommitted
-    ? [
-        '--literal-pathspecs',
-        '-c',
-        'core.quotepath=false',
-        'diff',
-        ...renameArgs,
-        diffBase,
-        '--',
-        ...pathspecs,
-      ]
-    : [
-        '--literal-pathspecs',
-        '-c',
-        'core.quotepath=false',
-        'diff',
-        ...renameArgs,
-        diffBase,
-        effectiveHeadRef,
-        '--',
-        ...pathspecs,
-      ];
+  const args = [
+    '--literal-pathspecs',
+    '-c',
+    'core.quotepath=false',
+    'diff',
+    ...renameArgs,
+    diffBase,
+    ...(includeUncommitted ? [] : [effectiveHeadRef]),
+    '--',
+    ...pathspecs,
+  ];
 
   try {
     const res = await runGit(repoRoot, args, { maxBuffer, signal });
@@ -1813,18 +1806,7 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
     }
   }
 
-  const isBinary = detectBinaryPatch(rawPatch);
-  const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
-  const result = {
-    path: filePath,
-    patch: truncatedResult.text,
-    isBinary,
-    truncated: bufferOverflowTruncated || truncatedResult.truncated,
-  };
-  if (patchCacheKey !== null) {
-    lruSet(patchCache, patchCacheKey, { ...result }, MAX_PATCH_CACHE);
-  }
-  return result;
+  return finalizePatchResult(rawPatch, bufferOverflowTruncated);
 }
 
 async function formatUntrackedPatch(repoRoot, filePath, maxPatchBytes) {

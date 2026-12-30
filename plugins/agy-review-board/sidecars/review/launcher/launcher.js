@@ -425,6 +425,37 @@ function handleStreamError(err) {
   }
 }
 
+function scheduleContextReRegister({ onDeferred } = {}) {
+  const now = Date.now();
+  if (now >= state.nextReRegisterAt) {
+    const nextBackoff =
+      state.reRegisterBackoffMs === 0
+        ? BASE_RECONNECT_MS
+        : Math.min(state.reRegisterBackoffMs * 2, MAX_BACKOFF_MS);
+    state.reRegisterBackoffMs = nextBackoff;
+    state.nextReRegisterAt = now + nextBackoff;
+    void syncContext(state.workspaceUris, true);
+    return;
+  }
+  onDeferred?.();
+  sseLoop.scheduleReconnect(Math.max(BASE_RECONNECT_MS, state.nextReRegisterAt - now));
+}
+
+function markStreamHealthy({ etag, clearMissingEtag = false } = {}) {
+  state.lastOk = Date.now();
+  state.hasLoaded = true;
+  sseLoop.resetBackoff();
+  state.reRegisterBackoffMs = 0;
+  state.nextReRegisterAt = 0;
+  if (typeof etag === 'string') {
+    state.etag = etag;
+  } else if (clearMissingEtag) {
+    state.etag = '';
+  }
+  updateLiveIndicator(false);
+  setError('');
+}
+
 async function openSummaryStream({ forceReset = false } = {}) {
   if (isPaneHidden()) {
     sseLoop.pause();
@@ -436,17 +467,7 @@ async function openSummaryStream({ forceReset = false } = {}) {
   }
 
   if (!state.contextReady && state.workspaceUris.length > 0) {
-    if (Date.now() >= state.nextReRegisterAt) {
-      const nextBackoff =
-        state.reRegisterBackoffMs === 0
-          ? BASE_RECONNECT_MS
-          : Math.min(state.reRegisterBackoffMs * 2, MAX_BACKOFF_MS);
-      state.reRegisterBackoffMs = nextBackoff;
-      state.nextReRegisterAt = Date.now() + nextBackoff;
-      void syncContext(state.workspaceUris, true);
-    } else {
-      sseLoop.scheduleReconnect(Math.max(BASE_RECONNECT_MS, state.nextReRegisterAt - Date.now()));
-    }
+    scheduleContextReRegister();
     return;
   }
 
@@ -525,30 +546,14 @@ async function openSummaryStream({ forceReset = false } = {}) {
         }
 
         if (event === 'summary' && parsed) {
-          state.lastOk = Date.now();
-          state.hasLoaded = true;
-          sseLoop.resetBackoff();
-          state.reRegisterBackoffMs = 0;
-          state.nextReRegisterAt = 0;
-          state.etag = typeof parsed.etag === 'string' ? parsed.etag : '';
-          updateLiveIndicator(false);
-          setError('');
+          markStreamHealthy({ etag: parsed.etag, clearMissingEtag: true });
           renderSummary(parsed);
           if (hadLoaded) {
             flashLive();
           }
           hadLoaded = true;
         } else if (event === 'unchanged') {
-          state.lastOk = Date.now();
-          state.hasLoaded = true;
-          sseLoop.resetBackoff();
-          state.reRegisterBackoffMs = 0;
-          state.nextReRegisterAt = 0;
-          if (parsed && typeof parsed.etag === 'string') {
-            state.etag = parsed.etag;
-          }
-          updateLiveIndicator(false);
-          setError('');
+          markStreamHealthy({ etag: parsed?.etag });
         } else if (event === 'error') {
           streamError = new Error(
             parsed && typeof parsed.error === 'string' ? parsed.error : 'Stream error',
@@ -583,18 +588,7 @@ async function openSummaryStream({ forceReset = false } = {}) {
       state.workspaceUris.length > 0
     ) {
       state.contextReady = false;
-      if (Date.now() >= state.nextReRegisterAt) {
-        const nextBackoff =
-          state.reRegisterBackoffMs === 0
-            ? BASE_RECONNECT_MS
-            : Math.min(state.reRegisterBackoffMs * 2, MAX_BACKOFF_MS);
-        state.reRegisterBackoffMs = nextBackoff;
-        state.nextReRegisterAt = Date.now() + nextBackoff;
-        void syncContext(state.workspaceUris, true);
-        return;
-      }
-      handleStreamError(effectiveErr);
-      sseLoop.scheduleReconnect(Math.max(BASE_RECONNECT_MS, state.nextReRegisterAt - Date.now()));
+      scheduleContextReRegister({ onDeferred: () => handleStreamError(effectiveErr) });
       return;
     }
 
