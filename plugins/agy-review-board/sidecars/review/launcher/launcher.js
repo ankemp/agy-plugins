@@ -36,6 +36,7 @@ const el = {
   swarmPill: document.getElementById('swarm-pill'),
   swarmPillText: document.getElementById('swarm-pill-text'),
   roundBadge: document.getElementById('round-badge'),
+  proposedBadge: document.getElementById('proposed-badge'),
   openBtn: document.getElementById('open-btn'),
   openBtnLabel: document.getElementById('open-btn-label'),
   actionError: document.getElementById('action-error'),
@@ -313,6 +314,22 @@ function renderSummary(data) {
     el.roundBadge.textContent = '';
     el.roundBadge.title = '';
     el.roundBadge.classList.add('hidden');
+  }
+
+  const proposedCount =
+    Number.isFinite(data.proposedCommentCount) && data.proposedCommentCount > 0
+      ? data.proposedCommentCount
+      : 0;
+  if (proposedCount > 0) {
+    const label = proposedCount === 1 ? '1 proposed finding' : `${proposedCount} proposed findings`;
+    el.proposedBadge.textContent = label;
+    el.proposedBadge.title = label;
+    el.proposedBadge.classList.remove('hidden');
+    badgeVisible = true;
+  } else {
+    el.proposedBadge.textContent = '';
+    el.proposedBadge.title = '';
+    el.proposedBadge.classList.add('hidden');
   }
 
   el.badgesRow.classList.toggle('hidden', !badgeVisible);
