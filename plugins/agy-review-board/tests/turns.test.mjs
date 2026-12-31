@@ -7,6 +7,7 @@ import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import {
   BINARY_PROBE_BYTES,
+  BLOB_GC_COOLDOWN_MS,
   BLOB_GC_GRACE_MS,
   captureRepoState,
   computeGitBlobSha,
@@ -105,6 +106,7 @@ describe('turns.mjs constants & pure helpers', () => {
     assert.equal(MAX_TURNS_PER_BRANCH, 100);
     assert.equal(MAX_TURN_AGE_MS, 30 * 24 * 60 * 60 * 1000);
     assert.equal(BLOB_GC_GRACE_MS, 10 * 60 * 1000);
+    assert.equal(BLOB_GC_COOLDOWN_MS, BLOB_GC_GRACE_MS);
     assert.equal(BINARY_PROBE_BYTES, 8192);
   });
 
@@ -740,6 +742,220 @@ describe('createTurnStore', () => {
 
     assert.equal(result.turn.turnId, 'turn-1');
     assert.equal(result.prunedCount, 1);
+  });
+
+  it('appendTurn throttles inline blob GC with a persisted cooldown across store instances', async (t) => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-gc-cooldown-');
+    const store1 = createTurnStore(dataDir);
+    const nowMs = Date.now();
+    const gcStatePath = path.join(dataDir, '.blobs-gc-state.json');
+
+    const writeOldOrphan = (label, refNowMs) => {
+      const buf = Buffer.from(label, 'utf8');
+      const sha256 = createHash('sha256').update(buf).digest('hex');
+      const blobPath = store1.getBlobPath(sha256);
+      fs.mkdirSync(path.dirname(blobPath), { recursive: true });
+      fs.writeFileSync(blobPath, buf);
+      const ts = new Date(refNowMs - BLOB_GC_GRACE_MS - 60_000);
+      fs.utimesSync(blobPath, ts, ts);
+      return sha256;
+    };
+
+    const expiredTurnInput = (conversationId, refNowMs) => ({
+      conversationId,
+      prompt: 'expired turn',
+      startedAt: new Date(refNowMs - MAX_TURN_AGE_MS - 10_000).toISOString(),
+      endedAt: new Date(refNowMs - MAX_TURN_AGE_MS - 5_000).toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: { headSha: null, overlays: {} },
+      afterState: { headSha: null, overlays: {} },
+      files: [],
+    });
+
+    // 1. First prune in fresh dataDir runs GC and persists lastRunMs
+    const orphan1 = writeOldOrphan('orphan-1', nowMs);
+    const first = await store1.appendTurn(repoDir, 'main', expiredTurnInput('conv-1', nowMs), {
+      nowMs,
+    });
+    assert.equal(first.prunedCount, 1);
+    assert.equal(store1.readBlobBuffer(orphan1), null, 'first prune must reap old orphan');
+    assert.equal(fs.existsSync(gcStatePath), true, 'GC cooldown state file must be persisted');
+    assert.equal(JSON.parse(fs.readFileSync(gcStatePath, 'utf8')).lastRunMs, nowMs);
+
+    // 2. Subsequent prune within cooldown from a new store instance skips GC without scanning or locking
+    const withinCooldownMs = nowMs + BLOB_GC_COOLDOWN_MS - 1_000;
+    const orphan2 = writeOldOrphan('orphan-2', withinCooldownMs);
+    store1.writePendingTurn({
+      version: 1,
+      pendingId: 'stale-during-cooldown',
+      conversationId: 'conv-stale-cooldown',
+      prompt: 'abandoned',
+      startedAt: new Date(withinCooldownMs - MAX_PENDING_AGE_MS - 10_000).toISOString(),
+      repos: [],
+    });
+
+    const store2 = createTurnStore(dataDir);
+    const readdirSpy = t.mock.method(fs, 'readdirSync');
+    const openSpy = t.mock.method(fs.promises, 'open');
+
+    const second = await store2.appendTurn(
+      repoDir,
+      'main',
+      expiredTurnInput('conv-2', withinCooldownMs),
+      { nowMs: withinCooldownMs },
+    );
+    assert.equal(second.prunedCount, 1);
+    assert.equal(readdirSpy.mock.callCount(), 0, 'cooldown hit must not scan directories');
+    const lockOpens = openSpy.mock.calls.filter((call) =>
+      String(call.arguments[0]).endsWith('.blobs-gc.lock'),
+    );
+    assert.equal(lockOpens.length, 0, 'cooldown hit must not acquire .blobs-gc.lock');
+    assert.ok(store2.readBlobBuffer(orphan2), 'orphan must remain untouched during cooldown');
+    assert.equal(
+      fs.existsSync(store2.getPendingPath('conv-stale-cooldown')),
+      true,
+      'pending file must remain untouched during cooldown',
+    );
+    readdirSpy.mock.restore();
+    openSpy.mock.restore();
+
+    // 3. Direct pruneUnreferencedBlobs remains unthrottled by default
+    const orphanDirect = writeOldOrphan('orphan-direct', withinCooldownMs);
+    const directGc = await store2.pruneUnreferencedBlobs({ nowMs: withinCooldownMs });
+    assert.equal(directGc.removed, 2, 'direct pruneUnreferencedBlobs must reap immediately');
+    assert.equal(store2.readBlobBuffer(orphan2), null);
+    assert.equal(store2.readBlobBuffer(orphanDirect), null);
+    assert.equal(fs.existsSync(store2.getPendingPath('conv-stale-cooldown')), false);
+
+    // 4. After cooldown elapses, appendTurn runs GC again and updates the timestamp
+    const afterCooldownMs = withinCooldownMs + BLOB_GC_COOLDOWN_MS;
+    const orphan3 = writeOldOrphan('orphan-3', afterCooldownMs);
+    const third = await store2.appendTurn(
+      repoDir,
+      'main',
+      expiredTurnInput('conv-3', afterCooldownMs),
+      { nowMs: afterCooldownMs },
+    );
+    assert.equal(third.prunedCount, 1);
+    assert.equal(store2.readBlobBuffer(orphan3), null, 'prune after cooldown must reap old orphan');
+    assert.equal(JSON.parse(fs.readFileSync(gcStatePath, 'utf8')).lastRunMs, afterCooldownMs);
+  });
+
+  it('appendTurn skips inline blob GC without blocking when .blobs-gc.lock is held', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-gc-lock-contention-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+    const lockPath = path.join(dataDir, '.blobs-gc.lock');
+
+    const buf = Buffer.from('contended-orphan', 'utf8');
+    const orphanSha = createHash('sha256').update(buf).digest('hex');
+    const blobPath = store.getBlobPath(orphanSha);
+    fs.mkdirSync(path.dirname(blobPath), { recursive: true });
+    fs.writeFileSync(blobPath, buf);
+    const oldDate = new Date(nowMs - BLOB_GC_GRACE_MS - 60_000);
+    fs.utimesSync(blobPath, oldDate, oldDate);
+
+    // Simulate another process actively holding .blobs-gc.lock
+    fs.writeFileSync(lockPath, 'held', { flag: 'wx' });
+
+    const started = performance.now();
+    const res = await store.appendTurn(
+      repoDir,
+      'main',
+      {
+        conversationId: 'conv-lock-contended',
+        prompt: 'expired while locked',
+        startedAt: new Date(nowMs - MAX_TURN_AGE_MS - 10_000).toISOString(),
+        endedAt: new Date(nowMs - MAX_TURN_AGE_MS - 5_000).toISOString(),
+        terminationReason: 'NO_TOOL_CALL',
+        roundId: null,
+        beforeState: { headSha: null, overlays: {} },
+        afterState: { headSha: null, overlays: {} },
+        files: [],
+      },
+      { nowMs },
+    );
+    const elapsedMs = performance.now() - started;
+
+    assert.equal(res.prunedCount, 1);
+    assert.ok(
+      elapsedMs < 1_000,
+      `expected non-blocking skip under lock contention, took ${elapsedMs.toFixed(1)}ms`,
+    );
+    assert.ok(store.readBlobBuffer(orphanSha), 'orphan must remain when GC is skipped due to lock');
+    assert.equal(fs.existsSync(lockPath), true, 'held lock must remain owned by active holder');
+
+    // Once lock is released, next prune runs GC because skipped run did not record a timestamp
+    fs.unlinkSync(lockPath);
+    await store.appendTurn(
+      repoDir,
+      'main',
+      {
+        conversationId: 'conv-lock-released',
+        prompt: 'expired after unlock',
+        startedAt: new Date(nowMs - MAX_TURN_AGE_MS - 10_000).toISOString(),
+        endedAt: new Date(nowMs - MAX_TURN_AGE_MS - 5_000).toISOString(),
+        terminationReason: 'NO_TOOL_CALL',
+        roundId: null,
+        beforeState: { headSha: null, overlays: {} },
+        afterState: { headSha: null, overlays: {} },
+        files: [],
+      },
+      { nowMs },
+    );
+    assert.equal(store.readBlobBuffer(orphanSha), null, 'orphan must be reaped once lock is free');
+  });
+
+  it('appendTurn handles future-skewed and corrupt GC cooldown state safely', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-gc-skew-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+    const gcStatePath = path.join(dataDir, '.blobs-gc-state.json');
+
+    const writeOldOrphan = (label) => {
+      const buf = Buffer.from(label, 'utf8');
+      const sha256 = createHash('sha256').update(buf).digest('hex');
+      const blobPath = store.getBlobPath(sha256);
+      fs.mkdirSync(path.dirname(blobPath), { recursive: true });
+      fs.writeFileSync(blobPath, buf);
+      const ts = new Date(nowMs - BLOB_GC_GRACE_MS - 60_000);
+      fs.utimesSync(blobPath, ts, ts);
+      return sha256;
+    };
+
+    const expiredTurnInput = (conversationId) => ({
+      conversationId,
+      prompt: 'expired',
+      startedAt: new Date(nowMs - MAX_TURN_AGE_MS - 10_000).toISOString(),
+      endedAt: new Date(nowMs - MAX_TURN_AGE_MS - 5_000).toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: { headSha: null, overlays: {} },
+      afterState: { headSha: null, overlays: {} },
+      files: [],
+    });
+
+    // Future-skewed timestamp beyond skew margin must be treated as expired
+    const skewOrphan = writeOldOrphan('skew-orphan');
+    fs.writeFileSync(
+      gcStatePath,
+      JSON.stringify({ version: 1, lastRunMs: nowMs + 10 * 60 * 1000 }),
+      'utf8',
+    );
+    await store.appendTurn(repoDir, 'main', expiredTurnInput('conv-skew'), { nowMs });
+    assert.equal(store.readBlobBuffer(skewOrphan), null, 'future-skewed state must not stall GC');
+    assert.equal(JSON.parse(fs.readFileSync(gcStatePath, 'utf8')).lastRunMs, nowMs);
+
+    // Corrupt state file must fail open and allow GC to run and repair the state file
+    const corruptOrphan = writeOldOrphan('corrupt-orphan');
+    fs.writeFileSync(gcStatePath, '{not valid json', 'utf8');
+    await store.appendTurn(repoDir, 'main', expiredTurnInput('conv-corrupt'), { nowMs });
+    assert.equal(store.readBlobBuffer(corruptOrphan), null, 'corrupt state must fail open');
+    assert.equal(JSON.parse(fs.readFileSync(gcStatePath, 'utf8')).lastRunMs, nowMs);
   });
 
   it('readLatestUserInputStepKey scans backwards across 64 KiB chunks without corrupting UTF-8 boundaries', () => {

@@ -18,10 +18,13 @@ export const MAX_TURNS_PER_BRANCH = 100;
 export const MAX_TURN_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_PENDING_AGE_MS = 24 * 60 * 60 * 1000;
 export const BLOB_GC_GRACE_MS = 10 * 60 * 1000;
+export const BLOB_GC_COOLDOWN_MS = BLOB_GC_GRACE_MS;
 export const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
 export const BINARY_PROBE_BYTES = 8192;
 
 const MAX_PENDING_CLOCK_SKEW_MS = 60 * 1000;
+const MAX_GC_CLOCK_SKEW_MS = 60 * 1000;
+const BLOBS_GC_STATE_FILENAME = '.blobs-gc-state.json';
 const TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
 const MAX_TRANSCRIPT_SCAN_BYTES = 4 * 1024 * 1024;
 
@@ -133,6 +136,16 @@ function readJsonFileSafe(filePath) {
   } catch {
     return null;
   }
+}
+
+function isWithinGcCooldown(lastRunMs, nowMs, cooldownMs) {
+  if (!Number.isFinite(lastRunMs) || !Number.isFinite(cooldownMs) || cooldownMs <= 0) {
+    return false;
+  }
+  if (lastRunMs > nowMs + MAX_GC_CLOCK_SKEW_MS) {
+    return false;
+  }
+  return nowMs - lastRunMs < cooldownMs;
 }
 
 function normalizeTurnsFile(raw, repoRoot, branch) {
@@ -719,7 +732,23 @@ export function createTurnStore(dataDir) {
   const blobsRoot = path.resolve(dataDir, 'blobs');
   const pendingRoot = path.join(dataDir, 'pending');
   const stateRoot = path.join(dataDir, 'state');
+  const gcStatePath = path.join(dataDir, BLOBS_GC_STATE_FILENAME);
   const turnsCache = new Map();
+
+  function readGcLastRunMs() {
+    const parsed = readJsonFileSafe(gcStatePath);
+    return typeof parsed?.lastRunMs === 'number' && Number.isFinite(parsed.lastRunMs)
+      ? parsed.lastRunMs
+      : null;
+  }
+
+  function writeGcLastRunMs(nowMs) {
+    try {
+      writeJsonAtomic(gcStatePath, { version: 1, lastRunMs: nowMs });
+    } catch {
+      // best-effort cooldown persistence
+    }
+  }
 
   function getTurnsPath(repoRoot, branch) {
     return path.join(getBranchStateDir(dataDir, repoRoot, branch), 'turns.json');
@@ -808,102 +837,131 @@ export function createTurnStore(dataDir) {
   async function pruneUnreferencedBlobs(opts = {}) {
     const minAgeMs = opts.minAgeMs ?? BLOB_GC_GRACE_MS;
     const nowMs = opts.nowMs ?? Date.now();
+    const cooldownMs = opts.cooldownMs ?? 0;
+    const skipIfLocked = Boolean(opts.skipIfLocked);
     const lockPath = path.join(dataDir, '.blobs-gc.lock');
 
-    return withFileLock(lockPath, async () => {
-      const referenced = new Set();
+    if (cooldownMs > 0 && isWithinGcCooldown(readGcLastRunMs(), nowMs, cooldownMs)) {
+      return { removed: 0, skipped: true };
+    }
 
-      // 1. Scan all pending/*.json (and expire abandoned pending files older than MAX_PENDING_AGE_MS)
-      //    even when blobsRoot does not yet exist.
-      if (fs.existsSync(pendingRoot)) {
-        const pendingCutoffMs = nowMs - MAX_PENDING_AGE_MS;
-        for (const entry of fs.readdirSync(pendingRoot, { withFileTypes: true })) {
-          if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-          const pendingPath = path.join(pendingRoot, entry.name);
-          const pending = readJsonFileSafe(pendingPath);
-          const startedMs =
-            pending && typeof pending.startedAt === 'string' ? Date.parse(pending.startedAt) : NaN;
-          let isStale = false;
-          if (Number.isFinite(startedMs) && startedMs <= nowMs + MAX_PENDING_CLOCK_SKEW_MS) {
-            isStale = nowMs - startedMs >= MAX_PENDING_AGE_MS;
-          } else {
-            try {
-              isStale = fs.statSync(pendingPath).mtimeMs < pendingCutoffMs;
-            } catch {
-              continue;
-            }
+    try {
+      return await withFileLock(
+        lockPath,
+        async () => {
+          if (cooldownMs > 0 && isWithinGcCooldown(readGcLastRunMs(), nowMs, cooldownMs)) {
+            return { removed: 0, skipped: true };
           }
-          if (isStale) {
-            try {
-              fs.unlinkSync(pendingPath);
-            } catch (err) {
-              if (err?.code !== 'ENOENT') {
-                throw err;
+
+          const referenced = new Set();
+
+          // 1. Scan all pending/*.json (and expire abandoned pending files older than MAX_PENDING_AGE_MS)
+          //    even when blobsRoot does not yet exist.
+          if (fs.existsSync(pendingRoot)) {
+            const pendingCutoffMs = nowMs - MAX_PENDING_AGE_MS;
+            for (const entry of fs.readdirSync(pendingRoot, { withFileTypes: true })) {
+              if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+              const pendingPath = path.join(pendingRoot, entry.name);
+              const pending = readJsonFileSafe(pendingPath);
+              const startedMs =
+                pending && typeof pending.startedAt === 'string'
+                  ? Date.parse(pending.startedAt)
+                  : NaN;
+              let isStale = false;
+              if (Number.isFinite(startedMs) && startedMs <= nowMs + MAX_PENDING_CLOCK_SKEW_MS) {
+                isStale = nowMs - startedMs >= MAX_PENDING_AGE_MS;
+              } else {
+                try {
+                  isStale = fs.statSync(pendingPath).mtimeMs < pendingCutoffMs;
+                } catch {
+                  continue;
+                }
               }
-            }
-            continue;
-          }
-          if (!pending || !Array.isArray(pending.repos)) continue;
-          for (const repo of pending.repos) {
-            collectBlobRefsFromOverlays(repo?.beforeState?.overlays, referenced);
-          }
-        }
-      }
-
-      if (!fs.existsSync(blobsRoot)) {
-        return { removed: 0 };
-      }
-
-      // 2. Scan all state/*/*/turns.json
-      if (fs.existsSync(stateRoot)) {
-        for (const repoEntry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
-          if (!repoEntry.isDirectory()) continue;
-          const repoDir = path.join(stateRoot, repoEntry.name);
-          for (const branchEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
-            if (!branchEntry.isDirectory()) continue;
-            const turnsFile = path.join(repoDir, branchEntry.name, 'turns.json');
-            const parsed = readJsonFileSafe(turnsFile);
-            if (!parsed || !Array.isArray(parsed.turns)) continue;
-            for (const turn of parsed.turns) {
-              collectBlobRefsFromOverlays(turn?.beforeState?.overlays, referenced);
-              collectBlobRefsFromOverlays(turn?.afterState?.overlays, referenced);
-            }
-          }
-        }
-      }
-
-      const cutoffMs = nowMs - minAgeMs;
-      let removed = 0;
-
-      for (const prefixEntry of fs.readdirSync(blobsRoot, { withFileTypes: true })) {
-        if (!prefixEntry.isDirectory()) continue;
-        const prefixDir = path.join(blobsRoot, prefixEntry.name);
-        const files = fs.readdirSync(prefixDir, { withFileTypes: true });
-        for (const fileEntry of files) {
-          if (!fileEntry.isFile() || !SHA256_HEX_RE.test(fileEntry.name)) continue;
-          if (referenced.has(fileEntry.name)) continue;
-          const blobPath = path.join(prefixDir, fileEntry.name);
-          let stat;
-          try {
-            stat = fs.statSync(blobPath);
-          } catch {
-            continue;
-          }
-          if (stat.mtimeMs < cutoffMs) {
-            try {
-              fs.unlinkSync(blobPath);
-              removed += 1;
-            } catch (err) {
-              if (err?.code !== 'ENOENT') {
-                throw err;
+              if (isStale) {
+                try {
+                  fs.unlinkSync(pendingPath);
+                } catch (err) {
+                  if (err?.code !== 'ENOENT') {
+                    throw err;
+                  }
+                }
+                continue;
+              }
+              if (!pending || !Array.isArray(pending.repos)) continue;
+              for (const repo of pending.repos) {
+                collectBlobRefsFromOverlays(repo?.beforeState?.overlays, referenced);
               }
             }
           }
-        }
-      }
 
-      return { removed };
-    });
+          if (!fs.existsSync(blobsRoot)) {
+            writeGcLastRunMs(nowMs);
+            return { removed: 0 };
+          }
+
+          // 2. Scan all state/*/*/turns.json
+          if (fs.existsSync(stateRoot)) {
+            for (const repoEntry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
+              if (!repoEntry.isDirectory()) continue;
+              const repoDir = path.join(stateRoot, repoEntry.name);
+              for (const branchEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
+                if (!branchEntry.isDirectory()) continue;
+                const turnsFile = path.join(repoDir, branchEntry.name, 'turns.json');
+                const parsed = readJsonFileSafe(turnsFile);
+                if (!parsed || !Array.isArray(parsed.turns)) continue;
+                for (const turn of parsed.turns) {
+                  collectBlobRefsFromOverlays(turn?.beforeState?.overlays, referenced);
+                  collectBlobRefsFromOverlays(turn?.afterState?.overlays, referenced);
+                }
+              }
+            }
+          }
+
+          const cutoffMs = nowMs - minAgeMs;
+          let removed = 0;
+
+          for (const prefixEntry of fs.readdirSync(blobsRoot, { withFileTypes: true })) {
+            if (!prefixEntry.isDirectory()) continue;
+            const prefixDir = path.join(blobsRoot, prefixEntry.name);
+            const files = fs.readdirSync(prefixDir, { withFileTypes: true });
+            for (const fileEntry of files) {
+              if (!fileEntry.isFile() || !SHA256_HEX_RE.test(fileEntry.name)) continue;
+              if (referenced.has(fileEntry.name)) continue;
+              const blobPath = path.join(prefixDir, fileEntry.name);
+              let stat;
+              try {
+                stat = fs.statSync(blobPath);
+              } catch {
+                continue;
+              }
+              if (stat.mtimeMs < cutoffMs) {
+                try {
+                  fs.unlinkSync(blobPath);
+                  removed += 1;
+                } catch (err) {
+                  if (err?.code !== 'ENOENT') {
+                    throw err;
+                  }
+                }
+              }
+            }
+          }
+
+          writeGcLastRunMs(nowMs);
+          return { removed };
+        },
+        skipIfLocked ? { timeoutMs: 0 } : undefined,
+      );
+    } catch (err) {
+      if (
+        skipIfLocked &&
+        err instanceof Error &&
+        err.message.startsWith('Timed out acquiring file lock:')
+      ) {
+        return { removed: 0, skipped: true };
+      }
+      throw err;
+    }
   }
 
   async function appendTurn(repoRoot, branch, input, opts = {}) {
@@ -954,10 +1012,17 @@ export function createTurnStore(dataDir) {
     });
 
     if (prunedCount > 0) {
-      try {
-        await pruneUnreferencedBlobs({ nowMs });
-      } catch {
-        // best-effort GC
+      const gcCooldownMs = opts.gcCooldownMs ?? BLOB_GC_COOLDOWN_MS;
+      if (!isWithinGcCooldown(readGcLastRunMs(), nowMs, gcCooldownMs)) {
+        try {
+          await pruneUnreferencedBlobs({
+            nowMs,
+            cooldownMs: gcCooldownMs,
+            skipIfLocked: true,
+          });
+        } catch {
+          // best-effort GC
+        }
       }
     }
 
