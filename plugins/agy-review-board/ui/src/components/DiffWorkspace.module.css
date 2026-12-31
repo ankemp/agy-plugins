@@ -516,6 +516,10 @@
   border-bottom: 1px solid var(--ui-border-subtle);
 }
 
+.orphanedSectionHeader .pillWarning {
+  border: 1px solid color-mix(in srgb, var(--ui-warning) 35%, transparent);
+}
+
 .orphanedFileGroup {
   display: flex;
   flex-direction: column;
