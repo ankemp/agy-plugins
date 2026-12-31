@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.2.2 - 2026-12-31
+
+`agy-todo` `v1.2.2` improves hover text contrast for destructive and file-link controls to meet WCAG AA and routes sidecar workspace startup through `sidecarClient` to eliminate a premature empty-state flash.
+
+### Highlights
+
+- **WCAG AA hover contrast**: Blends `.file-name:hover`, `.link-remove-btn:hover`, `.todo-delete-btn:hover`, and `.file-delete-btn:hover` with `--ui-fg` so hover states maintain accessible contrast in both light and dark themes.
+- **Unified workspace startup (`sidecarClient`)**: Routes workspace URI discovery, change events, and conversation metadata lookups through `@agy/sidecar-ui`'s `sidecarClient`, preventing an empty-state flash on startup and enabling `?workspace=` / `?workspaceUri=` query fallbacks in standalone mode.
+
+### Fixes
+
+- **Hover contrast (`sidecars/panel/public/styles.css`)**: Updated `.link-remove-btn:hover`, `.todo-delete-btn:hover`, and `.file-delete-btn:hover` to `color-mix(in srgb, var(--ui-error) 85%, var(--ui-fg))` and `.file-name:hover` to `color-mix(in srgb, var(--ui-primary) 80%, var(--ui-fg))`.
+- **Workspace bridge sequencing (`sidecars/panel/public/app.js`)**: Replaced direct `window.sidecar` startup calls with `initWorkspaces()` backed by `sidecarClient.getWorkspaceUris()`, `sidecarClient.onWorkspaceChange()`, and `sidecarClient.getConversationMetadata()`, falling back cleanly when host workspace calls return empty or reject and deferring `enqueueWorkspaceUris([])` until both host and conversation lookups complete.
+
 ## v1.2.1 - 2026-12-30
 
 `agy-todo` `v1.2.1` fixes keyboard navigation and focus restoration in the board drawer, composer, and file menu, and improves light-mode text contrast.
