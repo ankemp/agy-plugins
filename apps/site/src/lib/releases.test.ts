@@ -98,16 +98,19 @@ describe('initReleasesController', () => {
     expect(countEl.textContent).toBe('Showing 6 of 8 releases');
     expect(toggleBtn.hidden).toBe(false);
     expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(toggleBtn.textContent).toBe('Show all 8 releases');
 
     toggleBtn.click();
     expect(getVisibleIds(root)).toHaveLength(8);
     expect(countEl.textContent).toBe('8 releases');
     expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(toggleBtn.textContent).toBe('Show fewer releases');
 
     toggleBtn.click();
     expect(getVisibleIds(root)).toHaveLength(6);
     expect(countEl.textContent).toBe('Showing 6 of 8 releases');
     expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(toggleBtn.textContent).toBe('Show all 8 releases');
 
     cleanup();
   });

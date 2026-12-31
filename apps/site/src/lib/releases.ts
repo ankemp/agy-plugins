@@ -115,7 +115,9 @@ export function initReleasesController(root: ParentNode, doc: Document): () => v
       const hasOverflow = matchingCount > INITIAL_VISIBLE_RELEASES;
       toggleBtn.hidden = !hasOverflow;
       toggleBtn.setAttribute('aria-expanded', String(expanded));
-      toggleBtn.textContent = expanded ? 'Show fewer releases' : 'Show all releases';
+      toggleBtn.textContent = expanded
+        ? 'Show fewer releases'
+        : `Show all ${matchingCount} releases`;
     }
   };
 
