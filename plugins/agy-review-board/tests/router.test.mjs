@@ -7857,4 +7857,248 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
       await new Promise((resolve) => srv.close(resolve));
     }
   });
+
+  test('buildContextFilesSummary bounds probe concurrency to 8, coalesces concurrent snapshot builds, and preserves payloads/ETags', async () => {
+    const ctxDataDir = makeTempDir('agy-router-ctx-probe-data-');
+    const ctxRepoDir = makeTempDir('agy-router-ctx-probe-repo-');
+    tmpRoots.push(ctxDataDir, ctxRepoDir);
+    const realCtxRepo = fs.realpathSync(ctxRepoDir);
+
+    runGitSync(realCtxRepo, ['init', '-b', 'main']);
+
+    // Create 20 outside-diff files on main: 15 text (>8 KiB), 1 binary, 1 NUL-past-8 KiB,
+    // 1 >1 MiB, 1 empty, 1 symlink — plus 1 missing file referenced by a comment.
+    const extraPaths = [];
+    for (let i = 0; i < 15; i += 1) {
+      const rel = `extra-${String(i).padStart(2, '0')}.txt`;
+      fs.writeFileSync(path.join(realCtxRepo, rel), `line ${i}\n`.repeat(2000), 'utf8');
+      extraPaths.push(rel);
+    }
+    const binBuf = Buffer.alloc(16 * 1024, 0x41);
+    binBuf[64] = 0x00;
+    fs.writeFileSync(path.join(realCtxRepo, 'extra-bin.dat'), binBuf);
+    extraPaths.push('extra-bin.dat');
+
+    const nulLateBuf = Buffer.alloc(16 * 1024, 0x42);
+    nulLateBuf[8192] = 0x00;
+    fs.writeFileSync(path.join(realCtxRepo, 'extra-nul-late.txt'), nulLateBuf);
+    extraPaths.push('extra-nul-late.txt');
+
+    fs.writeFileSync(
+      path.join(realCtxRepo, 'extra-oversized.txt'),
+      Buffer.alloc(1024 * 1024 + 32, 0x63),
+    );
+    extraPaths.push('extra-oversized.txt');
+
+    fs.writeFileSync(path.join(realCtxRepo, 'extra-empty.txt'), Buffer.alloc(0));
+    extraPaths.push('extra-empty.txt');
+
+    fs.symlinkSync('extra-00.txt', path.join(realCtxRepo, 'extra-link.txt'));
+    extraPaths.push('extra-link.txt');
+
+    runGitSync(realCtxRepo, ['add', '.']);
+    runGitSync(realCtxRepo, ['commit', '-m', 'chore: base outside-diff files']);
+
+    runGitSync(realCtxRepo, ['checkout', '-b', 'feat/review']);
+    fs.writeFileSync(path.join(realCtxRepo, 'diff-file.txt'), 'changed on branch\n', 'utf8');
+    runGitSync(realCtxRepo, ['add', 'diff-file.txt']);
+    runGitSync(realCtxRepo, ['commit', '-m', 'feat: branch change']);
+
+    extraPaths.push('extra-missing.txt');
+
+    const ctxState = createStateStore(ctxDataDir);
+    const { repoHash, branchSlug } = env.normalizeRepoKey(realCtxRepo, 'feat/review');
+    const stateFile = path.join(ctxDataDir, 'state', repoHash, branchSlug, 'branch-state.json');
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        comments: extraPaths.map((filePath, idx) => ({
+          id: `ctx-c-${idx}`,
+          filePath,
+          lineNumber: 1,
+          side: 'additions',
+          body: `Note on ${filePath}`,
+          status: 'unresolved',
+          author: 'human',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        })),
+        rounds: [],
+        viewed: {},
+        provenance: {},
+      }),
+      'utf8',
+    );
+
+    // Part A: Measure bounded concurrency and coalescing across 3 concurrent POST /api/review/snapshot calls.
+    let activeProbes = 0;
+    let maxConcurrentProbes = 0;
+    let totalProbeCalls = 0;
+    let readFileBlobCalls = 0;
+    let firstProbeEntered = null;
+    const firstProbeReady = new Promise((resolve) => {
+      firstProbeEntered = resolve;
+    });
+    let releaseFirstBatch = null;
+    const firstBatchGate = new Promise((resolve) => {
+      releaseFirstBatch = resolve;
+    });
+    let gated = true;
+
+    const trackedGit = {
+      ...git,
+      async probeWorkingTreeFile(repoRoot, relPath, opts) {
+        totalProbeCalls += 1;
+        activeProbes += 1;
+        if (activeProbes > maxConcurrentProbes) {
+          maxConcurrentProbes = activeProbes;
+        }
+        if (totalProbeCalls === 1 && firstProbeEntered) {
+          firstProbeEntered();
+        }
+        try {
+          if (gated) {
+            await firstBatchGate;
+          }
+          await new Promise((r) => setTimeout(r, 5));
+          return await git.probeWorkingTreeFile(repoRoot, relPath, opts);
+        } finally {
+          activeProbes -= 1;
+        }
+      },
+      async readFileBlob(...args) {
+        readFileBlobCalls += 1;
+        return git.readFileBlob(...args);
+      },
+    };
+
+    const probeRouter = createReviewRouter({
+      env,
+      git: trackedGit,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: ctxState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: ctxDataDir,
+    });
+    const probeSrv = await createStandaloneServer({
+      router: probeRouter,
+      uiToken: UI_TOKEN,
+      port: 0,
+    });
+    const probeUrl = `http://127.0.0.1:${probeSrv.address().port}`;
+
+    let probeSnapJson;
+    try {
+      await postJson(
+        probeUrl,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realCtxRepo}`] },
+        UI_TOKEN,
+      );
+
+      // Launch 3 concurrent snapshot requests.
+      const p1 = postJson(
+        probeUrl,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realCtxRepo },
+        UI_TOKEN,
+      );
+      const p2 = postJson(
+        probeUrl,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realCtxRepo },
+        UI_TOKEN,
+      );
+      const p3 = postJson(
+        probeUrl,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realCtxRepo },
+        UI_TOKEN,
+      );
+
+      await firstProbeReady;
+      // Allow all 3 callers to reach coalesceInFlight for contextFiles before releasing.
+      await new Promise((r) => setTimeout(r, 30));
+      gated = false;
+      releaseFirstBatch();
+
+      const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+      assert.equal(r1.status, 200);
+      assert.equal(r2.status, 200);
+      assert.equal(r3.status, 200);
+      assert.equal(r1.json.etag, r2.json.etag);
+      assert.equal(r2.json.etag, r3.json.etag);
+      assert.deepEqual(r1.json.contextFiles, r2.json.contextFiles);
+      assert.deepEqual(r2.json.contextFiles, r3.json.contextFiles);
+
+      assert.equal(
+        readFileBlobCalls,
+        0,
+        'snapshot contextFiles must use probeWorkingTreeFile instead of readFileBlob',
+      );
+      assert.equal(
+        totalProbeCalls,
+        extraPaths.length,
+        `3 concurrent snapshot calls must coalesce to 1 probe per file (expected ${extraPaths.length}, got ${totalProbeCalls})`,
+      );
+      assert.ok(
+        maxConcurrentProbes <= 8,
+        `expected max concurrent probes <= 8, got ${maxConcurrentProbes}`,
+      );
+      assert.ok(
+        maxConcurrentProbes > 1,
+        `expected concurrent probing (> 1), got ${maxConcurrentProbes}`,
+      );
+
+      probeSnapJson = r1.json;
+    } finally {
+      probeRouter.close();
+      await new Promise((resolve) => probeSrv.close(resolve));
+    }
+
+    // Part B: Verify identical contextFiles payload and ETag when falling back to readFileBlob-only mock.
+    const fallbackGit = { ...git };
+    delete fallbackGit.probeWorkingTreeFile;
+
+    const fallbackRouter = createReviewRouter({
+      env,
+      git: fallbackGit,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: ctxState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: ctxDataDir,
+    });
+    const fallbackSrv = await createStandaloneServer({
+      router: fallbackRouter,
+      uiToken: UI_TOKEN,
+      port: 0,
+    });
+    const fallbackUrl = `http://127.0.0.1:${fallbackSrv.address().port}`;
+
+    try {
+      await postJson(
+        fallbackUrl,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realCtxRepo}`] },
+        UI_TOKEN,
+      );
+      const fallbackRes = await postJson(
+        fallbackUrl,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realCtxRepo },
+        UI_TOKEN,
+      );
+      assert.equal(fallbackRes.status, 200);
+      assert.deepEqual(probeSnapJson.contextFiles, fallbackRes.json.contextFiles);
+      assert.equal(probeSnapJson.etag, fallbackRes.json.etag);
+    } finally {
+      fallbackRouter.close();
+      await new Promise((resolve) => fallbackSrv.close(resolve));
+    }
+  });
 });

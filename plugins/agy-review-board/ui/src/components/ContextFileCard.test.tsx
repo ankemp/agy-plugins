@@ -738,4 +738,122 @@ describe('ContextFileCard & CommentThread/CommentItem triage', () => {
     expect(lastFileProps?.file).not.toBeNull();
     expect('cacheKey' in (lastFileProps?.file ?? {})).toBe(false);
   });
+
+  it('defers loading to registerObserveNode when provided, fetches immediately when isActive, and unregisters when collapsed or loaded', async () => {
+    const onRequestLoad = vi.fn();
+    const registerObserveNode = vi.fn();
+    const summary = makeSummary();
+    const baseProps = {
+      domId: 'ctx-lazy',
+      summary,
+      onRequestLoad,
+      registerObserveNode,
+      theme: 'light' as const,
+      comments: [],
+      fileReplies: [],
+      canComment: true,
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(
+        <ContextFileCard {...baseProps} loadState={{ status: 'idle' }} isActive={false} />,
+      );
+    });
+
+    // Must NOT eagerly fetch on mount when registerObserveNode is provided
+    expect(onRequestLoad).not.toHaveBeenCalled();
+    expect(registerObserveNode).toHaveBeenCalledWith(
+      'context:src/billing-worker.ts',
+      expect.any(HTMLElement),
+      'context',
+    );
+
+    // Collapsing unregisters from observer
+    registerObserveNode.mockClear();
+    const toggleBtn = container.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')!;
+    await act(async () => {
+      toggleBtn.click();
+    });
+    expect(registerObserveNode).toHaveBeenCalledWith('context:src/billing-worker.ts', null);
+
+    // Activating expands and immediately requests load
+    await act(async () => {
+      root.render(
+        <ContextFileCard {...baseProps} loadState={{ status: 'idle' }} isActive={true} />,
+      );
+    });
+    expect(onRequestLoad).toHaveBeenCalledTimes(1);
+    expect(onRequestLoad).toHaveBeenCalledWith('src/billing-worker.ts');
+    expect(container.querySelector('button[aria-expanded="true"]')).not.toBeNull();
+  });
+
+  it('uses scoped fileReplies prop and avoids unnecessary re-renders via React.memo', async () => {
+    const parent = makeComment({ id: 'c-1', lineNumber: 2, body: 'Check retry' });
+    const reply = makeComment({
+      id: 'r-1',
+      parentId: 'c-1',
+      author: 'agent',
+      body: 'Reply for billing-worker',
+    });
+    const loadState: ContextFileLoadState = {
+      status: 'loaded',
+      data: {
+        path: 'src/billing-worker.ts',
+        contents: SAMPLE_FILE_CONTENTS,
+        sizeBytes: SAMPLE_FILE_CONTENTS.length,
+        isBinary: false,
+        truncated: false,
+        missing: false,
+      },
+    };
+    const stableHandlers = {
+      onRequestLoad: vi.fn(),
+      registerObserveNode: vi.fn(),
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(
+        <ContextFileCard
+          domId="ctx-memo"
+          summary={makeSummary()}
+          loadState={loadState}
+          theme="light"
+          comments={[parent]}
+          fileReplies={[reply]}
+          canComment
+          isActive={false}
+          {...stableHandlers}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Reply for billing-worker');
+    const firstFileObj = lastFileProps?.file;
+
+    // Re-render with fresh wrapper objects but shallow-equal summary/comments/fileReplies -> memo skips re-render
+    lastFileProps = null;
+    await act(async () => {
+      root.render(
+        <ContextFileCard
+          domId="ctx-memo"
+          summary={makeSummary()}
+          loadState={{ ...loadState }}
+          theme="light"
+          comments={[{ ...parent }]}
+          fileReplies={[{ ...reply }]}
+          canComment
+          isActive={false}
+          {...stableHandlers}
+        />,
+      );
+    });
+    expect(lastFileProps).toBeNull();
+    expect(firstFileObj).toBeDefined();
+  });
 });

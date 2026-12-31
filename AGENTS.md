@@ -64,6 +64,11 @@ Run checks through root `pnpm` scripts so builds, tests, and validators run in a
   AGY_SKIP_CLI_VALIDATE=1 pnpm run check:ci
   ```
   CI runs `pnpm lint`, `pnpm format:check`, and `AGY_SKIP_CLI_VALIDATE=1 pnpm run check:ci` on both `main` pushes and pull requests (`verify` runs on `ubuntu-latest` and `macos-latest`, with lint and format checks scoped to Linux).
+- **Single-plugin verification (including transitive `@agy/*` dependencies):**
+  ```bash
+  pnpm --filter "<plugin>..." --if-present run <script>
+  ```
+  Use the trailing `...` dependency selector when running `typecheck`, `build`, `test`, or `validate` for a single plugin (matching `.github/workflows/release.yml` and `scripts/release-plugin.mjs`; prefix with `AGY_SKIP_CLI_VALIDATE=1` when `agy` CLI is unavailable).
 
 ---
 
