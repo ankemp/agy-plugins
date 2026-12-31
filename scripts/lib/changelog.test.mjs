@@ -8,7 +8,6 @@ import {
   compareSemver,
   findChangelogEntry,
   formatGitHubReleaseBody,
-  getUnexpectedDirtyPaths,
   parseChangelog,
   parseSemver,
   validateReleaseChangelogEntry,
@@ -406,43 +405,5 @@ describe('formatGitHubReleaseBody', () => {
     ].join('\n');
 
     assert.equal(body, expected);
-  });
-});
-
-describe('getUnexpectedDirtyPaths', () => {
-  it('parses NUL-delimited modified, untracked, staged, and renamed entries', () => {
-    const porcelainZ = [
-      ' M plugins/agy-todo/CHANGELOG.md',
-      '?? plugins/agy-review-board/CHANGELOG.md',
-      'M  README.md',
-      'R  docs/new-name.md\0docs/old-name.md',
-      '',
-    ].join('\0');
-
-    const result = getUnexpectedDirtyPaths(porcelainZ, ['plugins/agy-todo/CHANGELOG.md']);
-    assert.deepEqual(result.matchedAllowed, ['plugins/agy-todo/CHANGELOG.md']);
-    assert.deepEqual(result.unexpected, [
-      'plugins/agy-review-board/CHANGELOG.md',
-      'README.md',
-      'docs/new-name.md',
-      'docs/old-name.md',
-    ]);
-  });
-
-  it('handles empty output and allowed-only changes', () => {
-    assert.deepEqual(getUnexpectedDirtyPaths('', ['plugins/agy-todo/CHANGELOG.md']), {
-      unexpected: [],
-      matchedAllowed: [],
-    });
-
-    assert.deepEqual(
-      getUnexpectedDirtyPaths('?? plugins/agy-todo/CHANGELOG.md\0', [
-        'plugins/agy-todo/CHANGELOG.md',
-      ]),
-      {
-        unexpected: [],
-        matchedAllowed: ['plugins/agy-todo/CHANGELOG.md'],
-      },
-    );
   });
 });

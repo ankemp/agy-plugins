@@ -32,7 +32,7 @@ If a plugin name is omitted with a bare `<version>`, or `<version>` contains a p
    git diff --name-only "${PREV_TAG}..HEAD"
    ```
    `pnpm --filter "...[${PREV_TAG}]"` propagates changes from shared `packages/*` `workspace:*` dependencies to consuming plugins while ignoring unrelated root files (`marketplace.json`, `.github/`). Inspect `git diff --name-only "${PREV_TAG}..HEAD"` to confirm real plugin or shared-package changes before proposing a bump.
-5. Present a concise release table (`plugin`, `PREV_TAG`, `current -> target`, `tag`, one-line rationale) and confirm with the user before executing any write. (In single-plugin mode where both `<plugin>` and an exact semver were supplied and the plugin is affected, confirm only if unaffected or if a bump keyword needs review; you can preview with `pnpm --filter "${PLUGIN}" release -- --version="${VERSION}" --dry-run`.)
+5. Present a concise release table (`plugin`, `PREV_TAG`, `current -> target`, `tag`, one-line rationale) and confirm with the user before executing any write. (In single-plugin mode where both `<plugin>` and an exact semver were supplied and the plugin is affected, confirm only if unaffected or if a bump keyword needs review.)
 
 _Completion criterion_: `main` is clean and synced with `origin/main`, `gh` auth is verified, and every target `(plugin, current -> target, TAG, PREV_TAG)` is confirmed.
 
@@ -52,9 +52,10 @@ _Completion criterion_: `plugins/${PLUGIN}/CHANGELOG.md` contains a verified `##
 
 ## 3. Run the Plugin `release` Script
 
-Execute the plugin's `release` script:
+Execute the plugin's `release` script (preview first with `--dry-run` once `plugins/${PLUGIN}/CHANGELOG.md` has the target version entry):
 
 ```bash
+pnpm --filter "${PLUGIN}" release -- --version="${VERSION}" --dry-run
 pnpm --filter "${PLUGIN}" release -- --version="${VERSION}"
 ```
 
@@ -85,7 +86,7 @@ gh release view "${TAG}" \
 
 Locate the run where `event == "push"` and `headBranch == "${TAG}"`.
 
-For **repairing or backfilling an already-published GitHub Release** (never for normal new releases), keep `plugins/${PLUGIN}/CHANGELOG.md` in sync and update the release body in place via `--notes-file`:
+For **repairing or backfilling an already-published per-plugin GitHub Release** (`<plugin>-v<VERSION>`, never for normal new releases), keep `plugins/${PLUGIN}/CHANGELOG.md` in sync and update the release body in place via `--notes-file`:
 
 ```bash
 NOTES_FILE=$(mktemp /tmp/release-notes-XXXXXX.md)
@@ -93,6 +94,8 @@ node scripts/extract-release-notes.mjs --plugin "${PLUGIN}" --version "${VERSION
 gh release edit "${TAG}" --title "${TAG}" --notes-file "$NOTES_FILE"
 rm -f "$NOTES_FILE"
 ```
+
+Aggregate `v<VERSION>` release backfills do not use `scripts/extract-release-notes.mjs`; update those with a manually authored `--notes-file` passed to `gh release edit "${TAG}" --notes-file "$NOTES_FILE"`.
 
 _Completion criterion_: The `Release` workflow run for `${TAG}` concludes `success`, and `gh release view` confirms the full unmangled Markdown body plus `${PLUGIN}-v${VERSION}.zip`, `SHA256SUMS.txt`, `marketplace.json`, and `manifest.json`.
 

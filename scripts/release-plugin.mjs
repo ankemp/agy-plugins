@@ -2,13 +2,13 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { discoverPlugins } from '../packages/plugin-build/src/discover.mjs';
-import { getUnexpectedDirtyPaths, validateReleaseChangelogEntry } from './lib/changelog.mjs';
+import { compareSemver, parseSemver, validateReleaseChangelogEntry } from './lib/changelog.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const pluginsDir = path.join(repoRoot, 'plugins');
 
-const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const BUMP_KEYWORDS = new Set(['patch', 'minor', 'major']);
 
 function fail(message) {
@@ -22,37 +22,13 @@ function usage() {
   node scripts/release-plugin.mjs <plugin> --version=<X.Y.Z|patch|minor|major> [--dry-run] [--no-push] [--allow-dirty]`);
 }
 
-function parseSemver(raw) {
-  const m = SEMVER_RE.exec(raw);
-  if (!m) return null;
-  return {
-    major: Number(m[1]),
-    minor: Number(m[2]),
-    patch: Number(m[3]),
-    pre: m[4] || null,
-  };
-}
-
-function compareSemver(a, b) {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) fail(`Invalid semver comparison: "${a}" vs "${b}"`);
-  for (const key of ['major', 'minor', 'patch']) {
-    if (pa[key] !== pb[key]) return pa[key] - pb[key];
-  }
-  if (pa.pre === pb.pre) return 0;
-  if (pa.pre === null) return 1;
-  if (pb.pre === null) return -1;
-  return pa.pre.localeCompare(pb.pre);
-}
-
-function resolveNextVersion(currentVersion, requested) {
+export function resolveNextVersion(currentVersion, requested) {
   const cur = parseSemver(currentVersion);
-  if (!cur) fail(`Current plugin.json version "${currentVersion}" is not valid semver.`);
+  if (!cur) throw new Error(`Current plugin.json version "${currentVersion}" is not valid semver.`);
 
   if (BUMP_KEYWORDS.has(requested)) {
     if (cur.pre) {
-      fail(
+      throw new Error(
         `Cannot apply "${requested}" bump to prerelease version "${currentVersion}"; pass an explicit semver.`,
       );
     }
@@ -63,14 +39,57 @@ function resolveNextVersion(currentVersion, requested) {
 
   const normalized = requested.replace(/^v/, '');
   if (!parseSemver(normalized)) {
-    fail(`Invalid --version "${requested}". Use X.Y.Z (e.g. 1.0.1) or patch|minor|major.`);
+    throw new Error(
+      `Invalid --version "${requested}". Use X.Y.Z (e.g. 1.0.1) or patch|minor|major.`,
+    );
   }
   if (compareSemver(normalized, currentVersion) <= 0) {
-    fail(
+    throw new Error(
       `Target version "${normalized}" must be strictly greater than current version "${currentVersion}".`,
     );
   }
   return normalized;
+}
+
+function normalizeRelPath(rawPath) {
+  return rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+export function getUnexpectedDirtyPaths(porcelainZOutput, allowedRelPaths = []) {
+  const allowedSet = new Set(allowedRelPaths.map(normalizeRelPath));
+  const matchedSet = new Set();
+  const unexpectedSet = new Set();
+
+  const record = (rawPath, forceUnexpected = false) => {
+    const normalized = normalizeRelPath(rawPath);
+    if (!normalized) return;
+    if (!forceUnexpected && allowedSet.has(normalized)) {
+      matchedSet.add(normalized);
+    } else {
+      unexpectedSet.add(normalized);
+    }
+  };
+
+  const tokens = porcelainZOutput.split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token) continue;
+    const status = token.slice(0, 2);
+    const isUnmerged = status.includes('U') || status === 'AA' || status === 'DD';
+    const filePath = token.slice(3);
+    record(filePath, isUnmerged);
+    if (status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C') {
+      i += 1;
+      if (i < tokens.length && tokens[i]) {
+        record(tokens[i], isUnmerged);
+      }
+    }
+  }
+
+  return {
+    unexpected: [...unexpectedSet],
+    matchedAllowed: [...matchedSet],
+  };
 }
 
 function runCapture(cmd, args, cwd = repoRoot) {
@@ -228,7 +247,12 @@ function main() {
   const pluginManifestPath = path.join(pluginDir, 'plugin.json');
   const currentManifest = JSON.parse(fs.readFileSync(pluginManifestPath, 'utf8'));
   const currentVersion = currentManifest.version;
-  const nextVersion = resolveNextVersion(currentVersion, opts.version);
+  let nextVersion;
+  try {
+    nextVersion = resolveNextVersion(currentVersion, opts.version);
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+  }
   const tag = `${opts.plugin}-v${nextVersion}`;
   const versionJsonFiles = collectVersionFiles(pluginDir);
   const readmePath = path.join(repoRoot, 'README.md');
@@ -341,6 +365,12 @@ function main() {
   console.log(`\nReleased ${opts.plugin} v${nextVersion} (commit ${sha}, tag ${tag}).`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
-  main();
+if (process.argv[1]) {
+  try {
+    if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+      main();
+    }
+  } catch {
+    // Not a resolvable file path when imported dynamically.
+  }
 }

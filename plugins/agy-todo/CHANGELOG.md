@@ -17,10 +17,6 @@
 - **Light-mode contrast**: Blends `.live.stale` (`80% --ui-warning`), `.link-anchor:hover` (`80% --ui-primary`), and `.notes-editor .cm-md-link` (`85% --ui-primary`) with `--ui-fg` for WCAG AA text contrast.
 - **Clipboard helper**: `copyTextToClipboard()` delegates directly to shared `sidecarUi.copyTextSafe()` and removes the duplicate inline clipboard fallback.
 
-### Upgrade Notes
-
-- Internal dead code (`resolveEditorInvocation` in `sidecars/panel/editor.mjs`) was removed. This does not affect normal plugin usage.
-
 ## v1.2.0 - 2026-12-29
 
 `agy-todo` `v1.2.0` hardens the standalone sidecar server with token/CSRF protections, optimizes 500-card Kanban rendering and backend I/O, improves keyboard focus and WCAG 2.1 AA accessibility, and adds resilient error recovery and visibility-aware polling.
