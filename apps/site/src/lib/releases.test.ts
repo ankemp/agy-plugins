@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   INITIAL_VISIBLE_RELEASES,
   formatReleaseDate,
@@ -261,5 +261,65 @@ describe('initReleasesController', () => {
     window.history.replaceState(null, '', '/#release-agy-todo-v1-0-0');
     window.dispatchEvent(new HashChangeEvent('hashchange'));
     expect((document.getElementById('release-agy-todo-v1-0-0') as HTMLElement).hidden).toBe(true);
+  });
+
+  it('scrolls a newly revealed capped entry into view on hashchange', () => {
+    const root = buildReleasesDom();
+    const target = document.getElementById('release-agy-todo-v1-0-0') as HTMLElement;
+    const scrollIntoView = vi.fn();
+    target.scrollIntoView = scrollIntoView;
+
+    const cleanup = initReleasesController(root, document);
+
+    expect(target.hidden).toBe(true);
+    window.history.replaceState(null, '', '/#release-agy-todo-v1-0-0');
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+
+    expect(target.hidden).toBe(false);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'auto' });
+
+    cleanup();
+  });
+
+  it('scrolls a newly revealed filtered-out entry into view on hashchange', () => {
+    const root = buildReleasesDom();
+    const target = document.getElementById('release-agy-review-board-v0-6-0') as HTMLElement;
+    const scrollIntoView = vi.fn();
+    target.scrollIntoView = scrollIntoView;
+
+    const cleanup = initReleasesController(root, document);
+
+    const todoFilter = root.querySelector<HTMLButtonElement>(
+      '[data-release-filter="agy-todo"]',
+    ) as HTMLButtonElement;
+    todoFilter.click();
+    expect(target.hidden).toBe(true);
+
+    window.history.replaceState(null, '', '/#release-agy-review-board-v0-6-0');
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+
+    expect(target.hidden).toBe(false);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'auto' });
+
+    cleanup();
+  });
+
+  it('does not call scrollIntoView on hashchange for an already-visible entry', () => {
+    const root = buildReleasesDom();
+    const target = document.getElementById('release-agy-review-board-v0-6-0') as HTMLElement;
+    const scrollIntoView = vi.fn();
+    target.scrollIntoView = scrollIntoView;
+
+    const cleanup = initReleasesController(root, document);
+
+    expect(target.hidden).toBe(false);
+    window.history.replaceState(null, '', '/#release-agy-review-board-v0-6-0');
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+
+    expect(scrollIntoView).not.toHaveBeenCalled();
+
+    cleanup();
   });
 });

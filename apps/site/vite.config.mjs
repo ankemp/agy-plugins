@@ -9,9 +9,54 @@ const __dirname = import.meta.dirname;
 const repoRoot = path.resolve(__dirname, '../..');
 
 const VIRTUAL_MODULE_ID = 'virtual:agy-catalog';
-const RESOLVED_VIRTUAL_MODULE_ID = `\0${VIRTUAL_MODULE_ID}`;
 const RELEASES_VIRTUAL_MODULE_ID = 'virtual:agy-releases';
-const RESOLVED_RELEASES_VIRTUAL_MODULE_ID = `\0${RELEASES_VIRTUAL_MODULE_ID}`;
+
+function createVirtualWatchPlugin({ name, virtualId, collectWatchPaths, loadModule }) {
+  const resolvedId = `\0${virtualId}`;
+  const watchSet = new Set();
+
+  return {
+    name,
+    resolveId(id) {
+      if (id === virtualId) {
+        return resolvedId;
+      }
+      return undefined;
+    },
+    load(id) {
+      if (id !== resolvedId) {
+        return undefined;
+      }
+      for (const watchPath of collectWatchPaths(repoRoot)) {
+        watchSet.add(watchPath);
+        this.addWatchFile(watchPath);
+      }
+      return loadModule();
+    },
+    configureServer(server) {
+      for (const watchPath of collectWatchPaths(repoRoot)) {
+        watchSet.add(watchPath);
+        server.watcher.add(watchPath);
+      }
+
+      const handleChange = (filePath) => {
+        const normalized = path.resolve(filePath);
+        if (!watchSet.has(normalized)) {
+          return;
+        }
+        const mod = server.moduleGraph.getModuleById(resolvedId);
+        if (mod) {
+          server.moduleGraph.invalidateModule(mod);
+        }
+        server.ws.send({ type: 'full-reload' });
+      };
+
+      server.watcher.on('change', handleChange);
+      server.watcher.on('add', handleChange);
+      server.watcher.on('unlink', handleChange);
+    },
+  };
+}
 
 function collectCatalogWatchPaths(rootDir) {
   const paths = [path.join(rootDir, 'marketplace.json')];
@@ -48,25 +93,12 @@ function collectCatalogWatchPaths(rootDir) {
 }
 
 function agyCatalogPlugin() {
-  const watchSet = new Set();
-
-  return {
+  return createVirtualWatchPlugin({
     name: 'agy-catalog-plugin',
-    resolveId(id) {
-      if (id === VIRTUAL_MODULE_ID) {
-        return RESOLVED_VIRTUAL_MODULE_ID;
-      }
-      return undefined;
-    },
-    load(id) {
-      if (id !== RESOLVED_VIRTUAL_MODULE_ID) {
-        return undefined;
-      }
+    virtualId: VIRTUAL_MODULE_ID,
+    collectWatchPaths: collectCatalogWatchPaths,
+    loadModule() {
       const catalog = loadCatalog(repoRoot);
-      for (const watchPath of collectCatalogWatchPaths(repoRoot)) {
-        watchSet.add(watchPath);
-        this.addWatchFile(watchPath);
-      }
       const imports = [];
       const serializedPlugins = catalog.plugins.map((plugin, index) => {
         const ident = `logo_${index}`;
@@ -80,30 +112,7 @@ function agyCatalogPlugin() {
         `export default Object.assign(${JSON.stringify(catalogMeta)}, { plugins: [${serializedPlugins.join(', ')}] });`,
       ].join('\n');
     },
-    configureServer(server) {
-      const initialPaths = collectCatalogWatchPaths(repoRoot);
-      for (const watchPath of initialPaths) {
-        watchSet.add(watchPath);
-        server.watcher.add(watchPath);
-      }
-
-      const handleCatalogChange = (filePath) => {
-        const normalized = path.resolve(filePath);
-        if (!watchSet.has(normalized)) {
-          return;
-        }
-        const mod = server.moduleGraph.getModuleById(RESOLVED_VIRTUAL_MODULE_ID);
-        if (mod) {
-          server.moduleGraph.invalidateModule(mod);
-        }
-        server.ws.send({ type: 'full-reload' });
-      };
-
-      server.watcher.on('change', handleCatalogChange);
-      server.watcher.on('add', handleCatalogChange);
-      server.watcher.on('unlink', handleCatalogChange);
-    },
-  };
+  });
 }
 
 function collectReleaseWatchPaths(rootDir) {
@@ -120,51 +129,15 @@ function collectReleaseWatchPaths(rootDir) {
 }
 
 function agyReleasesPlugin() {
-  const watchSet = new Set();
-
-  return {
+  return createVirtualWatchPlugin({
     name: 'agy-releases-plugin',
-    resolveId(id) {
-      if (id === RELEASES_VIRTUAL_MODULE_ID) {
-        return RESOLVED_RELEASES_VIRTUAL_MODULE_ID;
-      }
-      return undefined;
-    },
-    load(id) {
-      if (id !== RESOLVED_RELEASES_VIRTUAL_MODULE_ID) {
-        return undefined;
-      }
+    virtualId: RELEASES_VIRTUAL_MODULE_ID,
+    collectWatchPaths: collectReleaseWatchPaths,
+    loadModule() {
       const releases = loadReleases(repoRoot);
-      for (const watchPath of collectReleaseWatchPaths(repoRoot)) {
-        watchSet.add(watchPath);
-        this.addWatchFile(watchPath);
-      }
       return `export default ${JSON.stringify(releases)};`;
     },
-    configureServer(server) {
-      const initialPaths = collectReleaseWatchPaths(repoRoot);
-      for (const watchPath of initialPaths) {
-        watchSet.add(watchPath);
-        server.watcher.add(watchPath);
-      }
-
-      const handleReleaseChange = (filePath) => {
-        const normalized = path.resolve(filePath);
-        if (!watchSet.has(normalized)) {
-          return;
-        }
-        const mod = server.moduleGraph.getModuleById(RESOLVED_RELEASES_VIRTUAL_MODULE_ID);
-        if (mod) {
-          server.moduleGraph.invalidateModule(mod);
-        }
-        server.ws.send({ type: 'full-reload' });
-      };
-
-      server.watcher.on('change', handleReleaseChange);
-      server.watcher.on('add', handleReleaseChange);
-      server.watcher.on('unlink', handleReleaseChange);
-    },
-  };
+  });
 }
 
 export default defineConfig({

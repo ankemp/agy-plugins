@@ -65,4 +65,31 @@ describe('renderInlineMarkdown', () => {
     const input = 'Prefix \u0000CODE_0\u0000 and `real`';
     expect(renderInlineMarkdown(input)).toBe('Prefix CODE_0 and <code>real</code>');
   });
+
+  it('preserves bold markers in link URLs without injecting strong tags into href', () => {
+    expect(renderInlineMarkdown('[docs](https://example.com/**a**)')).toBe(
+      '<a class="inline-link" href="https://example.com/**a**" target="_blank" rel="noopener noreferrer">docs</a>',
+    );
+  });
+
+  it('does not inject code tags into link href', () => {
+    const output = renderInlineMarkdown('[docs](https://example.com/`a`)');
+    expect(output).not.toMatch(/href="[^"]*<code>/);
+  });
+
+  it('does not emit misnested strong tags across adjacent links', () => {
+    const output = renderInlineMarkdown(
+      '[**a](https://example.com/1) [b**](https://example.com/2)',
+    );
+    expect(output).not.toMatch(/<strong>[^<]*<\/a>/);
+    expect(output).toBe(
+      '<a class="inline-link" href="https://example.com/1" target="_blank" rel="noopener noreferrer">**a</a> <a class="inline-link" href="https://example.com/2" target="_blank" rel="noopener noreferrer">b**</a>',
+    );
+  });
+
+  it('renders bold and inline code inside link labels with a clean href', () => {
+    expect(renderInlineMarkdown('[**bold** and `code`](https://example.com/docs)')).toBe(
+      '<a class="inline-link" href="https://example.com/docs" target="_blank" rel="noopener noreferrer"><strong>bold</strong> and <code>code</code></a>',
+    );
+  });
 });

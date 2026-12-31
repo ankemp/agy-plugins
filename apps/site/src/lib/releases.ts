@@ -121,15 +121,15 @@ export function initReleasesController(root: ParentNode, doc: Document): () => v
     }
   };
 
-  const revealByHash = (rawHash: string): boolean => {
+  const revealByHash = (rawHash: string): HTMLElement | null => {
     const id = decodeHashId(rawHash);
     if (!id?.startsWith('release-')) {
-      return false;
+      return null;
     }
 
     const target = doc.getElementById(id);
     if (!target || !entrySet.has(target)) {
-      return false;
+      return null;
     }
 
     const entryIndex = entries.indexOf(target);
@@ -149,7 +149,7 @@ export function initReleasesController(root: ParentNode, doc: Document): () => v
       applyState();
     }
 
-    return changed;
+    return changed ? target : null;
   };
 
   const handleRootClick = (event: Event): void => {
@@ -195,8 +195,12 @@ export function initReleasesController(root: ParentNode, doc: Document): () => v
 
   const win = doc.defaultView;
   const handleHashChange = (): void => {
-    if (win) {
-      revealByHash(win.location.hash);
+    if (!win) {
+      return;
+    }
+    const revealed = revealByHash(win.location.hash);
+    if (revealed && typeof revealed.scrollIntoView === 'function') {
+      revealed.scrollIntoView({ behavior: 'auto' });
     }
   };
 
