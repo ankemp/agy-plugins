@@ -588,6 +588,24 @@ async function auditSidecarSurface() {
       minRatio: TEXT_AA,
     },
     {
+      label: '.link-remove-btn:hover (over .link-pill:hover)',
+      fgSelector: '.link-remove-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.link-pill:hover', '.link-remove-btn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.todo-delete-btn:hover (over .todo-item:hover)',
+      fgSelector: '.todo-delete-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.todo-item:hover', '.todo-delete-btn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.file-delete-btn:hover (over .file-row:hover)',
+      fgSelector: '.file-delete-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.file-row:hover', '.file-delete-btn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
       label: '.file-name:hover (over .file-row:hover)',
       fgSelector: '.file-name:hover',
       bgSelectors: [{ token: '--ui-bg' }, '.file-row:hover'],
