@@ -118,6 +118,7 @@ function makeSnapshot(
     unchanged: false,
     conversationId: overrides.conversationId ?? 'c1',
     etag: overrides.etag ?? 'etag-1',
+    ...(overrides.diffEtag !== undefined ? { diffEtag: overrides.diffEtag } : {}),
     repos: overrides.repos ?? [
       {
         name: 'repo',
@@ -1347,7 +1348,7 @@ describe('App integration (SSE & batched diffs)', () => {
     expect(viewedReqs).toHaveLength(0);
   });
 
-  it('Since #N -> now enables commenting and re-fetches turn-files on SSE etag change without reconnecting stream', async () => {
+  it('Since #N -> now enables commenting, skips refetch and loading flash on state-only SSE updates, and re-fetches on diffEtag change', async () => {
     const turn1: TurnSummary = {
       turnId: 'turn-1',
       index: 1,
@@ -1369,7 +1370,10 @@ describe('App integration (SSE & batched diffs)', () => {
       if (url === '/api/review/stream') {
         streamCount += 1;
         activeStream = createMockSseStream(init?.signal);
-        activeStream.pushEvent('snapshot', makeSnapshot({ etag: 'etag-s1', turns: [turn1] }));
+        activeStream.pushEvent(
+          'snapshot',
+          makeSnapshot({ etag: 'etag-s1', diffEtag: 'diff-1', turns: [turn1] }),
+        );
         return activeStream.response;
       }
       if (url === '/api/review/turn-files') {
@@ -1422,15 +1426,135 @@ describe('App integration (SSE & batched diffs)', () => {
     expect(turnFilesReqs).toHaveLength(2);
     expect(turnFilesReqs[1].mode).toBe('since');
     expect(container.textContent).toContain('Comment on File');
+    expect(container.textContent).not.toContain('Loading turn diff');
     expect(streamCount).toBe(1);
 
-    // Push SSE snapshot with new etag -> automatically re-fetches turn-files for 'since' without SSE reconnect
+    // Push state-only SSE snapshot (new etag, same diffEtag) -> zero turn-files calls and no loading flash
     await act(async () => {
-      activeStream!.pushEvent('snapshot', makeSnapshot({ etag: 'etag-s2', turns: [turn1] }));
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-s2',
+          diffEtag: 'diff-1',
+          turns: [turn1],
+          comments: [makeComment({ id: 'c-since-1', filePath: 'src/since.ts' })],
+        }),
+      );
+    });
+    expect(container.textContent).not.toContain('Loading turn diff');
+    await flushMicrotasks();
+
+    expect(streamCount).toBe(1);
+    expect(turnFilesReqs).toHaveLength(2);
+    expect(container.textContent).not.toContain('Loading turn diff');
+
+    // Push SSE snapshot with new diffEtag -> automatically re-fetches turn-files for 'since' without SSE reconnect
+    await act(async () => {
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-s3',
+          diffEtag: 'diff-2',
+          turns: [turn1],
+          comments: [makeComment({ id: 'c-since-1', filePath: 'src/since.ts' })],
+        }),
+      );
     });
     await flushMicrotasks();
 
     expect(streamCount).toBe(1);
+    expect(turnFilesReqs).toHaveLength(3);
+    expect(turnFilesReqs[2].mode).toBe('since');
+  });
+
+  it('Since #N -> now falls back to activeRepo and files signature when diffEtag is omitted', async () => {
+    const turn1: TurnSummary = {
+      turnId: 'turn-1',
+      index: 1,
+      conversationId: 'c1',
+      prompt: 'Fallback check',
+      startedAt: '2026-12-29T10:00:00Z',
+      endedAt: '2026-12-29T10:01:00Z',
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      changedFileCount: 1,
+      hasImages: false,
+    };
+    let activeStream: MockSseStream | null = null;
+    const turnFilesReqs: TurnFilesRequest[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/review/stream') {
+        activeStream = createMockSseStream(init?.signal);
+        activeStream.pushEvent('snapshot', makeSnapshot({ etag: 'etag-f1', turns: [turn1] }));
+        return activeStream.response;
+      }
+      if (url === '/api/review/turn-files') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as TurnFilesRequest;
+        turnFilesReqs.push(body);
+        return jsonResponse({
+          turnId: body.turnId,
+          mode: body.mode,
+          files: [makeFile({ path: 'src/a.ts', contentHash: `hash-${turnFilesReqs.length}` })],
+          totalAdditions: 1,
+          totalDeletions: 0,
+          isLiveRightSide: body.mode === 'since',
+          expiredHead: false,
+        } satisfies TurnFilesResponse);
+      }
+      if (url === '/api/review/file-diffs') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+        return makeBatchDiffResponse(body.files);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await flushMicrotasks();
+
+    const turnsTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (b) => b.textContent?.trim() === 'Turns',
+    )!;
+    await act(async () => {
+      turnsTab.click();
+    });
+    await flushMicrotasks();
+
+    const sinceBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Since #1'),
+    )!;
+    await act(async () => {
+      sinceBtn.click();
+    });
+    await flushMicrotasks();
+    expect(turnFilesReqs).toHaveLength(2);
+
+    // State-only update without diffEtag -> fallback signature unchanged -> no refetch
+    await act(async () => {
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({ etag: 'etag-f2', turns: [turn1], comments: [makeComment()] }),
+      );
+    });
+    await flushMicrotasks();
+    expect(turnFilesReqs).toHaveLength(2);
+
+    // File contentHash change without diffEtag -> fallback signature changes -> refetches once
+    await act(async () => {
+      activeStream!.pushEvent(
+        'snapshot',
+        makeSnapshot({
+          etag: 'etag-f3',
+          turns: [turn1],
+          files: [makeFile({ path: 'src/a.ts', contentHash: 'hash-updated' })],
+        }),
+      );
+    });
+    await flushMicrotasks();
     expect(turnFilesReqs).toHaveLength(3);
     expect(turnFilesReqs[2].mode).toBe('since');
   });

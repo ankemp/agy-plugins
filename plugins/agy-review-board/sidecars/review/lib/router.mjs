@@ -1195,6 +1195,13 @@ export function createReviewRouter({
       branchState,
     );
     const stateSig = state.getStateSignature(activeRepo.repoRoot, activeRepo.branch);
+    const diffFilesSig = diffSummary.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`);
+    const diffEtag = sha256Hex([
+      activeRepo.repoRoot,
+      activeRepo.branch,
+      activeRepo.headSha ?? null,
+      diffFilesSig,
+    ]);
     const etag = sha256Hex([
       activeRepo.repoRoot,
       activeRepo.branch,
@@ -1215,7 +1222,7 @@ export function createReviewRouter({
             compareRoundPoint ?? '',
           ]
         : []),
-      diffSummary.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`),
+      diffFilesSig,
       ...(includeReviewSegments
         ? [
             worktrees.map(
@@ -1239,7 +1246,7 @@ export function createReviewRouter({
         : [proposedCommentCount ?? 0]),
     ]);
     const unchanged = typeof requestEtag === 'string' && requestEtag === etag;
-    return { openRound, etag, unchanged };
+    return { openRound, etag, diffEtag, unchanged };
   }
 
   async function buildContextFilesSummary(repoRoot, diffFiles, comments, pathGuard, signal) {
@@ -1519,7 +1526,7 @@ export function createReviewRouter({
     } = streamCache;
     distManager.refreshIfChanged();
     const uiBuildId = distManager.getUiBuildId();
-    const { openRound, etag, unchanged } = finalizeSnapshotEtag(
+    const { openRound, etag, diffEtag, unchanged } = finalizeSnapshotEtag(
       {
         conversationId,
         compareRoundId,
@@ -1584,6 +1591,7 @@ export function createReviewRouter({
       payload: {
         unchanged: false,
         etag,
+        diffEtag,
         conversationId,
         repos,
         activeRepo,
@@ -1755,6 +1763,7 @@ export function createReviewRouter({
           : {
               unchanged: false,
               etag,
+              diffEtag: null,
               conversationId,
               repos,
               activeRepo: null,
