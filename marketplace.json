@@ -16,11 +16,11 @@
     {
       "name": "agy-todo",
       "source": {
-        "url": "https://github.com/ankemp/agy-plugins/releases/download/agy-todo-v1.2.1/agy-todo-v1.2.1.zip",
-        "sha256": "f575ee8fd11b2c51cb8a69f3fdbd1e1153d6268ecddf903923de51f788b17ce4"
+        "url": "https://github.com/ankemp/agy-plugins/releases/download/agy-todo-v1.2.2/agy-todo-v1.2.2.zip",
+        "sha256": "7861ef0d8c2f8d8a78be0b166828a6132c39690a0004f3dffdb28cfaef58a6c3"
       },
       "description": "Personal per-project scratchpad sidecar for quick links, todo lists, and notes.",
-      "version": "1.2.1"
+      "version": "1.2.2"
     },
     {
       "name": "agy-review-board",
