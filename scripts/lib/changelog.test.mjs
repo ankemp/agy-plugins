@@ -10,6 +10,7 @@ import {
   formatGitHubReleaseBody,
   getUnexpectedDirtyPaths,
   parseChangelog,
+  parseSemver,
   validateReleaseChangelogEntry,
 } from './changelog.mjs';
 
@@ -67,6 +68,16 @@ describe('compareSemver', () => {
 
   it('throws on invalid semver input', () => {
     assert.throws(() => compareSemver('not-a-version', '1.0.0'));
+  });
+});
+
+describe('parseSemver', () => {
+  it('parses valid release and prerelease semver strings and rejects invalid ones', () => {
+    assert.deepEqual(parseSemver('1.2.3'), { major: 1, minor: 2, patch: 3, pre: null });
+    assert.deepEqual(parseSemver('0.5.0-rc.1'), { major: 0, minor: 5, patch: 0, pre: 'rc.1' });
+    assert.equal(parseSemver('v1.2.3'), null);
+    assert.equal(parseSemver('1.2'), null);
+    assert.equal(parseSemver('not-a-version'), null);
   });
 });
 
@@ -238,6 +249,87 @@ describe('parseChangelog', () => {
   it('rejects malformed ## headings', () => {
     const md = ['## Release 1.0.0', '', 'Summary text.'].join('\n');
     assert.throws(() => parseChangelog(md, { pluginName: 'agy-todo' }), /heading/i);
+  });
+
+  it('strips a leading UTF-8 BOM so the first release heading is preserved', () => {
+    const single = '\uFEFF## v2.0.0 - 2026-12-31\n\nSingle entry after BOM.\n';
+    const singleParsed = parseChangelog(single, { pluginName: 'agy-todo' });
+    assert.equal(singleParsed.entries.length, 1);
+    assert.equal(singleParsed.entries[0].version, '2.0.0');
+    assert.equal(singleParsed.entries[0].date, '2026-12-31');
+
+    const multi = [
+      '\uFEFF## v2.0.0 - 2026-12-31',
+      '',
+      'Newest entry after BOM.',
+      '',
+      '## v1.0.0 - 2026-12-25',
+      '',
+      'Initial entry.',
+    ].join('\n');
+    const multiParsed = parseChangelog(multi, { pluginName: 'agy-todo' });
+    assert.equal(multiParsed.entries.length, 2);
+    assert.equal(multiParsed.entries[0].version, '2.0.0');
+    assert.equal(multiParsed.entries[1].version, '1.0.0');
+  });
+
+  it('ignores headings, ### Installation, and bullets inside backtick and tilde code fences', () => {
+    const md = [
+      '## v1.0.0 - 2026-12-31',
+      '',
+      'Summary with fenced examples.',
+      '',
+      '### Changes',
+      '',
+      '```markdown',
+      '## Setup',
+      '### Installation',
+      '- not a bullet item',
+      '```',
+      '',
+      '````markdown',
+      '```',
+      '## Still inside four-backtick fence',
+      '### Installation',
+      '- still not a bullet',
+      '~~~',
+      '````',
+      '',
+      '~~~markdown',
+      '## Tilde heading',
+      '### Installation',
+      '- tilde list item',
+      '```',
+      '~~~',
+      '',
+      '- Real change bullet.',
+    ].join('\n');
+
+    const parsed = parseChangelog(md, { pluginName: 'agy-todo' });
+    assert.equal(parsed.entries.length, 1);
+    const changes = parsed.entries[0].sections[0];
+    assert.equal(changes.kind, 'changes');
+    assert.deepEqual(changes.items, [{ text: 'Real change bullet.', children: [] }]);
+    assert.equal(changes.paragraphs.length, 3);
+    assert.ok(changes.paragraphs[0].includes('## Setup'));
+    assert.ok(changes.paragraphs[1].includes('## Still inside four-backtick fence'));
+    assert.ok(changes.paragraphs[2].includes('## Tilde heading'));
+  });
+
+  it('rejects prose paragraphs inside ### Highlights', () => {
+    const md = [
+      '## v1.0.0 - 2026-12-31',
+      '',
+      'Opening summary sentence.',
+      '',
+      '### Highlights',
+      '',
+      'Prose paragraph that should be a bullet.',
+      '',
+      '- Valid highlight bullet.',
+    ].join('\n');
+
+    assert.throws(() => parseChangelog(md, { pluginName: 'agy-todo' }), /### Highlights/);
   });
 });
 

@@ -11,7 +11,22 @@ const CHILD_BULLET_RE = /^\s{2,}-\s+(.*)$/;
 const CONTINUATION_RE = /^\s{2,}\S/;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-function parseSemver(raw) {
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+function matchFenceOpen(line) {
+  const match = FENCE_OPEN_RE.exec(line);
+  if (!match) return null;
+  return { char: match[1][0], length: match[1].length };
+}
+
+function isFenceClose(line, fence) {
+  const trimmed = line.replace(/^ {0,3}/, '');
+  let count = 0;
+  while (count < trimmed.length && trimmed[count] === fence.char) count += 1;
+  return count >= fence.length && trimmed.slice(count).trim() === '';
+}
+
+export function parseSemver(raw) {
   const match = SEMVER_RE.exec(raw);
   if (!match) return null;
   return {
@@ -90,6 +105,7 @@ function parseSectionBody(lines) {
   const paragraphs = [];
   let paragraphLines = [];
   let lastTarget = null;
+  let activeFence = null;
 
   const flushParagraph = () => {
     if (paragraphLines.length > 0) {
@@ -99,6 +115,23 @@ function parseSectionBody(lines) {
   };
 
   for (const line of lines) {
+    if (activeFence) {
+      lastTarget = null;
+      paragraphLines.push(line.trim());
+      if (isFenceClose(line, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      lastTarget = null;
+      activeFence = fence;
+      paragraphLines.push(line.trim());
+      continue;
+    }
+
     if (line.trim() === '') {
       flushParagraph();
       lastTarget = null;
@@ -153,15 +186,27 @@ function parseEntryBody(rawBody, { fileLabel, version }) {
   const summaryLines = [];
   const rawSections = [];
   let currentSection = null;
+  let activeFence = null;
 
   for (const line of lines) {
-    const subMatch = SUBSECTION_HEADING_RE.exec(line);
-    if (subMatch) {
-      const heading = subMatch[1];
-      const kind = classifySectionKind(heading, fileLabel, version);
-      currentSection = { heading, kind, lines: [] };
-      rawSections.push(currentSection);
-      continue;
+    if (activeFence) {
+      if (isFenceClose(line, activeFence)) {
+        activeFence = null;
+      }
+    } else {
+      const fence = matchFenceOpen(line);
+      if (fence) {
+        activeFence = fence;
+      } else {
+        const subMatch = SUBSECTION_HEADING_RE.exec(line);
+        if (subMatch) {
+          const heading = subMatch[1];
+          const kind = classifySectionKind(heading, fileLabel, version);
+          currentSection = { heading, kind, lines: [] };
+          rawSections.push(currentSection);
+          continue;
+        }
+      }
     }
 
     if (currentSection) {
@@ -178,6 +223,11 @@ function parseEntryBody(rawBody, { fileLabel, version }) {
 
   const sections = rawSections.map((sec) => {
     const { items, paragraphs } = parseSectionBody(sec.lines);
+    if (sec.kind === 'highlights' && paragraphs.length > 0) {
+      throw new Error(
+        `${fileLabel} (v${version}): "### Highlights" only supports bullet items; move prose paragraphs to the opening summary or convert them to bullets.`,
+      );
+    }
     return {
       heading: sec.heading,
       kind: sec.kind,
@@ -202,12 +252,24 @@ export function parseChangelog(markdown, { pluginName = '', filePath = 'CHANGELO
     throw new Error(`${filePath}: expected markdown string.`);
   }
 
-  const normalized = markdown.replace(/\r\n?/g, '\n');
+  const normalized = markdown.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
 
   const headings = [];
+  let activeFence = null;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
+    if (activeFence) {
+      if (isFenceClose(line, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      activeFence = fence;
+      continue;
+    }
     if (!line.startsWith('## ')) continue;
 
     const match = CHANGELOG_HEADING_RE.exec(line);

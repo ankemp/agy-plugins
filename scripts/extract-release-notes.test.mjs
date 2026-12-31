@@ -106,4 +106,63 @@ describe('extract-release-notes.mjs', () => {
       assert.match(absentEntry.stderr, /9\.9\.9/);
     });
   });
+
+  it('fails non-zero on missing, empty, or flag-swallowed CLI values', () => {
+    withFixtureRepo((repoRoot) => {
+      const cases = [
+        {
+          label: 'trailing --out',
+          args: ['--plugin', 'agy-todo', '--version', '1.2.0', '--repo-root', repoRoot, '--out'],
+          pattern: /--out/,
+        },
+        {
+          label: 'empty --out ""',
+          args: [
+            '--plugin',
+            'agy-todo',
+            '--version',
+            '1.2.0',
+            '--repo-root',
+            repoRoot,
+            '--out',
+            '',
+          ],
+          pattern: /--out/,
+        },
+        {
+          label: 'empty --out=',
+          args: ['--plugin', 'agy-todo', '--version', '1.2.0', '--repo-root', repoRoot, '--out='],
+          pattern: /--out/,
+        },
+        {
+          label: 'trailing --repo-root',
+          args: ['--plugin', 'agy-todo', '--version', '1.2.0', '--repo-root'],
+          pattern: /--repo-root/,
+        },
+        {
+          label: 'empty --repo-root=',
+          args: ['--plugin', 'agy-todo', '--version', '1.2.0', '--repo-root='],
+          pattern: /--repo-root/,
+        },
+        {
+          label: 'flag-swallowed --plugin --version',
+          args: ['--plugin', '--version', '1.2.1', '--repo-root', repoRoot],
+          pattern: /--plugin/,
+        },
+        {
+          label: 'flag-swallowed --out --plugin',
+          args: ['--version', '1.2.0', '--repo-root', repoRoot, '--out', '--plugin', 'agy-todo'],
+          pattern: /--out/,
+        },
+      ];
+
+      for (const testCase of cases) {
+        const res = spawnSync(process.execPath, [scriptPath, ...testCase.args], {
+          encoding: 'utf8',
+        });
+        assert.notEqual(res.status, 0, `${testCase.label} should exit non-zero`);
+        assert.match(res.stderr, testCase.pattern, `${testCase.label} stderr: ${res.stderr}`);
+      }
+    });
+  });
 });

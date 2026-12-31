@@ -10,6 +10,14 @@ function fail(message) {
   process.exit(1);
 }
 
+function readFlagValue(argv, index, flagName) {
+  const next = argv[index + 1];
+  if (index + 1 >= argv.length || next === '' || next.startsWith('--')) {
+    fail(`Missing or invalid value for ${flagName}.`);
+  }
+  return next;
+}
+
 function parseArgs(argv) {
   const args = {
     plugin: '',
@@ -20,27 +28,34 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
-    const next = argv[i + 1];
     if (token === '--plugin') {
-      args.plugin = next ?? '';
+      args.plugin = readFlagValue(argv, i, '--plugin');
       i += 1;
     } else if (token.startsWith('--plugin=')) {
-      args.plugin = token.slice('--plugin='.length);
+      const value = token.slice('--plugin='.length);
+      if (value === '') fail('Missing or invalid value for --plugin.');
+      args.plugin = value;
     } else if (token === '--version') {
-      args.version = next ?? '';
+      args.version = readFlagValue(argv, i, '--version');
       i += 1;
     } else if (token.startsWith('--version=')) {
-      args.version = token.slice('--version='.length);
+      const value = token.slice('--version='.length);
+      if (value === '') fail('Missing or invalid value for --version.');
+      args.version = value;
     } else if (token === '--out') {
-      args.out = next ?? '';
+      args.out = readFlagValue(argv, i, '--out');
       i += 1;
     } else if (token.startsWith('--out=')) {
-      args.out = token.slice('--out='.length);
+      const value = token.slice('--out='.length);
+      if (value === '') fail('Missing or invalid value for --out.');
+      args.out = value;
     } else if (token === '--repo-root') {
-      args.repoRoot = next ?? '';
+      args.repoRoot = readFlagValue(argv, i, '--repo-root');
       i += 1;
     } else if (token.startsWith('--repo-root=')) {
-      args.repoRoot = token.slice('--repo-root='.length);
+      const value = token.slice('--repo-root='.length);
+      if (value === '') fail('Missing or invalid value for --repo-root.');
+      args.repoRoot = value;
     } else {
       fail(`Unknown argument: ${token}`);
     }
