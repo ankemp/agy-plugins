@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
+      mode: ${{ steps.meta.outputs.mode }}
       tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,6 +121,14 @@ jobs:
           git checkout origin/main -- marketplace.json
           node scripts/update-marketplace.mjs --tag "${RELEASE_TAG}" --repo "${RELEASE_REPO}"
 
+      - name: Extract plugin release notes
+        if: steps.meta.outputs.mode == 'plugin'
+        shell: bash
+        env:
+          RELEASE_PLUGIN: ${{ steps.meta.outputs.plugin }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: node scripts/extract-release-notes.mjs --plugin "${RELEASE_PLUGIN}" --version "${RELEASE_VERSION}" --out dist/releases/release-notes.md
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -162,7 +171,8 @@ jobs:
             dist/releases/SHA256SUMS.txt
             dist/releases/marketplace.json
             dist/releases/manifest.json
-          generate_release_notes: true
+          body_path: ${{ needs.build.outputs.mode == 'plugin' && 'dist/releases/release-notes.md' || '' }}
+          generate_release_notes: ${{ needs.build.outputs.mode != 'plugin' }}
 
       - name: Configure git identity
         run: |
