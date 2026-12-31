@@ -353,10 +353,6 @@
   background: var(--ui-primary-soft);
 }
 
-.fileRowViewed {
-  opacity: 0.72;
-}
-
 .fileSelectBtn {
   flex: 1 1 auto;
   min-width: 0;
@@ -390,6 +386,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.fileRowViewed .fileName {
+  color: var(--ui-fg-muted);
 }
 
 .fileIndicators {

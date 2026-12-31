@@ -718,13 +718,63 @@ async function auditSidecarSurface() {
   return results;
 }
 
+/**
+ * Parse a CSS `opacity` value (unitless number or percentage) into [0, 1].
+ * Returns `null` if the value cannot be parsed as a static number.
+ * @param {string} rawOpacity
+ * @returns {number | null}
+ */
+function parseOpacityValue(rawOpacity) {
+  const trimmed = rawOpacity.trim();
+  if (trimmed.endsWith('%')) {
+    const pct = Number(trimmed.slice(0, -1).trim());
+    return Number.isFinite(pct) ? pct / 100 : null;
+  }
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * Verify that state container selectors in a stylesheet do not declare `opacity < 1`,
+ * which dims child text, badges, and interactive controls below WCAG 2.1 AA.
+ * @param {string} sourceFile
+ * @param {string[]} containerClasses
+ */
+function assertNoContainerOpacity(sourceFile, containerClasses) {
+  const cssText = fs.readFileSync(path.join(REPO_ROOT, sourceFile), 'utf8');
+  const rules = parseCssRules(cssText);
+
+  for (const [selector, decls] of rules.entries()) {
+    if (decls.opacity === undefined) continue;
+    const subject = selector.split(/[\s>+~]+/).at(-1) ?? '';
+    const matchedClass = containerClasses.find((cls) => {
+      const escaped = cls.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`${escaped}(?=$|[^a-zA-Z0-9_-])`).test(subject);
+    });
+    if (!matchedClass) continue;
+
+    const parsed = parseOpacityValue(decls.opacity);
+    if (parsed === null || parsed < 1) {
+      throw new Error(
+        `State container "${selector}" in ${sourceFile} must not set opacity below 1 (found "opacity: ${decls.opacity}")`,
+      );
+    }
+  }
+}
+
 function auditReviewBoardSurface() {
   const tokensRel = 'plugins/agy-review-board/ui/src/styles/tokens.css';
   const topBarStylesRel = 'plugins/agy-review-board/ui/src/components/TopBar.module.css';
   const imageDiffStylesRel =
     'plugins/agy-review-board/ui/src/components/ImageDiffViewer.module.css';
+  const commentStylesRel =
+    'plugins/agy-review-board/ui/src/components/commentPrimitives.module.css';
+  const sidebarStylesRel = 'plugins/agy-review-board/ui/src/components/ScopeSidebar.module.css';
   const tokensCss = fs.readFileSync(path.join(REPO_ROOT, tokensRel), 'utf8');
   const blocks = parseCssTokenBlocks(tokensCss);
+
+  assertNoContainerOpacity(commentStylesRel, ['.commentResolved', '.commentDismissed']);
+  assertNoContainerOpacity(sidebarStylesRel, ['.fileRowViewed']);
 
   const surfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt', '--ui-surface-elevated'];
   const softBadgeSurfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt'];
@@ -793,6 +843,174 @@ function auditReviewBoardSurface() {
     },
   ]);
 
+  const commentComponentPairs = extractSidecarComponentPairs(commentStylesRel, [
+    {
+      label: '.commentResolved .commentBody (over .commentResolved)',
+      fgSelector: '.commentResolved .commentBody',
+      bgSelectors: ['.commentResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .replyBody (over .replyItem)',
+      fgSelector: '.commentResolved .replyBody',
+      bgSelectors: ['.commentResolved', '.replyItem'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .commentMetaLeft (over .commentResolved)',
+      fgSelector: '.commentMetaLeft',
+      bgSelectors: ['.commentResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .actionBtn (over .commentResolved)',
+      fgSelector: '.actionBtn',
+      bgSelectors: ['.commentResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .actionBtnDanger (over .commentResolved)',
+      fgSelector: '.actionBtnDanger',
+      bgSelectors: ['.commentResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .sourceBadge (over .commentResolved)',
+      fgSelector: '.sourceBadge',
+      bgSelectors: ['.commentResolved', '.sourceBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .categoryBadge (over .commentResolved)',
+      fgSelector: '.categoryBadge',
+      bgSelectors: ['.commentResolved', '.categoryBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .agentResolvedBadge (over .commentResolved)',
+      fgSelector: '.agentResolvedBadge',
+      bgSelectors: ['.commentResolved', '.agentResolvedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .severityCritical (over .commentResolved)',
+      fgSelector: '.severityCritical',
+      bgSelectors: ['.commentResolved', '.severityCritical'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .severityWarning (over .commentResolved)',
+      fgSelector: '.severityWarning',
+      bgSelectors: ['.commentResolved', '.severityWarning'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .severitySuggestion (over .commentResolved)',
+      fgSelector: '.severitySuggestion',
+      bgSelectors: ['.commentResolved', '.severitySuggestion'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .severityNote (over .commentResolved)',
+      fgSelector: '.severityNote',
+      bgSelectors: ['.commentResolved', '.severityNote'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .commentBody (over .commentDismissed)',
+      fgSelector: '.commentDismissed .commentBody',
+      bgSelectors: ['.commentDismissed'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .dismissedBadge (over .commentDismissed)',
+      fgSelector: '.dismissedBadge',
+      bgSelectors: ['.commentDismissed', '.dismissedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .commentMetaLeft (over .commentDismissed)',
+      fgSelector: '.commentMetaLeft',
+      bgSelectors: ['.commentDismissed'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .actionBtn (over .commentDismissed)',
+      fgSelector: '.actionBtn',
+      bgSelectors: ['.commentDismissed'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .actionBtnDanger (over .commentDismissed)',
+      fgSelector: '.actionBtnDanger',
+      bgSelectors: ['.commentDismissed'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const sidebarComponentPairs = extractSidecarComponentPairs(sidebarStylesRel, [
+    {
+      label: '.fileRowViewed .fileName (over .sidebar)',
+      fgSelector: '.fileRowViewed .fileName',
+      bgSelectors: ['.sidebar'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .fileName (over .sidebar -> .fileRowSelected)',
+      fgSelector: '.fileRowViewed .fileName',
+      bgSelectors: ['.sidebar', '.fileRowSelected'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .addCount (over .sidebar)',
+      fgSelector: '.addCount',
+      bgSelectors: ['.sidebar'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .addCount (over .sidebar -> .fileRowSelected)',
+      fgSelector: '.addCount',
+      bgSelectors: ['.sidebar', '.fileRowSelected'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .delCount (over .sidebar)',
+      fgSelector: '.delCount',
+      bgSelectors: ['.sidebar'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .delCount (over .sidebar -> .fileRowSelected)',
+      fgSelector: '.delCount',
+      bgSelectors: ['.sidebar', '.fileRowSelected'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .commentBadge (over .sidebar)',
+      fgSelector: '.commentBadge',
+      bgSelectors: ['.sidebar', '.commentBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .commentBadgeResolved (over .sidebar)',
+      fgSelector: '.commentBadgeResolved',
+      bgSelectors: ['.sidebar', '.commentBadgeResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .proposedBadge (over .sidebar)',
+      fgSelector: '.proposedBadge',
+      bgSelectors: ['.sidebar', '.proposedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .worktreeTag (over .sidebar)',
+      fgSelector: '.worktreeTag',
+      bgSelectors: ['.sidebar', '.worktreeTag'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
   const themeContexts = [
     { theme: 'light', vars: { ...blocks.root } },
     { theme: 'dark', vars: { ...blocks.root, ...blocks.darkAttr } },
@@ -824,6 +1042,22 @@ function auditReviewBoardSurface() {
         vars,
         baseBgToken: '--ui-bg',
         pairs: imageDiffComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: commentStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: commentComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: sidebarStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: sidebarComponentPairs,
       }),
     );
   }
