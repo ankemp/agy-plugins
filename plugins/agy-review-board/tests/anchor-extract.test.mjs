@@ -480,4 +480,212 @@ describe('anchor-extract.mjs', () => {
     assert.equal(gapped.quote, '');
     assert.deepEqual(gapped.anchor, { before: [], after: [] });
   });
+
+  it('batches multi-file findings across diff hunk hits, base-blob fallbacks, renames, outside-diff files, and repeated files with exact order and warnings', async () => {
+    const baseLong = Array.from({ length: 30 }, (_, i) => `mod base ${i + 1}`);
+    fs.writeFileSync(path.join(repoRoot, 'src', 'mod-a.js'), `${baseLong.join('\n')}\n`);
+    fs.writeFileSync(path.join(repoRoot, 'src', 'mod-b.js'), `${baseLong.join('\n')}\n`);
+    fs.writeFileSync(
+      path.join(repoRoot, 'src', 'rename-old.js'),
+      `${Array.from({ length: 20 }, (_, i) => `rename base ${i + 1}`).join('\n')}\n`,
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, 'src', 'outside.js'),
+      `${Array.from({ length: 12 }, (_, i) => `outside line ${i + 1}`).join('\n')}\n`,
+    );
+    fs.writeFileSync(path.join(repoRoot, 'src', 'empty.js'), '');
+    const localBaseSha = commitAll(repoRoot, 'seed multi-file batch');
+
+    // Modify mod-a.js at line 15 and mod-b.js at line 20
+    const headModA = baseLong.map((l, i) => (i === 14 ? 'mod-a head 15' : l));
+    const headModB = baseLong.map((l, i) => (i === 19 ? 'mod-b head 20' : l));
+    fs.writeFileSync(path.join(repoRoot, 'src', 'mod-a.js'), `${headModA.join('\n')}\n`);
+    fs.writeFileSync(path.join(repoRoot, 'src', 'mod-b.js'), `${headModB.join('\n')}\n`);
+    // Rename rename-old.js -> rename-new.js and modify line 15
+    fs.unlinkSync(path.join(repoRoot, 'src', 'rename-old.js'));
+    const headRename = Array.from({ length: 20 }, (_, i) =>
+      i === 14 ? 'rename head 15' : `rename base ${i + 1}`,
+    );
+    fs.writeFileSync(path.join(repoRoot, 'src', 'rename-new.js'), `${headRename.join('\n')}\n`);
+    commitAll(repoRoot, 'apply multi-file changes');
+
+    const diffFilesByPath = new Map([
+      ['src/mod-a.js', { status: 'M' }],
+      ['src/mod-b.js', { status: 'M' }],
+      ['src/rename-new.js', { status: 'R', oldPath: 'src/rename-old.js' }],
+    ]);
+
+    const findings = [
+      // 0: diff hunk hit (additions) on mod-a.js
+      { filePath: 'src/mod-a.js', lineNumber: 15, side: 'additions', body: 'hit mod-a add' },
+      // 1: diff hunk hit (deletions) on same file mod-a.js (reuses cached parsed patch)
+      { filePath: 'src/mod-a.js', lineNumber: 15, side: 'deletions', body: 'hit mod-a del' },
+      // 2: working-tree fallback (hunk miss, additions) on mod-a.js
+      { filePath: 'src/mod-a.js', lineNumber: 2, side: 'additions', body: 'fb mod-a add' },
+      // 3: base-blob fallback (hunk miss, deletions) on mod-a.js
+      { filePath: 'src/mod-a.js', lineNumber: 2, side: 'deletions', body: 'fb mod-a del' },
+      // 4: second working-tree fallback on mod-a.js (reuses cached decoded lines)
+      { filePath: 'src/mod-a.js', lineNumber: 4, side: 'additions', body: 'fb mod-a add 2' },
+      // 5: diff hunk hit on mod-b.js
+      { filePath: 'src/mod-b.js', lineNumber: 20, side: 'additions', body: 'hit mod-b' },
+      // 6: renamed file hunk hit (additions)
+      { filePath: 'src/rename-new.js', lineNumber: 15, side: 'additions', body: 'rename hit add' },
+      // 7: renamed file base-blob fallback (deletions outside hunk, reads rename-old.js)
+      { filePath: 'src/rename-new.js', lineNumber: 2, side: 'deletions', body: 'rename fb del' },
+      // 8: outside-diff file finding #1 (deletions normalized to additions)
+      { filePath: 'src/outside.js', lineNumber: 5, side: 'deletions', body: 'outside 1' },
+      // 9: outside-diff file finding #2 (same file, clamped range)
+      {
+        filePath: 'src/outside.js',
+        lineNumber: 10,
+        endLineNumber: 20,
+        side: 'additions',
+        body: 'outside 2',
+      },
+      // 10: empty outside-diff file
+      { filePath: 'src/empty.js', lineNumber: 1, side: 'additions', body: 'empty file' },
+      // 11: diff file with negative line number (skips patch fetch)
+      { filePath: 'src/mod-b.js', lineNumber: -3, side: 'additions', body: 'neg line' },
+      // 12: diff file with lineNumber 0 (skips patch fetch)
+      { filePath: 'src/mod-b.js', lineNumber: 0, side: 'additions', body: 'file level' },
+      // 13: general finding (no filePath)
+      { filePath: '', quote: 'general quote', body: 'general finding' },
+    ];
+
+    const results = await extractAnchorsForFindings({
+      repoRoot,
+      branch: 'main',
+      baseSha: localBaseSha,
+      diffFilesByPath,
+      source: 'software-review',
+      pathGuard,
+      findings,
+    });
+
+    assert.equal(results.length, findings.length);
+
+    // 0: mod-a.js hunk hit additions
+    assert.equal(results[0].finding.quote, 'mod-a head 15');
+    assert.deepEqual(results[0].finding.anchor, {
+      before: ['mod base 13', 'mod base 14'],
+      after: ['mod base 16', 'mod base 17'],
+    });
+    assert.deepEqual(results[0].warnings, []);
+
+    // 1: mod-a.js hunk hit deletions
+    assert.equal(results[1].finding.quote, 'mod base 15');
+    assert.deepEqual(results[1].finding.anchor, {
+      before: ['mod base 13', 'mod base 14'],
+      after: ['mod base 16', 'mod base 17'],
+    });
+    assert.deepEqual(results[1].warnings, []);
+
+    // 2: mod-a.js additions fallback
+    assert.equal(results[2].finding.quote, 'mod base 2');
+    assert.deepEqual(results[2].finding.anchor, {
+      before: ['mod base 1'],
+      after: ['mod base 3', 'mod base 4'],
+    });
+    assert.deepEqual(results[2].warnings, [
+      'Line 2 was not found in diff hunks for src/mod-a.js; extracted from working-tree file.',
+    ]);
+
+    // 3: mod-a.js deletions base-blob fallback
+    assert.equal(results[3].finding.quote, 'mod base 2');
+    assert.deepEqual(results[3].warnings, [
+      'Line 2 was not found in diff hunks for src/mod-a.js; extracted from base file.',
+    ]);
+
+    // 4: second working-tree fallback on mod-a.js
+    assert.equal(results[4].finding.quote, 'mod base 4');
+    assert.deepEqual(results[4].finding.anchor, {
+      before: ['mod base 2', 'mod base 3'],
+      after: ['mod base 5', 'mod base 6'],
+    });
+
+    // 5: mod-b.js hunk hit
+    assert.equal(results[5].finding.quote, 'mod-b head 20');
+    assert.deepEqual(results[5].warnings, []);
+
+    // 6 & 7: renamed file additions hit and deletions base-blob fallback
+    assert.equal(results[6].finding.quote, 'rename head 15');
+    assert.deepEqual(results[6].warnings, []);
+    assert.equal(results[7].finding.quote, 'rename base 2');
+    assert.deepEqual(results[7].warnings, [
+      'Line 2 was not found in diff hunks for src/rename-new.js; extracted from base file.',
+    ]);
+
+    // 8: outside-diff file finding #1 with side normalization warning
+    assert.equal(results[8].finding.side, 'additions');
+    assert.equal(results[8].finding.quote, 'outside line 5');
+    assert.deepEqual(results[8].warnings, [
+      'Normalized side "deletions" to "additions" for outside-diff file src/outside.js.',
+    ]);
+
+    // 9: outside-diff file finding #2 with clamped range warning
+    assert.equal(results[9].finding.lineNumber, 10);
+    assert.equal(results[9].finding.endLineNumber, 12);
+    assert.equal(results[9].finding.quote, 'outside line 10\noutside line 11\noutside line 12');
+    assert.deepEqual(results[9].warnings, [
+      'Line range 10-20 clamped to 10-12 (file has 12 lines).',
+    ]);
+
+    // 10: empty outside-diff file
+    assert.equal(results[10].finding.lineNumber, 0);
+    assert.equal(results[10].finding.quote, '');
+    assert.deepEqual(results[10].warnings, ['File is empty; anchored at file level.']);
+
+    // 11: negative line number on diff file
+    assert.equal(results[11].finding.lineNumber, 0);
+    assert.equal(results[11].finding.quote, '');
+    assert.deepEqual(results[11].warnings, [
+      'Line number -3 is invalid for src/mod-b.js; anchored at file level.',
+    ]);
+
+    // 12: lineNumber 0 on diff file
+    assert.equal(results[12].finding.lineNumber, 0);
+    assert.equal(results[12].finding.quote, '');
+    assert.deepEqual(results[12].warnings, []);
+
+    // 13: general finding
+    assert.equal(results[13].finding.filePath, '');
+    assert.equal(results[13].finding.quote, 'general quote');
+    assert.deepEqual(results[13].warnings, []);
+
+    // Every result has a deterministic fingerprint matching computeFindingFingerprint
+    for (const item of results) {
+      assert.equal(
+        item.finding.fingerprint,
+        computeFindingFingerprint({
+          source: 'software-review',
+          filePath: item.finding.filePath,
+          side: item.finding.side,
+          lineNumber: item.finding.lineNumber,
+          endLineNumber: item.finding.endLineNumber,
+          body: item.finding.body,
+        }),
+      );
+    }
+  });
+
+  it('fails fast with EACCES_PATH before I/O when a later finding has an invalid path', async () => {
+    const diffFilesByPath = new Map([['src/app.js', { status: 'M' }]]);
+    await assert.rejects(
+      () =>
+        extractAnchorsForFindings({
+          repoRoot,
+          branch: 'main',
+          baseSha,
+          diffFilesByPath,
+          source: 'software-review',
+          pathGuard,
+          findings: [
+            { filePath: 'src/app.js', lineNumber: 3, side: 'additions', body: 'Valid first' },
+            { filePath: 'src/caller.js', lineNumber: 2, side: 'additions', body: 'Valid second' },
+            { filePath: '../escape.txt', lineNumber: 1, body: 'Invalid third' },
+          ],
+        }),
+      (err) => err && err.code === 'EACCES_PATH',
+    );
+  });
 });

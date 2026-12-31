@@ -16,6 +16,7 @@ import { DiffErrorBoundary } from './DiffErrorBoundary';
 import { DiffWorkspace, normalizeSelectedLineRange, type ActiveTurnInfo } from './DiffWorkspace';
 
 const fileDiffRenderSpy = vi.fn();
+const contextFileRenderSpy = vi.fn();
 const parsePatchFilesSpy = vi.fn();
 
 vi.mock('@pierre/diffs', async (importOriginal) => {
@@ -60,15 +61,18 @@ vi.mock('@pierre/diffs/react', async (importOriginal) => {
         annotation: { lineNumber: number; metadata: unknown },
         file: { name: string; contents: string },
       ) => React.ReactNode;
-    }) => (
-      <div data-testid="mock-pierre-file" data-file-name={props.file.name}>
-        {(props.lineAnnotations ?? []).map((ann) => (
-          <div key={`ctx-ann:${ann.lineNumber}`} data-testid={`ctx-ann-${ann.lineNumber}`}>
-            {props.renderAnnotation?.(ann, props.file)}
-          </div>
-        ))}
-      </div>
-    ),
+    }) => {
+      contextFileRenderSpy(props.file.name);
+      return (
+        <div data-testid="mock-pierre-file" data-file-name={props.file.name}>
+          {(props.lineAnnotations ?? []).map((ann) => (
+            <div key={`ctx-ann:${ann.lineNumber}`} data-testid={`ctx-ann-${ann.lineNumber}`}>
+              {props.renderAnnotation?.(ann, props.file)}
+            </div>
+          ))}
+        </div>
+      );
+    },
   };
 });
 
@@ -3292,6 +3296,265 @@ describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
       });
 
       expect(container.querySelector('[data-context-file="src/live-only.ts"]')).not.toBeNull();
+    });
+
+    it('defers off-screen context files via shared IntersectionObserver, requests only visible cards, and re-fetches after LRU eviction', async () => {
+      const originalIO = globalThis.IntersectionObserver;
+      const observers: Array<{
+        callback: IntersectionObserverCallback;
+        options?: IntersectionObserverInit;
+        observed: Set<Element>;
+      }> = [];
+      class MockIO {
+        callback: IntersectionObserverCallback;
+        options?: IntersectionObserverInit;
+        observed = new Set<Element>();
+        constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+          this.callback = callback;
+          this.options = options;
+          observers.push(this);
+        }
+        observe(el: Element) {
+          this.observed.add(el);
+        }
+        unobserve(el: Element) {
+          this.observed.delete(el);
+        }
+        disconnect() {
+          this.observed.clear();
+        }
+        takeRecords(): IntersectionObserverEntry[] {
+          return [];
+        }
+      }
+      globalThis.IntersectionObserver = MockIO as unknown as typeof IntersectionObserver;
+
+      const rafQueue: FrameRequestCallback[] = [];
+      const rafSpy = vi
+        .spyOn(window, 'requestAnimationFrame')
+        .mockImplementation((cb: FrameRequestCallback) => {
+          rafQueue.push(cb);
+          return rafQueue.length;
+        });
+      const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      try {
+        const diffFile = makeFile('src/in-diff.ts');
+        const contextFiles = Array.from({ length: 20 }, (_, i) => ({
+          path: `src/ctx-${i}.ts`,
+          exists: true,
+          isBinary: false,
+          sizeBytes: 64,
+        }));
+        const comments = contextFiles.map((cf, i) =>
+          makeComment(`c-ctx-${i}`, cf.path, {
+            lineNumber: 1,
+            quote: `fn${i}();`,
+            body: `Finding ${i}`,
+          }),
+        );
+        const onRequestContextFile = vi.fn();
+        const onRequestContextFiles = vi.fn();
+
+        const baseProps = {
+          baseSha: 'abc123',
+          files: [diffFile],
+          patchesByKey: {},
+          loadingKeys: new Set<string>(),
+          onRequestPatch: vi.fn(),
+          viewStyle: 'split' as const,
+          theme: 'light' as const,
+          comments,
+          contextFiles,
+          onRequestContextFile,
+          onRequestContextFiles,
+          viewedMap: {},
+          onToggleViewed: vi.fn(),
+          onAddComment: vi.fn(),
+          onUpdateComment: vi.fn(),
+          onDeleteComment: vi.fn(),
+          activeBrief: null,
+          contributingCommits: [],
+          onJumpToPlan: vi.fn(),
+          activeFileKey: null as string | null,
+          showContextFiles: true,
+        };
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} contextFilesByPath={{}} />);
+        });
+
+        // Zero requests for 20 off-screen context cards
+        expect(onRequestContextFile).not.toHaveBeenCalled();
+        expect(onRequestContextFiles).not.toHaveBeenCalled();
+
+        const loaderObserver = observers.find((o) => o.options?.rootMargin === '300px 0px');
+        expect(loaderObserver).toBeDefined();
+
+        // Simulate 2 cards entering viewport
+        const card0 = container.querySelector('[data-context-file="src/ctx-0.ts"]')!;
+        const card1 = container.querySelector('[data-context-file="src/ctx-1.ts"]')!;
+        expect(loaderObserver!.observed.has(card0)).toBe(true);
+        expect(loaderObserver!.observed.has(card1)).toBe(true);
+
+        await act(async () => {
+          loaderObserver!.callback(
+            [
+              { isIntersecting: true, target: card0 } as IntersectionObserverEntry,
+              { isIntersecting: true, target: card1 } as IntersectionObserverEntry,
+            ],
+            loaderObserver as unknown as IntersectionObserver,
+          );
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!(0);
+          }
+        });
+
+        expect(onRequestContextFiles).toHaveBeenCalledTimes(1);
+        expect(onRequestContextFiles).toHaveBeenCalledWith(['src/ctx-0.ts', 'src/ctx-1.ts']);
+
+        // Selecting off-screen card 15 expands and requests immediately
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              {...baseProps}
+              contextFilesByPath={{}}
+              activeFileKey="context:src/ctx-15.ts"
+            />,
+          );
+        });
+        expect(onRequestContextFile).toHaveBeenCalledWith('src/ctx-15.ts');
+
+        // Mark ctx-0 as loaded, then evict it (back to idle) -> re-entering viewport re-requests it
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              {...baseProps}
+              contextFilesByPath={{
+                'src/ctx-0.ts': {
+                  status: 'loaded',
+                  data: {
+                    path: 'src/ctx-0.ts',
+                    contents: 'fn0();\n',
+                    sizeBytes: 7,
+                    isBinary: false,
+                    truncated: false,
+                    missing: false,
+                  },
+                },
+              }}
+            />,
+          );
+        });
+        expect(loaderObserver!.observed.has(card0)).toBe(false);
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} contextFilesByPath={{}} />);
+        });
+        expect(loaderObserver!.observed.has(card0)).toBe(true);
+
+        onRequestContextFiles.mockClear();
+        await act(async () => {
+          loaderObserver!.callback(
+            [{ isIntersecting: true, target: card0 } as IntersectionObserverEntry],
+            loaderObserver as unknown as IntersectionObserver,
+          );
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!(0);
+          }
+        });
+        expect(onRequestContextFiles).toHaveBeenCalledWith(['src/ctx-0.ts']);
+      } finally {
+        rafSpy.mockRestore();
+        cancelRafSpy.mockRestore();
+        globalThis.IntersectionObserver = originalIO;
+      }
+    });
+
+    it('does not re-render unaffected memoized ContextFileCards when a reply is added to another file', async () => {
+      contextFileRenderSpy.mockClear();
+      const diffFile = makeFile('src/in-diff.ts');
+      const contextFiles = [
+        { path: 'src/ctx-a.ts', exists: true, isBinary: false, sizeBytes: 10 },
+        { path: 'src/ctx-b.ts', exists: true, isBinary: false, sizeBytes: 10 },
+      ];
+      const commentA = makeComment('c-a', 'src/ctx-a.ts', {
+        lineNumber: 1,
+        quote: 'a();',
+        body: 'Comment on A',
+      });
+      const commentB = makeComment('c-b', 'src/ctx-b.ts', {
+        lineNumber: 1,
+        quote: 'b();',
+        body: 'Comment on B',
+      });
+      const contextFilesByPath = {
+        'src/ctx-a.ts': {
+          status: 'loaded' as const,
+          data: {
+            path: 'src/ctx-a.ts',
+            contents: 'a();\n',
+            sizeBytes: 5,
+            isBinary: false,
+            truncated: false,
+            missing: false,
+          },
+        },
+        'src/ctx-b.ts': {
+          status: 'loaded' as const,
+          data: {
+            path: 'src/ctx-b.ts',
+            contents: 'b();\n',
+            sizeBytes: 5,
+            isBinary: false,
+            truncated: false,
+            missing: false,
+          },
+        },
+      };
+      const baseProps = {
+        baseSha: 'abc123',
+        files: [diffFile],
+        patchesByKey: {},
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        contextFiles,
+        contextFilesByPath,
+        onRequestContextFile: vi.fn(),
+        onRequestContextFiles: vi.fn(),
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+        activeFileKey: null,
+        showContextFiles: true,
+      };
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[commentA, commentB]} />);
+      });
+      expect(contextFileRenderSpy).toHaveBeenCalledWith('src/ctx-a.ts');
+      expect(contextFileRenderSpy).toHaveBeenCalledWith('src/ctx-b.ts');
+
+      // Add a reply to src/ctx-a.ts -> only src/ctx-a.ts re-renders, NOT src/ctx-b.ts
+      contextFileRenderSpy.mockClear();
+      const replyA = makeComment('r-a', 'src/ctx-a.ts', {
+        parentId: 'c-a',
+        lineNumber: 1,
+        body: 'Reply on A',
+      });
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} comments={[commentA, commentB, replyA]} />);
+      });
+      expect(contextFileRenderSpy).toHaveBeenCalledWith('src/ctx-a.ts');
+      expect(contextFileRenderSpy).not.toHaveBeenCalledWith('src/ctx-b.ts');
+      expect(container.textContent).toContain('Reply on A');
     });
   });
 });

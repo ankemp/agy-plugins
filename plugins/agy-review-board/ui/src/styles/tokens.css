@@ -10,7 +10,7 @@
   --ui-checker-b: var(--ui-surface-alt);
   --ui-hover: rgba(15, 23, 42, 0.045);
   --ui-press: rgba(15, 23, 42, 0.08);
-  --ui-fill: rgba(15, 23, 42, 0.055);
+  --ui-fill: color-mix(in srgb, #0f172a 5.5%, var(--ui-surface));
   --ui-overlay: rgba(15, 23, 42, 0.38);
 
   /* Text */
@@ -29,17 +29,17 @@
   --ui-primary-hover: #033d8b;
   --ui-primary-fg: #ffffff;
   --ui-primary-badge-bg: rgba(0, 0, 0, 0.2);
-  --ui-primary-soft: rgba(5, 80, 174, 0.1);
+  --ui-primary-soft: color-mix(in srgb, var(--ui-primary) 10%, var(--ui-surface));
   --ui-ring: rgba(5, 80, 174, 0.75);
 
   --ui-success: #116329;
-  --ui-success-soft: rgba(17, 99, 41, 0.1);
+  --ui-success-soft: color-mix(in srgb, var(--ui-success) 10%, var(--ui-surface));
   --ui-danger: #a40e26;
-  --ui-danger-soft: rgba(164, 14, 38, 0.1);
+  --ui-danger-soft: color-mix(in srgb, var(--ui-danger) 10%, var(--ui-surface));
   --ui-warning: #7d4e00;
-  --ui-warning-soft: rgba(125, 78, 0, 0.1);
+  --ui-warning-soft: color-mix(in srgb, var(--ui-warning) 10%, var(--ui-surface));
   --ui-purple: #6639ba;
-  --ui-purple-soft: rgba(102, 57, 186, 0.1);
+  --ui-purple-soft: color-mix(in srgb, var(--ui-purple) 10%, var(--ui-surface));
 
   /* Typography */
   --ui-font:
@@ -89,7 +89,7 @@
   --ui-checker-b: var(--ui-surface-alt);
   --ui-hover: rgba(240, 246, 252, 0.06);
   --ui-press: rgba(240, 246, 252, 0.1);
-  --ui-fill: rgba(240, 246, 252, 0.08);
+  --ui-fill: color-mix(in srgb, #f0f6fc 8%, var(--ui-surface));
   --ui-overlay: rgba(1, 4, 9, 0.65);
 
   --ui-fg: #e6edf3;
@@ -105,17 +105,17 @@
   --ui-primary-hover: #79c0ff;
   --ui-primary-fg: #0d1117;
   --ui-primary-badge-bg: rgba(255, 255, 255, 0.22);
-  --ui-primary-soft: rgba(88, 166, 255, 0.14);
+  --ui-primary-soft: color-mix(in srgb, var(--ui-primary) 14%, var(--ui-surface));
   --ui-ring: rgba(88, 166, 255, 0.75);
 
   --ui-success: #3fb950;
-  --ui-success-soft: rgba(63, 185, 80, 0.14);
+  --ui-success-soft: color-mix(in srgb, var(--ui-success) 14%, var(--ui-surface));
   --ui-danger: #ff7b72;
-  --ui-danger-soft: rgba(255, 123, 114, 0.14);
+  --ui-danger-soft: color-mix(in srgb, var(--ui-danger) 14%, var(--ui-surface));
   --ui-warning: #d29922;
-  --ui-warning-soft: rgba(210, 153, 34, 0.14);
+  --ui-warning-soft: color-mix(in srgb, var(--ui-warning) 14%, var(--ui-surface));
   --ui-purple: #bc8cff;
-  --ui-purple-soft: rgba(188, 140, 255, 0.14);
+  --ui-purple-soft: color-mix(in srgb, var(--ui-purple) 14%, var(--ui-surface));
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);

@@ -3842,7 +3842,19 @@ describe('App SSE diff memoization & stable callbacks', () => {
       });
       await flushMicrotasks();
 
-      // Context file failed on first attempt -> shows Retry
+      // Off-screen context file does NOT eagerly fetch on mount
+      expect(contextCalls).toBe(0);
+
+      // Selecting src/caller.ts in the sidebar triggers its load (fails on first attempt -> shows Retry)
+      const callerSidebarBtn = container.querySelector<HTMLButtonElement>(
+        'aside button[title="src/caller.ts"]',
+      )!;
+      expect(callerSidebarBtn).not.toBeNull();
+      await act(async () => {
+        callerSidebarBtn.click();
+      });
+      await flushMicrotasks();
+
       expect(contextCalls).toBe(1);
       expect(container.textContent).toContain('Temporary read failure');
       const retryBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
@@ -4222,6 +4234,16 @@ describe('App SSE diff memoization & stable callbacks', () => {
         root.render(<App />);
       });
       await flushMicrotasks();
+      expect(contextCalls).toBe(0);
+
+      // Select src/caller.ts to load it
+      const callerSidebarBtn = container.querySelector<HTMLButtonElement>(
+        'aside button[title="src/caller.ts"]',
+      )!;
+      await act(async () => {
+        callerSidebarBtn.click();
+      });
+      await flushMicrotasks();
       expect(contextCalls).toBe(1);
 
       // Change sizeBytes in snapshot metadata -> should invalidate cache and re-fetch
@@ -4336,6 +4358,263 @@ describe('App SSE diff memoization & stable callbacks', () => {
       });
       await flushMicrotasks();
       expect(container.textContent).toContain('Review Board was updated');
+    });
+
+    it('bounds context-file concurrency, prioritizes selected off-screen card, aborts on repo/branch/baseSha change, and enforces LRU cap', async () => {
+      const originalIO = globalThis.IntersectionObserver;
+      const observers: Array<{
+        callback: IntersectionObserverCallback;
+        options?: IntersectionObserverInit;
+        observed: Set<Element>;
+      }> = [];
+      class MockIO {
+        callback: IntersectionObserverCallback;
+        options?: IntersectionObserverInit;
+        observed = new Set<Element>();
+        constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+          this.callback = callback;
+          this.options = options;
+          observers.push(this);
+        }
+        observe(el: Element) {
+          this.observed.add(el);
+        }
+        unobserve(el: Element) {
+          this.observed.delete(el);
+        }
+        disconnect() {
+          this.observed.clear();
+        }
+        takeRecords(): IntersectionObserverEntry[] {
+          return [];
+        }
+      }
+      globalThis.IntersectionObserver = MockIO as unknown as typeof IntersectionObserver;
+
+      const rafQueue: FrameRequestCallback[] = [];
+      const rafSpy = vi
+        .spyOn(window, 'requestAnimationFrame')
+        .mockImplementation((cb: FrameRequestCallback) => {
+          rafQueue.push(cb);
+          return rafQueue.length;
+        });
+      const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      try {
+        let activeStream: MockSseStream | null = null;
+        const contextFiles = Array.from({ length: 22 }, (_, i) => ({
+          path: `src/ctx-${i}.ts`,
+          exists: true,
+          isBinary: false,
+          sizeBytes: 32,
+        }));
+        const comments = contextFiles.map((cf, i) =>
+          makeComment({
+            id: `c-ctx-${i}`,
+            filePath: cf.path,
+            lineNumber: 1,
+            quote: `fn${i}();`,
+            body: `Finding ${i}`,
+          }),
+        );
+
+        let inFlight = 0;
+        let peakInFlight = 0;
+        const startedOrder: string[] = [];
+        const signalsByPath = new Map<string, AbortSignal[]>();
+        const deferredByPath = new Map<
+          string,
+          { resolve: (res: Response) => void; reject: (err: unknown) => void }
+        >();
+        let holdContextRequests = true;
+
+        const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url === '/api/review/stream') {
+            activeStream = createMockSseStream(init?.signal);
+            activeStream.pushEvent(
+              'snapshot',
+              makeSnapshot({ etag: 'etag-q-1', comments, contextFiles }),
+            );
+            return activeStream.response;
+          }
+          if (url === '/api/review/file-diffs') {
+            const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+            return makeBatchDiffResponse(body.files);
+          }
+          if (url === '/api/review/context-file') {
+            const body = JSON.parse(String(init?.body ?? '{}')) as { filePath: string };
+            startedOrder.push(body.filePath);
+            if (init?.signal) {
+              const list = signalsByPath.get(body.filePath) ?? [];
+              list.push(init.signal);
+              signalsByPath.set(body.filePath, list);
+            }
+            if (!holdContextRequests) {
+              return jsonResponse({
+                path: body.filePath,
+                contents: `// ${body.filePath}\n`,
+                sizeBytes: 32,
+                isBinary: false,
+                truncated: false,
+                missing: false,
+              });
+            }
+            inFlight += 1;
+            peakInFlight = Math.max(peakInFlight, inFlight);
+            return new Promise<Response>((resolve, reject) => {
+              const cleanup = () => {
+                inFlight -= 1;
+              };
+              init?.signal?.addEventListener('abort', () => {
+                cleanup();
+                reject(new DOMException('Aborted', 'AbortError'));
+              });
+              deferredByPath.set(body.filePath, {
+                resolve: (res) => {
+                  cleanup();
+                  resolve(res);
+                },
+                reject: (err) => {
+                  cleanup();
+                  reject(err);
+                },
+              });
+            });
+          }
+          return jsonResponse({}, 404);
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        await act(async () => {
+          root.render(<App />);
+        });
+        await flushMicrotasks();
+
+        // 22 off-screen context files fire 0 requests on mount
+        expect(startedOrder).toEqual([]);
+
+        const loaderObserver = observers.find((o) => o.options?.rootMargin === '300px 0px')!;
+        expect(loaderObserver).toBeDefined();
+
+        // Make 6 cards visible at once -> concurrency capped at 3
+        const visibleCards = Array.from(
+          { length: 6 },
+          (_, i) => container.querySelector(`[data-context-file="src/ctx-${i}.ts"]`)!,
+        );
+        await act(async () => {
+          loaderObserver.callback(
+            visibleCards.map(
+              (target) => ({ isIntersecting: true, target }) as IntersectionObserverEntry,
+            ),
+            loaderObserver as unknown as IntersectionObserver,
+          );
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!(0);
+          }
+        });
+        await flushMicrotasks();
+
+        expect(startedOrder).toEqual(['src/ctx-0.ts', 'src/ctx-1.ts', 'src/ctx-2.ts']);
+        expect(peakInFlight).toBe(3);
+
+        // Clicking off-screen src/ctx-18.ts in sidebar prioritizes it ahead of queued ctx-3..5
+        const sidebarBtn18 = container.querySelector<HTMLButtonElement>(
+          'aside button[title="src/ctx-18.ts"]',
+        )!;
+        await act(async () => {
+          sidebarBtn18.click();
+        });
+        await flushMicrotasks();
+
+        // Complete ctx-0 -> ctx-18 dispatches next (ahead of ctx-3)
+        await act(async () => {
+          deferredByPath.get('src/ctx-0.ts')!.resolve(
+            jsonResponse({
+              path: 'src/ctx-0.ts',
+              contents: '// ctx-0\n',
+              sizeBytes: 32,
+              isBinary: false,
+              truncated: false,
+              missing: false,
+            }),
+          );
+        });
+        await flushMicrotasks();
+        expect(startedOrder).toEqual([
+          'src/ctx-0.ts',
+          'src/ctx-1.ts',
+          'src/ctx-2.ts',
+          'src/ctx-18.ts',
+        ]);
+        expect(peakInFlight).toBe(3);
+
+        // Base SHA change aborts all active in-flight context requests and clears queue
+        const sig1 = signalsByPath.get('src/ctx-1.ts')![0];
+        const sig2 = signalsByPath.get('src/ctx-2.ts')![0];
+        const sig18 = signalsByPath.get('src/ctx-18.ts')![0];
+        expect(sig1.aborted).toBe(false);
+        expect(sig2.aborted).toBe(false);
+        expect(sig18.aborted).toBe(false);
+
+        holdContextRequests = false;
+        await act(async () => {
+          activeStream!.pushEvent(
+            'snapshot',
+            makeSnapshot({
+              etag: 'etag-q-2',
+              baseRefInfo: {
+                baseRef: 'main',
+                baseSha: 'eeeeeee555555555555555555555555555555555',
+                source: 'merge-base',
+                availableRefs: ['main'],
+              },
+              comments,
+              contextFiles,
+            }),
+          );
+        });
+        await flushMicrotasks();
+
+        expect(sig1.aborted).toBe(true);
+        expect(sig2.aborted).toBe(true);
+        expect(sig18.aborted).toBe(true);
+
+        // Load all 22 context files sequentially (> 20 LRU cap); active ctx-18 stays cached while oldest non-active (ctx-0) is evicted
+        startedOrder.length = 0;
+        for (let i = 0; i < 22; i += 1) {
+          const card = container.querySelector(`[data-context-file="src/ctx-${i}.ts"]`)!;
+          await act(async () => {
+            loaderObserver.callback(
+              [{ isIntersecting: true, target: card } as IntersectionObserverEntry],
+              loaderObserver as unknown as IntersectionObserver,
+            );
+            while (rafQueue.length > 0) {
+              rafQueue.shift()!(0);
+            }
+          });
+          await flushMicrotasks();
+        }
+
+        // ctx-0 should have been evicted (> 20 entries) so re-entering viewport re-fetches it
+        startedOrder.length = 0;
+        const card0 = container.querySelector('[data-context-file="src/ctx-0.ts"]')!;
+        await act(async () => {
+          loaderObserver.callback(
+            [{ isIntersecting: true, target: card0 } as IntersectionObserverEntry],
+            loaderObserver as unknown as IntersectionObserver,
+          );
+          while (rafQueue.length > 0) {
+            rafQueue.shift()!(0);
+          }
+        });
+        await flushMicrotasks();
+        expect(startedOrder).toEqual(['src/ctx-0.ts']);
+      } finally {
+        rafSpy.mockRestore();
+        cancelRafSpy.mockRestore();
+        globalThis.IntersectionObserver = originalIO;
+      }
     });
   });
 });

@@ -46,7 +46,7 @@ pnpm --filter "${PLUGIN}" release -- --version="${VERSION}"
 
 `scripts/release-plugin.mjs` handles the full local cut atomically:
 - Bumps `plugins/<plugin>/plugin.json`, `plugins/<plugin>/package.json`, and the plugin's row in `README.md` (runtime code imports `plugin.json` directly; `marketplace.json` stays untouched for CI).
-- Runs `pnpm --filter "${PLUGIN}" --if-present run typecheck|build|test|validate` and `pnpm run validate:contrast` with local `agy` CLI validation enabled (`AGY_SKIP_CLI_VALIDATE` unset).
+- Runs `pnpm --filter "${PLUGIN}..." --if-present run typecheck|build|test|validate` and `pnpm run validate:contrast` with local `agy` CLI validation enabled (`AGY_SKIP_CLI_VALIDATE` unset).
 - Packages `dist/releases/${PLUGIN}-v${VERSION}.zip` via `scripts/zip-plugins.mjs` and verifies `dist/releases/manifest.json`.
 - Commits (`chore(release): bump ${PLUGIN} to ${VERSION}`), creates annotated tag `${PLUGIN}-v${VERSION}`, and pushes `origin main "${TAG}"`.
 
