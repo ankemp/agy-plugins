@@ -744,32 +744,6 @@ export function createReviewRouter({
     return getBranchStateDir(dataDir, activeRepo.repoRoot, activeRepo.branch);
   }
 
-  function summarizeTurns(turns) {
-    if (!Array.isArray(turns) || turns.length === 0) return [];
-    return turns.map((t) => ({
-      turnId: t.turnId,
-      index: t.index,
-      conversationId: t.conversationId,
-      prompt: typeof t.prompt === 'string' ? t.prompt : '',
-      startedAt: t.startedAt,
-      endedAt: t.endedAt,
-      terminationReason: t.terminationReason ?? null,
-      roundId: t.roundId ?? null,
-      changedFileCount:
-        typeof t.changedFileCount === 'number'
-          ? t.changedFileCount
-          : Array.isArray(t.files)
-            ? t.files.length
-            : 0,
-      hasImages:
-        typeof t.hasImages === 'boolean'
-          ? t.hasImages
-          : Array.isArray(t.files)
-            ? t.files.some((f) => Boolean(f?.isImage))
-            : false,
-    }));
-  }
-
   function hasTurnId(data) {
     return typeof data?.turnId === 'string' && data.turnId.trim().length > 0;
   }
@@ -1640,7 +1614,7 @@ export function createReviewRouter({
     });
 
     const turns = turnStore
-      ? summarizeTurns(turnStore.loadTurns(activeRepo.repoRoot, activeRepo.branch))
+      ? turnStore.loadTurnSummaries(activeRepo.repoRoot, activeRepo.branch)
       : [];
 
     return {

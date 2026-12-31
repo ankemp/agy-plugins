@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 import {
   BINARY_PROBE_BYTES,
   BLOB_GC_GRACE_MS,
@@ -18,6 +18,7 @@ import {
   MAX_PENDING_AGE_MS,
   MAX_TURN_AGE_MS,
   MAX_TURN_BLOB_BYTES,
+  MAX_TURNS_CACHE,
   MAX_TURNS_PER_BRANCH,
   overlayIdentity,
   parseStatusPorcelainZ,
@@ -103,6 +104,7 @@ describe('turns.mjs constants & pure helpers', () => {
     assert.equal(EMPTY_TREE_SHA, '4b825dc642cb6eb9a060e54bf8d69288fbee4904');
     assert.equal(MAX_TURN_BLOB_BYTES, 10 * 1024 * 1024);
     assert.equal(MAX_TURNS_PER_BRANCH, 100);
+    assert.equal(MAX_TURNS_CACHE, 64);
     assert.equal(MAX_TURN_AGE_MS, 30 * 24 * 60 * 60 * 1000);
     assert.equal(BLOB_GC_GRACE_MS, 10 * 60 * 1000);
     assert.equal(BINARY_PROBE_BYTES, 8192);
@@ -1041,6 +1043,273 @@ describe('createTurnStore', () => {
       files.map((f) => ({ path: f.path, status: f.status })),
       [{ path: 'colored.txt', status: 'A' }],
     );
+  });
+
+  it('loadTurnSummaries projects exact 10 fields with legacy fallbacks and shallow-copy isolation', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-summaries-');
+    const store = createTurnStore(dataDir);
+
+    // Missing turns.json returns []
+    assert.deepEqual(store.loadTurnSummaries(repoDir, 'main'), []);
+
+    const turnsPath = store.getTurnsPath(repoDir, 'main');
+    fs.mkdirSync(path.dirname(turnsPath), { recursive: true });
+    fs.writeFileSync(
+      turnsPath,
+      JSON.stringify({
+        version: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        nextIndex: 3,
+        turns: [
+          {
+            turnId: 'turn-1',
+            index: 1,
+            conversationId: 'conv-1',
+            prompt: 'Add feature',
+            startedAt: '2026-12-30T10:00:00.000Z',
+            endedAt: '2026-12-30T10:01:00.000Z',
+            terminationReason: 'NO_TOOL_CALL',
+            roundId: 'round-1',
+            changedFileCount: 2,
+            hasImages: true,
+            beforeState: { headSha: 'a'.repeat(40), overlays: { 'a.txt': { kind: 'deleted' } } },
+            afterState: { headSha: 'a'.repeat(40), overlays: { 'b.png': { kind: 'live' } } },
+            files: [
+              { path: 'a.txt', status: 'D', isBinary: false, isImage: false },
+              { path: 'b.png', status: 'A', isBinary: true, isImage: true },
+            ],
+          },
+          {
+            // Legacy record omitting changedFileCount, hasImages, terminationReason, roundId, and non-string prompt
+            turnId: 'turn-2',
+            index: 2,
+            conversationId: 'conv-2',
+            prompt: null,
+            startedAt: '2026-12-30T10:02:00.000Z',
+            endedAt: '2026-12-30T10:03:00.000Z',
+            beforeState: { headSha: null, overlays: {} },
+            afterState: { headSha: null, overlays: {} },
+            files: [
+              { path: 'c.txt', status: 'M', isBinary: false, isImage: false },
+              { path: 'd.svg', status: 'A', isBinary: false, isImage: true },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const summaries = store.loadTurnSummaries(repoDir, 'main');
+    assert.deepEqual(summaries, [
+      {
+        turnId: 'turn-1',
+        index: 1,
+        conversationId: 'conv-1',
+        prompt: 'Add feature',
+        startedAt: '2026-12-30T10:00:00.000Z',
+        endedAt: '2026-12-30T10:01:00.000Z',
+        terminationReason: 'NO_TOOL_CALL',
+        roundId: 'round-1',
+        changedFileCount: 2,
+        hasImages: true,
+      },
+      {
+        turnId: 'turn-2',
+        index: 2,
+        conversationId: 'conv-2',
+        prompt: '',
+        startedAt: '2026-12-30T10:02:00.000Z',
+        endedAt: '2026-12-30T10:03:00.000Z',
+        terminationReason: null,
+        roundId: null,
+        changedFileCount: 2,
+        hasImages: true,
+      },
+    ]);
+
+    // Verify exact key set (no overlays or files leaked)
+    assert.deepEqual(Object.keys(summaries[0]).sort(), [
+      'changedFileCount',
+      'conversationId',
+      'endedAt',
+      'hasImages',
+      'index',
+      'prompt',
+      'roundId',
+      'startedAt',
+      'terminationReason',
+      'turnId',
+    ]);
+
+    // Shallow-copy isolation: mutating returned summaries/array must not pollute cache
+    summaries[0].prompt = 'MUTATED';
+    summaries[0].changedFileCount = 999;
+    summaries.push({ turnId: 'turn-fake' });
+
+    const second = store.loadTurnSummaries(repoDir, 'main');
+    assert.equal(second.length, 2);
+    assert.equal(second[0].prompt, 'Add feature');
+    assert.equal(second[0].changedFileCount, 2);
+  });
+
+  it('invalidates turnsCache on appendTurn, disk modification, empty file, and deletion', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-invalidation-');
+    const store = createTurnStore(dataDir);
+    const now = Date.now();
+
+    const makeInput = (label) => ({
+      conversationId: 'conv-inv',
+      prompt: label,
+      startedAt: new Date(now).toISOString(),
+      endedAt: new Date(now + 100).toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: { headSha: null, overlays: {} },
+      afterState: { headSha: null, overlays: {} },
+      files: [],
+    });
+
+    await store.appendTurn(repoDir, 'main', makeInput('first'));
+    assert.deepEqual(
+      store.loadTurnSummaries(repoDir, 'main').map((t) => t.prompt),
+      ['first'],
+    );
+
+    // appendTurn invalidates cached summaries
+    await store.appendTurn(repoDir, 'main', makeInput('second'));
+    assert.deepEqual(
+      store.loadTurnSummaries(repoDir, 'main').map((t) => t.prompt),
+      ['first', 'second'],
+    );
+
+    // External disk overwrite invalidates via fileStatKey
+    const turnsPath = store.getTurnsPath(repoDir, 'main');
+    const diskPayload = JSON.parse(fs.readFileSync(turnsPath, 'utf8'));
+    diskPayload.turns[0].prompt = 'edited-on-disk';
+    fs.writeFileSync(turnsPath, JSON.stringify(diskPayload, null, 2));
+    assert.deepEqual(
+      store.loadTurnSummaries(repoDir, 'main').map((t) => t.prompt),
+      ['edited-on-disk', 'second'],
+    );
+
+    // Empty turns.json returns []
+    fs.writeFileSync(turnsPath, '');
+    assert.deepEqual(store.loadTurnSummaries(repoDir, 'main'), []);
+    assert.deepEqual(store.loadTurns(repoDir, 'main'), []);
+
+    // Deleted turns.json clears cache and returns []
+    fs.unlinkSync(turnsPath);
+    assert.deepEqual(store.loadTurnSummaries(repoDir, 'main'), []);
+    assert.equal(store.loadTurnById(repoDir, 'main', 'turn-1'), null);
+  });
+
+  it('loadTurnById isolates cloned turn from cache and handles missing/invalid IDs', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-by-id-');
+    const store = createTurnStore(dataDir);
+    const now = Date.now();
+
+    await store.appendTurn(repoDir, 'main', {
+      conversationId: 'conv-1',
+      prompt: 'turn one',
+      startedAt: new Date(now).toISOString(),
+      endedAt: new Date(now + 100).toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: { headSha: null, overlays: { 'a.txt': { kind: 'deleted' } } },
+      afterState: {
+        headSha: null,
+        overlays: { 'a.txt': { kind: 'live', gitBlobSha: 'a'.repeat(40) } },
+      },
+      files: [{ path: 'a.txt', status: 'M', isBinary: false, isImage: false }],
+    });
+
+    assert.equal(store.loadTurnById(repoDir, 'main', ''), null);
+    assert.equal(store.loadTurnById(repoDir, 'main', null), null);
+    assert.equal(store.loadTurnById(repoDir, 'main', 'turn-999'), null);
+
+    const turn = store.loadTurnById(repoDir, 'main', 'turn-1');
+    assert.ok(turn);
+    turn.prompt = 'MUTATED';
+    turn.beforeState.overlays['a.txt'].kind = 'corrupted';
+    turn.files.push({ path: 'extra.txt', status: 'A' });
+
+    const again = store.loadTurnById(repoDir, 'main', 'turn-1');
+    assert.equal(again?.prompt, 'turn one');
+    assert.equal(again?.beforeState.overlays['a.txt'].kind, 'deleted');
+    assert.equal(again?.files.length, 1);
+
+    const allTurns = store.loadTurns(repoDir, 'main');
+    assert.equal(allTurns[0]?.prompt, 'turn one');
+    assert.equal(allTurns[0]?.beforeState.overlays['a.txt'].kind, 'deleted');
+  });
+
+  it('bounds turnsCache with LRU eviction past MAX_TURNS_CACHE', () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-lru-');
+    const store = createTurnStore(dataDir);
+    const totalBranches = MAX_TURNS_CACHE + 1;
+
+    for (let i = 0; i < totalBranches; i += 1) {
+      const branch = `branch-${i}`;
+      const turnsPath = store.getTurnsPath(repoDir, branch);
+      fs.mkdirSync(path.dirname(turnsPath), { recursive: true });
+      fs.writeFileSync(
+        turnsPath,
+        JSON.stringify({
+          version: 1,
+          repoRoot: repoDir,
+          branch,
+          nextIndex: 2,
+          turns: [
+            {
+              turnId: 'turn-1',
+              index: 1,
+              conversationId: `conv-${i}`,
+              prompt: `prompt-${i}`,
+              startedAt: '2026-12-30T10:00:00.000Z',
+              endedAt: '2026-12-30T10:00:01.000Z',
+              terminationReason: 'NO_TOOL_CALL',
+              roundId: null,
+              changedFileCount: 0,
+              hasImages: false,
+              beforeState: { headSha: null, overlays: {} },
+              afterState: { headSha: null, overlays: {} },
+              files: [],
+            },
+          ],
+        }),
+      );
+    }
+
+    // Fill cache to exact MAX_TURNS_CACHE capacity with branch-0 .. branch-(MAX-1)
+    for (let i = 0; i < MAX_TURNS_CACHE; i += 1) {
+      assert.equal(store.loadTurnSummaries(repoDir, `branch-${i}`)[0]?.prompt, `prompt-${i}`);
+    }
+
+    // Promote branch-0 to MRU so branch-1 becomes the LRU entry
+    assert.equal(store.loadTurnSummaries(repoDir, 'branch-0')[0]?.prompt, 'prompt-0');
+
+    // Insert one more branch to exceed MAX_TURNS_CACHE -> must evict branch-1, not branch-0
+    assert.equal(
+      store.loadTurnSummaries(repoDir, `branch-${MAX_TURNS_CACHE}`)[0]?.prompt,
+      `prompt-${MAX_TURNS_CACHE}`,
+    );
+
+    const readSpy = mock.method(fs, 'readFileSync');
+    try {
+      // branch-0 should still be a warm cache hit (no disk read)
+      assert.equal(store.loadTurnSummaries(repoDir, 'branch-0')[0]?.prompt, 'prompt-0');
+      assert.equal(readSpy.mock.callCount(), 0);
+
+      // branch-1 should have been evicted (requires disk read)
+      assert.equal(store.loadTurnSummaries(repoDir, 'branch-1')[0]?.prompt, 'prompt-1');
+      assert.equal(readSpy.mock.callCount(), 1);
+    } finally {
+      readSpy.mock.restore();
+    }
   });
 
   it('readBlobBufferAsync reads stored blobs asynchronously and rejects invalid or missing hashes', async () => {
