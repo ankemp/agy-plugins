@@ -418,6 +418,10 @@
   font-variant-numeric: tabular-nums;
 }
 
+.fileRowSelected .commentBadge {
+  border: 1px solid color-mix(in srgb, var(--ui-primary) 35%, transparent);
+}
+
 .commentBadgeResolved {
   background: var(--ui-fill);
   color: var(--ui-fg-muted);

@@ -151,6 +151,10 @@ div.commentDismissed {
   color: var(--ui-primary);
 }
 
+.commentProposed .severitySuggestion {
+  border: 1px solid color-mix(in srgb, var(--ui-primary) 35%, transparent);
+}
+
 .severityNote {
   background: var(--ui-fill);
   color: var(--ui-fg-2);

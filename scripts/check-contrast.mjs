@@ -450,26 +450,46 @@ export function evaluatePairs({ surface, theme, sourceFile, vars, baseBgToken, p
 }
 
 /**
- * Extract multi-layer component contrast pairs from a sidecar plugin stylesheet.
+ * Extract multi-layer component contrast pairs from a plugin stylesheet.
+ * Supports same-file selectors, cross-file `{ file, selector }` parent references,
+ * and `{ token }` references in `bgSelectors`.
  * @param {string} sourceFile
  * @param {Array<{
  *   label: string,
  *   fgSelector: string,
- *   bgSelectors: Array<string | { token: string }>,
+ *   bgSelectors: Array<string | { token: string } | { file: string, selector: string }>,
  *   minRatio: number,
  * }>} specs
  */
 function extractSidecarComponentPairs(sourceFile, specs) {
-  const cssText = fs.readFileSync(path.join(REPO_ROOT, sourceFile), 'utf8');
-  const rules = parseCssRules(cssText);
+  const rulesByFile = new Map();
+  const getRules = (relFile) => {
+    let parsed = rulesByFile.get(relFile);
+    if (!parsed) {
+      const cssText = fs.readFileSync(path.join(REPO_ROOT, relFile), 'utf8');
+      parsed = parseCssRules(cssText);
+      rulesByFile.set(relFile, parsed);
+    }
+    return parsed;
+  };
+  const rules = getRules(sourceFile);
 
   return specs.map(({ label, fgSelector, bgSelectors, minRatio }) => {
     const fg = requireRuleProp(rules, fgSelector, ['color'], sourceFile);
-    const bgStack = bgSelectors.map((entry) =>
-      typeof entry === 'string'
-        ? requireRuleProp(rules, entry, ['background', 'background-color'], sourceFile)
-        : entry.token,
-    );
+    const bgStack = bgSelectors.map((entry) => {
+      if (typeof entry === 'string') {
+        return requireRuleProp(rules, entry, ['background', 'background-color'], sourceFile);
+      }
+      if ('selector' in entry && entry.file) {
+        return requireRuleProp(
+          getRules(entry.file),
+          entry.selector,
+          ['background', 'background-color'],
+          entry.file,
+        );
+      }
+      return entry.token;
+    });
     return {
       fg,
       bgStack,
@@ -565,6 +585,24 @@ async function auditSidecarSurface() {
       label: '.link-anchor:hover (over .link-pill)',
       fgSelector: '.link-anchor:hover',
       bgSelectors: [{ token: '--ui-bg' }, '.link-pill'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.link-remove-btn:hover (over .link-pill:hover)',
+      fgSelector: '.link-remove-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.link-pill:hover', '.link-remove-btn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.todo-delete-btn:hover (over .todo-item:hover)',
+      fgSelector: '.todo-delete-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.todo-item:hover', '.todo-delete-btn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.file-delete-btn:hover (over .file-row:hover)',
+      fgSelector: '.file-delete-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.file-row:hover', '.file-delete-btn:hover'],
       minRatio: TEXT_AA,
     },
     {
@@ -767,14 +805,18 @@ function auditReviewBoardSurface() {
   const topBarStylesRel = 'plugins/agy-review-board/ui/src/components/TopBar.module.css';
   const imageDiffStylesRel =
     'plugins/agy-review-board/ui/src/components/ImageDiffViewer.module.css';
-  const commentStylesRel =
+  const commentPrimitivesStylesRel =
     'plugins/agy-review-board/ui/src/components/commentPrimitives.module.css';
-  const sidebarStylesRel = 'plugins/agy-review-board/ui/src/components/ScopeSidebar.module.css';
+  const diffWorkspaceStylesRel =
+    'plugins/agy-review-board/ui/src/components/DiffWorkspace.module.css';
+  const scopeSidebarStylesRel =
+    'plugins/agy-review-board/ui/src/components/ScopeSidebar.module.css';
+  const statusBadgeStylesRel = 'plugins/agy-review-board/ui/src/components/statusBadge.module.css';
   const tokensCss = fs.readFileSync(path.join(REPO_ROOT, tokensRel), 'utf8');
   const blocks = parseCssTokenBlocks(tokensCss);
 
-  assertNoContainerOpacity(commentStylesRel, ['.commentResolved', '.commentDismissed']);
-  assertNoContainerOpacity(sidebarStylesRel, ['.fileRowViewed']);
+  assertNoContainerOpacity(commentPrimitivesStylesRel, ['.commentResolved', '.commentDismissed']);
+  assertNoContainerOpacity(scopeSidebarStylesRel, ['.fileRowViewed']);
 
   const surfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt', '--ui-surface-elevated'];
   const softBadgeSurfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt'];
@@ -843,7 +885,53 @@ function auditReviewBoardSurface() {
     },
   ]);
 
-  const commentComponentPairs = extractSidecarComponentPairs(commentStylesRel, [
+  const commentPrimitivesComponentPairs = extractSidecarComponentPairs(commentPrimitivesStylesRel, [
+    {
+      label: '.proposedBadge (over .commentProposed)',
+      fgSelector: '.proposedBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.proposedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.agentResolvedBadge (over .commentProposed)',
+      fgSelector: '.agentResolvedBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.agentResolvedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.categoryBadge (over .commentProposed)',
+      fgSelector: '.categoryBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.categoryBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.severityCritical (over .commentProposed)',
+      fgSelector: '.severityCritical',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.severityCritical'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.severityWarning (over .commentProposed)',
+      fgSelector: '.severityWarning',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.severityWarning'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.severitySuggestion (over .commentProposed)',
+      fgSelector: '.severitySuggestion',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.severitySuggestion'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.actionBtnDanger:hover (over .commentProposed)',
+      fgSelector: '.actionBtnDanger:hover:not(:disabled)',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        '.commentProposed',
+        '.actionBtnDanger:hover:not(:disabled)',
+      ],
+      minRatio: TEXT_AA,
+    },
     {
       label: '.commentResolved .commentBody (over .commentResolved)',
       fgSelector: '.commentResolved .commentBody',
@@ -948,7 +1036,82 @@ function auditReviewBoardSurface() {
     },
   ]);
 
-  const sidebarComponentPairs = extractSidecarComponentPairs(sidebarStylesRel, [
+  const diffWorkspaceComponentPairs = extractSidecarComponentPairs(diffWorkspaceStylesRel, [
+    {
+      label: '.pillWarning (over .orphanedSectionHeader)',
+      fgSelector: '.pillWarning',
+      bgSelectors: ['.orphanedSection', '.orphanedSectionHeader', '.pillWarning'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pillWarning (over .commentProposed)',
+      fgSelector: '.pillWarning',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: commentPrimitivesStylesRel, selector: '.commentProposed' },
+        '.pillWarning',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pillPurple (over .commentProposed)',
+      fgSelector: '.pillPurple',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: commentPrimitivesStylesRel, selector: '.commentProposed' },
+        '.pillPurple',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pillSuccess (over .commentProposed)',
+      fgSelector: '.pillSuccess',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: commentPrimitivesStylesRel, selector: '.commentProposed' },
+        '.pillSuccess',
+      ],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const scopeSidebarComponentPairs = extractSidecarComponentPairs(scopeSidebarStylesRel, [
+    {
+      label: '.pillLive (over .scopeCardActive)',
+      fgSelector: '.pillLive',
+      bgSelectors: [{ token: '--ui-surface' }, '.scopeCardActive', '.pillLive'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pillPurple (over .scopeCardActive)',
+      fgSelector: '.pillPurple',
+      bgSelectors: [{ token: '--ui-surface' }, '.scopeCardActive', '.pillPurple'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentBadge (over .fileRowSelected)',
+      fgSelector: '.commentBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.fileRowSelected', '.commentBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentBadgeResolved (over .fileRowSelected)',
+      fgSelector: '.commentBadgeResolved',
+      bgSelectors: [{ token: '--ui-surface' }, '.fileRowSelected', '.commentBadgeResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.proposedBadge (over .fileRowSelected)',
+      fgSelector: '.proposedBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.fileRowSelected', '.proposedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.worktreeTag (over .fileRowSelected)',
+      fgSelector: '.worktreeTag',
+      bgSelectors: [{ token: '--ui-surface' }, '.fileRowSelected', '.worktreeTag'],
+      minRatio: TEXT_AA,
+    },
     {
       label: '.fileRowViewed .fileName (over .sidebar)',
       fgSelector: '.fileRowViewed .fileName',
@@ -1011,6 +1174,59 @@ function auditReviewBoardSurface() {
     },
   ]);
 
+  const statusBadgeComponentPairs = extractSidecarComponentPairs(statusBadgeStylesRel, [
+    {
+      label: '.statusA (over .fileRowSelected)',
+      fgSelector: '.statusA',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusA',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.statusM (over .fileRowSelected)',
+      fgSelector: '.statusM',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusM',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.statusD (over .fileRowSelected)',
+      fgSelector: '.statusD',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusD',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.statusR/.statusC (over .fileRowSelected)',
+      fgSelector: '.statusR',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusR',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.statusU (over .fileRowSelected)',
+      fgSelector: '.statusU',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusU',
+      ],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
   const themeContexts = [
     { theme: 'light', vars: { ...blocks.root } },
     { theme: 'dark', vars: { ...blocks.root, ...blocks.darkAttr } },
@@ -1046,18 +1262,34 @@ function auditReviewBoardSurface() {
       ...evaluatePairs({
         surface: 'review-board',
         theme,
-        sourceFile: commentStylesRel,
+        sourceFile: commentPrimitivesStylesRel,
         vars,
         baseBgToken: '--ui-bg',
-        pairs: commentComponentPairs,
+        pairs: commentPrimitivesComponentPairs,
       }),
       ...evaluatePairs({
         surface: 'review-board',
         theme,
-        sourceFile: sidebarStylesRel,
+        sourceFile: diffWorkspaceStylesRel,
         vars,
         baseBgToken: '--ui-bg',
-        pairs: sidebarComponentPairs,
+        pairs: diffWorkspaceComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: scopeSidebarStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: scopeSidebarComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: statusBadgeStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: statusBadgeComponentPairs,
       }),
     );
   }

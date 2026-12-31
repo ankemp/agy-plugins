@@ -43,6 +43,7 @@ import {
   type AutoCollapseReason,
 } from '../lib/autoCollapse';
 import {
+  areCommentArraysShallowEqual,
   formatTurnPrompt,
   getErrorMessage,
   isActiveUnresolvedComment,
@@ -128,6 +129,7 @@ export interface DiffWorkspaceProps {
   contextFiles?: ContextFileSummary[];
   contextFilesByPath?: Record<string, ContextFileLoadState>;
   onRequestContextFile?: (filePath: string) => void;
+  onRequestContextFiles?: (filePaths: string[]) => void;
   showDismissed?: boolean;
   onToggleShowDismissed?: () => void;
   showContextFiles?: boolean;
@@ -284,34 +286,6 @@ function areFileSummaryEqual(a: DiffFileSummary, b: DiffFileSummary): boolean {
   );
 }
 
-function areCommentArraysShallowEqual(prev: ReviewComment[], next: ReviewComment[]): boolean {
-  if (prev.length !== next.length) return false;
-  for (let i = 0; i < prev.length; i += 1) {
-    const a = prev[i];
-    const b = next[i];
-    if (
-      a.id !== b.id ||
-      a.body !== b.body ||
-      a.resolved !== b.resolved ||
-      a.resolvedBy !== b.resolvedBy ||
-      a.roundId !== b.roundId ||
-      a.lineNumber !== b.lineNumber ||
-      a.endLineNumber !== b.endLineNumber ||
-      a.side !== b.side ||
-      a.quote !== b.quote ||
-      a.triageStatus !== b.triageStatus ||
-      a.author !== b.author ||
-      a.source !== b.source ||
-      a.severity !== b.severity ||
-      a.category !== b.category ||
-      a.parentId !== b.parentId
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
 interface CachedFileDiffProps {
   patch: string;
   patchKey: string;
@@ -385,7 +359,7 @@ interface FileDiffCardProps {
   registerObserveNode: (
     selectionKey: string,
     node: HTMLElement | null,
-    kind?: 'patch' | 'image',
+    kind?: 'patch' | 'image' | 'context',
   ) => void;
   onToggleViewed: (file: DiffFileSummary, viewed: boolean) => void;
   onAddComment: (input: AddCommentInput) => Promise<void> | void;
@@ -1027,7 +1001,7 @@ const FileDiffCard = memo(function FileDiffCard({
               isLoading={isImageLoading}
               onRetry={() => onRequestImage?.(file, { force: true })}
             />
-          ) : isNonImageBinary || Boolean(patchResponse?.isBinary) ? (
+          ) : isNonImageBinary || patchResponse?.isBinary ? (
             <div className={styles.diffNotice}>
               <span>Binary file &mdash; inline diff preview is unavailable.</span>
             </div>
@@ -1113,6 +1087,7 @@ export function DiffWorkspace({
   contextFiles = EMPTY_CONTEXT_FILES,
   contextFilesByPath = EMPTY_CONTEXT_FILES_BY_PATH,
   onRequestContextFile,
+  onRequestContextFiles,
   showDismissed,
   onToggleShowDismissed,
   showContextFiles = true,
@@ -1165,10 +1140,10 @@ export function DiffWorkspace({
     setScrollRoot((prev) => (prev === nextRoot ? prev : nextRoot));
   }, []);
 
-  // Shared IntersectionObserver + 1-frame micro-batching for lazy patch/image loads.
+  // Shared IntersectionObserver + 1-frame micro-batching for lazy patch/image/context loads.
   const observerRef = useRef<IntersectionObserver | null>(null);
   const observedNodesRef = useRef<Map<string, HTMLElement>>(new Map());
-  const observedKindsRef = useRef<Map<string, 'patch' | 'image'>>(new Map());
+  const observedKindsRef = useRef<Map<string, 'patch' | 'image' | 'context'>>(new Map());
   const filesByKeyRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const baseShaRef = useRef(baseSha);
   const patchKeyScopeRef = useRef(patchKeyScope);
@@ -1178,16 +1153,22 @@ export function DiffWorkspace({
   const loadingKeysRef = useRef(loadingKeys);
   const imagesByKeyRef = useRef(imagesByKey);
   const imageLoadingKeysRef = useRef(imageLoadingKeys);
+  const contextFilesByPathRef = useRef(contextFilesByPath);
   const onRequestPatchRef = useRef(onRequestPatch);
   const onRequestPatchesRef = useRef(onRequestPatches);
   const onRequestImageRef = useRef(onRequestImage);
   const onRequestImagesRef = useRef(onRequestImages);
+  const onRequestContextFileRef = useRef(onRequestContextFile);
+  const onRequestContextFilesRef = useRef(onRequestContextFiles);
   const autoRequestedRef = useRef<Set<string>>(new Set());
   const everHadPatchRef = useRef<Set<string>>(new Set());
   const autoRequestedImageRef = useRef<Set<string>>(new Set());
   const everHadImageRef = useRef<Set<string>>(new Set());
+  const autoRequestedContextRef = useRef<Set<string>>(new Set());
+  const everHadContextRef = useRef<Set<string>>(new Set());
   const pendingPatchBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const pendingImageBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
+  const pendingContextBatchRef = useRef<Set<string>>(new Set());
   const flushTimerRef = useRef<{ kind: 'raf' | 'timeout'; id: number } | null>(null);
 
   const getObserveChannel = useCallback((kind: 'patch' | 'image') => {
@@ -1243,6 +1224,9 @@ export function DiffWorkspace({
       channel.autoRequestedRef.current.clear();
       channel.everHadRef.current.clear();
     }
+    pendingContextBatchRef.current.clear();
+    autoRequestedContextRef.current.clear();
+    everHadContextRef.current.clear();
   }
   baseShaRef.current = baseSha;
   patchKeyScopeRef.current = patchKeyScope;
@@ -1250,10 +1234,13 @@ export function DiffWorkspace({
   loadingKeysRef.current = loadingKeys;
   imagesByKeyRef.current = imagesByKey;
   imageLoadingKeysRef.current = imageLoadingKeys;
+  contextFilesByPathRef.current = contextFilesByPath;
   onRequestPatchRef.current = onRequestPatch;
   onRequestPatchesRef.current = onRequestPatches;
   onRequestImageRef.current = onRequestImage;
   onRequestImagesRef.current = onRequestImages;
+  onRequestContextFileRef.current = onRequestContextFile;
+  onRequestContextFilesRef.current = onRequestContextFiles;
 
   const filesByKey = useMemo(() => {
     const map = new Map<string, DiffFileSummary>();
@@ -1264,7 +1251,7 @@ export function DiffWorkspace({
   }, [files]);
   filesByKeyRef.current = filesByKey;
 
-  // Clear autoRequested entries when a previously-loaded patch or image is evicted by LRU.
+  // Clear autoRequested entries when a previously-loaded patch, image, or context file is evicted by LRU.
   useEffect(() => {
     const channels = [
       { cache: patchesByKey, loading: loadingKeys, channel: getObserveChannel('patch') },
@@ -1281,8 +1268,19 @@ export function DiffWorkspace({
         }
       }
     }
+    for (const cf of contextFiles) {
+      const loadState = contextFilesByPath[cf.path];
+      if (loadState?.status === 'loaded') {
+        everHadContextRef.current.add(cf.path);
+      } else if (everHadContextRef.current.has(cf.path) && loadState?.status !== 'loading') {
+        everHadContextRef.current.delete(cf.path);
+        autoRequestedContextRef.current.delete(cf.path);
+      }
+    }
   }, [
     baseSha,
+    contextFiles,
+    contextFilesByPath,
     files,
     getObserveChannel,
     imageLoadingKeys,
@@ -1300,6 +1298,17 @@ export function DiffWorkspace({
       const batch = Array.from(channel.pendingBatchRef.current.values());
       channel.pendingBatchRef.current.clear();
       channel.requestBatch(batch);
+    }
+    if (pendingContextBatchRef.current.size > 0) {
+      const paths = Array.from(pendingContextBatchRef.current);
+      pendingContextBatchRef.current.clear();
+      if (onRequestContextFilesRef.current) {
+        onRequestContextFilesRef.current(paths);
+      } else if (onRequestContextFileRef.current) {
+        for (const path of paths) {
+          onRequestContextFileRef.current(path);
+        }
+      }
     }
   }, [getObserveChannel]);
 
@@ -1323,11 +1332,48 @@ export function DiffWorkspace({
         let added = false;
         for (const entry of entries) {
           const selectionKey = entry.target.getAttribute('data-file-key');
-          if (!selectionKey) continue;
+          const contextPathAttr = entry.target.getAttribute('data-context-file');
+          const kind = selectionKey
+            ? (observedKindsRef.current.get(selectionKey) ??
+              (contextPathAttr ? 'context' : 'patch'))
+            : contextPathAttr
+              ? 'context'
+              : null;
+
+          if (kind === 'context') {
+            const contextPath =
+              contextPathAttr ??
+              (selectionKey?.startsWith('context:') ? selectionKey.slice('context:'.length) : null);
+            if (!contextPath) continue;
+            const loadState = contextFilesByPathRef.current[contextPath];
+            const isCached = loadState?.status === 'loaded';
+            const isInFlight = loadState?.status === 'loading';
+            const isError = loadState?.status === 'error';
+
+            if (!entry.isIntersecting) {
+              if (!isCached && !isInFlight) {
+                autoRequestedContextRef.current.delete(contextPath);
+              }
+              continue;
+            }
+            if (
+              isCached ||
+              isInFlight ||
+              isError ||
+              autoRequestedContextRef.current.has(contextPath)
+            ) {
+              continue;
+            }
+            autoRequestedContextRef.current.add(contextPath);
+            pendingContextBatchRef.current.add(contextPath);
+            added = true;
+            continue;
+          }
+
+          if (!selectionKey || !kind) continue;
           const file = filesByKeyRef.current.get(selectionKey);
           if (!file) continue;
           const patchKey = getFilePatchKey(baseShaRef.current, file, patchKeyScopeRef.current);
-          const kind = observedKindsRef.current.get(selectionKey) ?? 'patch';
           const channel = getObserveChannel(kind);
           const isCached = Boolean(channel.cacheRef.current[patchKey]);
           const isInFlight = channel.loadingRef.current.has(patchKey);
@@ -1377,11 +1423,19 @@ export function DiffWorkspace({
         }
         channel.pendingBatchRef.current.clear();
       }
+      for (const path of pendingContextBatchRef.current) {
+        autoRequestedContextRef.current.delete(path);
+      }
+      pendingContextBatchRef.current.clear();
     };
   }, [getObserveChannel, scheduleFlush, scrollRoot]);
 
   const registerObserveNode = useCallback(
-    (selectionKey: string, node: HTMLElement | null, kind: 'patch' | 'image' = 'patch') => {
+    (
+      selectionKey: string,
+      node: HTMLElement | null,
+      kind: 'patch' | 'image' | 'context' = 'patch',
+    ) => {
       const prev = observedNodesRef.current.get(selectionKey);
       if (prev === node) {
         if (node) {
@@ -2137,9 +2191,10 @@ export function DiffWorkspace({
                 summary={cf}
                 loadState={contextFilesByPath[cf.path] ?? IDLE_CONTEXT_LOAD_STATE}
                 onRequestLoad={onRequestContextFile ?? NOOP_REQUEST_CONTEXT_FILE}
+                registerObserveNode={registerObserveNode}
                 theme={theme}
                 comments={commentsByFile.get(cf.path) ?? EMPTY_COMMENTS}
-                repliesByParentId={repliesByParentId}
+                fileReplies={repliesByFile.get(cf.path) ?? EMPTY_COMMENTS}
                 canComment={canComment}
                 isActive={activeFileKey === ctxKey}
                 onAddComment={onAddComment}

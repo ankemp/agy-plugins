@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   File,
   type FileContents,
@@ -17,6 +17,7 @@ import type {
 } from '../api/types';
 import { extractRawQuoteAndAnchor, reanchorRawFileComments } from '../lib/anchor';
 import {
+  areCommentArraysShallowEqual,
   isActiveUnresolvedComment,
   isProposedComment,
   isRoundEligibleComment,
@@ -52,9 +53,15 @@ export interface ContextFileCardProps {
   summary: ContextFileSummary;
   loadState: ContextFileLoadState;
   onRequestLoad: (filePath: string) => void;
+  registerObserveNode?: (
+    selectionKey: string,
+    node: HTMLElement | null,
+    kind?: 'patch' | 'image' | 'context',
+  ) => void;
   theme: DiffTheme;
   comments: ReviewComment[];
-  repliesByParentId: ReadonlyMap<string, ReviewComment[]>;
+  fileReplies?: ReviewComment[];
+  repliesByParentId?: ReadonlyMap<string, ReviewComment[]>;
   canComment: boolean;
   isActive: boolean;
   onAddComment: (input: ContextAddCommentInput) => Promise<void> | void;
@@ -64,6 +71,41 @@ export interface ContextFileCardProps {
   ) => Promise<void> | void;
   onDeleteComment: (id: string) => Promise<void> | void;
   onTriageComment?: (id: string, action: TriageAction, body?: string) => Promise<void> | void;
+}
+
+const EMPTY_REPLIES_MAP: ReadonlyMap<string, ReviewComment[]> = new Map();
+
+function areContextFileCardPropsEqual(
+  prev: ContextFileCardProps,
+  next: ContextFileCardProps,
+): boolean {
+  return (
+    prev.domId === next.domId &&
+    prev.summary.path === next.summary.path &&
+    prev.summary.exists === next.summary.exists &&
+    prev.summary.isBinary === next.summary.isBinary &&
+    prev.summary.sizeBytes === next.summary.sizeBytes &&
+    (prev.loadState === next.loadState ||
+      (prev.loadState.status === next.loadState.status &&
+        prev.loadState.data === next.loadState.data &&
+        prev.loadState.error === next.loadState.error)) &&
+    prev.theme === next.theme &&
+    prev.canComment === next.canComment &&
+    prev.isActive === next.isActive &&
+    (prev.comments === next.comments ||
+      areCommentArraysShallowEqual(prev.comments, next.comments)) &&
+    (prev.fileReplies === next.fileReplies ||
+      (prev.fileReplies !== undefined &&
+        next.fileReplies !== undefined &&
+        areCommentArraysShallowEqual(prev.fileReplies, next.fileReplies))) &&
+    prev.repliesByParentId === next.repliesByParentId &&
+    prev.onRequestLoad === next.onRequestLoad &&
+    prev.registerObserveNode === next.registerObserveNode &&
+    prev.onAddComment === next.onAddComment &&
+    prev.onUpdateComment === next.onUpdateComment &&
+    prev.onDeleteComment === next.onDeleteComment &&
+    prev.onTriageComment === next.onTriageComment
+  );
 }
 
 interface DraftRawLineComment {
@@ -111,13 +153,15 @@ function renderContextCommentMeta(comment: ReviewComment, showLine = false) {
   );
 }
 
-export function ContextFileCard({
+export const ContextFileCard = memo(function ContextFileCard({
   domId,
   summary,
   loadState,
   onRequestLoad,
+  registerObserveNode,
   theme,
   comments,
+  fileReplies,
   repliesByParentId,
   canComment,
   isActive,
@@ -126,22 +170,45 @@ export function ContextFileCard({
   onDeleteComment,
   onTriageComment,
 }: ContextFileCardProps) {
+  const cardRef = useRef<HTMLElement | null>(null);
   const [expanded, setExpanded] = useState(true);
   const [fileComposerOpen, setFileComposerOpen] = useState(false);
   const [orphanedExpanded, setOrphanedExpanded] = useState(true);
   const [draft, setDraft] = useState<DraftRawLineComment | null>(null);
 
+  const selectionKey = `context:${summary.path}`;
+
   useEffect(() => {
     if (isActive) {
       setExpanded(true);
+      if (loadState.status === 'idle') {
+        onRequestLoad(summary.path);
+      }
     }
-  }, [isActive]);
+  }, [isActive, loadState.status, onRequestLoad, summary.path]);
 
   useEffect(() => {
-    if (loadState.status === 'idle') {
+    if (registerObserveNode) {
+      const el = cardRef.current;
+      if (!expanded || isActive || loadState.status !== 'idle' || !el) {
+        registerObserveNode(selectionKey, null);
+        return;
+      }
+      registerObserveNode(selectionKey, el, 'context');
+      return () => registerObserveNode(selectionKey, null);
+    }
+    if (expanded && loadState.status === 'idle') {
       onRequestLoad(summary.path);
     }
-  }, [loadState.status, onRequestLoad, summary.path]);
+  }, [
+    expanded,
+    isActive,
+    loadState.status,
+    onRequestLoad,
+    registerObserveNode,
+    selectionKey,
+    summary.path,
+  ]);
 
   const data = loadState.status === 'loaded' ? loadState.data : undefined;
   const contents =
@@ -248,8 +315,25 @@ export function ContextFileCard({
     onTriageComment,
   };
 
-  const repliesRef = useRef(repliesByParentId);
-  repliesRef.current = repliesByParentId;
+  const localRepliesByParentId = useMemo<ReadonlyMap<string, ReviewComment[]>>(() => {
+    if (!fileReplies) {
+      return repliesByParentId ?? EMPTY_REPLIES_MAP;
+    }
+    if (fileReplies.length === 0) {
+      return EMPTY_REPLIES_MAP;
+    }
+    const map = new Map<string, ReviewComment[]>();
+    for (const reply of fileReplies) {
+      if (!reply.parentId) continue;
+      let list = map.get(reply.parentId);
+      if (!list) {
+        list = [];
+        map.set(reply.parentId, list);
+      }
+      list.push(reply);
+    }
+    return map;
+  }, [fileReplies, repliesByParentId]);
 
   const renderAnnotation = useCallback(
     (annotation: LineAnnotation<ContextLineAnnotationPayload>) => {
@@ -262,7 +346,7 @@ export function ContextFileCard({
             <CommentThread
               key={`ctx:${thread.lineNumber}`}
               thread={thread}
-              repliesByParentId={repliesRef.current}
+              repliesByParentId={localRepliesByParentId}
               hideSideBadge
               onTriage={
                 handlersRef.current.onTriageComment
@@ -320,7 +404,7 @@ export function ContextFileCard({
         </div>
       );
     },
-    [summary.path],
+    [localRepliesByParentId, summary.path],
   );
 
   const proposedCount = useMemo(() => comments.filter(isProposedComment).length, [comments]);
@@ -337,7 +421,9 @@ export function ContextFileCard({
 
   return (
     <section
+      ref={cardRef}
       id={domId}
+      data-file-key={selectionKey}
       data-context-file={summary.path}
       className={`${styles.card} ${isActive ? styles.cardActive : ''}`}
       aria-label={`${summary.path} (outside diff)`}
@@ -410,7 +496,7 @@ export function ContextFileCard({
                   key={comment.id}
                   comment={comment}
                   variant="card"
-                  replies={repliesByParentId.get(comment.id)}
+                  replies={localRepliesByParentId.get(comment.id)}
                   onTriage={onTriageComment}
                   meta={renderContextCommentMeta(comment)}
                   onUpdate={onUpdateComment}
@@ -472,7 +558,7 @@ export function ContextFileCard({
                   key={comment.id}
                   comment={comment}
                   variant="orphan"
-                  replies={repliesByParentId.get(comment.id)}
+                  replies={localRepliesByParentId.get(comment.id)}
                   onTriage={onTriageComment}
                   meta={renderContextCommentMeta(comment, true)}
                   beforeBody={
@@ -544,4 +630,4 @@ export function ContextFileCard({
       ) : null}
     </section>
   );
-}
+}, areContextFileCardPropsEqual);

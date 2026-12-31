@@ -1042,4 +1042,29 @@ describe('createTurnStore', () => {
       [{ path: 'colored.txt', status: 'A' }],
     );
   });
+
+  it('readBlobBufferAsync reads stored blobs asynchronously and rejects invalid or missing hashes', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-async-blob-');
+    const store = createTurnStore(dataDir);
+
+    const payload = Buffer.from('async blob content\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'tracked.txt'), payload);
+    const cap = await captureRepoState(repoDir, dataDir);
+    const sha = cap.state.overlays['tracked.txt'].sha256;
+
+    const read = await store.readBlobBufferAsync(sha);
+    assert.ok(Buffer.isBuffer(read));
+    assert.ok(read.equals(payload));
+
+    assert.equal(await store.readBlobBufferAsync('not-a-sha'), null);
+    assert.equal(await store.readBlobBufferAsync('f'.repeat(64)), null);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      () => captureRepoState(repoDir, dataDir, { signal: aborted.signal }),
+      (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+    );
+  });
 });
