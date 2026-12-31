@@ -18,6 +18,7 @@ import { DiffWorkspace, normalizeSelectedLineRange, type ActiveTurnInfo } from '
 const fileDiffRenderSpy = vi.fn();
 const contextFileRenderSpy = vi.fn();
 const parsePatchFilesSpy = vi.fn();
+let mockVirtualizerOverride: Record<string, unknown> | null = null;
 
 vi.mock('@pierre/diffs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@pierre/diffs')>();
@@ -34,6 +35,10 @@ vi.mock('@pierre/diffs/react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@pierre/diffs/react')>();
   return {
     ...actual,
+    useVirtualizer: () => {
+      const real = actual.useVirtualizer();
+      return mockVirtualizerOverride ?? real;
+    },
     FileDiff: (props: {
       fileDiff: { cacheKey?: string; name?: string };
       lineAnnotations?: Array<{ side: string; lineNumber: number; metadata: unknown }>;
@@ -3555,6 +3560,768 @@ describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
       expect(contextFileRenderSpy).toHaveBeenCalledWith('src/ctx-a.ts');
       expect(contextFileRenderSpy).not.toHaveBeenCalledWith('src/ctx-b.ts');
       expect(container.textContent).toContain('Reply on A');
+    });
+  });
+
+  describe('Comment navigation & jump controller', () => {
+    const SIMPLE_PATCH = [
+      'diff --git a/src/nav.ts b/src/nav.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/nav.ts',
+      '+++ b/src/nav.ts',
+      '@@ -1,2 +1,3 @@',
+      ' const a = 1;',
+      '+const b = 2;',
+      ' const c = 3;',
+    ].join('\n');
+
+    it('renders CommentStepper when canComment and allNavItems non-empty, hides when read-only', async () => {
+      const file = makeFile('src/nav.ts');
+      const comment = makeComment('nav-1', 'src/nav.ts', { lineNumber: 2, body: 'Step target' });
+      const navItem = {
+        comment,
+        bucket: 'file-inline' as const,
+        fileKey: getFileSelectionKey(file),
+        filePath: file.path,
+        resolvedLine: 2,
+        side: 'additions' as const,
+      };
+      const baseProps = {
+        baseSha: 'abc123',
+        files: [file],
+        patchesByKey: {},
+        loadingKeys: new Set<string>(),
+        onRequestPatch: vi.fn(),
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        comments: [comment],
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeFileKey: null,
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+        allNavItems: [navItem],
+        scopedNavItems: [navItem],
+        navScope: 'attention' as const,
+        onChangeNavScope: vi.fn(),
+        activeCommentId: 'nav-1',
+        onPrevComment: vi.fn(),
+        onNextComment: vi.fn(),
+      };
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} canComment={true} />);
+      });
+      expect(container.querySelector('[aria-label="Comment navigation"]')).not.toBeNull();
+      expect(container.textContent).toContain('1 / 1');
+
+      await act(async () => {
+        root.render(<DiffWorkspace {...baseProps} canComment={false} />);
+      });
+      expect(container.querySelector('[aria-label="Comment navigation"]')).toBeNull();
+    });
+
+    it('expands General panel and highlights comment on commentJumpRequest', async () => {
+      const file = makeFile('src/nav.ts');
+      const general = makeComment('gen-1', '', { lineNumber: 0, body: 'General feedback' });
+      const navItem = {
+        comment: general,
+        bucket: 'general' as const,
+        fileKey: null,
+        filePath: '',
+        resolvedLine: null,
+        side: 'additions' as const,
+      };
+
+      const origRaf = globalThis.requestAnimationFrame;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      }) as typeof requestAnimationFrame;
+
+      try {
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              baseSha="abc123"
+              files={[file]}
+              patchesByKey={{}}
+              loadingKeys={new Set<string>()}
+              onRequestPatch={vi.fn()}
+              viewStyle="split"
+              theme="light"
+              comments={[general]}
+              viewedMap={{}}
+              onToggleViewed={vi.fn()}
+              onAddComment={vi.fn()}
+              onUpdateComment={vi.fn()}
+              onDeleteComment={vi.fn()}
+              activeFileKey={null}
+              activeBrief={null}
+              contributingCommits={[]}
+              onJumpToPlan={vi.fn()}
+              allNavItems={[navItem]}
+              scopedNavItems={[navItem]}
+              highlightedCommentId="gen-1"
+              commentJumpRequest={{ commentId: 'gen-1', seq: 1 }}
+            />,
+          );
+        });
+
+        const el = container.querySelector('[data-comment-id="gen-1"]');
+        expect(el).not.toBeNull();
+        expect(el?.getAttribute('data-highlighted')).toBe('true');
+      } finally {
+        globalThis.requestAnimationFrame = origRaf;
+      }
+    });
+
+    it('expands collapsed FileDiffCard, requests unloaded patch, and highlights after patch loads without card-start scroll conflict', async () => {
+      const file = makeFile('src/nav.ts', { additions: 600, deletions: 0 });
+      const patchKey = getFilePatchKey('abc123', file);
+      const comment = makeComment('inl-1', 'src/nav.ts', {
+        side: 'additions',
+        lineNumber: 2,
+        quote: 'const b = 2;',
+        body: 'Inline jump target',
+      });
+      const navItem = {
+        comment,
+        bucket: 'file-inline' as const,
+        fileKey: getFileSelectionKey(file),
+        filePath: file.path,
+        resolvedLine: 2,
+        side: 'additions' as const,
+      };
+      const onRequestPatch = vi.fn();
+
+      const origRaf = globalThis.requestAnimationFrame;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      }) as typeof requestAnimationFrame;
+
+      const baseProps = {
+        baseSha: 'abc123',
+        files: [file],
+        loadingKeys: new Set<string>(),
+        onRequestPatch,
+        viewStyle: 'split' as const,
+        theme: 'light' as const,
+        comments: [comment],
+        viewedMap: {},
+        onToggleViewed: vi.fn(),
+        onAddComment: vi.fn(),
+        onUpdateComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+        activeFileKey: null,
+        activeBrief: null,
+        contributingCommits: [],
+        onJumpToPlan: vi.fn(),
+        allNavItems: [navItem],
+        scopedNavItems: [navItem],
+        highlightedCommentId: 'inl-1',
+        commentJumpRequest: { commentId: 'inl-1', seq: 1 },
+      };
+
+      try {
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} patchesByKey={{}} />);
+        });
+        expect(onRequestPatch).toHaveBeenCalledWith(file);
+
+        // Now patch arrives -> annotation renders and is highlighted
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              {...baseProps}
+              patchesByKey={{
+                [patchKey]: {
+                  path: file.path,
+                  patch: SIMPLE_PATCH,
+                  truncated: false,
+                  isBinary: false,
+                  worktreePath: null,
+                },
+              }}
+            />,
+          );
+        });
+
+        const el = container.querySelector('[data-comment-id="inl-1"]');
+        expect(el).not.toBeNull();
+        expect(el?.getAttribute('data-highlighted')).toBe('true');
+      } finally {
+        globalThis.requestAnimationFrame = origRaf;
+      }
+    });
+
+    it('switches toggleable SVG to code mode when jumping to an inline comment', async () => {
+      const svgFile = makeFile('public/logo.svg', { additions: 1, deletions: 0 });
+      const patchKey = getFilePatchKey('abc123', svgFile);
+      const comment = makeComment('svg-1', 'public/logo.svg', {
+        side: 'additions',
+        lineNumber: 1,
+        quote: '<svg></svg>',
+        body: 'SVG inline comment',
+      });
+      const navItem = {
+        comment,
+        bucket: 'file-inline' as const,
+        fileKey: getFileSelectionKey(svgFile),
+        filePath: svgFile.path,
+        resolvedLine: 1,
+        side: 'additions' as const,
+      };
+      const svgPatch = [
+        'diff --git a/public/logo.svg b/public/logo.svg',
+        'new file mode 100644',
+        'index 0000000..1111111',
+        '--- /dev/null',
+        '+++ b/public/logo.svg',
+        '@@ -0,0 +1 @@',
+        '+<svg></svg>',
+      ].join('\n');
+
+      const origRaf = globalThis.requestAnimationFrame;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      }) as typeof requestAnimationFrame;
+
+      try {
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              baseSha="abc123"
+              files={[svgFile]}
+              patchesByKey={{
+                [patchKey]: {
+                  path: svgFile.path,
+                  patch: svgPatch,
+                  truncated: false,
+                  isBinary: false,
+                  worktreePath: null,
+                },
+              }}
+              loadingKeys={new Set<string>()}
+              onRequestPatch={vi.fn()}
+              viewStyle="split"
+              theme="light"
+              comments={[comment]}
+              viewedMap={{}}
+              onToggleViewed={vi.fn()}
+              onAddComment={vi.fn()}
+              onUpdateComment={vi.fn()}
+              onDeleteComment={vi.fn()}
+              activeFileKey={null}
+              activeBrief={null}
+              contributingCommits={[]}
+              onJumpToPlan={vi.fn()}
+              allNavItems={[navItem]}
+              scopedNavItems={[navItem]}
+              highlightedCommentId="svg-1"
+              commentJumpRequest={{ commentId: 'svg-1', seq: 1 }}
+            />,
+          );
+        });
+
+        const codeBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+          (btn) => btn.textContent?.trim() === 'Code',
+        );
+        expect(codeBtn?.getAttribute('aria-pressed')).toBe('true');
+        expect(container.querySelector('[data-comment-id="svg-1"]')).not.toBeNull();
+      } finally {
+        globalThis.requestAnimationFrame = origRaf;
+      }
+    });
+
+    it('calls syncVirtualizedTop as void before reading observer.top/scale and returns finite span', async () => {
+      const file = makeFile('src/virt.ts', { additions: 600, deletions: 0 });
+      const patchKey = getFilePatchKey('abc123', file);
+      const comment = makeComment('virt-1', 'src/virt.ts', {
+        side: 'additions',
+        lineNumber: 2,
+        quote: 'const b = 2;',
+        body: 'Virtualized target',
+      });
+      const fileKey = getFileSelectionKey(file);
+      const navItem = {
+        comment,
+        bucket: 'file-inline' as const,
+        fileKey,
+        filePath: file.path,
+        resolvedLine: 2,
+        side: 'additions' as const,
+      };
+      const virtPatch = [
+        'diff --git a/src/virt.ts b/src/virt.ts',
+        'index 1111111..2222222 100644',
+        '--- a/src/virt.ts',
+        '+++ a/src/virt.ts',
+        '@@ -1,2 +1,3 @@',
+        ' const a = 1;',
+        '+const b = 2;',
+        ' const c = 3;',
+      ].join('\n');
+
+      const mockDiffsContainer = document.createElement('div');
+      const syncSpy = vi.fn(function (this: { top?: number; scale?: number }) {
+        this.top = 1200;
+        this.scale = 1;
+        return undefined;
+      });
+      const observerObj = {
+        top: 0,
+        scale: 1,
+        syncVirtualizedTop: syncSpy,
+        getLinePosition: vi.fn(() => ({ top: 45, height: 22 })),
+      };
+      const observers = new Map<Element, typeof observerObj>();
+      let capturedResolveSpan: (() => { top: number; height: number } | undefined) | null = null;
+      const scrollSpanIntoView = vi.fn(
+        (opts: {
+          resolveSpan: () => { top: number; height: number } | undefined;
+          onDone?: (result: 'settled' | 'cancelled') => void;
+        }) => {
+          capturedResolveSpan = opts.resolveSpan;
+        },
+      );
+      mockVirtualizerOverride = {
+        observers,
+        scrollSpanIntoView,
+        cancelScroll: vi.fn(),
+      };
+
+      const origRaf = globalThis.requestAnimationFrame;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      }) as typeof requestAnimationFrame;
+      const origClosest = Element.prototype.closest;
+      Element.prototype.closest = function (this: Element, selector: string) {
+        if (selector === '[slot]' && this.getAttribute('data-comment-id') === 'virt-1') {
+          return this;
+        }
+        return origClosest.call(this, selector);
+      };
+      const origQuerySelector = Element.prototype.querySelector;
+      Element.prototype.querySelector = function (this: Element, selector: string) {
+        if (
+          selector === 'diffs-container' &&
+          this.id === `diff-file-${encodeURIComponent(fileKey)}`
+        ) {
+          return mockDiffsContainer;
+        }
+        return origQuerySelector.call(this, selector);
+      };
+
+      try {
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              baseSha="abc123"
+              files={[file]}
+              patchesByKey={{
+                [patchKey]: {
+                  path: file.path,
+                  patch: virtPatch,
+                  truncated: false,
+                  isBinary: false,
+                  worktreePath: null,
+                },
+              }}
+              loadingKeys={new Set<string>()}
+              onRequestPatch={vi.fn()}
+              viewStyle="split"
+              theme="light"
+              comments={[comment]}
+              viewedMap={{}}
+              onToggleViewed={vi.fn()}
+              onAddComment={vi.fn()}
+              onUpdateComment={vi.fn()}
+              onDeleteComment={vi.fn()}
+              activeFileKey={null}
+              activeBrief={null}
+              contributingCommits={[]}
+              onJumpToPlan={vi.fn()}
+              allNavItems={[navItem]}
+              scopedNavItems={[navItem]}
+              highlightedCommentId="virt-1"
+              commentJumpRequest={{ commentId: 'virt-1', seq: 1 }}
+            />,
+          );
+        });
+
+        const cardEl = document.getElementById(`diff-file-${encodeURIComponent(fileKey)}`);
+        expect(cardEl).not.toBeNull();
+        cardEl!.appendChild(mockDiffsContainer);
+        observers.set(mockDiffsContainer, observerObj);
+
+        // Trigger a new seq so tryScroll runs with diffsContainerEl mounted and observed
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              baseSha="abc123"
+              files={[file]}
+              patchesByKey={{
+                [patchKey]: {
+                  path: file.path,
+                  patch: virtPatch,
+                  truncated: false,
+                  isBinary: false,
+                  worktreePath: null,
+                },
+              }}
+              loadingKeys={new Set<string>()}
+              onRequestPatch={vi.fn()}
+              viewStyle="split"
+              theme="light"
+              comments={[comment]}
+              viewedMap={{}}
+              onToggleViewed={vi.fn()}
+              onAddComment={vi.fn()}
+              onUpdateComment={vi.fn()}
+              onDeleteComment={vi.fn()}
+              activeFileKey={null}
+              activeBrief={null}
+              contributingCommits={[]}
+              onJumpToPlan={vi.fn()}
+              allNavItems={[navItem]}
+              scopedNavItems={[navItem]}
+              highlightedCommentId="virt-1"
+              commentJumpRequest={{ commentId: 'virt-1', seq: 2 }}
+            />,
+          );
+        });
+
+        expect(scrollSpanIntoView).toHaveBeenCalledTimes(1);
+        expect(capturedResolveSpan).not.toBeNull();
+        const span = capturedResolveSpan!();
+        expect(syncSpy).toHaveBeenCalledTimes(1);
+        expect(span).toEqual({ top: 1245, height: 22 });
+        expect(Number.isFinite(span!.top)).toBe(true);
+      } finally {
+        Element.prototype.querySelector = origQuerySelector;
+        Element.prototype.closest = origClosest;
+        globalThis.requestAnimationFrame = origRaf;
+        mockVirtualizerOverride = null;
+      }
+    });
+
+    it('skips fallback centering on onDone("cancelled"), centers on "settled", and cancels pending finishCenter rAF on unmount', async () => {
+      const file = makeFile('src/cancel.ts', { additions: 10, deletions: 0 });
+      const patchKey = getFilePatchKey('abc123', file);
+      const comment = makeComment('cancel-1', 'src/cancel.ts', {
+        side: 'additions',
+        lineNumber: 2,
+        quote: 'const b = 2;',
+        body: 'Cancel test',
+      });
+      const fileKey = getFileSelectionKey(file);
+      const navItem = {
+        comment,
+        bucket: 'file-inline' as const,
+        fileKey,
+        filePath: file.path,
+        resolvedLine: 2,
+        side: 'additions' as const,
+      };
+      const patch = [
+        'diff --git a/src/cancel.ts b/src/cancel.ts',
+        'index 1111111..2222222 100644',
+        '--- a/src/cancel.ts',
+        '+++ a/src/cancel.ts',
+        '@@ -1,2 +1,3 @@',
+        ' const a = 1;',
+        '+const b = 2;',
+        ' const c = 3;',
+      ].join('\n');
+
+      const mockDiffsContainer = document.createElement('div');
+      const observerObj = {
+        top: 100,
+        scale: 1,
+        syncVirtualizedTop: vi.fn(),
+        getLinePosition: vi.fn(() => ({ top: 20, height: 18 })),
+      };
+      const observers = new Map<Element, typeof observerObj>();
+      let capturedOnDone: ((result: 'settled' | 'cancelled') => void) | null = null;
+      const cancelScroll = vi.fn();
+      mockVirtualizerOverride = {
+        observers,
+        cancelScroll,
+        scrollSpanIntoView: vi.fn(
+          (opts: { onDone?: (result: 'settled' | 'cancelled') => void }) => {
+            capturedOnDone = opts.onDone ?? null;
+          },
+        ),
+      };
+
+      const queuedRafs: Array<{ id: number; cb: FrameRequestCallback }> = [];
+      let nextRafId = 1;
+      const origRaf = globalThis.requestAnimationFrame;
+      const origCaf = globalThis.cancelAnimationFrame;
+      const cancelRafSpy = vi.fn((id: number) => {
+        const idx = queuedRafs.findIndex((r) => r.id === id);
+        if (idx >= 0) queuedRafs.splice(idx, 1);
+      });
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        queuedRafs.push({ id, cb });
+        return id;
+      }) as typeof requestAnimationFrame;
+      globalThis.cancelAnimationFrame = cancelRafSpy as typeof cancelAnimationFrame;
+      const origClosest = Element.prototype.closest;
+      Element.prototype.closest = function (this: Element, selector: string) {
+        if (selector === '[slot]' && this.getAttribute('data-comment-id') === 'cancel-1') {
+          return this;
+        }
+        return origClosest.call(this, selector);
+      };
+      const origQuerySelector = Element.prototype.querySelector;
+      Element.prototype.querySelector = function (this: Element, selector: string) {
+        if (
+          selector === 'diffs-container' &&
+          this.id === `diff-file-${encodeURIComponent(fileKey)}`
+        ) {
+          return mockDiffsContainer;
+        }
+        return origQuerySelector.call(this, selector);
+      };
+      const scrollIntoViewSpy = vi.fn();
+      const origScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+      try {
+        const baseProps = {
+          baseSha: 'abc123',
+          files: [file],
+          patchesByKey: {
+            [patchKey]: {
+              path: file.path,
+              patch,
+              truncated: false,
+              isBinary: false,
+              worktreePath: null,
+            },
+          },
+          loadingKeys: new Set<string>(),
+          onRequestPatch: vi.fn(),
+          viewStyle: 'split' as const,
+          theme: 'light' as const,
+          comments: [comment],
+          viewedMap: {},
+          onToggleViewed: vi.fn(),
+          onAddComment: vi.fn(),
+          onUpdateComment: vi.fn(),
+          onDeleteComment: vi.fn(),
+          activeFileKey: null,
+          activeBrief: null,
+          contributingCommits: [],
+          onJumpToPlan: vi.fn(),
+          allNavItems: [navItem],
+          scopedNavItems: [navItem],
+          highlightedCommentId: 'cancel-1',
+        };
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} commentJumpRequest={null} />);
+        });
+        const cardEl = document.getElementById(`diff-file-${encodeURIComponent(fileKey)}`)!;
+        cardEl.appendChild(mockDiffsContainer);
+        observers.set(mockDiffsContainer, observerObj);
+
+        await act(async () => {
+          root.render(
+            <DiffWorkspace {...baseProps} commentJumpRequest={{ commentId: 'cancel-1', seq: 1 }} />,
+          );
+        });
+        // Flush tryScroll rAF
+        await act(async () => {
+          const pending = queuedRafs.splice(0);
+          for (const r of pending) r.cb(0);
+        });
+
+        expect(capturedOnDone).not.toBeNull();
+        scrollIntoViewSpy.mockClear();
+        const rafCountBeforeDone = queuedRafs.length;
+
+        // Cancelled must NOT schedule finishCenter or call scrollIntoView
+        capturedOnDone!('cancelled');
+        expect(queuedRafs.length).toBe(rafCountBeforeDone);
+        expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+
+        // Settled schedules finishCenter and calls scrollIntoView when flushed
+        capturedOnDone!('settled');
+        expect(queuedRafs.length).toBe(rafCountBeforeDone + 1);
+        await act(async () => {
+          const pending = queuedRafs.splice(0);
+          for (const r of pending) r.cb(0);
+        });
+        expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1);
+
+        // Unmount while finishCenter rAF is pending cancels the rAF and calls cancelScroll
+        scrollIntoViewSpy.mockClear();
+        capturedOnDone!('settled');
+        expect(queuedRafs.length).toBe(1);
+        const pendingRafId = queuedRafs[0].id;
+        await act(async () => {
+          root.unmount();
+        });
+        expect(cancelRafSpy).toHaveBeenCalledWith(pendingRafId);
+        expect(cancelScroll).toHaveBeenCalled();
+        expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+        root = createRoot(container);
+      } finally {
+        Element.prototype.scrollIntoView = origScrollIntoView;
+        Element.prototype.querySelector = origQuerySelector;
+        Element.prototype.closest = origClosest;
+        globalThis.requestAnimationFrame = origRaf;
+        globalThis.cancelAnimationFrame = origCaf;
+        mockVirtualizerOverride = null;
+      }
+    });
+
+    it('does not suppress subsequent activeFileKey scroll after a commentJumpRequest to the same file', async () => {
+      const otherFile = makeFile('src/other.ts');
+      const file = makeFile('src/samefile.ts');
+      const otherFileKey = getFileSelectionKey(otherFile);
+      const fileKey = getFileSelectionKey(file);
+      const comment = makeComment('sf-1', 'src/samefile.ts', {
+        lineNumber: 0,
+        body: 'File comment',
+      });
+      const navItem = {
+        comment,
+        bucket: 'file-level' as const,
+        fileKey,
+        filePath: file.path,
+        resolvedLine: null,
+        side: 'additions' as const,
+      };
+      const origRaf = globalThis.requestAnimationFrame;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      }) as typeof requestAnimationFrame;
+      const scrollSpy = vi.fn();
+      const origScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrollSpy;
+
+      try {
+        const baseProps = {
+          baseSha: 'abc123',
+          files: [otherFile, file],
+          patchesByKey: {},
+          loadingKeys: new Set<string>(),
+          onRequestPatch: vi.fn(),
+          viewStyle: 'split' as const,
+          theme: 'light' as const,
+          comments: [comment],
+          viewedMap: {},
+          onToggleViewed: vi.fn(),
+          onAddComment: vi.fn(),
+          onUpdateComment: vi.fn(),
+          onDeleteComment: vi.fn(),
+          activeBrief: null,
+          contributingCommits: [],
+          onJumpToPlan: vi.fn(),
+          allNavItems: [navItem],
+          scopedNavItems: [navItem],
+        };
+
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              {...baseProps}
+              activeFileKey={otherFileKey}
+              commentJumpRequest={{ commentId: 'sf-1', seq: 1 }}
+            />,
+          );
+        });
+
+        scrollSpy.mockClear();
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              {...baseProps}
+              activeFileKey={fileKey}
+              commentJumpRequest={{ commentId: 'sf-1', seq: 1 }}
+            />,
+          );
+        });
+
+        const cardEl = document.getElementById(`diff-file-${encodeURIComponent(fileKey)}`);
+        expect(cardEl).not.toBeNull();
+        expect(scrollSpy).toHaveBeenCalledTimes(1);
+        expect(scrollSpy.mock.instances[0]).toBe(cardEl);
+      } finally {
+        Element.prototype.scrollIntoView = origScrollIntoView;
+        globalThis.requestAnimationFrame = origRaf;
+      }
+    });
+
+    it('renders stickyUtilityBar outside and before virtualizerRoot inside workspaceShell', async () => {
+      const file = makeFile('src/layout.ts');
+      const comment = makeComment('lay-1', 'src/layout.ts', {
+        lineNumber: 2,
+        body: 'Layout test comment',
+      });
+      const navItem = {
+        comment,
+        bucket: 'file-inline' as const,
+        fileKey: getFileSelectionKey(file),
+        filePath: file.path,
+        resolvedLine: 2,
+        side: 'additions' as const,
+      };
+
+      await act(async () => {
+        root.render(
+          <DiffWorkspace
+            baseSha="abc123"
+            files={[file]}
+            patchesByKey={{}}
+            loadingKeys={new Set<string>()}
+            onRequestPatch={vi.fn()}
+            viewStyle="split"
+            theme="light"
+            comments={[comment]}
+            viewedMap={{}}
+            onToggleViewed={vi.fn()}
+            onAddComment={vi.fn()}
+            onUpdateComment={vi.fn()}
+            onDeleteComment={vi.fn()}
+            activeFileKey={null}
+            activeBrief={null}
+            contributingCommits={[]}
+            onJumpToPlan={vi.fn()}
+            allNavItems={[navItem]}
+            scopedNavItems={[navItem]}
+            canComment={true}
+          />,
+        );
+      });
+
+      const shell = container.querySelector('[class*="workspaceShell"]');
+      const utilityBar = container.querySelector('[class*="stickyUtilityBar"]');
+      const virtualizerRoot = container.querySelector('[class*="virtualizerRoot"]');
+      expect(shell).not.toBeNull();
+      expect(utilityBar).not.toBeNull();
+      expect(virtualizerRoot).not.toBeNull();
+      expect(shell!.contains(utilityBar!)).toBe(true);
+      expect(shell!.contains(virtualizerRoot!)).toBe(true);
+      expect(virtualizerRoot!.contains(utilityBar!)).toBe(false);
+      expect(
+        Boolean(
+          utilityBar!.compareDocumentPosition(virtualizerRoot!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ),
+      ).toBe(true);
     });
   });
 });

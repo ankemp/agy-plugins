@@ -1132,7 +1132,9 @@ describe('App integration (SSE & batched diffs)', () => {
     await flushMicrotasks();
 
     const getTabLabels = () =>
-      Array.from(container.querySelectorAll('[role="tab"]')).map((el) => el.textContent?.trim());
+      Array.from(container.querySelectorAll('[aria-label="Review scope pivot"] [role="tab"]')).map(
+        (el) => el.textContent?.trim(),
+      );
     expect(getTabLabels()).toEqual(['All', 'Turns']);
 
     // Push Swarm context -> Wave and Worker appear

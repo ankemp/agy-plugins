@@ -7,13 +7,17 @@ import {
   fetchFileBlob,
   fetchFileDiffs,
   fetchFileImageDiff,
+  fetchModels,
+  fetchPreferences,
   fetchSnapshot,
   fetchTurnFiles,
   initAuthFromUrl,
   openReviewStream,
   resetAuthTokenForTests,
   revokeImageDiffUrls,
+  sendReviewRound,
   triageComment,
+  updatePreferences,
 } from './client';
 import { EMPTY_TREE_SHA, type DiffFileSummary, type ReviewSnapshotDataResponse } from './types';
 
@@ -1324,5 +1328,126 @@ describe('triage and context-file client helpers', () => {
       code: 'EACCES_PATH',
       message: 'Path escapes repo',
     });
+  });
+
+  it('fetchModels, fetchPreferences, updatePreferences, and sendReviewRound POST with X-Sidecar-Token', async () => {
+    const modelsPayload = {
+      models: [{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }],
+      tiers: [{ id: 'pro', label: 'Pro (tier)' }],
+      source: 'cli',
+      cachedAt: '2026-01-01T00:00:00.000Z',
+      error: null,
+    };
+    const prefsPayload = {
+      version: 1,
+      dispatch: {
+        plan: { model: 'gemini-4-neon-high', target: 'new' },
+        quickFix: { model: null, target: 'current' },
+      },
+      navigation: {
+        autoAdvanceTriage: true,
+      },
+    };
+    const sendRoundPayload = {
+      round: {
+        roundId: 'round-1',
+        index: 1,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        mode: 'plan',
+        preReviewSha: 'abc123',
+        postReviewSha: null,
+        reportedShas: [],
+        status: 'open',
+        exportMdPath: '/tmp/round-1.md',
+        exportJsonPath: '/tmp/round-1.json',
+        model: 'gemini-4-neon-high',
+        target: 'new',
+        dispatchConversationId: '11111111-2222-4333-8444-555555555555',
+      },
+      markdown: '# Review',
+      dispatched: true,
+      targetConversationId: '11111111-2222-4333-8444-555555555555',
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(modelsPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(prefsPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(prefsPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sendRoundPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const models = await fetchModels({ refresh: true });
+    expect(models).toEqual(modelsPayload);
+
+    const prefs = await fetchPreferences();
+    expect(prefs).toEqual(prefsPayload);
+
+    const updated = await updatePreferences({
+      dispatch: { plan: { model: 'gemini-4-neon-high', target: 'new' } },
+    });
+    expect(updated).toEqual(prefsPayload);
+
+    const sent = await sendReviewRound({
+      conversationId: 'conv-1',
+      repoRoot: '/repo',
+      branch: 'main',
+      mode: 'plan',
+      commentIds: ['c1'],
+      generalNote: 'Focus on edge cases',
+      model: 'gemini-4-neon-high',
+      target: 'new',
+    });
+    expect(sent).toEqual(sendRoundPayload);
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    const expectedCalls: Array<[string, Record<string, unknown>]> = [
+      ['/api/review/models', { refresh: true }],
+      ['/api/review/preferences', {}],
+      [
+        '/api/review/preferences/update',
+        { dispatch: { plan: { model: 'gemini-4-neon-high', target: 'new' } } },
+      ],
+      [
+        '/api/review/rounds/send',
+        {
+          conversationId: 'conv-1',
+          repoRoot: '/repo',
+          branch: 'main',
+          mode: 'plan',
+          commentIds: ['c1'],
+          generalNote: 'Focus on edge cases',
+          model: 'gemini-4-neon-high',
+          target: 'new',
+        },
+      ],
+    ];
+    for (let i = 0; i < expectedCalls.length; i += 1) {
+      const [url, init] = fetchMock.mock.calls[i] as [string, RequestInit];
+      expect(url).toBe(expectedCalls[i][0]);
+      expect(init.method).toBe('POST');
+      expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('triage-tok');
+      expect(JSON.parse(String(init.body))).toEqual(expectedCalls[i][1]);
+    }
   });
 });

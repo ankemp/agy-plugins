@@ -856,4 +856,149 @@ describe('ContextFileCard & CommentThread/CommentItem triage', () => {
     expect(lastFileProps).toBeNull();
     expect(firstFileObj).toBeDefined();
   });
+
+  it('supports forceExpandSeq, forceExpandOrphansSeq, and highlightedCommentId', async () => {
+    const orphanComment = makeComment({
+      id: 'ctx-orphan-1',
+      lineNumber: 99,
+      quote: 'missing line',
+      body: 'Orphaned context comment',
+    });
+    const baseProps = {
+      domId: 'ctx-nav',
+      summary: makeSummary(),
+      loadState: {
+        status: 'loaded' as const,
+        data: {
+          path: 'src/billing-worker.ts',
+          contents: SAMPLE_FILE_CONTENTS,
+          sizeBytes: SAMPLE_FILE_CONTENTS.length,
+          isBinary: false,
+          truncated: false,
+          missing: false,
+        },
+      },
+      onRequestLoad: vi.fn(),
+      theme: 'light' as const,
+      comments: [orphanComment],
+      repliesByParentId: new Map(),
+      canComment: true,
+      isActive: false,
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(<ContextFileCard {...baseProps} />);
+    });
+
+    // User collapses card and orphans banner
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="Collapse src/billing-worker.ts"]')
+        ?.click();
+    });
+    expect(container.querySelector('[data-testid="mock-pierre-file"]')).toBeNull();
+
+    const orphanToggle = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.includes('unanchored / modified'),
+    )!;
+    await act(async () => {
+      orphanToggle.click();
+    });
+    expect(container.querySelector('[data-comment-id="ctx-orphan-1"]')).toBeNull();
+
+    // forceExpandSeq and forceExpandOrphansSeq re-expand both, and highlightedCommentId highlights the item
+    await act(async () => {
+      root.render(
+        <ContextFileCard
+          {...baseProps}
+          forceExpandSeq={1}
+          forceExpandOrphansSeq={1}
+          highlightedCommentId="ctx-orphan-1"
+        />,
+      );
+    });
+    expect(container.querySelector('[data-testid="mock-pierre-file"]')).not.toBeNull();
+    const item = container.querySelector('[data-comment-id="ctx-orphan-1"]');
+    expect(item).not.toBeNull();
+    expect(item?.getAttribute('data-highlighted')).toBe('true');
+  });
+
+  it('does not re-expand or re-fetch on loadState cycling after user collapses with same forceExpandSeq', async () => {
+    const onRequestLoad = vi.fn();
+    const loadedState: ContextFileLoadState = {
+      status: 'loaded',
+      data: {
+        path: 'src/billing-worker.ts',
+        contents: SAMPLE_FILE_CONTENTS,
+        sizeBytes: SAMPLE_FILE_CONTENTS.length,
+        isBinary: false,
+        truncated: false,
+        missing: false,
+      },
+    };
+    const baseProps = {
+      domId: 'ctx-lru',
+      summary: makeSummary(),
+      onRequestLoad,
+      registerObserveNode: vi.fn(),
+      theme: 'light' as const,
+      comments: [],
+      repliesByParentId: new Map(),
+      canComment: true,
+      isActive: false,
+      onAddComment: vi.fn(),
+      onUpdateComment: vi.fn(),
+      onDeleteComment: vi.fn(),
+    };
+
+    await act(async () => {
+      root.render(<ContextFileCard {...baseProps} loadState={loadedState} forceExpandSeq={1} />);
+    });
+    expect(container.querySelector('[data-testid="mock-pierre-file"]')).not.toBeNull();
+
+    // User collapses the card while forceExpandSeq stays 1
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="Collapse src/billing-worker.ts"]')
+        ?.click();
+    });
+    expect(container.querySelector('[data-testid="mock-pierre-file"]')).toBeNull();
+    onRequestLoad.mockClear();
+
+    // Simulate LRU eviction: loaded -> idle -> loading -> loaded
+    await act(async () => {
+      root.render(
+        <ContextFileCard {...baseProps} loadState={{ status: 'idle' }} forceExpandSeq={1} />,
+      );
+    });
+    expect(onRequestLoad).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.render(
+        <ContextFileCard {...baseProps} loadState={{ status: 'loading' }} forceExpandSeq={1} />,
+      );
+    });
+    await act(async () => {
+      root.render(<ContextFileCard {...baseProps} loadState={loadedState} forceExpandSeq={1} />);
+    });
+    expect(container.querySelector('[data-testid="mock-pierre-file"]')).toBeNull();
+    expect(onRequestLoad).not.toHaveBeenCalled();
+
+    // Incrementing forceExpandSeq to 2 re-expands (and requests load only if idle)
+    await act(async () => {
+      root.render(
+        <ContextFileCard {...baseProps} loadState={{ status: 'idle' }} forceExpandSeq={2} />,
+      );
+    });
+    expect(onRequestLoad).toHaveBeenCalledTimes(1);
+    expect(onRequestLoad).toHaveBeenCalledWith('src/billing-worker.ts');
+
+    await act(async () => {
+      root.render(<ContextFileCard {...baseProps} loadState={loadedState} forceExpandSeq={2} />);
+    });
+    expect(container.querySelector('[data-testid="mock-pierre-file"]')).not.toBeNull();
+  });
 });

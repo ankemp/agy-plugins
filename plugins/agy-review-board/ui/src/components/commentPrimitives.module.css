@@ -65,6 +65,16 @@ div.commentDismissed {
   background: var(--ui-surface-alt);
 }
 
+.commentHighlighted {
+  box-shadow: inset 0 0 0 2px var(--ui-ring);
+  background: var(--ui-primary-soft);
+  border-color: var(--ui-primary);
+  transition:
+    box-shadow 180ms ease,
+    background-color 180ms ease,
+    border-color 180ms ease;
+}
+
 .commentMetaRow {
   display: flex;
   align-items: center;
@@ -238,7 +248,8 @@ div.commentDismissed {
 
 @media (prefers-reduced-motion: reduce) {
   .actionBtn,
-  .textarea {
+  .textarea,
+  .commentHighlighted {
     transition: none;
   }
 }

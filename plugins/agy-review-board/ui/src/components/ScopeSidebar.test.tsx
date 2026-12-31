@@ -819,3 +819,269 @@ describe('ScopeSidebar accessibility & turns', () => {
     expect(document.activeElement).toBe(ctx2);
   });
 });
+
+describe('ScopeSidebar Comments tab', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('switches between Files and Comments (N) tabs with roving keyboard nav', async () => {
+    const file = makeFile('src/a.ts');
+    const navComments = [
+      {
+        comment: {
+          id: 'c-note',
+          filePath: 'src/a.ts',
+          side: 'additions' as const,
+          lineNumber: 10,
+          quote: 'const a = 1;',
+          anchor: { before: [], after: [] },
+          body: 'Minor note snippet',
+          createdAt: '2026-12-30T10:00:00Z',
+          resolved: false,
+          roundId: null,
+          severity: 'note' as const,
+        },
+        bucket: 'file-inline' as const,
+        fileKey: 'src/a.ts',
+        filePath: 'src/a.ts',
+        resolvedLine: 10,
+        side: 'additions' as const,
+      },
+      {
+        comment: {
+          id: 'c-crit',
+          filePath: 'src/a.ts',
+          side: 'additions' as const,
+          lineNumber: 20,
+          quote: 'throw err;',
+          anchor: { before: [], after: [] },
+          body: 'Critical finding snippet',
+          createdAt: '2026-12-30T10:01:00Z',
+          resolved: false,
+          roundId: null,
+          triageStatus: 'proposed' as const,
+          severity: 'critical' as const,
+        },
+        bucket: 'file-inline' as const,
+        fileKey: 'src/a.ts',
+        filePath: 'src/a.ts',
+        resolvedLine: 20,
+        side: 'additions' as const,
+      },
+    ];
+    const onSelectComment = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps([file], {
+            navComments,
+            canComment: true,
+            activeCommentId: 'c-note',
+            onSelectComment,
+          })}
+        />,
+      );
+    });
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs.map((t) => t.textContent?.trim())).toEqual(['Files', 'Comments (2)']);
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+
+    // Keyboard arrow right selects Comments tab
+    tabs[0].focus();
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+
+    const rows = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[data-sidebar-comment-id]'),
+    );
+    expect(rows.map((r) => r.getAttribute('data-sidebar-comment-id'))).toEqual([
+      'c-note',
+      'c-crit',
+    ]);
+    expect(rows[0].getAttribute('aria-current')).toBe('true');
+    expect(rows[1].textContent).toContain('critical');
+    expect(rows[1].textContent).toContain('Proposed');
+    expect(rows[1].textContent).toContain('Critical finding snippet');
+
+    // Switch sort to Severity -> critical first
+    const severityBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Severity',
+    )!;
+    await act(async () => {
+      severityBtn.click();
+    });
+    const sortedRows = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[data-sidebar-comment-id]'),
+    );
+    expect(sortedRows.map((r) => r.getAttribute('data-sidebar-comment-id'))).toEqual([
+      'c-crit',
+      'c-note',
+    ]);
+
+    await act(async () => {
+      sortedRows[0].click();
+    });
+    expect(onSelectComment).toHaveBeenCalledWith('c-crit');
+  });
+
+  it('shows read-only empty state in Comments tab when canComment is false', async () => {
+    const file = makeFile('src/a.ts');
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps([file], {
+            navComments: [],
+            canComment: false,
+          })}
+        />,
+      );
+    });
+
+    const commentsTab = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    ).find((t) => t.textContent?.includes('Comments'))!;
+    await act(async () => {
+      commentsTab.click();
+    });
+
+    expect(container.textContent).toContain(
+      'Comments are only available in the active branch view.',
+    );
+  });
+
+  it('filters Files-tab comment badges and Outside Diff (Context) by active triage filters', async () => {
+    const file = makeFile('src/a.ts');
+    const contextFiles = [
+      { path: 'src/ctx-filtered-out.ts', exists: true, isBinary: false, sizeBytes: 100 },
+      { path: 'src/ctx-visible.ts', exists: true, isBinary: false, sizeBytes: 100 },
+    ];
+    const comments = [
+      {
+        id: 'c-file-sec',
+        filePath: 'src/a.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: '',
+        anchor: { before: [], after: [] },
+        body: 'Security issue',
+        createdAt: '2026-12-23T20:00:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'proposed' as const,
+        source: 'security',
+        severity: 'critical' as const,
+      },
+      {
+        id: 'c-file-lint',
+        filePath: 'src/a.ts',
+        side: 'additions' as const,
+        lineNumber: 2,
+        quote: '',
+        anchor: { before: [], after: [] },
+        body: 'Lint issue',
+        createdAt: '2026-12-23T20:00:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'proposed' as const,
+        source: 'lint',
+        severity: 'warning' as const,
+      },
+      {
+        id: 'c-ctx-lint',
+        filePath: 'src/ctx-filtered-out.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: '',
+        anchor: { before: [], after: [] },
+        body: 'Context lint issue',
+        createdAt: '2026-12-23T20:00:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'proposed' as const,
+        source: 'lint',
+        severity: 'warning' as const,
+      },
+      {
+        id: 'c-ctx-sec',
+        filePath: 'src/ctx-visible.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: '',
+        anchor: { before: [], after: [] },
+        body: 'Context security resolved',
+        createdAt: '2026-12-23T20:00:00Z',
+        resolved: true,
+        resolvedBy: 'agent' as const,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'approved' as const,
+        source: 'security',
+        severity: 'critical' as const,
+      },
+    ];
+
+    // Filter by activeSource="security": ctx-filtered-out.ts disappears, src/a.ts shows 1 proposed
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            [file],
+            {
+              contextFiles,
+              activeSource: 'security',
+            },
+            { comments, contextFiles },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).not.toContain('ctx-filtered-out.ts');
+    expect(container.textContent).toContain('ctx-visible.ts');
+    const fileBtn = container.querySelector<HTMLButtonElement>('button[title="src/a.ts"]');
+    expect(fileBtn).not.toBeNull();
+    expect(fileBtn?.textContent).toContain('1 proposed');
+    expect(fileBtn?.textContent).not.toContain('2 proposed');
+
+    // Filter by agentResolvedOnly=true: only ctx-visible.ts has an agent-resolved comment
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            [file],
+            {
+              contextFiles,
+              agentResolvedOnly: true,
+            },
+            { comments, contextFiles },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).not.toContain('ctx-filtered-out.ts');
+    expect(container.textContent).toContain('ctx-visible.ts');
+    expect(fileBtn?.textContent).not.toContain('proposed');
+  });
+});

@@ -17,8 +17,10 @@ import {
   type FileDiffsBatchResponse,
   type FileImageDiffState,
   type ImageSideState,
+  type ModelsResponse,
   type PlanArtifactRequest,
   type PlanArtifactResponse,
+  type ReviewPreferences,
   type ReviewSnapshotDataResponse,
   type ReviewSnapshotRequest,
   type ReviewSnapshotResponse,
@@ -36,6 +38,7 @@ import {
   type TurnFilesResponse,
   type UpdateCommentRequest,
   type UpdateCommentResponse,
+  type UpdatePreferencesRequest,
   type UpdateReviewRoundRequest,
   type UpdateReviewRoundResponse,
 } from './types';
@@ -496,6 +499,28 @@ export function fetchContextFile(
   opts?: ApiRequestOptions,
 ): Promise<ContextFileResponse> {
   return apiPost<ContextFileRequest, ContextFileResponse>('/api/review/context-file', req, opts);
+}
+
+export function fetchModels(
+  req: { refresh?: boolean } = {},
+  opts?: ApiRequestOptions,
+): Promise<ModelsResponse> {
+  return apiPost<{ refresh?: boolean }, ModelsResponse>('/api/review/models', req, opts);
+}
+
+export function fetchPreferences(opts?: ApiRequestOptions): Promise<ReviewPreferences> {
+  return apiPost<Record<string, never>, ReviewPreferences>('/api/review/preferences', {}, opts);
+}
+
+export function updatePreferences(
+  req: UpdatePreferencesRequest,
+  opts?: ApiRequestOptions,
+): Promise<ReviewPreferences> {
+  return apiPost<UpdatePreferencesRequest, ReviewPreferences>(
+    '/api/review/preferences/update',
+    req,
+    opts,
+  );
 }
 
 export function sendReviewRound(req: SendReviewRoundRequest): Promise<SendReviewRoundResponse> {

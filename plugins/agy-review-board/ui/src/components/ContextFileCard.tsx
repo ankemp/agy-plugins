@@ -9,7 +9,7 @@ import type {
   AnchoredComment,
   CommentAnchor,
   CommentSide,
-  ContextFileResponse,
+  ContextFileLoadState,
   ContextFileSummary,
   DiffTheme,
   ReviewComment,
@@ -32,11 +32,7 @@ import controls from './controls.module.css';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
 import workspaceStyles from './DiffWorkspace.module.css';
 
-export interface ContextFileLoadState {
-  status: 'idle' | 'loading' | 'loaded' | 'error';
-  data?: ContextFileResponse;
-  error?: string;
-}
+export type { ContextFileLoadState } from '../api/types';
 
 export interface ContextAddCommentInput {
   filePath: string;
@@ -64,6 +60,9 @@ export interface ContextFileCardProps {
   repliesByParentId?: ReadonlyMap<string, ReviewComment[]>;
   canComment: boolean;
   isActive: boolean;
+  highlightedCommentId?: string | null;
+  forceExpandSeq?: number;
+  forceExpandOrphansSeq?: number;
   onAddComment: (input: ContextAddCommentInput) => Promise<void> | void;
   onUpdateComment: (
     id: string,
@@ -92,6 +91,9 @@ function areContextFileCardPropsEqual(
     prev.theme === next.theme &&
     prev.canComment === next.canComment &&
     prev.isActive === next.isActive &&
+    prev.highlightedCommentId === next.highlightedCommentId &&
+    prev.forceExpandSeq === next.forceExpandSeq &&
+    prev.forceExpandOrphansSeq === next.forceExpandOrphansSeq &&
     (prev.comments === next.comments ||
       areCommentArraysShallowEqual(prev.comments, next.comments)) &&
     (prev.fileReplies === next.fileReplies ||
@@ -165,6 +167,9 @@ export const ContextFileCard = memo(function ContextFileCard({
   repliesByParentId,
   canComment,
   isActive,
+  highlightedCommentId = null,
+  forceExpandSeq = 0,
+  forceExpandOrphansSeq = 0,
   onAddComment,
   onUpdateComment,
   onDeleteComment,
@@ -186,6 +191,27 @@ export const ContextFileCard = memo(function ContextFileCard({
       }
     }
   }, [isActive, loadState.status, onRequestLoad, summary.path]);
+
+  const prevForceExpandSeqRef = useRef(0);
+  const loadStateStatusRef = useRef(loadState.status);
+  loadStateStatusRef.current = loadState.status;
+  const onRequestLoadRef = useRef(onRequestLoad);
+  onRequestLoadRef.current = onRequestLoad;
+
+  useEffect(() => {
+    if (forceExpandSeq <= 0 || forceExpandSeq === prevForceExpandSeqRef.current) return;
+    prevForceExpandSeqRef.current = forceExpandSeq;
+    setExpanded(true);
+    if (loadStateStatusRef.current === 'idle') {
+      onRequestLoadRef.current(summary.path);
+    }
+  }, [forceExpandSeq, summary.path]);
+
+  useEffect(() => {
+    if (forceExpandOrphansSeq > 0) {
+      setOrphanedExpanded(true);
+    }
+  }, [forceExpandOrphansSeq]);
 
   useEffect(() => {
     if (registerObserveNode) {
@@ -348,6 +374,7 @@ export const ContextFileCard = memo(function ContextFileCard({
               thread={thread}
               repliesByParentId={localRepliesByParentId}
               hideSideBadge
+              highlightedCommentId={highlightedCommentId}
               onTriage={
                 handlersRef.current.onTriageComment
                   ? (id, action, body) =>
@@ -404,7 +431,7 @@ export const ContextFileCard = memo(function ContextFileCard({
         </div>
       );
     },
-    [localRepliesByParentId, summary.path],
+    [highlightedCommentId, localRepliesByParentId, summary.path],
   );
 
   const proposedCount = useMemo(() => comments.filter(isProposedComment).length, [comments]);
@@ -496,6 +523,7 @@ export const ContextFileCard = memo(function ContextFileCard({
                   key={comment.id}
                   comment={comment}
                   variant="card"
+                  isHighlighted={highlightedCommentId === comment.id}
                   replies={localRepliesByParentId.get(comment.id)}
                   onTriage={onTriageComment}
                   meta={renderContextCommentMeta(comment)}
@@ -558,6 +586,7 @@ export const ContextFileCard = memo(function ContextFileCard({
                   key={comment.id}
                   comment={comment}
                   variant="orphan"
+                  isHighlighted={highlightedCommentId === comment.id}
                   replies={localRepliesByParentId.get(comment.id)}
                   onTriage={onTriageComment}
                   meta={renderContextCommentMeta(comment, true)}

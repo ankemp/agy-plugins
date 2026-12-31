@@ -16,6 +16,7 @@ export type CommentItemVariant = 'thread' | 'card' | 'orphan';
 export interface CommentItemProps {
   comment: ReviewComment;
   variant?: CommentItemVariant;
+  isHighlighted?: boolean;
   meta?: ReactNode;
   beforeBody?: ReactNode;
   replies?: ReviewComment[];
@@ -40,6 +41,7 @@ function severityBadgeClass(severity: CommentSeverity): string {
 export function CommentItem({
   comment,
   variant = 'card',
+  isHighlighted = false,
   meta,
   beforeBody,
   replies,
@@ -160,12 +162,14 @@ export function CommentItem({
         ? commentStyles.commentResolved
         : '';
 
+  const highlightModifier = isHighlighted ? commentStyles.commentHighlighted : '';
+
   const containerClass =
     variant === 'thread'
-      ? `${threadStyles.commentItem} ${stateModifier}`
+      ? `${threadStyles.commentItem} ${stateModifier} ${highlightModifier}`
       : variant === 'orphan'
-        ? `${workspaceStyles.orphanedCard} ${stateModifier}`
-        : `${workspaceStyles.simpleCommentCard} ${stateModifier}`;
+        ? `${workspaceStyles.orphanedCard} ${stateModifier} ${highlightModifier}`
+        : `${workspaceStyles.simpleCommentCard} ${stateModifier} ${highlightModifier}`;
 
   const actionsClass = isThread ? threadStyles.commentActions : workspaceStyles.panelActions;
   const editBoxClass = isThread ? threadStyles.editBox : workspaceStyles.composerCard;
@@ -256,6 +260,7 @@ export function CommentItem({
     <div
       className={containerClass}
       data-comment-id={comment.id}
+      data-highlighted={isHighlighted ? 'true' : undefined}
       data-triage-status={comment.triageStatus ?? undefined}
       data-resolved-by={comment.resolvedBy ?? undefined}
     >

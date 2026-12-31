@@ -21,6 +21,7 @@ export interface CommentThreadProps {
   thread: CommentThreadData;
   repliesByParentId?: ReadonlyMap<string, ReviewComment[]>;
   hideSideBadge?: boolean;
+  highlightedCommentId?: string | null;
   onReply: (body: string) => Promise<void> | void;
   onResolveToggle: (id: string, resolved: boolean) => Promise<void> | void;
   onEdit: (id: string, body: string) => Promise<void> | void;
@@ -44,6 +45,7 @@ export function CommentThread({
   thread,
   repliesByParentId,
   hideSideBadge = false,
+  highlightedCommentId = null,
   onReply,
   onResolveToggle,
   onEdit,
@@ -132,6 +134,7 @@ export function CommentThread({
               key={comment.id}
               comment={comment}
               variant="thread"
+              isHighlighted={highlightedCommentId === comment.id}
               replies={repliesByParentId?.get(comment.id)}
               onTriage={onTriage}
               meta={

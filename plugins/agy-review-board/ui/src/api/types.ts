@@ -3,8 +3,24 @@ import type {
   CommentSeverity,
   CommentTriageStatus,
 } from '../../../sidecars/review/shared/comment-rules';
+import type {
+  DispatchActionPreference,
+  DispatchTarget,
+  ModelOption,
+  ReviewPreferences,
+  UpdatePreferencesRequest,
+} from '../../../sidecars/review/shared/preferences-schema';
 
-export type { CommentAuthor, CommentSeverity, CommentTriageStatus };
+export type {
+  CommentAuthor,
+  CommentSeverity,
+  CommentTriageStatus,
+  DispatchActionPreference,
+  DispatchTarget,
+  ModelOption,
+  ReviewPreferences,
+  UpdatePreferencesRequest,
+};
 
 export type TriageAction = 'approve' | 'dismiss' | 'reopen_proposed';
 
@@ -162,6 +178,20 @@ export interface ContextFileResponse {
   missing: boolean;
 }
 
+export interface ContextFileLoadState {
+  status: 'idle' | 'loading' | 'loaded' | 'error';
+  data?: ContextFileResponse;
+  error?: string;
+}
+
+export interface ModelsResponse {
+  models: ModelOption[];
+  tiers: ModelOption[];
+  source: 'cli' | 'fallback';
+  cachedAt: string | null;
+  error: string | null;
+}
+
 export interface AnchoredComment extends ReviewComment {
   resolvedLineNumber: number;
   resolvedEndLineNumber: number;
@@ -180,6 +210,9 @@ export interface ReviewRound {
   exportMdPath: string;
   exportJsonPath: string;
   turnId?: string | null;
+  model?: string | null;
+  target?: DispatchTarget;
+  dispatchConversationId?: string | null;
 }
 
 export interface TurnSummary {
@@ -457,12 +490,15 @@ export interface SendReviewRoundRequest {
   mode: RoundMode;
   commentIds?: string[];
   generalNote?: string;
+  model?: string | null;
+  target?: DispatchTarget;
 }
 
 export interface SendReviewRoundResponse {
   round: ReviewRound;
   markdown: string;
   dispatched: boolean;
+  targetConversationId?: string | null;
 }
 
 export interface UpdateReviewRoundRequest {
