@@ -11,10 +11,12 @@ import {
   writeJsonAtomic,
 } from '@agy/plugin-utils';
 import { normalizeRepoKey } from './env.mjs';
+import { lruGet, lruSet } from './lru.mjs';
 
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 export const MAX_TURN_BLOB_BYTES = 10 * 1024 * 1024;
 export const MAX_TURNS_PER_BRANCH = 100;
+export const MAX_TURNS_CACHE = 64;
 export const MAX_TURN_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_PENDING_AGE_MS = 24 * 60 * 60 * 1000;
 export const BLOB_GC_GRACE_MS = 10 * 60 * 1000;
@@ -710,6 +712,31 @@ export async function reconcileSnapshotDiff(repoRoot, beforeState, afterState, o
   return { files, expiredHead };
 }
 
+function projectTurnSummary(t) {
+  return {
+    turnId: t.turnId,
+    index: t.index,
+    conversationId: t.conversationId,
+    prompt: typeof t.prompt === 'string' ? t.prompt : '',
+    startedAt: t.startedAt,
+    endedAt: t.endedAt,
+    terminationReason: t.terminationReason ?? null,
+    roundId: t.roundId ?? null,
+    changedFileCount:
+      typeof t.changedFileCount === 'number'
+        ? t.changedFileCount
+        : Array.isArray(t.files)
+          ? t.files.length
+          : 0,
+    hasImages:
+      typeof t.hasImages === 'boolean'
+        ? t.hasImages
+        : Array.isArray(t.files)
+          ? t.files.some((f) => Boolean(f?.isImage))
+          : false,
+  };
+}
+
 /**
  * Creates a file-backed turn snapshot & blob store rooted under `dataDir`.
  *
@@ -753,25 +780,45 @@ export function createTurnStore(dataDir) {
     }
   }
 
-  function loadTurns(repoRoot, branch) {
+  function readTurnsCacheEntry(repoRoot, branch) {
     const turnsPath = getTurnsPath(repoRoot, branch);
     const statKey = fileStatKey(turnsPath);
     if (!statKey || statKey === 'missing') {
       turnsCache.delete(turnsPath);
-      return [];
+      return null;
     }
-    const cached = turnsCache.get(turnsPath);
+    const cached = lruGet(turnsCache, turnsPath);
     if (cached && cached.statKey === statKey) {
-      return structuredClone(cached.turns);
+      return cached;
     }
     const parsed = normalizeTurnsFile(readJsonFileSafe(turnsPath), repoRoot, branch);
-    turnsCache.set(turnsPath, { statKey, turns: parsed.turns });
-    return structuredClone(parsed.turns);
+    const summaries = parsed.turns.map(projectTurnSummary);
+    const byId = new Map();
+    for (const turn of parsed.turns) {
+      if (typeof turn?.turnId === 'string' && turn.turnId.length > 0 && !byId.has(turn.turnId)) {
+        byId.set(turn.turnId, turn);
+      }
+    }
+    const entry = { statKey, turns: parsed.turns, summaries, byId };
+    lruSet(turnsCache, turnsPath, entry, MAX_TURNS_CACHE);
+    return entry;
+  }
+
+  function loadTurns(repoRoot, branch) {
+    const entry = readTurnsCacheEntry(repoRoot, branch);
+    return entry ? structuredClone(entry.turns) : [];
+  }
+
+  function loadTurnSummaries(repoRoot, branch) {
+    const entry = readTurnsCacheEntry(repoRoot, branch);
+    return entry ? entry.summaries.map((s) => ({ ...s })) : [];
   }
 
   function loadTurnById(repoRoot, branch, turnId) {
     if (typeof turnId !== 'string' || turnId.length === 0) return null;
-    return loadTurns(repoRoot, branch).find((t) => t.turnId === turnId) ?? null;
+    const entry = readTurnsCacheEntry(repoRoot, branch);
+    const turn = entry?.byId.get(turnId);
+    return turn ? structuredClone(turn) : null;
   }
 
   function writePendingTurn(pending) {
@@ -970,6 +1017,7 @@ export function createTurnStore(dataDir) {
     getBlobPath,
     readBlobBuffer,
     loadTurns,
+    loadTurnSummaries,
     loadTurnById,
     writePendingTurn,
     readPendingTurn,
