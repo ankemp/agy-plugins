@@ -16,7 +16,9 @@ import {
   deleteComment,
   fetchFileDiffs,
   fetchFileImageDiff,
+  fetchModels,
   fetchPlanArtifact,
+  fetchPreferences,
   fetchSnapshot,
   fetchTurnFiles,
   initAuthFromUrl,
@@ -28,6 +30,7 @@ import {
   setFileViewed,
   triageComment,
   updateComment,
+  updatePreferences,
   updateReviewRound,
 } from './api/client';
 import {
@@ -38,20 +41,29 @@ import {
   type DiffFileSummary,
   type DiffTheme,
   type DiffViewStyle,
+  type DispatchActionPreference,
+  type DispatchTarget,
   type FileDiffBatchItem,
   type FileDiffResponse,
   type FileImageDiffState,
+  type ModelsResponse,
   type PatchKeyScope,
   type PivotMode,
   type PlanArtifactName,
   type ReviewComment,
+  type ReviewPreferences,
   type ReviewSnapshotDataResponse,
   type RoundMode,
   type ScopeSelection,
   type SendReviewRoundResponse,
   type TriageAction,
   type TurnFilesResponse,
+  type UpdatePreferencesRequest,
 } from './api/types';
+import {
+  DEFAULT_MODEL_TIERS,
+  cloneDefaultPreferences,
+} from '../../sidecars/review/shared/preferences-schema';
 import {
   createSseReconnectLoop,
   type SseReconnectLoop,
@@ -62,9 +74,24 @@ import {
   type AddCommentInput,
 } from './components/DiffWorkspace';
 import { ScopeSidebar, type TurnCachedStats } from './components/ScopeSidebar';
+import { SettingsPopover } from './components/SettingsPopover';
 import { TopBar } from './components/TopBar';
 import { MAX_EAGER_FILES, shouldAutoCollapse, shouldUseLazyLoading } from './lib/autoCollapse';
-import { getErrorMessage, isProposedComment, isSendableComment } from './lib/format';
+import {
+  buildCommentNavList,
+  filterNavListByScope,
+  filterVisibleTopLevelComments,
+  hasTriageableComments,
+  resolveAutoAdvanceTarget,
+  resolveNextNavComment,
+  type NavScope,
+} from './lib/commentNav';
+import {
+  getErrorMessage,
+  isProposedComment,
+  isSendableComment,
+  isTopLevelComment,
+} from './lib/format';
 import { isPreviewableImagePath, isPreviewableRasterFile } from './lib/imageFiles';
 import { DiffWorkerProvider } from './lib/pierreConfig';
 import {
@@ -136,6 +163,7 @@ const MAX_IMAGE_CACHE_ENTRIES = 25;
 const MAX_CONCURRENT_IMAGE_LOADS = 4;
 const MAX_CONCURRENT_CONTEXT_FILE_LOADS = DEFAULT_MAX_CONCURRENT_CONTEXT_FILE_LOADS;
 const MAX_CONTEXT_FILE_CACHE_ENTRIES = DEFAULT_MAX_CONTEXT_FILE_CACHE_ENTRIES;
+const HIGHLIGHT_DURATION_MS = 1800;
 const EMPTY_CONTEXT_FILES: ContextFileSummary[] = [];
 
 function isSameActiveRepoBranch(
@@ -260,6 +288,22 @@ export function App() {
   const [modalOpen, setModalOpen] = useState(false);
   const [modalMode, setModalMode] = useState<'send' | 'reclassify'>('send');
   const [showDismissed, setShowDismissed] = useState(false);
+  const [activeSource, setActiveSource] = useState('');
+  const [activeSeverity, setActiveSeverity] = useState<CommentSeverity | ''>('');
+  const [agentResolvedOnly, setAgentResolvedOnly] = useState(false);
+  const [navScope, setNavScope] = useState<NavScope>('all');
+  const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
+  const [commentJumpRequest, setCommentJumpRequest] = useState<{
+    commentId: string;
+    seq: number;
+  } | null>(null);
+  const [highlightedCommentId, setHighlightedCommentId] = useState<string | null>(null);
+
+  const [preferences, setPreferences] = useState<ReviewPreferences>(cloneDefaultPreferences);
+  const [preferencesLoaded, setPreferencesLoaded] = useState(false);
+  const [preferencesSaving, setPreferencesSaving] = useState(false);
+  const [modelsState, setModelsState] = useState<ModelsResponse | null>(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
   const [uiUpdateAvailable, setUiUpdateAvailable] = useState(false);
 
   // Refs for SSE stream lifecycle and avoiding stale closures / race conditions.
@@ -272,6 +316,13 @@ export function App() {
   const initialUiBuildIdRef = useRef<string | null>(null);
   const latestUiBuildIdRef = useRef<string | null>(null);
   const dismissedUiBuildIdRef = useRef<string | null>(null);
+  const navScopeUserOverriddenRef = useRef<boolean>(false);
+  const commentJumpSeqRef = useRef<number>(0);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const preferencesRef = useRef<ReviewPreferences>(preferences);
+  preferencesRef.current = preferences;
+  const prefsInFlightRef = useRef<number>(0);
+  const prefsReqGenRef = useRef<number>(0);
 
   const planReqGenRef = useRef<number>(0);
   const planInFlightNameRef = useRef<PlanArtifactName | null>(null);
@@ -296,6 +347,59 @@ export function App() {
       snapshotAbortRef.current = null;
       turnFilesAbortRef.current?.abort();
       turnFilesAbortRef.current = null;
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Hydrate persisted preferences and available models on mount; degrade silently if unavailable.
+  useEffect(() => {
+    let cancelled = false;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const opts = controller ? { signal: controller.signal } : undefined;
+
+    void fetchPreferences(opts)
+      .then((prefs) => {
+        if (!cancelled && mountedRef.current && prefsReqGenRef.current === 0) {
+          setPreferences(prefs);
+        }
+      })
+      .catch(() => {
+        // Keep default preferences silently when endpoint is unmocked or unavailable.
+      })
+      .finally(() => {
+        if (!cancelled && mountedRef.current) {
+          setPreferencesLoaded(true);
+        }
+      });
+
+    setModelsLoading(true);
+    void fetchModels({}, opts)
+      .then((res) => {
+        if (!mountedRef.current) return;
+        setModelsState(res);
+      })
+      .catch((err) => {
+        if (isAbortError(err) || !mountedRef.current) return;
+        setModelsState({
+          models: [],
+          tiers: [...DEFAULT_MODEL_TIERS],
+          source: 'fallback',
+          cachedAt: null,
+          error: getErrorMessage(err, 'Failed to load models'),
+        });
+      })
+      .finally(() => {
+        if (mountedRef.current) {
+          setModelsLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller?.abort();
     };
   }, []);
 
@@ -1226,6 +1330,22 @@ export function App() {
     }
   }, []);
 
+  const jumpToComment = useCallback((commentId: string) => {
+    setActiveCommentId(commentId);
+    commentJumpSeqRef.current += 1;
+    setCommentJumpRequest({ commentId, seq: commentJumpSeqRef.current });
+    setHighlightedCommentId(commentId);
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedCommentId(null);
+    }, HIGHLIGHT_DURATION_MS);
+  }, []);
+
+  const allNavItemsRef = useRef<ReturnType<typeof buildCommentNavList>>([]);
+
   const handleTriageComment = useCallback(
     async (id: string, action: TriageAction, body?: string) => {
       const repo = snapshotRef.current?.activeRepo;
@@ -1233,6 +1353,14 @@ export function App() {
         throw new Error('No active repository selected.');
       }
       const prevComment = snapshotRef.current?.comments.find((c) => c.id === id) ?? null;
+      const shouldAutoAdvance =
+        preferencesRef.current.navigation.autoAdvanceTriage &&
+        (action === 'approve' || action === 'dismiss') &&
+        prevComment !== null &&
+        isProposedComment(prevComment);
+      const nextTarget = shouldAutoAdvance
+        ? resolveAutoAdvanceTarget(allNavItemsRef.current, id)
+        : null;
       const optimisticStatus: CommentTriageStatus =
         action === 'approve' ? 'approved' : action === 'dismiss' ? 'dismissed' : 'proposed';
 
@@ -1253,6 +1381,12 @@ export function App() {
         snapshotRef.current = next;
         return next;
       });
+
+      let autoAdvanced = false;
+      if (nextTarget) {
+        jumpToComment(nextTarget.comment.id);
+        autoAdvanced = true;
+      }
 
       try {
         const res = await triageComment({
@@ -1283,6 +1417,15 @@ export function App() {
             return next;
           });
         }
+        if (
+          autoAdvanced &&
+          mountedRef.current &&
+          snapshotRef.current &&
+          isSameActiveRepoBranch(snapshotRef.current, repo) &&
+          !(err instanceof ApiError && err.status === 401)
+        ) {
+          jumpToComment(id);
+        }
         if (err instanceof ApiError && err.status === 401) {
           onUnauthorizedRef.current();
         } else {
@@ -1291,7 +1434,7 @@ export function App() {
         throw err;
       }
     },
-    [],
+    [jumpToComment],
   );
 
   const handleBulkTriageComments = useCallback(
@@ -1383,6 +1526,73 @@ export function App() {
     setShowDismissed((prev) => !prev);
   }, []);
 
+  const handleToggleAgentResolvedOnly = useCallback(() => {
+    setAgentResolvedOnly((prev) => !prev);
+  }, []);
+
+  const handleChangeNavScope = useCallback((nextScope: NavScope) => {
+    navScopeUserOverriddenRef.current = true;
+    setNavScope(nextScope);
+  }, []);
+
+  const handleUpdatePreferences = useCallback(async (patch: UpdatePreferencesRequest) => {
+    prefsInFlightRef.current += 1;
+    const gen = ++prefsReqGenRef.current;
+    setPreferencesSaving(true);
+    try {
+      const updated = await updatePreferences(patch);
+      if (mountedRef.current && gen === prefsReqGenRef.current) {
+        setPreferences(updated);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorizedRef.current();
+      }
+      throw err;
+    } finally {
+      prefsInFlightRef.current = Math.max(0, prefsInFlightRef.current - 1);
+      if (mountedRef.current && prefsInFlightRef.current === 0) {
+        setPreferencesSaving(false);
+      }
+    }
+  }, []);
+
+  const handleSaveActionDefault = useCallback(
+    async (action: 'plan' | 'quick-fix', pref: DispatchActionPreference) => {
+      await handleUpdatePreferences(
+        action === 'plan' ? { dispatch: { plan: pref } } : { dispatch: { quickFix: pref } },
+      );
+    },
+    [handleUpdatePreferences],
+  );
+
+  const handleRefreshModels = useCallback(async () => {
+    setModelsLoading(true);
+    try {
+      const res = await fetchModels({ refresh: true });
+      if (mountedRef.current) {
+        setModelsState(res);
+      }
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorizedRef.current();
+        return;
+      }
+      setModelsState({
+        models: [],
+        tiers: [...DEFAULT_MODEL_TIERS],
+        source: 'fallback',
+        cachedAt: null,
+        error: getErrorMessage(err, 'Failed to load models'),
+      });
+    } finally {
+      if (mountedRef.current) {
+        setModelsLoading(false);
+      }
+    }
+  }, []);
+
   const handleJumpToPlan = useCallback((rosterName: string) => {
     setPlanTargetAnchor(rosterName);
     setActiveArtifact('implementation_plan.md');
@@ -1394,6 +1604,8 @@ export function App() {
       mode: RoundMode;
       commentIds: string[];
       generalNote: string;
+      model?: string | null;
+      target?: DispatchTarget;
     }): Promise<SendReviewRoundResponse | null> => {
       if (!activeRepo) {
         throw new Error('No active repository selected.');
@@ -1405,13 +1617,27 @@ export function App() {
         mode: payload.mode,
         commentIds: payload.commentIds,
         generalNote: payload.generalNote,
+        ...(payload.mode !== 'copy'
+          ? {
+              ...(payload.model !== undefined ? { model: payload.model } : {}),
+              ...(payload.target !== undefined ? { target: payload.target } : {}),
+            }
+          : {}),
       });
       setActionError(null);
       if (payload.mode !== 'copy') {
+        const actionLabel = payload.mode === 'plan' ? 'plan' : 'quick-fix';
+        const modelLabel = payload.model ? ` · model: ${payload.model}` : '';
+        const targetLabel =
+          payload.target === 'new'
+            ? res.targetConversationId
+              ? ` · new chat (${res.targetConversationId.slice(0, 8)})`
+              : ' · new chat'
+            : ' · current chat';
         setActionNotice(
           res.dispatched
-            ? `Sent ${res.round.roundId} (${payload.mode}) to agent.`
-            : `Created ${res.round.roundId} (${payload.mode}).`,
+            ? `Sent ${res.round.roundId} (${actionLabel}${modelLabel}${targetLabel}) to agent.`
+            : `Created ${res.round.roundId} (${actionLabel}${modelLabel}${targetLabel}).`,
         );
       }
       await refreshSnapshot();
@@ -1494,9 +1720,99 @@ export function App() {
     pivot !== 'turns' || (selectedScope.kind === 'turn' && selectedScope.mode === 'since');
   const canToggleViewed = canComment && pivot !== 'turns';
   const showMissingFileOrphans = pivot !== 'turns';
+  const showContextFiles = pivot === 'all';
+  const contextFiles = snapshot?.contextFiles ?? EMPTY_CONTEXT_FILES;
 
-  // Global keyboard shortcuts: ] / [ next/prev file, v toggle viewed, p toggle plan drawer.
+  const allBranchFilePaths = useMemo(
+    () => new Set(allBranchFiles.map((f) => f.path)),
+    [allBranchFiles],
+  );
+
+  const topLevelComments = useMemo(
+    () => (snapshot ? snapshot.comments.filter(isTopLevelComment) : []),
+    [snapshot],
+  );
+
+  const hasTriageable = useMemo(() => hasTriageableComments(topLevelComments), [topLevelComments]);
+
+  const visibleTopLevelComments = useMemo(
+    () =>
+      filterVisibleTopLevelComments(
+        topLevelComments,
+        { activeSource, activeSeverity, agentResolvedOnly, showDismissed },
+        hasTriageable,
+      ),
+    [
+      activeSeverity,
+      activeSource,
+      agentResolvedOnly,
+      hasTriageable,
+      showDismissed,
+      topLevelComments,
+    ],
+  );
+
+  const allNavItems = useMemo(
+    () =>
+      buildCommentNavList({
+        canComment,
+        visibleComments: visibleTopLevelComments,
+        files: stableScopedFiles,
+        allBranchFilePaths,
+        contextFiles,
+        showMissingFileOrphans,
+        showContextFiles,
+        patchesByKey,
+        contextFilesByPath,
+        baseSha,
+        patchKeyScope,
+      }),
+    [
+      allBranchFilePaths,
+      baseSha,
+      canComment,
+      contextFiles,
+      contextFilesByPath,
+      patchKeyScope,
+      patchesByKey,
+      showContextFiles,
+      showMissingFileOrphans,
+      stableScopedFiles,
+      visibleTopLevelComments,
+    ],
+  );
+  allNavItemsRef.current = allNavItems;
+
+  const attentionNavCount = useMemo(
+    () => filterNavListByScope(allNavItems, 'attention').length,
+    [allNavItems],
+  );
+
+  useEffect(() => {
+    if (navScopeUserOverriddenRef.current) return;
+    const nextScope: NavScope = attentionNavCount > 0 ? 'attention' : 'all';
+    setNavScope((prev) => (prev === nextScope ? prev : nextScope));
+  }, [attentionNavCount]);
+
+  const scopedNavItems = useMemo(
+    () => filterNavListByScope(allNavItems, navScope),
+    [allNavItems, navScope],
+  );
+
+  const handleStepComment = useCallback(
+    (direction: 'next' | 'prev') => {
+      const next = resolveNextNavComment(scopedNavItems, activeCommentId, direction);
+      if (next) jumpToComment(next.comment.id);
+    },
+    [activeCommentId, jumpToComment, scopedNavItems],
+  );
+
+  const handlePrevComment = useCallback(() => handleStepComment('prev'), [handleStepComment]);
+  const handleNextComment = useCallback(() => handleStepComment('next'), [handleStepComment]);
+
+  // Global keyboard shortcuts: ] / [ next/prev file, n / N next/prev comment, v toggle viewed, p toggle plan drawer.
   const keydownStateRef = useRef({
+    canComment,
     canToggleViewed,
     handleToggleViewed,
     modalOpen,
@@ -1504,8 +1820,12 @@ export function App() {
     files: scopedView.files,
     selectedFileKey,
     snapshot,
+    scopedNavItems,
+    activeCommentId,
+    jumpToComment,
   });
   keydownStateRef.current = {
+    canComment,
     canToggleViewed,
     handleToggleViewed,
     modalOpen,
@@ -1513,12 +1833,16 @@ export function App() {
     files: scopedView.files,
     selectedFileKey,
     snapshot,
+    scopedNavItems,
+    activeCommentId,
+    jumpToComment,
   };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const {
+        canComment: allowComment,
         canToggleViewed: allowToggleViewed,
         handleToggleViewed: toggleViewed,
         modalOpen: isModalOpen,
@@ -1526,9 +1850,13 @@ export function App() {
         files,
         selectedFileKey: activeKey,
         snapshot: snap,
+        scopedNavItems: navItems,
+        activeCommentId: activeComment,
+        jumpToComment: jump,
       } = keydownStateRef.current;
       if (isModalOpen) return;
       if (isEditableElement(e.target)) return;
+      if (document.querySelector('[data-combobox-open="true"]')) return;
 
       if (e.key === 'p') {
         e.preventDefault();
@@ -1538,6 +1866,24 @@ export function App() {
       }
 
       if (isPlanOpen) return;
+
+      if (e.key === 'n' && !e.shiftKey) {
+        if (!allowComment) return;
+        const next = resolveNextNavComment(navItems, activeComment, 'next');
+        if (!next) return;
+        e.preventDefault();
+        jump(next.comment.id);
+        return;
+      }
+
+      if (e.shiftKey && e.key.toLowerCase() === 'n') {
+        if (!allowComment) return;
+        const prev = resolveNextNavComment(navItems, activeComment, 'prev');
+        if (!prev) return;
+        e.preventDefault();
+        jump(prev.comment.id);
+        return;
+      }
 
       if (e.key === ']') {
         if (files.length === 0) return;
@@ -1584,8 +1930,6 @@ export function App() {
     () => (snapshot ? new Set(snapshot.files.map((f) => f.path)) : undefined),
     [snapshot],
   );
-
-  const contextFiles = snapshot?.contextFiles ?? EMPTY_CONTEXT_FILES;
 
   const turnsFilter = useMemo(
     () => ({
@@ -1722,6 +2066,16 @@ export function App() {
           onChangeViewStyle={setViewStyle}
           theme={theme}
           onToggleTheme={handleToggleTheme}
+          settingsSlot={
+            <SettingsPopover
+              preferences={preferences}
+              modelsState={modelsState}
+              modelsLoading={modelsLoading}
+              saving={preferencesSaving}
+              onUpdatePreferences={handleUpdatePreferences}
+              onRefreshModels={handleRefreshModels}
+            />
+          }
           openRound={snapshot.openRound}
           unresolvedCount={unresolvedCount}
           planOpen={planOpen}
@@ -1747,6 +2101,13 @@ export function App() {
             turnStatsById={turnStatsById}
             contextFiles={contextFiles}
             showDismissed={showDismissed}
+            activeSource={activeSource}
+            activeSeverity={activeSeverity}
+            agentResolvedOnly={agentResolvedOnly}
+            navComments={allNavItems}
+            canComment={canComment}
+            activeCommentId={activeCommentId}
+            onSelectComment={jumpToComment}
           />
 
           <main className="app-main">
@@ -1833,7 +2194,22 @@ export function App() {
               onRequestContextFiles={requestContextFiles}
               showDismissed={showDismissed}
               onToggleShowDismissed={handleToggleShowDismissed}
-              showContextFiles={pivot === 'all'}
+              activeSource={activeSource}
+              onChangeActiveSource={setActiveSource}
+              activeSeverity={activeSeverity}
+              onChangeActiveSeverity={setActiveSeverity}
+              agentResolvedOnly={agentResolvedOnly}
+              onToggleAgentResolvedOnly={handleToggleAgentResolvedOnly}
+              allNavItems={allNavItems}
+              scopedNavItems={scopedNavItems}
+              navScope={navScope}
+              onChangeNavScope={handleChangeNavScope}
+              activeCommentId={activeCommentId}
+              highlightedCommentId={highlightedCommentId}
+              commentJumpRequest={commentJumpRequest}
+              onPrevComment={handlePrevComment}
+              onNextComment={handleNextComment}
+              showContextFiles={showContextFiles}
               activeFileKey={selectedFileKey}
               activeBrief={scopedView.activeBrief}
               activeTurn={activeTurn}
@@ -1903,6 +2279,10 @@ export function App() {
                 comments={snapshot.comments}
                 openRound={snapshot.openRound}
                 diffFilePaths={diffFilePaths}
+                preferences={preferences}
+                preferencesLoaded={preferencesLoaded}
+                modelsState={modelsState}
+                onSaveActionDefault={handleSaveActionDefault}
                 onSubmitReview={handleSubmitReview}
               />
             </Suspense>

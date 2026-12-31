@@ -18,8 +18,8 @@ const ASSETS_DIR = path.join(
 );
 
 const MAX_INDEX_ENTRY_RAW_BYTES = 300 * 1024;
-const MAX_TOTAL_RAW_BYTES = 1710 * 1024;
-const MAX_TOTAL_GZIP_BYTES = 590 * 1024;
+const MAX_TOTAL_RAW_BYTES = 1760 * 1024;
+const MAX_TOTAL_GZIP_BYTES = 600 * 1024;
 
 describe('review board UI build-output budget', () => {
   test('emits a single worker-only highlights chunk, split vendor chunks, and stays within size budgets', () => {

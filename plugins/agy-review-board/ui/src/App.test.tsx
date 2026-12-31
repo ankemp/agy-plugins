@@ -4619,4 +4619,1061 @@ describe('App SSE diff memoization & stable callbacks', () => {
       }
     });
   });
+
+  describe('Comment navigation, preferences & configurable dispatch', () => {
+    const mockModelsResponse = {
+      models: [
+        { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+        { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+      ],
+      tiers: [
+        { id: 'pro', label: 'Pro (tier)' },
+        { id: 'flash', label: 'Flash (tier)' },
+        { id: 'flash_lite', label: 'Flash Lite (tier)' },
+      ],
+      source: 'cli' as const,
+      cachedAt: '2026-12-30T00:00:00Z',
+      error: null,
+    };
+
+    const defaultPrefs: {
+      version: 1;
+      dispatch: {
+        plan: { model: string | null; target: 'current' | 'new' };
+        quickFix: { model: string | null; target: 'current' | 'new' };
+      };
+      navigation: { autoAdvanceTriage: boolean };
+    } = {
+      version: 1,
+      dispatch: {
+        plan: { model: null, target: 'current' },
+        quickFix: { model: null, target: 'current' },
+      },
+      navigation: { autoAdvanceTriage: true },
+    };
+
+    it('fetches preferences and models on mount and updates preferences via SettingsPopover', async () => {
+      let currentPrefs = structuredClone(defaultPrefs);
+      const updateBodies: unknown[] = [];
+      let modelsCalls = 0;
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') {
+          return jsonResponse(currentPrefs);
+        }
+        if (url === '/api/review/models') {
+          modelsCalls += 1;
+          return jsonResponse(mockModelsResponse);
+        }
+        if (url === '/api/review/preferences/update') {
+          const patch = JSON.parse(String(init?.body ?? '{}')) as {
+            dispatch?: { plan?: Partial<{ model: string | null; target: 'current' | 'new' }> };
+            navigation?: { autoAdvanceTriage?: boolean };
+          };
+          updateBodies.push(patch);
+          currentPrefs = {
+            ...currentPrefs,
+            dispatch: {
+              ...currentPrefs.dispatch,
+              plan: { ...currentPrefs.dispatch.plan, ...(patch.dispatch?.plan ?? {}) },
+            },
+            navigation: {
+              ...currentPrefs.navigation,
+              ...(patch.navigation ?? {}),
+            },
+          };
+          return jsonResponse(currentPrefs);
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/review/preferences',
+        expect.objectContaining({ method: 'POST' }),
+      );
+      expect(modelsCalls).toBe(1);
+
+      const settingsBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dispatch settings"]',
+      );
+      expect(settingsBtn).not.toBeNull();
+      await act(async () => {
+        settingsBtn!.click();
+      });
+      await flushMicrotasks();
+
+      const planModelSelect = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Plan Follow-up (/plan) default model"]',
+      );
+      expect(planModelSelect).not.toBeNull();
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+        setter?.call(planModelSelect!, 'gemini-4-neon-high');
+        planModelSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      expect(updateBodies).toEqual([{ dispatch: { plan: { model: 'gemini-4-neon-high' } } }]);
+      expect(planModelSelect!.value).toBe('gemini-4-neon-high');
+    });
+
+    it('supports global n/N wrap-around shortcuts and blocks them inside inputs, modals, Plan drawer, and open popovers', async () => {
+      const comments = [
+        makeComment({
+          id: 'c-1',
+          filePath: '',
+          lineNumber: 0,
+          body: 'General one',
+          triageStatus: 'proposed',
+        }),
+        makeComment({
+          id: 'c-2',
+          filePath: '',
+          lineNumber: 0,
+          body: 'General two',
+          triageStatus: 'proposed',
+        }),
+      ];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const getCounter = () =>
+        container.querySelector('[aria-live="polite"]')?.textContent?.trim() ?? '';
+
+      // Press n -> jumps to c-1 (1 / 2)
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+      });
+      await flushMicrotasks();
+      expect(getCounter()).toBe('1 / 2');
+      expect(
+        container.querySelector('[data-comment-id="c-1"]')?.getAttribute('data-highlighted'),
+      ).toBe('true');
+
+      // Press n -> jumps to c-2 (2 / 2)
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+      });
+      await flushMicrotasks();
+      expect(getCounter()).toBe('2 / 2');
+
+      // Press n -> wraps to c-1 (1 / 2)
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+      });
+      await flushMicrotasks();
+      expect(getCounter()).toBe('1 / 2');
+
+      // Press N (Shift+n) -> wraps back to c-2 (2 / 2)
+      await act(async () => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'N', shiftKey: true, bubbles: true }),
+        );
+      });
+      await flushMicrotasks();
+      expect(getCounter()).toBe('2 / 2');
+
+      // Blocked inside an editable input
+      const input = document.createElement('input');
+      document.body.appendChild(input);
+      try {
+        await act(async () => {
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+        });
+        await flushMicrotasks();
+        expect(getCounter()).toBe('2 / 2');
+      } finally {
+        input.remove();
+      }
+
+      // Blocked when a popover has data-combobox-open="true"
+      const settingsBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dispatch settings"]',
+      );
+      await act(async () => {
+        settingsBtn!.click();
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+      });
+      await flushMicrotasks();
+      expect(getCounter()).toBe('2 / 2');
+
+      // Close settings popover
+      await act(async () => {
+        settingsBtn!.click();
+      });
+      await flushMicrotasks();
+
+      // Highlight timer auto-clears after 1800ms
+      await act(async () => {
+        vi.advanceTimersByTime(1900);
+      });
+      await flushMicrotasks();
+      expect(
+        container.querySelector('[data-comment-id="c-2"]')?.getAttribute('data-highlighted'),
+      ).toBeNull();
+    });
+
+    it('auto-advances to the next proposed finding on approve when enabled and stays put when disabled', async () => {
+      const comments = [
+        makeComment({
+          id: 'p-1',
+          filePath: '',
+          lineNumber: 0,
+          body: 'Proposed one',
+          triageStatus: 'proposed',
+        }),
+        makeComment({
+          id: 'p-2',
+          filePath: '',
+          lineNumber: 0,
+          body: 'Proposed two',
+          triageStatus: 'proposed',
+        }),
+      ];
+
+      let prefs = structuredClone(defaultPrefs);
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(prefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        if (url === '/api/review/comments/triage') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { id: string; action: string };
+          const found = comments.find((c) => c.id === body.id)!;
+          return jsonResponse({
+            comment: {
+              ...found,
+              triageStatus: body.action === 'approve' ? 'approved' : 'dismissed',
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      // 1) autoAdvanceTriage: true
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      // Jump to p-1 to expand the General comments panel
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      const p1Card = container.querySelector('[data-comment-id="p-1"]')!;
+      expect(p1Card).not.toBeNull();
+      const approveBtn = Array.from(p1Card.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Approve',
+      );
+      expect(approveBtn).toBeDefined();
+      await act(async () => {
+        approveBtn!.click();
+      });
+      await flushMicrotasks();
+
+      expect(
+        container.querySelector('[data-comment-id="p-2"]')?.getAttribute('data-highlighted'),
+      ).toBe('true');
+
+      // 2) autoAdvanceTriage: false
+      await act(async () => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      prefs = { ...defaultPrefs, navigation: { autoAdvanceTriage: false } };
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      // Jump to p-1 to expand the General comments panel
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      const p1Card2 = container.querySelector('[data-comment-id="p-1"]')!;
+      expect(p1Card2).not.toBeNull();
+      const approveBtn2 = Array.from(p1Card2.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Approve',
+      );
+      await act(async () => {
+        approveBtn2!.click();
+      });
+      await flushMicrotasks();
+
+      expect(
+        container.querySelector('[data-comment-id="p-2"]')?.getAttribute('data-highlighted'),
+      ).toBeNull();
+    });
+
+    it('saves action defaults and forwards model/target from SendReviewModal to /api/review/rounds/send', async () => {
+      const comments = [makeComment({ id: 'c-send', body: 'Send me' })];
+      const updateBodies: unknown[] = [];
+      let sendBody: Record<string, unknown> | null = null;
+      let currentPrefs = structuredClone(defaultPrefs);
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(currentPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        if (url === '/api/review/preferences/update') {
+          const patch = JSON.parse(String(init?.body ?? '{}')) as {
+            dispatch?: {
+              quickFix?: Partial<{ model: string | null; target: 'current' | 'new' }>;
+            };
+          };
+          updateBodies.push(patch);
+          currentPrefs = {
+            ...currentPrefs,
+            dispatch: {
+              ...currentPrefs.dispatch,
+              quickFix: {
+                ...currentPrefs.dispatch.quickFix,
+                ...(patch.dispatch?.quickFix ?? {}),
+              },
+            },
+          };
+          return jsonResponse(currentPrefs);
+        }
+        if (url === '/api/review/rounds/send') {
+          sendBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return jsonResponse({
+            round: {
+              roundId: 'round-7',
+              index: 7,
+              createdAt: '2026-12-30T00:00:00Z',
+              mode: 'quick-fix',
+              preReviewSha: 'aaaaaaa111111111111111111111111111111111',
+              postReviewSha: null,
+              reportedShas: [],
+              status: 'open',
+              exportMdPath: '/tmp/round-7.md',
+              exportJsonPath: '/tmp/round-7.json',
+              model: 'pro',
+              target: 'new',
+            },
+            markdown: '# Round 7',
+            dispatched: true,
+            targetConversationId: '11111111-2222-4333-8444-555555555555',
+          } satisfies SendReviewRoundResponse);
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const openSendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Send Review'),
+      );
+      await import('./components/SendReviewModal');
+      await act(async () => {
+        openSendBtn!.click();
+      });
+      await flushMicrotasks(25);
+
+      const modelSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Model"]');
+      expect(modelSelect).not.toBeNull();
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+        setter?.call(modelSelect!, 'pro');
+        modelSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      const newChatBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'New chat',
+      );
+      expect(newChatBtn).toBeDefined();
+      await act(async () => {
+        newChatBtn!.click();
+      });
+      await flushMicrotasks();
+
+      const saveDefaultBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.trim() === 'Save as default');
+      expect(saveDefaultBtn).toBeDefined();
+      await act(async () => {
+        saveDefaultBtn!.click();
+      });
+      await flushMicrotasks();
+
+      expect(updateBodies).toEqual([{ dispatch: { quickFix: { model: 'pro', target: 'new' } } }]);
+
+      const submitBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Send Quick Fix',
+      );
+      expect(submitBtn).toBeDefined();
+      await act(async () => {
+        submitBtn!.click();
+      });
+      await flushMicrotasks();
+
+      expect(sendBody).toMatchObject({
+        mode: 'quick-fix',
+        model: 'pro',
+        target: 'new',
+      });
+      expect(container.textContent).toContain('round-7');
+      expect(container.textContent).toContain('quick-fix');
+      expect(container.textContent).toContain('pro');
+      expect(container.textContent).toContain('new chat');
+    });
+
+    it('blocks global shortcuts p, ], [, and v when [data-combobox-open="true"] is present', async () => {
+      const files = [makeFile({ path: 'src/a.ts' }), makeFile({ path: 'src/b.ts' })];
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ files }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        if (url === '/api/review/viewed') return jsonResponse({ viewed: {} });
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const settingsBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dispatch settings"]',
+      );
+      expect(settingsBtn).not.toBeNull();
+      await act(async () => {
+        settingsBtn!.click();
+      });
+      await flushMicrotasks();
+
+      expect(document.querySelector('[data-combobox-open="true"]')).not.toBeNull();
+
+      const viewedCallsBefore = fetchMock.mock.calls.filter(
+        ([u]) => String(u) === '/api/review/viewed',
+      ).length;
+
+      for (const key of ['p', ']', '[', 'v']) {
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        });
+      }
+      await flushMicrotasks();
+
+      // Plan drawer should not have opened.
+      expect(container.querySelector('[role="dialog"][aria-label*="Plan"]')).toBeNull();
+      // Active file should still be the first file (src/a.ts), not switched by ]/[.
+      const selectedFileBtn = container.querySelector('[aria-current="true"]');
+      expect(selectedFileBtn?.textContent ?? '').not.toContain('src/b.ts');
+      // Viewed endpoint should not have been called by 'v'.
+      const viewedCallsAfter = fetchMock.mock.calls.filter(
+        ([u]) => String(u) === '/api/review/viewed',
+      ).length;
+      expect(viewedCallsAfter).toBe(viewedCallsBefore);
+    });
+
+    it('hydrates SendReviewModal drafts once mount fetchPreferences resolves', async () => {
+      let resolvePrefs!: (res: Response) => void;
+      const prefsPromise = new Promise<Response>((resolve) => {
+        resolvePrefs = resolve;
+      });
+      const comments = [makeComment({ id: 'c-hyd', body: 'Hydrate me' })];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return prefsPromise;
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const openSendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Send Review'),
+      );
+      await import('./components/SendReviewModal');
+      await act(async () => {
+        openSendBtn!.click();
+      });
+      await flushMicrotasks(25);
+
+      const modelSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Model"]');
+      expect(modelSelect).not.toBeNull();
+      expect(modelSelect!.value).toBe('');
+
+      await act(async () => {
+        resolvePrefs(
+          jsonResponse({
+            ...defaultPrefs,
+            dispatch: {
+              quickFix: { model: 'pro', target: 'new' },
+              plan: { model: 'flash', target: 'current' },
+            },
+          }),
+        );
+      });
+      await flushMicrotasks(25);
+
+      expect(modelSelect!.value).toBe('pro');
+    });
+
+    it('guards concurrent updatePreferences against out-of-order responses and premature saving=false', async () => {
+      const pendingUpdates: Array<{
+        resolve: (res: Response) => void;
+        patch: Record<string, unknown>;
+      }> = [];
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        if (url === '/api/review/preferences/update') {
+          const patch = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return new Promise<Response>((resolve) => {
+            pendingUpdates.push({ resolve, patch });
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const settingsBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dispatch settings"]',
+      );
+      await act(async () => {
+        settingsBtn!.click();
+      });
+      await flushMicrotasks();
+
+      // Trigger two overlapping updates directly (quickFix model then plan model) via separate selects.
+      const quickFixSelect = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Quick Fix default model"]',
+      )!;
+      const planSelect = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Plan Follow-up (/plan) default model"]',
+      )!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+
+      await act(async () => {
+        setter?.call(quickFixSelect, 'flash');
+        quickFixSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      // Even though saving is true, call a second overlapping update via SendReviewModal Save as default
+      // or temporarily re-check disabled state; for deterministic race testing, inspect SendReviewModal's save button.
+      expect(pendingUpdates.length).toBe(1);
+      expect(quickFixSelect.disabled).toBe(true);
+      expect(planSelect.disabled).toBe(true);
+
+      // Open SendReviewModal while update 1 is in flight and save a newer preference (update 2).
+      await act(async () => {
+        settingsBtn!.click();
+      });
+      await import('./components/SendReviewModal');
+      const openSendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Send Review'),
+      );
+      await act(async () => {
+        openSendBtn!.click();
+      });
+      await flushMicrotasks(25);
+
+      const modalSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
+      await act(async () => {
+        setter?.call(modalSelect, 'pro');
+        modalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const saveDefaultBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.trim() === 'Save as default')!;
+      await act(async () => {
+        saveDefaultBtn.click();
+      });
+      await flushMicrotasks();
+      expect(pendingUpdates.length).toBe(2);
+
+      // Resolve newer update (2) FIRST with quickFix.model = 'pro'.
+      await act(async () => {
+        pendingUpdates[1]!.resolve(
+          jsonResponse({
+            ...defaultPrefs,
+            dispatch: {
+              ...defaultPrefs.dispatch,
+              quickFix: { model: 'pro', target: 'current' },
+            },
+          }),
+        );
+      });
+      await flushMicrotasks();
+
+      // Reopen SettingsPopover: saving must still be true because update 1 is still in flight.
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('button[aria-label="Close modal"]')?.click();
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        settingsBtn!.click();
+      });
+      await flushMicrotasks();
+      const quickFixSelectAfter = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Quick Fix default model"]',
+      )!;
+      expect(quickFixSelectAfter.value).toBe('pro');
+      expect(quickFixSelectAfter.disabled).toBe(true);
+
+      // Now resolve older slow update (1) with stale 'flash'. It must NOT overwrite 'pro'.
+      await act(async () => {
+        pendingUpdates[0]!.resolve(
+          jsonResponse({
+            ...defaultPrefs,
+            dispatch: {
+              ...defaultPrefs.dispatch,
+              quickFix: { model: 'flash', target: 'current' },
+            },
+          }),
+        );
+      });
+      await flushMicrotasks();
+
+      expect(quickFixSelectAfter.value).toBe('pro');
+      expect(quickFixSelectAfter.disabled).toBe(false);
+    });
+
+    it('isolates SendReviewModal save errors from SettingsPopover while retaining failed custom model drafts inside SettingsPopover', async () => {
+      const comments = [makeComment({ id: 'c-err', body: 'Err' })];
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        if (url === '/api/review/preferences/update') {
+          return jsonResponse({ error: 'Disk full' }, 500);
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      await import('./components/SendReviewModal');
+      const openSendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Send Review'),
+      );
+      await act(async () => {
+        openSendBtn!.click();
+      });
+      await flushMicrotasks(25);
+
+      const saveDefaultBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.trim() === 'Save as default')!;
+      await act(async () => {
+        saveDefaultBtn.click();
+      });
+      await flushMicrotasks();
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('button[aria-label="Close modal"]')?.click();
+      });
+      await flushMicrotasks();
+
+      const settingsBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dispatch settings"]',
+      )!;
+      await act(async () => {
+        settingsBtn.click();
+      });
+      await flushMicrotasks();
+
+      const popover = container.querySelector(
+        '[role="dialog"][aria-label="Dispatch & navigation settings"]',
+      )!;
+      expect(popover).not.toBeNull();
+      // SendReviewModal's save error must NOT leak into SettingsPopover.
+      expect(popover.querySelector('[role="alert"]')).toBeNull();
+
+      // Trigger a failed custom-model save inside SettingsPopover through App.
+      const quickFixSelect = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Quick Fix default model"]',
+      )!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+      await act(async () => {
+        setter?.call(quickFixSelect, '__custom__');
+        quickFixSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      const customInput = container.querySelector<HTMLInputElement>(
+        'input[aria-label="Quick Fix custom model ID"]',
+      )!;
+      expect(customInput).not.toBeNull();
+      const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      await act(async () => {
+        inputSetter?.call(customInput, 'custom/my-model');
+        customInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      const applyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Apply',
+      )!;
+      await act(async () => {
+        applyBtn.click();
+      });
+      await flushMicrotasks();
+
+      // Inline error rendered and custom draft retained.
+      const alert = container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain('Disk full');
+      expect(
+        container.querySelector<HTMLInputElement>('input[aria-label="Quick Fix custom model ID"]')
+          ?.value,
+      ).toBe('custom/my-model');
+    });
+
+    it('triggers session-expired screen on HTTP 401 from updatePreferences', async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        if (url === '/api/review/preferences/update') {
+          return jsonResponse({ error: 'Unauthorized' }, 401);
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const settingsBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dispatch settings"]',
+      )!;
+      await act(async () => {
+        settingsBtn.click();
+      });
+      await flushMicrotasks();
+
+      const quickFixSelect = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Quick Fix default model"]',
+      )!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+      await act(async () => {
+        setter?.call(quickFixSelect, 'pro');
+        quickFixSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      expect(container.textContent).toContain('Session expired or unauthorized (401)');
+    });
+
+    it('triggers session-expired screen on HTTP 401 from fetchModels({ refresh: true })', async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot());
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') {
+          const body = init?.body ? (JSON.parse(String(init.body)) as { refresh?: boolean }) : {};
+          if (body.refresh) {
+            return jsonResponse({ error: 'Unauthorized' }, 401);
+          }
+          return jsonResponse(mockModelsResponse);
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const settingsBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dispatch settings"]',
+      )!;
+      await act(async () => {
+        settingsBtn.click();
+      });
+      await flushMicrotasks();
+
+      const refreshBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Refresh models',
+      )!;
+      await act(async () => {
+        refreshBtn.click();
+      });
+      await flushMicrotasks();
+
+      expect(container.textContent).toContain('Session expired or unauthorized (401)');
+    });
+
+    it('rolls back navigation to the failed comment when triageComment rejects after optimistic auto-advance', async () => {
+      const comments = [
+        makeComment({
+          id: 'p-1',
+          filePath: '',
+          lineNumber: 0,
+          body: 'First finding',
+          author: 'agent',
+          triageStatus: 'proposed',
+          source: 'ai-review',
+        }),
+        makeComment({
+          id: 'p-2',
+          filePath: '',
+          lineNumber: 0,
+          body: 'Second finding',
+          author: 'agent',
+          triageStatus: 'proposed',
+          source: 'ai-review',
+        }),
+      ];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') {
+          return jsonResponse({ ...defaultPrefs, navigation: { autoAdvanceTriage: true } });
+        }
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        if (url === '/api/review/comments/triage') {
+          return jsonResponse({ error: 'Server error' }, 500);
+        }
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      // Jump to p-1 to expand the General comments panel.
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      const p1Card = container.querySelector('[data-comment-id="p-1"]')!;
+      const approveBtn = Array.from(p1Card.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === 'Approve',
+      )!;
+      await act(async () => {
+        approveBtn.click();
+      });
+      await flushMicrotasks();
+
+      expect(
+        container.querySelector('[data-comment-id="p-1"]')?.getAttribute('data-highlighted'),
+      ).toBe('true');
+      expect(
+        container.querySelector('[data-comment-id="p-2"]')?.getAttribute('data-highlighted'),
+      ).toBeNull();
+    });
+
+    it('hides filtered-out context files in ScopeSidebar Files tab when an AI triage filter is active', async () => {
+      const files = [makeFile({ path: 'src/a.ts' })];
+      const comments = [
+        makeComment({
+          id: 'ctx-sec',
+          filePath: 'src/ctx-security.ts',
+          lineNumber: 3,
+          body: 'Security issue',
+          author: 'agent',
+          triageStatus: 'proposed',
+          source: 'security',
+          severity: 'critical',
+        }),
+        makeComment({
+          id: 'ctx-style',
+          filePath: 'src/ctx-style.ts',
+          lineNumber: 5,
+          body: 'Style nit',
+          author: 'agent',
+          triageStatus: 'proposed',
+          source: 'linter',
+          severity: 'note',
+        }),
+      ];
+      const contextFiles = [
+        { path: 'src/ctx-security.ts', exists: true, isBinary: false, sizeBytes: 120 },
+        { path: 'src/ctx-style.ts', exists: true, isBinary: false, sizeBytes: 80 },
+      ];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ files, comments, contextFiles }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const sidebar = container.querySelector('aside')!;
+      expect(sidebar.textContent).toContain('ctx-security.ts');
+      expect(sidebar.textContent).toContain('ctx-style.ts');
+
+      const sourceFilter = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Filter by source"]',
+      )!;
+      expect(sourceFilter).not.toBeNull();
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+      await act(async () => {
+        setter?.call(sourceFilter, 'security');
+        sourceFilter.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flushMicrotasks();
+
+      expect(sidebar.textContent).toContain('ctx-security.ts');
+      expect(sidebar.textContent).not.toContain('ctx-style.ts');
+    });
+  });
 });
