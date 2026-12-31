@@ -1,4 +1,5 @@
 import type { AgyCatalog, CatalogPlugin } from 'virtual:agy-catalog';
+import type { AgyReleases, ReleaseItem, ReleaseSection, SiteRelease } from 'virtual:agy-releases';
 import { getOrderedPlugins, getScreenshotDimensions, getScreenshotSrc } from '../lib/catalog';
 import {
   type InstallerPlatform,
@@ -7,6 +8,8 @@ import {
   getInstallerScriptUrl,
   getInstallerViewUrl,
 } from '../lib/installer';
+import { escapeHtml, renderInlineMarkdown } from '../lib/markdown';
+import { INITIAL_VISIBLE_RELEASES, formatReleaseDate, formatReleasesCount } from '../lib/releases';
 import type { Theme } from '../lib/theme';
 import { renderWorkbenchMarkup } from '../workbench/index';
 
@@ -109,13 +112,14 @@ const ICON_DOWNLOAD = `
   </svg>
 `;
 
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
+const PLUGIN_SHORT_LABELS: Record<string, string> = {
+  'agy-review-board': 'Review Board',
+  'agy-todo': 'Todo',
+  'agy-project-manager': 'Project Manager',
+};
+
+function getPluginShortLabel(plugin: CatalogPlugin): string {
+  return PLUGIN_SHORT_LABELS[plugin.name] ?? plugin.displayName.replace(/^AGY\s+/, '');
 }
 
 function getFallbackCopy(plugin: CatalogPlugin): PluginCopy {
@@ -164,6 +168,8 @@ function renderPluginSection(
   index: number,
   activePlatform: InstallerPlatform,
   installerUrl: string,
+  releases: AgyReleases,
+  releasesUrl: string,
 ): string {
   const copy = PLUGIN_COPY[plugin.name] ?? getFallbackCopy(plugin);
   const installCmd = buildInstallerCommand(activePlatform, installerUrl, [plugin.name]);
@@ -173,6 +179,12 @@ function renderPluginSection(
   const dims = getScreenshotDimensions(plugin.name);
   const isAltSurface = index % 2 === 1;
   const isVisualLeft = copy.visualPosition === 'left';
+  const exactRelease = releases.entries.find(
+    (entry) => entry.pluginName === plugin.name && entry.version === plugin.version,
+  );
+  const versionLinkHtml = exactRelease
+    ? `<a class="inline-link tabular-nums plugin-version" href="#${escapeHtml(exactRelease.id)}">v${escapeHtml(plugin.version)}</a>`
+    : `<a class="inline-link tabular-nums plugin-version" href="${escapeHtml(`${releasesUrl}/tag/${plugin.name}-v${plugin.version}`)}" target="_blank" rel="noopener noreferrer">v${escapeHtml(plugin.version)}</a>`;
 
   const capabilitiesHtml = copy.capabilities.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
 
@@ -202,7 +214,7 @@ function renderPluginSection(
             <p class="plugin-meta">
               <span class="plugin-display-name">${escapeHtml(plugin.displayName)}</span>
               <span class="meta-sep" aria-hidden="true">/</span>
-              <span class="tabular-nums plugin-version">v${escapeHtml(plugin.version)}</span>
+              ${versionLinkHtml}
               <span class="meta-sep" aria-hidden="true">/</span>
               <span>by ${escapeHtml(plugin.author)}</span>
             </p>
@@ -279,7 +291,10 @@ function renderPluginSection(
   `;
 }
 
-function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): string {
+function renderInstallTableRows(
+  orderedPlugins: readonly CatalogPlugin[],
+  releasesUrl: string,
+): string {
   return orderedPlugins
     .map(
       (plugin) => `
@@ -306,7 +321,14 @@ function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): strin
               <span>${escapeHtml(plugin.displayName)}</span>
             </div>
           </td>
-          <td class="tabular-nums mono">v${escapeHtml(plugin.version)}</td>
+          <td>
+            <a
+              class="inline-link mono tabular-nums"
+              href="${escapeHtml(`${releasesUrl}/tag/${plugin.name}-v${plugin.version}`)}"
+              target="_blank"
+              rel="noopener noreferrer"
+            >v${escapeHtml(plugin.version)}</a>
+          </td>
           <td>
             <a class="inline-link mono" href="${escapeHtml(plugin.zipUrl)}">${escapeHtml(plugin.archiveName)}</a>
           </td>
@@ -331,6 +353,134 @@ function renderInstallTableRows(orderedPlugins: readonly CatalogPlugin[]): strin
       `,
     )
     .join('');
+}
+
+function renderReleaseItems(items: readonly ReleaseItem[], className: string): string {
+  if (items.length === 0) {
+    return '';
+  }
+  const itemsHtml = items
+    .map((item) => {
+      const childrenHtml =
+        item.children.length > 0
+          ? `<ul class="release-sublist">${item.children.map((child) => `<li>${renderInlineMarkdown(child)}</li>`).join('')}</ul>`
+          : '';
+      return `<li>${renderInlineMarkdown(item.text)}${childrenHtml}</li>`;
+    })
+    .join('');
+  return `<ul class="${className}">${itemsHtml}</ul>`;
+}
+
+function renderReleaseDetails(
+  details: readonly ReleaseSection[],
+  hasUpgradeNotes: boolean,
+): string {
+  if (details.length === 0) {
+    return '';
+  }
+  const summaryLabel = hasUpgradeNotes ? 'Full changes and upgrade notes' : 'Full changes';
+  const sectionsHtml = details
+    .map((section) => {
+      const paragraphsHtml = section.paragraphs
+        .map((paragraph) => `<p>${renderInlineMarkdown(paragraph)}</p>`)
+        .join('');
+      const itemsHtml = renderReleaseItems(section.items, 'release-detail-list');
+      return `<div class="release-detail-section"><h4>${escapeHtml(section.heading)}</h4>${paragraphsHtml}${itemsHtml}</div>`;
+    })
+    .join('');
+  return `
+    <details class="release-details">
+      <summary>${summaryLabel}</summary>
+      <div class="release-details-body">
+        ${sectionsHtml}
+      </div>
+    </details>
+  `;
+}
+
+function renderReleaseEntry(
+  entry: SiteRelease,
+  index: number,
+  pluginByName: ReadonlyMap<string, CatalogPlugin>,
+): string {
+  const logoUrl = pluginByName.get(entry.pluginName)?.logoUrl ?? '';
+  const hiddenAttr = index >= INITIAL_VISIBLE_RELEASES ? ' hidden' : '';
+  const highlightsHtml = renderReleaseItems(entry.highlights, 'release-highlights');
+  const detailsHtml = renderReleaseDetails(entry.details, entry.hasUpgradeNotes);
+
+  return `
+    <li class="release-entry" id="${escapeHtml(entry.id)}" data-release-entry="${escapeHtml(entry.pluginName)}"${hiddenAttr}>
+      <div class="release-entry-head">
+        <div class="release-entry-identity">
+          ${logoUrl ? `<img class="release-entry-logo" src="${escapeHtml(logoUrl)}" width="24" height="24" alt="" aria-hidden="true" loading="lazy" decoding="async" />` : ''}
+          <h3 class="release-entry-title">${escapeHtml(entry.pluginDisplayName)}</h3>
+          <span class="mono tabular-nums release-entry-version">v${escapeHtml(entry.version)}</span>
+        </div>
+        <div class="release-entry-meta">
+          <time class="release-entry-date tabular-nums" datetime="${escapeHtml(entry.date)}">${escapeHtml(formatReleaseDate(entry.date))}</time>
+          <a class="inline-link release-entry-link" href="${escapeHtml(entry.releaseUrl)}" target="_blank" rel="noopener noreferrer">GitHub release</a>
+        </div>
+      </div>
+      <p class="release-entry-summary">${renderInlineMarkdown(entry.summary)}</p>
+      ${highlightsHtml}
+      ${detailsHtml}
+    </li>
+  `;
+}
+
+function renderReleasesSection(
+  orderedPlugins: readonly CatalogPlugin[],
+  releases: AgyReleases,
+  pluginByName: ReadonlyMap<string, CatalogPlugin>,
+): string {
+  const releasesUrlEscaped = escapeHtml(releases.releasesUrl);
+  const entries = releases.entries;
+
+  const contentHtml =
+    entries.length === 0
+      ? `<p class="releases-empty">No major or minor release notes are included in this build. Browse all releases and patch fixes on <a class="inline-link" href="${releasesUrlEscaped}" target="_blank" rel="noopener noreferrer">GitHub Releases</a>.</p>`
+      : `
+        <div class="releases-toolbar">
+          <div class="wb-segmented releases-filter" role="group" aria-label="Filter releases by plugin">
+            <button type="button" class="wb-seg-btn" data-release-filter="all" aria-pressed="true">All</button>
+            ${orderedPlugins
+              .map(
+                (plugin) =>
+                  `<button type="button" class="wb-seg-btn" data-release-filter="${escapeHtml(plugin.name)}" aria-pressed="false">${escapeHtml(getPluginShortLabel(plugin))}</button>`,
+              )
+              .join('')}
+          </div>
+          <p class="releases-count tabular-nums" data-releases-count>${escapeHtml(formatReleasesCount(Math.min(entries.length, INITIAL_VISIBLE_RELEASES), entries.length))}</p>
+        </div>
+
+        <ol class="release-feed">
+          ${entries.map((entry, index) => renderReleaseEntry(entry, index, pluginByName)).join('')}
+        </ol>
+
+        <div class="releases-footer">
+          <button
+            type="button"
+            class="btn-quiet"
+            data-releases-toggle
+            aria-expanded="false"${entries.length <= INITIAL_VISIBLE_RELEASES ? ' hidden' : ''}
+          >Show all ${entries.length} releases</button>
+          <a class="inline-link" href="${releasesUrlEscaped}" target="_blank" rel="noopener noreferrer">View all releases and patch notes on GitHub</a>
+        </div>
+      `;
+
+  return `
+    <section class="releases-section" id="releases" aria-labelledby="heading-releases">
+      <div class="container">
+        <div class="section-intro">
+          <h2 id="heading-releases">Recent releases</h2>
+          <p>
+            Major and minor releases for each plugin. Browse patch fixes and older archives on <a class="inline-link" href="${releasesUrlEscaped}" target="_blank" rel="noopener noreferrer">GitHub Releases</a>.
+          </p>
+        </div>
+        ${contentHtml}
+      </div>
+    </section>
+  `;
 }
 
 interface HeroGadgetConfig {
@@ -398,8 +548,16 @@ export function renderPage(
   baseUrl: string,
   initialTheme: Theme = 'light',
   initialPlatform: InstallerPlatform = 'unix',
+  releases?: AgyReleases,
 ): string {
+  const resolvedReleases: AgyReleases = releases ?? {
+    releasesUrl: catalog.releasesUrl,
+    totalCount: 0,
+    includedCount: 0,
+    entries: [],
+  };
   const orderedPlugins = getOrderedPlugins(catalog.plugins);
+  const pluginByName = new Map(orderedPlugins.map((plugin) => [plugin.name, plugin]));
   const activeInstallerUrl =
     catalog.installerUrls?.[initialPlatform] ?? getInstallerScriptUrl(baseUrl, initialPlatform);
   const activeInstallerViewUrl = getInstallerViewUrl(catalog.repositoryUrl, initialPlatform);
@@ -416,14 +574,16 @@ export function renderPage(
         index,
         initialPlatform,
         activeInstallerUrl,
+        resolvedReleases,
+        catalog.releasesUrl,
       ),
     )
     .join('');
-  const installRowsHtml = renderInstallTableRows(orderedPlugins);
+  const installRowsHtml = renderInstallTableRows(orderedPlugins, catalog.releasesUrl);
+  const releasesSectionHtml = renderReleasesSection(orderedPlugins, resolvedReleases, pluginByName);
 
   const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
   const brandBase = escapeHtml(normalizedBase);
-  const pluginByName = new Map(orderedPlugins.map((plugin) => [plugin.name, plugin]));
   const reviewBoardGadget = renderHeroGadget(
     pluginByName.get('agy-review-board'),
     HERO_GADGET_CONFIG['agy-review-board'],
@@ -457,6 +617,7 @@ export function renderPage(
             <a href="#todo">Todo</a>
             <a href="#project-manager">Project Manager</a>
             <a href="#install">Install</a>
+            <a href="#releases">Releases</a>
           </nav>
 
           <div class="header-actions">
@@ -642,7 +803,9 @@ agy plugin install ./&lt;plugin-name&gt;</code></pre>
           </div>
         </section>
 
-        <section class="architecture-section" id="architecture" aria-labelledby="heading-architecture">
+        ${releasesSectionHtml}
+
+        <section class="architecture-section surface-band" id="architecture" aria-labelledby="heading-architecture">
           <div class="container">
             <div class="section-intro">
               <h2 id="heading-architecture">How the plugins are built</h2>

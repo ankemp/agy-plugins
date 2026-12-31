@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadCatalog, normalizeBase } from './load-catalog.mjs';
+import { loadReleases } from './load-releases.mjs';
 
 const __dirname = import.meta.dirname;
 const siteRoot = path.resolve(__dirname, '..');
@@ -97,6 +98,7 @@ const EXPECTED_SCREENSHOT_DIMENSIONS = {
 };
 
 const catalog = loadCatalog(repoRoot);
+const releases = loadReleases(repoRoot, catalog);
 const indexHtmlPath = path.join(distRoot, 'index.html');
 
 if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
@@ -228,6 +230,24 @@ if (assertNonEmptyFile(indexHtmlPath, 'built index.html')) {
     fail('Built bundle missing Windows installer reference "install.ps1"');
   }
 
+  if (releases.entries.length === 0) {
+    fail('Expected at least one major or minor release entry from loadReleases()');
+  }
+  if (!combinedHtmlAndJs.includes('id="releases"')) {
+    fail('Built bundle missing #releases section ("id=\\"releases\\"")');
+  }
+  if (!releases.entries.every((entry) => /^\d+\.\d+\.0$/.test(entry.version))) {
+    fail('Built releases contain a non-major/minor version (expected X.Y.0)');
+  }
+  for (const entry of releases.entries) {
+    if (!combinedHtmlAndJs.includes(entry.version)) {
+      fail(`Built bundle missing release version "${entry.version}" for ${entry.pluginName}`);
+    }
+    if (!combinedHtmlAndJs.includes(entry.releaseUrl)) {
+      fail(`Built bundle missing releaseUrl "${entry.releaseUrl}" for ${entry.pluginName}`);
+    }
+  }
+
   let hasReducedMotion = false;
   for (const cssFile of cssFiles) {
     const css = fs.readFileSync(cssFile, 'utf8');
@@ -274,5 +294,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `@agy/site bundle validated: base=${base}, plugins=${catalog.plugins.length}, authoredFiles=${authoredFiles.length}`,
+  `@agy/site bundle validated: base=${base}, plugins=${catalog.plugins.length}, releases=${releases.entries.length}, authoredFiles=${authoredFiles.length}`,
 );

@@ -371,6 +371,7 @@
 
 .plugin-section,
 .install-section,
+.releases-section,
 .architecture-section {
   padding-block: clamp(3.5rem, 7vw, 6rem);
   border-top: 1px solid var(--border-subtle);
@@ -416,6 +417,7 @@
 
 .plugin-section h2,
 .install-section h2,
+.releases-section h2,
 .architecture-section h2 {
   font-size: var(--text-heading);
   font-weight: 600;
@@ -846,6 +848,202 @@
   gap: 0.6rem;
 }
 
+/* Recent releases */
+.releases-toolbar {
+  margin-top: 1.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.25rem;
+}
+
+.wb-segmented.releases-filter {
+  background-color: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.releases-count {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.releases-empty {
+  margin-top: 1.5rem;
+  max-width: 65ch;
+  font-size: var(--text-body);
+  color: var(--ink-muted);
+}
+
+.release-feed {
+  margin-top: 1.25rem;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+
+.release-entry {
+  padding-block: 1.5rem;
+  border-bottom: 1px solid var(--border-subtle);
+  scroll-margin-top: 84px;
+}
+
+.release-entry[hidden] {
+  display: none;
+}
+
+.release-entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.release-entry-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
+  min-width: 0;
+}
+
+.release-entry-logo {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.release-entry-title {
+  font-size: var(--text-body);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.release-entry-version {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.release-entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  font-size: var(--text-sm);
+}
+
+.release-entry-date {
+  color: var(--ink-muted);
+}
+
+.release-entry-link {
+  white-space: nowrap;
+}
+
+.release-entry-summary {
+  margin-top: 0.7rem;
+  max-width: 65ch;
+  font-size: var(--text-body);
+  color: var(--ink);
+}
+
+.release-highlights {
+  margin-top: 0.75rem;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 0.45rem;
+  max-width: 65ch;
+  font-size: var(--text-body);
+  color: var(--ink-muted);
+}
+
+.release-highlights > li::marker {
+  color: var(--accent);
+}
+
+.release-sublist {
+  margin-top: 0.35rem;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 0.3rem;
+}
+
+.release-entry-summary code,
+.release-highlights code,
+.release-details-body code {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  padding: 0.08rem 0.32rem;
+  border-radius: 5px;
+  background-color: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink);
+}
+
+.release-details {
+  margin-top: 0.9rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.release-details summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+  list-style-position: outside;
+  margin-left: 1rem;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.release-details summary:hover {
+  color: var(--accent);
+}
+
+.release-details-body {
+  margin-top: 0.85rem;
+  display: grid;
+  gap: 1rem;
+  max-width: 65ch;
+  font-size: var(--text-body);
+  color: var(--ink-muted);
+}
+
+.release-detail-section {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.release-detail-section h4 {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.release-detail-list {
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.releases-footer {
+  margin-top: 1.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.25rem;
+  font-size: var(--text-sm);
+}
+
+.releases-footer [data-releases-toggle][hidden] {
+  display: none;
+}
+
 /* Engineering principles */
 .principles-grid {
   margin-top: 2.25rem;
@@ -1038,8 +1236,13 @@
 
   .plugin-section,
   .install-section,
+  .releases-section,
   .architecture-section {
     scroll-margin-top: 104px;
+  }
+
+  .release-entry {
+    scroll-margin-top: 112px;
   }
 }
 
@@ -1082,6 +1285,23 @@
 
   .hero-cover .btn-primary {
     width: 100%;
+  }
+
+  .releases-toolbar {
+    align-items: flex-start;
+  }
+
+  .wb-segmented.releases-filter {
+    width: 100%;
+  }
+
+  .release-entry-head {
+    align-items: flex-start;
+  }
+
+  .releases-footer {
+    align-items: flex-start;
+    flex-direction: column;
   }
 
   .btn-primary {
