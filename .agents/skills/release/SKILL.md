@@ -32,72 +32,72 @@ If a plugin name is omitted with a bare `<version>`, or `<version>` contains a p
    git diff --name-only "${PREV_TAG}..HEAD"
    ```
    `pnpm --filter "...[${PREV_TAG}]"` propagates changes from shared `packages/*` `workspace:*` dependencies to consuming plugins while ignoring unrelated root files (`marketplace.json`, `.github/`). Inspect `git diff --name-only "${PREV_TAG}..HEAD"` to confirm real plugin or shared-package changes before proposing a bump.
-5. Present a concise release table (`plugin`, `PREV_TAG`, `current -> target`, `tag`, one-line rationale) and confirm with the user before executing any write. (In single-plugin mode where both `<plugin>` and an exact semver were supplied and the plugin is affected, confirm only if unaffected or if a bump keyword needs review; you can preview with `pnpm --filter "${PLUGIN}" release -- --version="${VERSION}" --dry-run`.)
+5. Present a concise release table (`plugin`, `PREV_TAG`, `current -> target`, `tag`, one-line rationale) and confirm with the user before executing any write. (In single-plugin mode where both `<plugin>` and an exact semver were supplied and the plugin is affected, confirm only if unaffected or if a bump keyword needs review.)
 
 _Completion criterion_: `main` is clean and synced with `origin/main`, `gh` auth is verified, and every target `(plugin, current -> target, TAG, PREV_TAG)` is confirmed.
 
-## 2. Run the Plugin `release` Script
+## 2. Draft `CHANGELOG.md` Entry
 
-Execute the plugin's `release` script:
+Read [`references/release-notes.md`](references/release-notes.md) before drafting.
+
+1. Audit the code delta from `${PREV_TAG}` to `HEAD` for `${PLUGIN}` and any shared `packages/*` it consumes (inspect actual diffs, not just commit subjects):
+   ```bash
+   git log "${PREV_TAG}..HEAD" --oneline
+   git diff --stat "${PREV_TAG}..HEAD"
+   ```
+   Inspect `git show <sha>` for every user-facing commit affecting `${PLUGIN}` to verify exact MCP tool names, UI behaviors, sidecar routes, skills, hooks, config keys, and breaking caveats.
+2. Add the new `## v<VERSION> - YYYY-MM-DD` section at the top of `plugins/${PLUGIN}/CHANGELOG.md` (strictly descending semver order, omitting `### Installation` because CI appends it automatically). Keep any edits limited strictly to `plugins/${PLUGIN}/CHANGELOG.md`.
+
+_Completion criterion_: `plugins/${PLUGIN}/CHANGELOG.md` contains a verified `## v<VERSION> - YYYY-MM-DD` entry without `### Installation`.
+
+## 3. Run the Plugin `release` Script
+
+Execute the plugin's `release` script (preview first with `--dry-run` once `plugins/${PLUGIN}/CHANGELOG.md` has the target version entry):
 
 ```bash
+pnpm --filter "${PLUGIN}" release -- --version="${VERSION}" --dry-run
 pnpm --filter "${PLUGIN}" release -- --version="${VERSION}"
 ```
 
 `scripts/release-plugin.mjs` handles the full local cut atomically:
+- Validates that `plugins/<plugin>/CHANGELOG.md` contains a valid `## v<VERSION> - YYYY-MM-DD` entry (including under `--dry-run`) and allows `plugins/<plugin>/CHANGELOG.md` as the sole uncommitted change.
 - Bumps `plugins/<plugin>/plugin.json`, `plugins/<plugin>/package.json`, and the plugin's row in `README.md` (runtime code imports `plugin.json` directly; `marketplace.json` stays untouched for CI).
 - Runs `pnpm --filter "${PLUGIN}..." --if-present run typecheck|build|test|validate` and `pnpm run validate:contrast` with local `agy` CLI validation enabled (`AGY_SKIP_CLI_VALIDATE` unset).
 - Packages `dist/releases/${PLUGIN}-v${VERSION}.zip` via `scripts/zip-plugins.mjs` and verifies `dist/releases/manifest.json`.
-- Commits (`chore(release): bump ${PLUGIN} to ${VERSION}`), creates annotated tag `${PLUGIN}-v${VERSION}`, and pushes `origin main "${TAG}"`.
+- Stages `plugins/<plugin>/CHANGELOG.md` (when modified/untracked) alongside the version files, commits (`chore(release): bump ${PLUGIN} to ${VERSION}`), creates annotated tag `${PLUGIN}-v${VERSION}`, and pushes `origin main "${TAG}"`.
 
 When releasing multiple plugins in **affected batch** mode, complete Steps 2–5 sequentially for one plugin before starting the next so each release picks up the previous plugin's CI-merged `marketplace.json` commit on `main`.
 
 _Completion criterion_: `pnpm --filter "${PLUGIN}" release` exits `0`, and `main` + `${TAG}` are pushed to `origin`.
 
-## 3. Wait for Release CI
+## 4. Wait for Release CI & Verify Published Notes
 
-Wait for `.github/workflows/release.yml` to finish **before** editing release notes so `softprops/action-gh-release@v2` finishes uploading assets and committing merged `marketplace.json` first:
+Wait for `.github/workflows/release.yml` to finish. For per-plugin releases, `release.yml` runs `scripts/extract-release-notes.mjs` to extract the `## v<VERSION> - YYYY-MM-DD` entry from `plugins/${PLUGIN}/CHANGELOG.md`, appends the standard `### Installation` block, and publishes it directly as the GitHub Release body (with `generate_release_notes: false`):
 
 ```bash
 gh run list --workflow=release.yml --limit 5 \
   --json databaseId,headBranch,event,status,conclusion,url
 gh run watch "<RUN_ID>" --compact --exit-status
+
+gh release view "${TAG}" \
+  --json tagName,name,url,body,assets \
+  --jq '{tagName, name, url, body_length: (.body | length), asset_count: (.assets | length)}'
 ```
 
 Locate the run where `event == "push"` and `headBranch == "${TAG}"`.
 
-_Completion criterion_: The `Release` workflow run for `${TAG}` concludes `success` with its assets uploaded.
+For **repairing or backfilling an already-published per-plugin GitHub Release** (`<plugin>-v<VERSION>`, never for normal new releases), keep `plugins/${PLUGIN}/CHANGELOG.md` in sync and update the release body in place via `--notes-file`:
 
-## 4. Draft & Publish Curated GitHub Release Notes
+```bash
+NOTES_FILE=$(mktemp /tmp/release-notes-XXXXXX.md)
+node scripts/extract-release-notes.mjs --plugin "${PLUGIN}" --version "${VERSION}" --out "$NOTES_FILE"
+gh release edit "${TAG}" --title "${TAG}" --notes-file "$NOTES_FILE"
+rm -f "$NOTES_FILE"
+```
 
-Read [`references/release-notes.md`](references/release-notes.md) before drafting.
+Aggregate `v<VERSION>` release backfills do not use `scripts/extract-release-notes.mjs`; update those with a manually authored `--notes-file` passed to `gh release edit "${TAG}" --notes-file "$NOTES_FILE"`.
 
-1. Audit the code delta from `${PREV_TAG}` to `${TAG}` for `${PLUGIN}` and any shared `packages/*` it consumes (inspect actual diffs, not just commit subjects):
-   ```bash
-   git log "${PREV_TAG}..${TAG}" --oneline
-   git diff --stat "${PREV_TAG}..${TAG}"
-   ```
-   Inspect `git show <sha>` for every user-facing commit affecting `${PLUGIN}` to verify exact MCP tool names, UI behaviors, sidecar routes, skills, hooks, config keys, and breaking caveats.
-2. Draft the Markdown release notes following [`references/release-notes.md`](references/release-notes.md).
-3. Write the notes to a temp file using a **single-quoted** heredoc (`<< 'EOF'`) so backticks and `$` tokens (such as `${PLUGIN_ROOT}`) pass through verbatim, apply via `--notes-file`, and verify the published release:
-   ```bash
-   NOTES_FILE=$(mktemp /tmp/release-notes-XXXXXX.md)
-   cat > "$NOTES_FILE" << 'EOF'
-   <release notes markdown>
-   EOF
-
-   gh release edit "${TAG}" \
-     --title "${TAG}" \
-     --notes-file "$NOTES_FILE"
-
-   rm -f "$NOTES_FILE"
-
-   gh release view "${TAG}" \
-     --json tagName,name,url,body,assets \
-     --jq '{tagName, name, url, body_length: (.body | length), asset_count: (.assets | length)}'
-   ```
-
-_Completion criterion_: Every user-visible change for `${PLUGIN}` in `${PREV_TAG}..${TAG}` is verified against the diff, and `gh release view` confirms the full unmangled Markdown body plus `${PLUGIN}-v${VERSION}.zip`, `SHA256SUMS.txt`, `marketplace.json`, and `manifest.json`.
+_Completion criterion_: The `Release` workflow run for `${TAG}` concludes `success`, and `gh release view` confirms the full unmangled Markdown body plus `${PLUGIN}-v${VERSION}.zip`, `SHA256SUMS.txt`, `marketplace.json`, and `manifest.json`.
 
 ## 5. Sync `marketplace.json` & Validate Live Catalog
 
