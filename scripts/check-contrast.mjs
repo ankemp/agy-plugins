@@ -49,19 +49,15 @@ function parseDeclarations(blockBody) {
 }
 
 /**
- * Extract custom property blocks from a CSS stylesheet by selector context.
- * Supports `:root`, `:root[data-theme="dark"]`, and `@media (prefers-color-scheme: dark)`.
+ * Scan top-level braced CSS blocks (`prelude { content }`) in source order,
+ * stripping block comments first and tracking nested brace depth.
  *
  * @param {string} cssText
+ * @returns {Array<{ prelude: string, content: string }>}
  */
-export function parseCssTokenBlocks(cssText) {
+function scanTopLevelCssBlocks(cssText) {
   const css = stripCssComments(cssText);
-  const blocks = {
-    root: {},
-    darkAttr: {},
-    darkMedia: {},
-  };
-
+  const blocks = [];
   let i = 0;
   const len = css.length;
 
@@ -86,7 +82,26 @@ export function parseCssTokenBlocks(cssText) {
     const prelude = css.slice(i, braceIdx).trim();
     const { content, end } = readBracedBlock(braceIdx);
     i = end;
+    blocks.push({ prelude, content });
+  }
 
+  return blocks;
+}
+
+/**
+ * Extract custom property blocks from a CSS stylesheet by selector context.
+ * Supports `:root`, `:root[data-theme="dark"]`, and `@media (prefers-color-scheme: dark)`.
+ *
+ * @param {string} cssText
+ */
+export function parseCssTokenBlocks(cssText) {
+  const blocks = {
+    root: {},
+    darkAttr: {},
+    darkMedia: {},
+  };
+
+  for (const { prelude, content } of scanTopLevelCssBlocks(cssText)) {
     if (/^@media\b/i.test(prelude) && /prefers-color-scheme\s*:\s*dark/i.test(prelude)) {
       const innerBrace = content.indexOf('{');
       if (innerBrace !== -1) {
@@ -131,33 +146,9 @@ function parseStyleDeclarations(blockBody) {
  * @returns {Map<string, Record<string, string>>}
  */
 export function parseCssRules(cssText) {
-  const css = stripCssComments(cssText);
   const rules = new Map();
-  let i = 0;
-  const len = css.length;
 
-  function readBracedBlock(startIndex) {
-    let depth = 0;
-    let j = startIndex;
-    for (; j < len; j++) {
-      if (css[j] === '{') depth++;
-      else if (css[j] === '}') {
-        depth--;
-        if (depth === 0) {
-          return { content: css.slice(startIndex + 1, j), end: j + 1 };
-        }
-      }
-    }
-    return { content: css.slice(startIndex + 1), end: len };
-  }
-
-  while (i < len) {
-    const braceIdx = css.indexOf('{', i);
-    if (braceIdx === -1) break;
-    const prelude = css.slice(i, braceIdx).trim();
-    const { content, end } = readBracedBlock(braceIdx);
-    i = end;
-
+  for (const { prelude, content } of scanTopLevelCssBlocks(cssText)) {
     if (!prelude || prelude.startsWith('@')) continue;
 
     const decls = parseStyleDeclarations(content);
