@@ -1,5 +1,55 @@
 # Changelog
 
+## v0.7.0 - 2026-12-31
+
+`agy-review-board` `v0.7.0` adds a full-lifecycle MCP server and `/review-board` skill for importing and resolving findings, a human triage and Outside-Diff context workflow, configurable round dispatch with model discovery, comment navigation, major backend and UI performance optimizations, and WCAG 2.1 AA contrast fixes.
+
+### Highlights
+
+- **MCP server & `/review-board` skill**: Ships a bundled stdio MCP server (`review`) with `import_findings`, `list_comments`, `reply_to_comment`, and `resolve_comment`, plus the `/review-board` skill for pushing findings and resolving approved comments.
+- **Finding triage, Outside-Diff context & reply threading**: AI findings land as `proposed` with server-extracted anchors and dedup fingerprints, complete with triage controls (`Approve`, `Save & Approve`, `Dismiss`, `Approve All`, `Dismiss All`), an `Outside Diff (Context)` file viewer, linked agent/human replies, and a pending findings pill (`#proposed-badge`) in the `AUX_PANE` launcher.
+- **Configurable round dispatch & preferences**: Adds `SettingsPopover` (`Dispatch & navigation settings`) and updated `SendReviewModal` controls for per-action (`Quick Fix`, `Plan Follow-up (/plan)`) default `model` (via `agy models` discovery, tier aliases, or custom ID) and chat `target` (`Current chat` / `New chat`), persisted in `<dataDir>/preferences.json`.
+- **Comment navigation & sidebar `Comments` tab**: Adds `CommentStepper` (`Needs attention` / `All`, `n` / `N` shortcuts), a sidebar `Comments` tab sortable by `File` or `Severity`, virtualized jump-to-comment handling, and optional auto-advance on Approve/Dismiss.
+- **Performance, live reload & WCAG 2.1 AA contrast**: Batches git, anchor, and snapshot diff I/O with LRU caching, viewport-gates context-file loading, keys `Since #N → now` refreshes on `diffEtag`, surfaces a live `/review` reload banner on `uiBuildId` changes, removes container opacity in favor of opaque semantic tokens, and raises `--ui-ring` opacity to `0.75`.
+
+### Changes
+
+- **MCP Server & `/review-board` Skill (`mcp_config.json`, `skills/review-board/SKILL.md`)**
+  - Registers the `review` stdio MCP server (`node ${PLUGIN_ROOT}/mcp/server.mjs`, protocol `2024-11-05`) with optional `--data-dir` override and `AGY_REVIEW_BOARD_DATA_DIR` support.
+  - Exposes `import_findings` (with server-side git/file quote extraction, 2-line anchors, dedup fingerprints, `replaceProposedForSource`, and `forceReopenDismissed`), `list_comments` (filterable by `triageStatus`, `resolved`, `source`, `roundId`, `filePath`, and `includeReplies`), `reply_to_comment` (appends linked `author: 'agent'` replies), and `resolve_comment` (marks top-level human/approved comments resolved with an optional `resolutionNote`).
+  - Adds `/review-board` with two flows: batch-importing verified findings via `import_findings` and resolving approved/human `[id: ...]` items via `reply_to_comment` and `resolve_comment`.
+  - Updates `agent.mjs` round dispatch prompts to instruct agents to reply to and resolve addressed `[id: ...]` comments via MCP.
+- **Triage, Outside-Diff Viewer, Launcher & Live Reload**
+  - Persists comments with `triageStatus` (`proposed`, `approved`, `dismissed`), `severity` (`critical`, `warning`, `suggestion`, `note`), and linked replies in `branch-state.json` under `.branch-state.lock`. Round-eligible comments exclude child replies, `proposed`, and `dismissed` items.
+  - Adds `POST /api/review/comments/triage`, `POST /api/review/comments/triage-bulk`, and `POST /api/review/context-file` (workspace-contained, `1 MiB` max with `8 KiB` binary probing).
+  - Adds a triage bar (severity/source/resolved filters, `Show dismissed (N)`, `Approve All`, `Dismiss All`), `Outside Diff (Context)` file cards (`ContextFileCard`), linked reply composers, and `proposedCommentCount` pills (`1 proposed finding` / `<N> proposed findings`) in the `AUX_PANE` launcher.
+  - Detects rebuilt `/review` dist assets (`uiBuildId`) and renders a dismissible `Review Board was updated. Reload to get the latest UI.` banner with a `Reload` action.
+- **Preferences, Model Discovery & Round Dispatch**
+  - Adds `preferences.json` (`.preferences.lock`) with defaults `dispatch.plan` / `dispatch.quickFix` (`model: null`, `target: 'current'`) and `navigation.autoAdvanceTriage: true`, exposed via `POST /api/review/preferences` and `POST /api/review/preferences/update`.
+  - Discovers available models via `agy models` (`POST /api/review/models`, 5 min cache, 5s timeout), falling back to tier aliases (`pro`, `flash`, `flash_lite`) and custom model IDs when unavailable.
+  - Extends `POST /api/review/rounds/send` with `target` (`current` / `new`) and `model`: `current` with a model passes `--model=<id>` to `agentapi send-message`; `new` launches a conversation via `agentapi new-conversation` (capped 80-char title) and registers it as the open round.
+  - Adds `SettingsPopover` (`Dispatch & navigation settings`) and per-modal `Model`, `Chat target`, and `Save as default` controls in `SendReviewModal`, plus a notice for excluded proposed findings.
+- **Comment Navigation & Keyboard Shortcuts**
+  - Adds `CommentStepper` (`Needs attention` / `All` scope with `aria-live="polite"` counter) and a sidebar `Comments` tab (sortable by `File` / `Severity`, active-branch only) with virtualized jump scrolling across general, orphan, file-level, inline diff, and outside-diff context comments.
+  - Supports `n` / `N` (next/previous comment), `]` / `[` (next/previous file), `v` (toggle viewed), `p` (toggle plan drawer), and `Escape`, and auto-advances after Approve/Dismiss when `navigation.autoAdvanceTriage` is enabled.
+- **Performance & `Since #N` Stability**
+  - Batches diff patches and caps blob reads (`MAX_CONCURRENT_IO = 8`) with per-file caching in `anchor-extract.mjs`.
+  - Adds `probeWorkingTreeFile` (`8 KiB` `O_RDONLY | O_NOFOLLOW` probe, concurrency `8`, coalesced identical probes) so context-file metadata checks avoid reading full files over `1 MiB`.
+  - Batches committed `numstat`, patches, `ls-tree`, and `cat-file --batch` with async bounded I/O (`CAPTURE_IO_CONCURRENCY = 8`) and content-keyed `snapshotNumstatCache` / `snapshotPatchCache` (`MAX_PATCH_CACHE = 128`).
+  - Viewport-gates `POST /api/review/context-file` requests (max `3` concurrent, `20`-entry LRU cache protecting the active file) via `useContextFileQueue`.
+  - Bounds `turnsCache` with LRU (`MAX_TURNS_CACHE = 64`) and pre-projects turn summaries and `turnId` maps to avoid cloning overlay maps during warm snapshots and state-only SSE rebuilds.
+  - Adds `diffEtag` to `finalizeReviewSnapshot` payloads so `Since #N → now` only refetches `/api/review/turn-files` when the repository diff actually changes.
+- **WCAG 2.1 AA Contrast Fixes**
+  - Replaces translucent soft badge and fill tokens in `ui/src/styles/tokens.css` with opaque `color-mix()` surface mixes and adds `1px` semantic borders for nested badges/pills.
+  - Removes container-level `opacity` from `.commentResolved`, `.commentDismissed`, and `.fileRowViewed` in favor of semantic surface and text tokens so child labels and badges remain at full opacity.
+  - Raises `--ui-ring` opacity to `0.75` in both light and dark themes so focus outlines meet WCAG 2.1 AA 1.4.11 (`>= 3.0:1`).
+
+### Upgrade Notes
+
+- Reload or restart Antigravity after upgrading so the new `review` stdio MCP server (`${PLUGIN_ROOT}/mcp/server.mjs`) registers and the `AUX_PANE` sidecar restarts with the new routes and live-reload asset manager.
+- Live model discovery in `SettingsPopover` and `SendReviewModal` uses `agy models` on `PATH`; when unavailable, it falls back to tier aliases (`pro`, `flash`, `flash_lite`) and custom model IDs.
+- Existing optional `AGY_REVIEW_BOARD_DATA_DIR` also overrides storage for `mcp/server.mjs` and `preferences.json`. No breaking changes apply to existing `branch-state.json` or `turns.json` files.
+
 ## v0.6.1 - 2026-12-30
 
 `agy-review-board` `v0.6.1` fixes per-turn diff capture when turns pause for background tasks, subagents, or plan-execute handoffs, disables Git ANSI color output in diff runners, and makes turn prompt rendering null-safe.
