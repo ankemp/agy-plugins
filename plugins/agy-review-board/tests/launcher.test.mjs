@@ -167,9 +167,22 @@ describe('static AUX_PANE launcher', () => {
       'launcher.js must not poll /api/launcher/summary',
     );
     assert.doesNotMatch(js, /\?token=/, 'launcher.js must not pass tokens in URL query params');
+    const sourceJs = fs.readFileSync(path.join(SOURCE_LAUNCHER_DIR, 'launcher.js'), 'utf8');
     assert.match(js, /AGYSidecarUI/);
     assert.match(js, /observeHostTheme/);
     assert.match(js, /createSidecarClient/);
+    assert.match(sourceJs, /sidecarClient\.getWorkspaceUris\(/);
+    assert.match(sourceJs, /sidecarClient\.onWorkspaceChange\(/);
+    assert.doesNotMatch(
+      js,
+      /window\.sidecar\??\.getWorkspaceUris\b/,
+      'launcher.js must delegate getWorkspaceUris to sidecarClient',
+    );
+    assert.doesNotMatch(
+      js,
+      /window\.sidecar\??\.onWorkspaceChange\b/,
+      'launcher.js must delegate onWorkspaceChange to sidecarClient',
+    );
     assert.doesNotMatch(
       js,
       /function\s+syncScheme\b/,
@@ -421,6 +434,7 @@ function createLauncherHarness({
   innerWidth = 360,
   innerHeight = 600,
   hidden = false,
+  withSidecar = true,
   sidecarFetch = null,
   getWorkspaceUris = async () => ['file:///repo-a'],
   onWorkspaceChange = null,
@@ -455,6 +469,7 @@ function createLauncherHarness({
     'swarm-pill',
     'swarm-pill-text',
     'round-badge',
+    'proposed-badge',
     'open-btn',
     'open-btn-label',
     'action-error',
@@ -491,19 +506,21 @@ function createLauncherHarness({
     },
   };
 
-  const sidecar = {
-    conversationId: new URLSearchParams(search).get('conversationId') || '',
-    getWorkspaceUris,
-    onWorkspaceChange(cb) {
-      workspaceHandler = cb;
-      if (onWorkspaceChange) onWorkspaceChange(cb);
-      return () => {
-        workspaceHandler = null;
-      };
-    },
-    ui: openExternal ? { openExternal } : {},
-  };
-  if (sidecarFetch !== false) {
+  const sidecar = withSidecar
+    ? {
+        conversationId: new URLSearchParams(search).get('conversationId') || '',
+        getWorkspaceUris,
+        onWorkspaceChange(cb) {
+          workspaceHandler = cb;
+          if (onWorkspaceChange) onWorkspaceChange(cb);
+          return () => {
+            workspaceHandler = null;
+          };
+        },
+        ui: openExternal ? { openExternal } : {},
+      }
+    : undefined;
+  if (sidecar && sidecarFetch !== false) {
     sidecar.fetch = sidecarFetch || ((url, opts) => fetchHandler(url, opts));
   }
 
@@ -511,7 +528,7 @@ function createLauncherHarness({
     location: { search },
     innerWidth,
     innerHeight,
-    sidecar,
+    ...(sidecar ? { sidecar } : {}),
     fetch: (url, opts) => fetchHandler(url, opts),
     openCalls: [],
     open(url, target, features) {
@@ -1197,6 +1214,143 @@ describe('launcher.js behavioral contract (node:vm)', () => {
     assert.equal(h.elements.get('round-badge').classList.contains('hidden'), false);
   });
 
+  test('renders proposed-badge pill with singular/plural count and toggles badges-row visibility', async () => {
+    let streamCtrl = null;
+    const h = createLauncherHarness({
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url, opts) => {
+      if (url === '/api/context') {
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
+      }
+      if (url === '/api/launcher/stream') {
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    const baseSummary = {
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 2,
+      unresolvedCommentCount: 1,
+    };
+
+    h.start();
+    await flushMicrotasks();
+
+    // Singular: 1 proposed finding unhides proposed-badge and badges-row.
+    streamCtrl.pushEvent('summary', {
+      ...baseSummary,
+      etag: 'e-prop-1',
+      proposedCommentCount: 1,
+    });
+    await flushMicrotasks();
+    assert.equal(h.elements.get('proposed-badge').textContent, '1 proposed finding');
+    assert.equal(h.elements.get('proposed-badge').title, '1 proposed finding');
+    assert.equal(h.elements.get('proposed-badge').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('badges-row').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('swarm-pill').classList.contains('hidden'), true);
+    assert.equal(h.elements.get('round-badge').classList.contains('hidden'), true);
+
+    // Plural: 4 proposed findings.
+    streamCtrl.pushEvent('summary', {
+      ...baseSummary,
+      etag: 'e-prop-4',
+      proposedCommentCount: 4,
+    });
+    await flushMicrotasks();
+    assert.equal(h.elements.get('proposed-badge').textContent, '4 proposed findings');
+    assert.equal(h.elements.get('proposed-badge').title, '4 proposed findings');
+    assert.equal(h.elements.get('proposed-badge').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('badges-row').classList.contains('hidden'), false);
+
+    // Zero hides proposed-badge and hides badges-row when no swarm/open round is active.
+    streamCtrl.pushEvent('summary', {
+      ...baseSummary,
+      etag: 'e-prop-0',
+      proposedCommentCount: 0,
+    });
+    await flushMicrotasks();
+    assert.equal(h.elements.get('proposed-badge').textContent, '');
+    assert.equal(h.elements.get('proposed-badge').title, '');
+    assert.equal(h.elements.get('proposed-badge').classList.contains('hidden'), true);
+    assert.equal(h.elements.get('badges-row').classList.contains('hidden'), true);
+
+    // Absent proposedCommentCount also stays hidden.
+    streamCtrl.pushEvent('summary', {
+      ...baseSummary,
+      etag: 'e-prop-absent',
+    });
+    await flushMicrotasks();
+    assert.equal(h.elements.get('proposed-badge').classList.contains('hidden'), true);
+    assert.equal(h.elements.get('badges-row').classList.contains('hidden'), true);
+  });
+
+  test('proposed-badge coexists cleanly with active swarm-pill and round-badge', async () => {
+    let streamCtrl = null;
+    const h = createLauncherHarness({
+      getWorkspaceUris: async () => ['file:///ws/repo'],
+    });
+    h.setFetchHandler(async (url, opts) => {
+      if (url === '/api/context') {
+        return makeResponse(200, {
+          repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+        });
+      }
+      if (url === '/api/launcher/stream') {
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    const activeSummary = {
+      repos: [{ repoRoot: '/ws/repo', name: 'repo', branch: 'main' }],
+      activeRepo: { repoRoot: '/ws/repo', name: 'repo', branch: 'main' },
+      changedFileCount: 3,
+      unresolvedCommentCount: 2,
+      swarmSummary: {
+        active: true,
+        title: 'Wave 4 Review',
+        activeWave: 'Wave 4',
+        activeWorkerCount: 2,
+        totalWorkerCount: 3,
+      },
+      openRound: { roundId: 'round-2', index: 2, status: 'open', mode: 'send' },
+    };
+
+    h.start();
+    await flushMicrotasks();
+
+    streamCtrl.pushEvent('summary', {
+      ...activeSummary,
+      etag: 'e-coexist-1',
+      proposedCommentCount: 2,
+    });
+    await flushMicrotasks();
+    assert.equal(h.elements.get('swarm-pill').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('round-badge').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('proposed-badge').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('proposed-badge').textContent, '2 proposed findings');
+    assert.equal(h.elements.get('badges-row').classList.contains('hidden'), false);
+
+    // Clearing proposed findings keeps swarm-pill, round-badge, and badges-row visible.
+    streamCtrl.pushEvent('summary', {
+      ...activeSummary,
+      etag: 'e-coexist-2',
+      proposedCommentCount: 0,
+    });
+    await flushMicrotasks();
+    assert.equal(h.elements.get('swarm-pill').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('round-badge').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('proposed-badge').classList.contains('hidden'), true);
+    assert.equal(h.elements.get('badges-row').classList.contains('hidden'), false);
+  });
+
   test('dropped stream and errors reconnect with exponential backoff [1000, 2000, 4000, 8000, 16000, 30000] and reset on summary', async () => {
     const streams = [];
     let shouldFailHttp = false;
@@ -1585,6 +1739,68 @@ describe('launcher.js behavioral contract (node:vm)', () => {
       false,
       'keepalive must refresh lastOk so transient disconnect does not immediately trip STALE_MS',
     );
+    assert.equal(h.elements.get('live-label').textContent, 'Live');
+  });
+
+  test('standalone boot without window.sidecar reads workspace and workspaceUri query params via sidecarClient and safely subscribes to onWorkspaceChange', async () => {
+    const calls = [];
+    let streamCtrl = null;
+    const h = createLauncherHarness({
+      search:
+        '?workspace=file:///ws/repo-a&workspaceUri=file:///ws/repo-b&token=standalone-tok&conversationId=conv-standalone',
+      withSidecar: false,
+    });
+    assert.equal('sidecar' in h.window, false);
+
+    h.setFetchHandler(async (url, opts) => {
+      calls.push({ url, headers: opts.headers, body: JSON.parse(opts.body || '{}') });
+      if (url === '/api/context') {
+        return makeResponse(200, {
+          repos: [
+            { repoRoot: '/ws/repo-a', name: 'repo-a', branch: 'main' },
+            { repoRoot: '/ws/repo-b', name: 'repo-b', branch: 'dev' },
+          ],
+        });
+      }
+      if (url === '/api/launcher/stream') {
+        streamCtrl = createMockSseResponse(opts.signal);
+        return streamCtrl.response;
+      }
+      return makeResponse(404, {});
+    });
+
+    assert.doesNotThrow(() => h.start());
+    await flushMicrotasks();
+
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/context', '/api/launcher/stream'],
+    );
+    assert.deepEqual(calls[0].body.workspaceUris, ['file:///ws/repo-a', 'file:///ws/repo-b']);
+    assert.equal(calls[0].body.conversationId, 'conv-standalone');
+
+    const streamToken =
+      calls[1].headers instanceof Headers
+        ? calls[1].headers.get('X-Sidecar-Token')
+        : calls[1].headers['X-Sidecar-Token'];
+    assert.equal(streamToken, 'standalone-tok');
+    assert.equal(calls[1].body.repoRoot, '/ws/repo-a');
+
+    streamCtrl.pushEvent('summary', {
+      etag: 'e-standalone-1',
+      repos: [
+        { repoRoot: '/ws/repo-a', name: 'repo-a', branch: 'main' },
+        { repoRoot: '/ws/repo-b', name: 'repo-b', branch: 'dev' },
+      ],
+      activeRepo: { repoRoot: '/ws/repo-a', name: 'repo-a', branch: 'main' },
+      changedFileCount: 2,
+      unresolvedCommentCount: 1,
+    });
+    await flushMicrotasks();
+
+    assert.equal(h.elements.get('changed-count').textContent, '2');
+    assert.equal(h.elements.get('comment-count').textContent, '1');
+    assert.equal(h.elements.get('branch-pill').textContent, 'main');
     assert.equal(h.elements.get('live-label').textContent, 'Live');
   });
 });

@@ -56,6 +56,7 @@ function sameWatchTargets(prev, next) {
     prev.repoRoot === next.repoRoot &&
     prev.dataDir === next.dataDir &&
     prev.reviewDir === next.reviewDir &&
+    prev.stateDir === next.stateDir &&
     prev.brainDir === next.brainDir &&
     sameStringArray(prev.worktreePaths, next.worktreePaths)
   );
@@ -670,7 +671,7 @@ export function createChangeHub({
       });
     };
 
-    const { repoRoot, dataDir, reviewDir, brainDir, worktreePaths } = targets;
+    const { repoRoot, dataDir, reviewDir, stateDir, brainDir, worktreePaths } = targets;
     const repoKey = repoRoot ? canonicalKey(repoRoot) : null;
 
     let realRepo = null;
@@ -782,6 +783,16 @@ export function createChangeHub({
       }
     }
 
+    if (stateDir) {
+      const { dir: targetState, exact } = resolveNearestExistingDir(stateDir, dataDir);
+      if (!exact) {
+        hasPendingPromotion = true;
+      }
+      if (targetState) {
+        addBinding(targetState, false, { scope: 'state' });
+      }
+    }
+
     if (brainDir) {
       const realBrain = tryRealpath(brainDir);
       if (realBrain && isDirectory(realBrain)) {
@@ -866,6 +877,7 @@ export function createChangeHub({
         conversationId: initialTargets.conversationId ?? null,
         dataDir: initialTargets.dataDir ?? null,
         reviewDir: initialTargets.reviewDir ?? null,
+        stateDir: initialTargets.stateDir ?? null,
         brainDir: initialTargets.brainDir ?? null,
         worktreePaths: Array.isArray(initialTargets.worktreePaths)
           ? [...initialTargets.worktreePaths]
@@ -910,6 +922,7 @@ export function createChangeHub({
             'conversationId' in patch ? (patch.conversationId ?? null) : sub.targets.conversationId,
           dataDir: 'dataDir' in patch ? (patch.dataDir ?? null) : sub.targets.dataDir,
           reviewDir: 'reviewDir' in patch ? (patch.reviewDir ?? null) : sub.targets.reviewDir,
+          stateDir: 'stateDir' in patch ? (patch.stateDir ?? null) : sub.targets.stateDir,
           brainDir: 'brainDir' in patch ? (patch.brainDir ?? null) : sub.targets.brainDir,
           worktreePaths:
             'worktreePaths' in patch && Array.isArray(patch.worktreePaths)

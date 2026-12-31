@@ -1,10 +1,16 @@
 import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import type { DiffViewStyle, FileImageDiffState, ImageSideState } from '../api/types';
+import type {
+  DiffFileSummary,
+  DiffViewStyle,
+  FileImageDiffState,
+  ImageSideState,
+} from '../api/types';
 import { formatByteSize, getImageFormatLabel } from '../lib/imageFiles';
 import styles from './ImageDiffViewer.module.css';
 
 export interface ImageDiffViewerProps {
   filePath: string;
+  fileStatus?: DiffFileSummary['status'];
   viewStyle: DiffViewStyle;
   imageDiff: FileImageDiffState | undefined;
   isLoading: boolean;
@@ -78,6 +84,12 @@ function getNoticeCopy(
     };
   }
   switch (side.status) {
+    case 'expired':
+      return {
+        title: 'Snapshot image expired',
+        detail: side.message || 'This historical snapshot image is no longer available.',
+        showRetry: false,
+      };
     case 'too_large':
       return {
         title: 'Image too large to preview',
@@ -113,6 +125,7 @@ function getNoticeCopy(
 
 export function ImageDiffViewer({
   filePath,
+  fileStatus,
   viewStyle,
   imageDiff,
   isLoading,
@@ -290,7 +303,7 @@ export function ImageDiffViewer({
   }
 
   // Single-side Added (old missing, new present)
-  if (oldSide.status === 'missing') {
+  if (oldSide.status === 'missing' && fileStatus !== 'M') {
     return (
       <div className={styles.root}>
         {renderSidePane('new', newSide, 'Added', 'added', newMedia, newDecodeError)}
@@ -299,7 +312,7 @@ export function ImageDiffViewer({
   }
 
   // Single-side Deleted (old present, new missing)
-  if (newSide.status === 'missing') {
+  if (newSide.status === 'missing' && fileStatus !== 'M') {
     return (
       <div className={styles.root}>
         {renderSidePane('old', oldSide, 'Deleted', 'deleted', oldMedia, oldDecodeError)}
@@ -316,6 +329,8 @@ export function ImageDiffViewer({
     const identicalNonOk =
       oldSide.status !== 'ok' &&
       newSide.status !== 'ok' &&
+      oldSide.status !== 'missing' &&
+      newSide.status !== 'missing' &&
       oldSide.status === newSide.status &&
       oldSide.message === newSide.message &&
       oldSide.status !== 'too_large';

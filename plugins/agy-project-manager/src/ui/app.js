@@ -1504,68 +1504,62 @@ function renderHeaderControls() {
   }
 }
 
+function renderDismissibleBanner({ className, role, dataBanner, title, body, onDismiss }) {
+  return el('div', { className, role, 'data-banner': dataBanner }, [
+    el('div', { className: 'banner-head' }, [
+      el('span', { className: 'banner-title', textContent: title }),
+      el('div', { className: 'banner-actions' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-xs',
+          disabled: state.loading || state.refreshing || Boolean(state.busyKey),
+          textContent: 'Retry Refresh',
+          onClick: () => fetchState({ silent: true }),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-xs',
+          textContent: 'Dismiss',
+          onClick: onDismiss,
+        }),
+      ]),
+    ]),
+    el('div', { className: 'banner-body', textContent: body }),
+  ]);
+}
+
 function renderBanners() {
   const banners = [];
 
   if (state.cancelledNotice) {
     banners.push(
-      el(
-        'div',
-        { className: 'banner banner-info', role: 'status', 'data-banner': 'tool-cancelled' },
-        [
-          el('div', { className: 'banner-head' }, [
-            el('span', { className: 'banner-title', textContent: 'Request Cancelled' }),
-            el('div', { className: 'banner-actions' }, [
-              el('button', {
-                type: 'button',
-                className: 'btn btn-secondary btn-xs',
-                disabled: state.loading || state.refreshing || Boolean(state.busyKey),
-                textContent: 'Retry Refresh',
-                onClick: () => fetchState({ silent: true }),
-              }),
-              el('button', {
-                type: 'button',
-                className: 'btn btn-ghost btn-xs',
-                textContent: 'Dismiss',
-                onClick: () => {
-                  state.cancelledNotice = null;
-                  renderBanners();
-                },
-              }),
-            ]),
-          ]),
-          el('div', { className: 'banner-body', textContent: state.cancelledNotice }),
-        ],
-      ),
+      renderDismissibleBanner({
+        className: 'banner banner-info',
+        role: 'status',
+        dataBanner: 'tool-cancelled',
+        title: 'Request Cancelled',
+        body: state.cancelledNotice,
+        onDismiss: () => {
+          state.cancelledNotice = null;
+          renderBanners();
+        },
+      }),
     );
   }
 
   if (state.error) {
     banners.push(
-      el('div', { className: 'banner banner-danger', role: 'alert' }, [
-        el('div', { className: 'banner-head' }, [
-          el('span', { className: 'banner-title', textContent: 'Operation Error' }),
-          el('div', { className: 'banner-actions' }, [
-            el('button', {
-              type: 'button',
-              className: 'btn btn-secondary btn-xs',
-              disabled: state.loading || state.refreshing || Boolean(state.busyKey),
-              textContent: 'Retry Refresh',
-              onClick: () => fetchState({ silent: true }),
-            }),
-            el('button', {
-              type: 'button',
-              className: 'btn btn-ghost btn-xs',
-              textContent: 'Dismiss',
-              onClick: () => {
-                state.error = null;
-                renderBanners();
-              },
-            }),
-          ]),
-        ]),
-        el('div', { className: 'banner-body', textContent: state.error }),
-      ]),
+      renderDismissibleBanner({
+        className: 'banner banner-danger',
+        role: 'alert',
+        dataBanner: undefined,
+        title: 'Operation Error',
+        body: state.error,
+        onDismiss: () => {
+          state.error = null;
+          renderBanners();
+        },
+      }),
     );
   }
 

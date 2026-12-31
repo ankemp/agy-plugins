@@ -8,6 +8,10 @@
   font-size: var(--text-2xs);
   font-weight: 500;
   white-space: nowrap;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
 }
 
 .actionBtn:disabled {
@@ -19,6 +23,18 @@
   background: var(--ui-hover);
   border-color: var(--ui-border);
   color: var(--ui-fg);
+}
+
+.actionBtnPrimary {
+  background: var(--ui-primary);
+  border-color: var(--ui-primary);
+  color: var(--ui-primary-fg);
+}
+
+.actionBtnPrimary:hover:not(:disabled) {
+  background: var(--ui-primary-hover);
+  border-color: var(--ui-primary-hover);
+  color: var(--ui-primary-fg);
 }
 
 .actionBtnDanger {
@@ -33,6 +49,19 @@
 
 .commentResolved {
   opacity: 0.78;
+}
+
+.commentProposed {
+  border: 1px dashed var(--ui-primary);
+  border-radius: var(--r-md);
+  background: var(--ui-primary-soft);
+}
+
+.commentDismissed {
+  border: 1px dashed var(--ui-border-strong);
+  border-radius: var(--r-md);
+  background: var(--ui-surface-alt);
+  opacity: 0.76;
 }
 
 .commentMetaRow {
@@ -60,6 +89,115 @@
   overflow-wrap: anywhere;
 }
 
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.proposedBadge {
+  background: var(--ui-primary-soft);
+  color: var(--ui-primary);
+  border: 1px dashed var(--ui-primary);
+}
+
+.dismissedBadge {
+  background: var(--ui-fill);
+  color: var(--ui-fg-muted);
+}
+
+.agentResolvedBadge {
+  background: var(--ui-purple-soft);
+  color: var(--ui-purple);
+}
+
+.sourceBadge {
+  background: var(--ui-fill);
+  color: var(--ui-fg-2);
+  font-family: var(--ui-mono);
+}
+
+.categoryBadge {
+  background: var(--ui-fill);
+  color: var(--ui-fg-muted);
+}
+
+.severityCritical {
+  background: var(--ui-danger-soft);
+  color: var(--ui-danger);
+}
+
+.severityWarning {
+  background: var(--ui-warning-soft);
+  color: var(--ui-warning);
+}
+
+.severitySuggestion {
+  background: var(--ui-primary-soft);
+  color: var(--ui-primary);
+}
+
+.commentProposed .severitySuggestion {
+  border: 1px solid color-mix(in srgb, var(--ui-primary) 35%, transparent);
+}
+
+.severityNote {
+  background: var(--ui-fill);
+  color: var(--ui-fg-2);
+}
+
+.replyList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--ui-border);
+}
+
+.replyItem {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px var(--space-2);
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: var(--r-sm);
+  background: var(--ui-surface);
+}
+
+.replyMeta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-2xs);
+  color: var(--ui-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.replyAuthorAgent {
+  background: var(--ui-purple-soft);
+  color: var(--ui-purple);
+}
+
+.replyAuthorHuman {
+  background: var(--ui-fill);
+  color: var(--ui-fg-2);
+}
+
+.replyBody {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--ui-fg);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .textarea {
   width: 100%;
   min-height: 60px;
@@ -72,6 +210,7 @@
   font-size: var(--text-sm);
   line-height: 1.45;
   resize: vertical;
+  transition: border-color 120ms ease;
 }
 
 .textarea:focus {
@@ -82,4 +221,11 @@
 
 .textareaComposer {
   min-height: 68px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .actionBtn,
+  .textarea {
+    transition: none;
+  }
 }

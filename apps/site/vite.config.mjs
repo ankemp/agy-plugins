@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { discoverPlugins } from '@agy/plugin-build';
 import { defineConfig } from 'vitest/config';
 import { loadCatalog, normalizeBase } from './scripts/load-catalog.mjs';
 
@@ -12,34 +13,31 @@ const RESOLVED_VIRTUAL_MODULE_ID = `\0${VIRTUAL_MODULE_ID}`;
 function collectCatalogWatchPaths(rootDir) {
   const paths = [path.join(rootDir, 'marketplace.json')];
   const pluginsDir = path.join(rootDir, 'plugins');
-  if (!fs.existsSync(pluginsDir)) {
-    return paths;
-  }
 
-  for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const pluginDir = path.join(pluginsDir, entry.name);
+  for (const name of discoverPlugins(pluginsDir)) {
+    const pluginDir = path.join(pluginsDir, name);
     const manifestPath = path.join(pluginDir, 'plugin.json');
-    if (fs.existsSync(manifestPath)) {
-      paths.push(manifestPath);
-      try {
-        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        const logoRel =
-          typeof manifest?.logo === 'string' && manifest.logo.trim()
-            ? manifest.logo.trim()
-            : 'assets/logo.svg';
-        const logoPath = path.resolve(pluginDir, logoRel);
-        if (fs.existsSync(logoPath)) {
-          paths.push(logoPath);
-        }
-      } catch {
-        const fallbackLogoPath = path.join(pluginDir, 'assets', 'logo.svg');
-        if (fs.existsSync(fallbackLogoPath)) {
-          paths.push(fallbackLogoPath);
-        }
+    paths.push(manifestPath);
+    const resolvedPluginDir = path.resolve(pluginDir);
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const logoRel =
+        typeof manifest?.logo === 'string' && manifest.logo.trim()
+          ? manifest.logo.trim()
+          : 'assets/logo.svg';
+      const logoPath = path.resolve(resolvedPluginDir, logoRel);
+      const rel = path.relative(resolvedPluginDir, logoPath);
+      if (
+        !path.isAbsolute(logoRel) &&
+        rel !== '' &&
+        !rel.startsWith('..') &&
+        !path.isAbsolute(rel)
+      ) {
+        paths.push(logoPath);
       }
+    } catch {
+      paths.push(path.join(resolvedPluginDir, 'assets', 'logo.png'));
+      paths.push(path.join(resolvedPluginDir, 'assets', 'logo.svg'));
     }
   }
 
@@ -66,7 +64,18 @@ function agyCatalogPlugin() {
         watchSet.add(watchPath);
         this.addWatchFile(watchPath);
       }
-      return `export default ${JSON.stringify(catalog)};`;
+      const imports = [];
+      const serializedPlugins = catalog.plugins.map((plugin, index) => {
+        const ident = `logo_${index}`;
+        imports.push(`import ${ident} from ${JSON.stringify(plugin.logoPath)};`);
+        const { logoPath: _logoPath, ...rest } = plugin;
+        return `Object.assign(${JSON.stringify(rest)}, { logoUrl: ${ident} })`;
+      });
+      const { plugins: _plugins, ...catalogMeta } = catalog;
+      return [
+        ...imports,
+        `export default Object.assign(${JSON.stringify(catalogMeta)}, { plugins: [${serializedPlugins.join(', ')}] });`,
+      ].join('\n');
     },
     configureServer(server) {
       const initialPaths = collectCatalogWatchPaths(repoRoot);
@@ -96,6 +105,11 @@ function agyCatalogPlugin() {
 
 export default defineConfig({
   base: normalizeBase(process.env.SITE_BASE ?? '/agy-plugins/'),
+  server: {
+    fs: {
+      allow: [repoRoot],
+    },
+  },
   build: {
     outDir: '../../dist/site',
     emptyOutDir: true,

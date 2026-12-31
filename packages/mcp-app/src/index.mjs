@@ -64,26 +64,3 @@ export function registerSingleFileUiResource(
     },
   );
 }
-
-/**
- * Connect an MCP server and client via a linked `InMemoryTransport` pair for testing.
- * Callers pass `Client` and `InMemoryTransport` from their workspace SDK version.
- */
-export async function connectInMemoryMcpPair({
-  server,
-  Client,
-  InMemoryTransport,
-  clientInfo = { name: 'test-client', version: '1.0.0' },
-}) {
-  const client = new Client(clientInfo);
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return {
-    server,
-    client,
-    close: async () => {
-      await client.close();
-      await server.close();
-    },
-  };
-}

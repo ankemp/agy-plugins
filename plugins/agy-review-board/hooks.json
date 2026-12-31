@@ -1,5 +1,12 @@
 {
   "review-round-capture": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/record-turn-start.mjs",
+        "timeout": 10
+      }
+    ],
     "Stop": [
       {
         "type": "command",

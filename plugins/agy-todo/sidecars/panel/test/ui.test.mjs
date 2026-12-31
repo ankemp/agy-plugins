@@ -597,6 +597,20 @@ test('public/app.js wires @agy/sidecar-ui theme sync, diffed polling, native fil
     appJs.includes('createSidecarClient'),
     'Expected app.js to delegate fetch to createSidecarClient()',
   );
+  assert.ok(
+    appJs.includes('copyTextSafe'),
+    'Expected app.js to delegate clipboard writes to sidecarUi.copyTextSafe()',
+  );
+  assert.doesNotMatch(
+    appJs,
+    /\bexecCommand\b/,
+    'app.js must not retain an inline document.execCommand clipboard fallback',
+  );
+  assert.doesNotMatch(
+    appJs,
+    /\bnavigator\.clipboard\b/,
+    'app.js must not retain an inline navigator.clipboard fallback',
+  );
   assert.doesNotMatch(appJs, /function\s+syncScheme\b/, 'app.js must not define local syncScheme');
   assert.doesNotMatch(
     appJs,
@@ -640,6 +654,7 @@ function createMockDomSandbox({
   hidden = false,
   execCommand = null,
   openImpl = null,
+  fetchImpl = null,
   dateNow = null,
 } = {}) {
   const timers = new Set();
@@ -699,21 +714,26 @@ function createMockDomSandbox({
     constructor() {
       this._listeners = new Map();
     }
-    addEventListener(type, fn) {
-      if (!this._listeners.has(type)) this._listeners.set(type, []);
-      this._listeners.get(type).push(fn);
+    _phaseKey(type, options) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      return `${type}:${capture ? 'cap' : 'bub'}`;
     }
-    removeEventListener(type, fn) {
-      const list = this._listeners.get(type);
+    addEventListener(type, fn, options = false) {
+      const key = this._phaseKey(type, options);
+      if (!this._listeners.has(key)) this._listeners.set(key, []);
+      this._listeners.get(key).push(fn);
+    }
+    removeEventListener(type, fn, options = false) {
+      const key = this._phaseKey(type, options);
+      const list = this._listeners.get(key);
       if (!list) return;
       this._listeners.set(
-        type,
+        key,
         list.filter((entry) => entry !== fn),
       );
     }
     dispatchEvent(event) {
       if (!event.target) event.target = this;
-      event.currentTarget = this;
       if (typeof event.preventDefault !== 'function') {
         event.preventDefault = () => {
           event.defaultPrevented = true;
@@ -724,17 +744,37 @@ function createMockDomSandbox({
           event.propagationStopped = true;
         };
       }
-      const list = this._listeners.get(event.type) || [];
-      for (const fn of [...list]) {
-        fn.call(this, event);
+      const path = [];
+      let cur = this;
+      while (cur) {
+        path.push(cur);
+        cur = cur.parentNode || null;
       }
-      if (
-        !event.propagationStopped &&
-        this.parentNode &&
-        typeof this.parentNode.dispatchEvent === 'function'
-      ) {
-        this.parentNode.dispatchEvent(event);
+      // Capture phase (root -> target)
+      for (let i = path.length - 1; i >= 0; i -= 1) {
+        const node = path[i];
+        const list = node._listeners?.get(`${event.type}:cap`);
+        if (list) {
+          event.currentTarget = node;
+          for (const fn of [...list]) {
+            fn.call(node, event);
+          }
+        }
+        if (event.propagationStopped) return event;
       }
+      // Bubble phase (target -> root)
+      for (let i = 0; i < path.length; i += 1) {
+        const node = path[i];
+        const list = node._listeners?.get(`${event.type}:bub`);
+        if (list) {
+          event.currentTarget = node;
+          for (const fn of [...list]) {
+            fn.call(node, event);
+          }
+        }
+        if (event.propagationStopped) return event;
+      }
+      return event;
     }
   }
 
@@ -1068,6 +1108,9 @@ function createMockDomSandbox({
   win.innerHeight = innerHeight;
   win.location = { search };
   win.sidecar = sidecar;
+  if (typeof fetchImpl === 'function') {
+    win.fetch = fetchImpl;
+  }
   win.matchMedia = () => ({ matches: prefersDark });
   win.localStorage = localStorageMock;
   win.open = (...args) => {
@@ -3324,4 +3367,626 @@ test('app.js handleUploadFiles uploads with concurrency <= 4, includeListing: fa
   const statusEl = dom.document.getElementById('files-status');
   assert.match(statusEl.textContent, /too-large\.bin.*exceeds 10 MB limit/);
   assert.match(statusEl.textContent, /fail-server\.txt.*disk full/);
+});
+
+test('public/index.html declares role="tabpanel" and aria-labelledby on todo and file panels', () => {
+  const html = readFileSync(join(publicDir, 'index.html'), 'utf8');
+  assert.match(
+    html,
+    /<ul id="todos-list"[^>]*role="tabpanel"[^>]*aria-labelledby="todos-mode-list"/,
+  );
+  assert.match(
+    html,
+    /<div id="todos-board-wrap"[^>]*role="tabpanel"[^>]*aria-labelledby="todos-mode-kanban"/,
+  );
+  assert.match(
+    html,
+    /<ul id="files-list"[^>]*role="tabpanel"[^>]*aria-labelledby="files-tab-project"/,
+  );
+});
+
+test('app.js restores inline form focus, focuses editor settings select, updates files tabpanel aria-labelledby, and avoids stealing focus on programmatic closes', async (t) => {
+  const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const scratchpad = {
+    displayName: 'Focus WS',
+    canonicalPath: '/ws-focus',
+    links: [],
+    todos: [],
+    notes: '',
+  };
+  let workspaces = ['file:///ws-focus'];
+  let onWsChange = null;
+
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => workspaces,
+      onWorkspaceChange: (cb) => {
+        onWsChange = cb;
+      },
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(scratchpad) };
+        }
+        if (url === '/api/links/add') {
+          return { ok: true, status: 200, text: async () => JSON.stringify(scratchpad) };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ files: [], settings: { defaultEditor: 'system' } }),
+          };
+        }
+        if (url === '/api/files/save' || url === '/api/files/import') {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ files: [] }) };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // 1. renderFilesTabs updates #files-list aria-labelledby
+  const filesListEl = dom.document.getElementById('files-list');
+  assert.equal(filesListEl.getAttribute('aria-labelledby'), 'files-tab-project');
+  dom.document.getElementById('files-tab-global').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(filesListEl.getAttribute('aria-labelledby'), 'files-tab-global');
+  dom.document.getElementById('files-tab-project').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(filesListEl.getAttribute('aria-labelledby'), 'files-tab-project');
+
+  // 2. Link form: Escape (with stopPropagation), Cancel, and submit restore focus to toggle button
+  const toggleLinkBtn = dom.document.getElementById('toggle-link-form-btn');
+  const linkForm = dom.document.getElementById('link-form');
+  const linkUrlInput = dom.document.getElementById('link-url-input');
+  const linkCancelBtn = dom.document.getElementById('link-cancel-btn');
+
+  toggleLinkBtn.dispatchEvent({ type: 'click' });
+  assert.equal(linkForm.hidden, false);
+  const linkEscEvent = { type: 'keydown', key: 'Escape' };
+  linkForm.dispatchEvent(linkEscEvent);
+  assert.equal(linkEscEvent.defaultPrevented, true);
+  assert.equal(linkEscEvent.propagationStopped, true);
+  assert.equal(linkForm.hidden, true);
+  assert.equal(dom.document.activeElement, toggleLinkBtn);
+
+  toggleLinkBtn.dispatchEvent({ type: 'click' });
+  linkCancelBtn.dispatchEvent({ type: 'click' });
+  assert.equal(dom.document.activeElement, toggleLinkBtn);
+
+  toggleLinkBtn.dispatchEvent({ type: 'click' });
+  linkUrlInput.value = 'https://example.com';
+  await linkForm.dispatchEvent({ type: 'submit' });
+  await flush();
+  assert.equal(linkForm.hidden, true);
+  assert.equal(dom.document.activeElement, toggleLinkBtn);
+
+  // 3. New file form: Escape (with stopPropagation), Cancel, and submit restore focus
+  const fileNewBtn = dom.document.getElementById('file-new-btn');
+  const fileNewForm = dom.document.getElementById('file-new-form');
+  const fileNewName = dom.document.getElementById('file-new-name-input');
+  const fileNewCancel = dom.document.getElementById('file-new-cancel-btn');
+
+  fileNewBtn.dispatchEvent({ type: 'click' });
+  const newFileEsc = { type: 'keydown', key: 'Escape' };
+  fileNewForm.dispatchEvent(newFileEsc);
+  assert.equal(newFileEsc.defaultPrevented, true);
+  assert.equal(newFileEsc.propagationStopped, true);
+  assert.equal(dom.document.activeElement, fileNewBtn);
+
+  fileNewBtn.dispatchEvent({ type: 'click' });
+  fileNewCancel.dispatchEvent({ type: 'click' });
+  assert.equal(dom.document.activeElement, fileNewBtn);
+
+  fileNewBtn.dispatchEvent({ type: 'click' });
+  fileNewName.value = 'plan.md';
+  await fileNewForm.dispatchEvent({ type: 'submit' });
+  await flush();
+  assert.equal(dom.document.activeElement, fileNewBtn);
+
+  // 4. Path import form: Escape (with stopPropagation), Cancel, and submit restore focus
+  const filePathBtn = dom.document.getElementById('file-path-btn');
+  const filePathForm = dom.document.getElementById('file-path-form');
+  const filePathInput = dom.document.getElementById('file-path-input');
+  const filePathCancel = dom.document.getElementById('file-path-cancel-btn');
+
+  filePathBtn.dispatchEvent({ type: 'click' });
+  const pathEsc = { type: 'keydown', key: 'Escape' };
+  filePathForm.dispatchEvent(pathEsc);
+  assert.equal(pathEsc.defaultPrevented, true);
+  assert.equal(pathEsc.propagationStopped, true);
+  assert.equal(dom.document.activeElement, filePathBtn);
+
+  filePathBtn.dispatchEvent({ type: 'click' });
+  filePathCancel.dispatchEvent({ type: 'click' });
+  assert.equal(dom.document.activeElement, filePathBtn);
+
+  filePathBtn.dispatchEvent({ type: 'click' });
+  filePathInput.value = '/tmp/notes.md';
+  await filePathForm.dispatchEvent({ type: 'submit' });
+  await flush();
+  assert.equal(dom.document.activeElement, filePathBtn);
+
+  // 5. Editor settings panel: initial focus on #editor-default-select & Escape restores focus
+  const editorSettingsBtn = dom.document.getElementById('editor-settings-btn');
+  const editorSettingsPanel = dom.document.getElementById('editor-settings-panel');
+  const editorDefaultSelect = dom.document.getElementById('editor-default-select');
+
+  editorSettingsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(editorSettingsPanel.hidden, false);
+  assert.equal(dom.document.activeElement, editorDefaultSelect);
+
+  const editorEsc = { type: 'keydown', key: 'Escape' };
+  editorSettingsPanel.dispatchEvent(editorEsc);
+  assert.equal(editorEsc.defaultPrevented, true);
+  assert.equal(editorEsc.propagationStopped, true);
+  assert.equal(editorSettingsPanel.hidden, true);
+  assert.equal(dom.document.activeElement, editorSettingsBtn);
+
+  // 6. Programmatic closes do NOT steal focus from newly opened forms or workspace clears
+  fileNewBtn.dispatchEvent({ type: 'click' });
+  assert.equal(dom.document.activeElement, fileNewName);
+  filePathBtn.dispatchEvent({ type: 'click' });
+  assert.equal(fileNewForm.hidden, true);
+  assert.equal(dom.document.activeElement, filePathInput);
+
+  editorSettingsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(filePathForm.hidden, true);
+  assert.equal(dom.document.activeElement, editorDefaultSelect);
+
+  // Clear workspaces while link form and editor settings are open
+  toggleLinkBtn.dispatchEvent({ type: 'click' });
+  const otherTarget = dom.document.getElementById('todo-input');
+  otherTarget.focus();
+  workspaces = [];
+  assert.ok(typeof onWsChange === 'function', 'Expected onWorkspaceChange listener');
+  onWsChange([]);
+  await flush(50);
+  assert.equal(linkForm.hidden, true);
+  assert.equal(editorSettingsPanel.hidden, true);
+  assert.equal(dom.document.activeElement, otherTarget);
+});
+
+test('app.js traps Tab/Shift+Tab in export modal and handles file menu Escape in capture phase with stopPropagation', async (t) => {
+  const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const dom = createMockDomSandbox({
+    execCommand: () => false,
+    clipboardWrite: async () => {
+      throw new Error('Blocked');
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-trap'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Trap WS',
+                canonicalPath: '/ws-trap',
+                links: [],
+                todos: [{ id: 't1', text: 'Ship fix', done: false }],
+                notes: 'Notes body',
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                files: [
+                  {
+                    name: 'guide.md',
+                    size: 120,
+                    updatedAt: '2026-01-01T00:00:00.000Z',
+                    path: '/ws-trap/guide.md',
+                  },
+                ],
+                settings: { defaultEditor: 'system' },
+              }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // 1. Export modal focus trap
+  const exportBtn = dom.document.getElementById('export-btn');
+  exportBtn.focus();
+  await exportBtn.dispatchEvent({ type: 'click' });
+  await flush();
+
+  const modalEl = dom.document.querySelector('.export-modal');
+  assert.ok(modalEl, 'Expected export modal to open');
+  assert.equal(modalEl.getAttribute('tabindex'), '-1');
+
+  const buttons = modalEl.querySelectorAll('button');
+  const firstBtn = buttons[0];
+  const lastBtn = buttons[buttons.length - 1];
+
+  lastBtn.focus();
+  const tabWrap = dom.document.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false });
+  assert.equal(tabWrap.defaultPrevented, true);
+  assert.equal(tabWrap.propagationStopped, true);
+  assert.equal(dom.document.activeElement, firstBtn);
+
+  firstBtn.focus();
+  const shiftTabWrap = dom.document.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true });
+  assert.equal(shiftTabWrap.defaultPrevented, true);
+  assert.equal(shiftTabWrap.propagationStopped, true);
+  assert.equal(dom.document.activeElement, lastBtn);
+
+  // Close export modal via Escape
+  const exportEsc = dom.document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(exportEsc.defaultPrevented, true);
+  assert.equal(exportEsc.propagationStopped, true);
+  assert.equal(dom.document.querySelector('.export-modal'), null);
+  assert.equal(dom.document.activeElement, exportBtn);
+
+  // 2. File menu arrow key stopPropagation and capture-phase Escape
+  const filesListEl = dom.document.getElementById('files-list');
+  const menuToggleBtn = filesListEl.querySelector('.open-split-toggle');
+  assert.ok(menuToggleBtn, 'Expected file open menu toggle button');
+  menuToggleBtn.dispatchEvent({ type: 'click' });
+  await flush();
+
+  const menuEl = filesListEl.querySelector('[role="menu"]');
+  assert.ok(menuEl, 'Expected file menu to render');
+  const menuItems = menuEl.querySelectorAll('[role="menuitem"]');
+  assert.ok(menuItems.length >= 2);
+  assert.equal(dom.document.activeElement, menuItems[0]);
+
+  const arrowDownEvent = { type: 'keydown', key: 'ArrowDown' };
+  menuEl.dispatchEvent(arrowDownEvent);
+  assert.equal(arrowDownEvent.defaultPrevented, true);
+  assert.equal(arrowDownEvent.propagationStopped, true);
+  assert.equal(dom.document.activeElement, menuItems[1]);
+
+  // Attach a bubbling Escape listener on the focused menu item; capture listener on document must run first and stopPropagation
+  let bubbleReached = false;
+  menuItems[1].addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      bubbleReached = true;
+    }
+  });
+  const menuEscEvent = { type: 'keydown', key: 'Escape' };
+  menuItems[1].dispatchEvent(menuEscEvent);
+  assert.equal(menuEscEvent.defaultPrevented, true);
+  assert.equal(menuEscEvent.propagationStopped, true);
+  assert.equal(
+    bubbleReached,
+    false,
+    'Capture-phase Escape listener should stop propagation before bubbling',
+  );
+  assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+  const restoredToggleBtn = filesListEl.querySelector('.open-split-toggle');
+  assert.equal(dom.document.activeElement, restoredToggleBtn);
+});
+
+test('app.js closes .open-with-menu on Tab, Shift+Tab, and focusout to an external element', async (t) => {
+  const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const dom = createMockDomSandbox({
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-menu-tab'],
+      fetch: async (url) => {
+        if (url.startsWith('/api/scratchpad?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                displayName: 'Menu Tab WS',
+                canonicalPath: '/ws-menu-tab',
+                links: [],
+                todos: [],
+                notes: '',
+              }),
+          };
+        }
+        if (url.startsWith('/api/files?')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                files: [
+                  {
+                    name: 'guide.md',
+                    size: 120,
+                    updatedAt: '2026-01-01T00:00:00.000Z',
+                    path: '/ws-menu-tab/guide.md',
+                  },
+                ],
+                settings: { defaultEditor: 'system' },
+              }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  const filesListEl = dom.document.getElementById('files-list');
+  const openMenu = async () => {
+    const toggleBtn = filesListEl.querySelector('.open-split-toggle');
+    assert.ok(toggleBtn, 'Expected file open menu toggle button');
+    toggleBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const menuEl = filesListEl.querySelector('[role="menu"]');
+    assert.ok(menuEl, 'Expected file menu to render');
+    const items = menuEl.querySelectorAll('[role="menuitem"]');
+    assert.ok(items.length >= 2);
+    return { menuEl, items };
+  };
+
+  // 1. Tab closes menu and restores focus to .open-split-toggle
+  {
+    const { items } = await openMenu();
+    const tabEv = { type: 'keydown', key: 'Tab', shiftKey: false };
+    items[0].dispatchEvent(tabEv);
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+    assert.equal(dom.document.activeElement, filesListEl.querySelector('.open-split-toggle'));
+  }
+
+  // 2. Shift+Tab closes menu and restores focus to .open-split-toggle
+  {
+    const { items } = await openMenu();
+    const shiftTabEv = { type: 'keydown', key: 'Tab', shiftKey: true };
+    items[0].dispatchEvent(shiftTabEv);
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+    assert.equal(dom.document.activeElement, filesListEl.querySelector('.open-split-toggle'));
+  }
+
+  // 3. focusout to another item inside the menu keeps menu open; focusout outside closes it
+  {
+    const { menuEl, items } = await openMenu();
+    items[0].dispatchEvent({ type: 'focusout', relatedTarget: items[1] });
+    assert.equal(filesListEl.querySelector('[role="menu"]'), menuEl);
+
+    const externalEl = dom.document.getElementById('todo-input');
+    items[1].dispatchEvent({ type: 'focusout', relatedTarget: externalEl });
+    assert.equal(filesListEl.querySelector('[role="menu"]'), null);
+  }
+});
+
+test('app.js delegates workspace startup, standalone query fallbacks, conversation metadata, and onWorkspaceChange to sidecarClient', async (t) => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 25));
+
+  const createWorkspaceFetch = (requestedUris) => async (url) => {
+    if (url.startsWith('/api/scratchpad')) {
+      const parsed = new URL(url, 'http://127.0.0.1');
+      const uri = parsed.searchParams.get('workspaceUri') || '';
+      requestedUris.push(uri);
+      const name = uri.split('/').filter(Boolean).pop() || 'workspace';
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            displayName: name,
+            canonicalPath: uri.replace(/^file:\/\//, ''),
+            links: [],
+            todos: [],
+            notes: '',
+          }),
+      };
+    }
+    if (url.startsWith('/api/files?')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            files: [],
+            settings: { defaultEditor: 'system', customEditorCommand: '' },
+          }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => '{}' };
+  };
+
+  // 1. Standalone ?workspace= query parameter loads without window.sidecar
+  {
+    const requestedUris = [];
+    const dom = createMockDomSandbox({
+      search: '?workspace=file%3A%2F%2F%2Ftmp%2Fstandalone-ws',
+      sidecar: null,
+      fetchImpl: createWorkspaceFetch(requestedUris),
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+
+    assert.deepEqual(requestedUris, ['file:///tmp/standalone-ws']);
+    assert.equal(dom.document.getElementById('loading-state').hidden, true);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+    assert.equal(dom.document.getElementById('project-name').textContent, 'standalone-ws');
+  }
+
+  // 2. Standalone ?workspaceUri= query parameter loads without window.sidecar
+  {
+    const requestedUris = [];
+    const dom = createMockDomSandbox({
+      search: '?workspaceUri=file%3A%2F%2F%2Ftmp%2Fstandalone-uri',
+      sidecar: null,
+      fetchImpl: createWorkspaceFetch(requestedUris),
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+
+    assert.deepEqual(requestedUris, ['file:///tmp/standalone-uri']);
+    assert.equal(dom.document.getElementById('loading-state').hidden, true);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+    assert.equal(dom.document.getElementById('project-name').textContent, 'standalone-uri');
+  }
+
+  // 3. When getWorkspaceUris returns empty (or rejects), falls back to conversation metadata without empty flash
+  {
+    const requestedUris = [];
+    const metadataCalls = [];
+    let resolveMeta;
+    const dom = createMockDomSandbox({
+      sidecar: {
+        conversationId: 'conv-empty-fallback',
+        fetch: createWorkspaceFetch(requestedUris),
+        getWorkspaceUris: async () => [],
+        agent: {
+          getConversationMetadata: (cid) => {
+            metadataCalls.push(cid);
+            return new Promise((resolve) => {
+              resolveMeta = resolve;
+            });
+          },
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+    // While metadata is still pending, stay in loading state (no premature empty flash)
+    assert.deepEqual(metadataCalls, ['conv-empty-fallback']);
+    assert.equal(dom.document.getElementById('loading-state').hidden, false);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+
+    resolveMeta({
+      response: {
+        conversationMetadata: {
+          metadata: {
+            workspaceUris: ['file:///tmp/from-conversation'],
+          },
+        },
+      },
+    });
+    await flush();
+
+    assert.deepEqual(requestedUris, ['file:///tmp/from-conversation']);
+    assert.equal(dom.document.getElementById('loading-state').hidden, true);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+  }
+
+  // 4. When getWorkspaceUris rejects, catches as [] and still falls back to conversation metadata
+  {
+    const requestedUris = [];
+    const dom = createMockDomSandbox({
+      sidecar: {
+        conversationId: 'conv-after-reject',
+        fetch: createWorkspaceFetch(requestedUris),
+        getWorkspaceUris: async () => {
+          throw new Error('bridge unavailable');
+        },
+        agent: {
+          getConversationMetadata: async () => ({
+            response: {
+              conversationMetadata: {
+                metadata: {
+                  workspaceUris: ['file:///tmp/after-reject'],
+                },
+              },
+            },
+          }),
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+
+    assert.deepEqual(requestedUris, ['file:///tmp/after-reject']);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+  }
+
+  // 5. Metadata rejection surfaces error detail in empty-state description
+  {
+    const dom = createMockDomSandbox({
+      sidecar: {
+        conversationId: 'conv-meta-error',
+        getWorkspaceUris: async () => [],
+        agent: {
+          getConversationMetadata: async () => {
+            throw new Error('metadata RPC timeout');
+          },
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+
+    assert.equal(dom.document.getElementById('loading-state').hidden, true);
+    assert.equal(dom.document.getElementById('empty-state').hidden, false);
+    assert.match(
+      dom.document.getElementById('empty-description').textContent,
+      /Unable to read workspace metadata \((?:Error: )?metadata RPC timeout\)/,
+    );
+  }
+
+  // 6. onWorkspaceChange respects hasHostWorkspace guard and handles live workspace transitions
+  {
+    const requestedUris = [];
+    let workspaceListener = null;
+    const dom = createMockDomSandbox({
+      sidecar: {
+        conversationId: 'conv-live-ws',
+        fetch: createWorkspaceFetch(requestedUris),
+        getWorkspaceUris: async () => [],
+        onWorkspaceChange: (cb) => {
+          workspaceListener = cb;
+          return () => {};
+        },
+        agent: {
+          getConversationMetadata: async () => ({
+            response: {
+              conversationMetadata: {
+                metadata: {
+                  workspaceUris: ['file:///tmp/conv-initial'],
+                },
+              },
+            },
+          }),
+        },
+      },
+    });
+    t.after(() => dom.cleanup());
+
+    await flush();
+    assert.equal(typeof workspaceListener, 'function');
+    assert.deepEqual(requestedUris, ['file:///tmp/conv-initial']);
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+
+    // Empty onWorkspaceChange before any host workspace is ignored (preserves conversation workspace)
+    workspaceListener([]);
+    await flush();
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+    assert.equal(dom.document.getElementById('empty-state').hidden, true);
+
+    // Non-empty onWorkspaceChange switches workspace and arms hasHostWorkspace
+    workspaceListener(['file:///tmp/host-switched']);
+    await flush();
+    assert.deepEqual(requestedUris, ['file:///tmp/conv-initial', 'file:///tmp/host-switched']);
+    assert.equal(dom.document.getElementById('project-name').textContent, 'host-switched');
+    assert.equal(dom.document.getElementById('app-shell').hidden, false);
+
+    // Subsequent empty onWorkspaceChange clears to empty state
+    workspaceListener([]);
+    await flush();
+    assert.equal(dom.document.getElementById('empty-state').hidden, false);
+    assert.equal(dom.document.getElementById('app-shell').hidden, true);
+  }
 });

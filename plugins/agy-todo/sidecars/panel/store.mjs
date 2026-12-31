@@ -682,15 +682,28 @@ export function createStore(options = {}) {
   const projectsDir = join(dataDir, 'projects');
   const indexFile = join(dataDir, 'index.json');
   const enqueueProject = createKeyedQueue();
+  const registeredProjects = new Map();
   let indexQueue = Promise.resolve();
 
   function projectFilePath(projectKey) {
     return join(projectsDir, `${projectKey}.json`);
   }
 
-  function enqueueIndexUpdate(project, updatedAt) {
-    const run = indexQueue.then(() =>
-      withFileLock(`${indexFile}.lock`, async () => {
+  function needsIndexRegistration(project) {
+    const registered = registeredProjects.get(project.projectKey);
+    return (
+      !registered ||
+      registered.canonicalPath !== project.canonicalPath ||
+      registered.displayName !== project.displayName
+    );
+  }
+
+  function ensureIndexRegistered(project, updatedAt) {
+    const run = indexQueue.then(async () => {
+      if (!needsIndexRegistration(project)) {
+        return;
+      }
+      await withFileLock(`${indexFile}.lock`, async () => {
         let indexData = {};
         let rawIndex = null;
         try {
@@ -718,8 +731,12 @@ export function createStore(options = {}) {
           updatedAt,
         };
         await writeJsonAtomicAsync(indexFile, indexData);
-      }),
-    );
+      });
+      registeredProjects.set(project.projectKey, {
+        canonicalPath: project.canonicalPath,
+        displayName: project.displayName,
+      });
+    });
     indexQueue = run.catch(() => {});
     return run;
   }
@@ -751,16 +768,19 @@ export function createStore(options = {}) {
 
   async function mutateProject(workspaceUri, mutator) {
     const project = await resolveProjectAsync(workspaceUri);
-    return enqueueProject(project.projectKey, () =>
+    const pad = await enqueueProject(project.projectKey, () =>
       withFileLock(`${projectFilePath(project.projectKey)}.lock`, async () => {
-        const pad = await loadProjectScratchpad(project);
-        mutator(pad, project);
-        pad.updatedAt = new Date().toISOString();
-        await writeJsonAtomicAsync(projectFilePath(project.projectKey), pad);
-        await enqueueIndexUpdate(project, pad.updatedAt);
-        return pad;
+        const currentPad = await loadProjectScratchpad(project);
+        mutator(currentPad, project);
+        currentPad.updatedAt = new Date().toISOString();
+        await writeJsonAtomicAsync(projectFilePath(project.projectKey), currentPad);
+        return currentPad;
       }),
     );
+    if (needsIndexRegistration(project)) {
+      await ensureIndexRegistered(project, pad.updatedAt);
+    }
+    return pad;
   }
 
   return {

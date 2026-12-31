@@ -4,6 +4,7 @@ import {
   getFilePatchKey,
   getFileSelectionKey,
   type DiffFileSummary,
+  type PatchKeyScope,
   type ReviewSnapshotDataResponse,
 } from '../api/types';
 
@@ -14,16 +15,16 @@ interface SnapshotKeyIndex {
 
 const snapshotKeyIndexCache = new WeakMap<ReviewSnapshotDataResponse, SnapshotKeyIndex>();
 
-function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyIndex {
-  const cached = snapshotKeyIndexCache.get(snapshot);
-  if (cached) return cached;
-
+function buildSnapshotKeyIndex(
+  snapshot: ReviewSnapshotDataResponse,
+  scope?: PatchKeyScope,
+): SnapshotKeyIndex {
   const activePatchKeys = new Set<string>();
   const selectionToPatchKey = new Map<string, string>();
   const baseSha = snapshot.baseRefInfo.baseSha;
 
   for (const file of snapshot.files) {
-    const patchKey = getFilePatchKey(baseSha, file);
+    const patchKey = getFilePatchKey(baseSha, file, scope);
     activePatchKeys.add(patchKey);
     const selectionKey = getFileSelectionKey(file);
     if (!selectionToPatchKey.has(selectionKey)) {
@@ -37,12 +38,8 @@ function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyI
       const keyTarget =
         worktreePath === file.worktreePath
           ? file
-          : {
-              path: file.path,
-              contentHash: file.contentHash,
-              worktreePath,
-            };
-      const patchKey = getFilePatchKey(baseSha, keyTarget);
+          : { path: file.path, contentHash: file.contentHash, worktreePath };
+      const patchKey = getFilePatchKey(baseSha, keyTarget, scope);
       activePatchKeys.add(patchKey);
       const selectionKey = getFileSelectionKey(keyTarget);
       if (!selectionToPatchKey.has(selectionKey)) {
@@ -51,21 +48,54 @@ function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyI
     }
   }
 
-  const index: SnapshotKeyIndex = { activePatchKeys, selectionToPatchKey };
+  return { activePatchKeys, selectionToPatchKey };
+}
+
+function getSnapshotKeyIndex(snapshot: ReviewSnapshotDataResponse): SnapshotKeyIndex {
+  const cached = snapshotKeyIndexCache.get(snapshot);
+  if (cached) return cached;
+
+  const index = buildSnapshotKeyIndex(snapshot);
   snapshotKeyIndexCache.set(snapshot, index);
   return index;
 }
 
-export function getAllSnapshotFiles(res: ReviewSnapshotDataResponse): DiffFileSummary[] {
-  return [
-    ...res.files,
-    ...res.worktrees.flatMap((wt) =>
-      wt.files.map((f) => ({
-        ...f,
-        worktreePath: f.worktreePath ?? wt.worktreePath,
-      })),
-    ),
-  ];
+function buildKeyIndexForFiles(
+  files: readonly DiffFileSummary[],
+  baseSha: string | null,
+  scope?: PatchKeyScope,
+): SnapshotKeyIndex {
+  const activePatchKeys = new Set<string>();
+  const selectionToPatchKey = new Map<string, string>();
+  for (const file of files) {
+    const patchKey = getFilePatchKey(baseSha, file, scope);
+    activePatchKeys.add(patchKey);
+    const selectionKey = getFileSelectionKey(file);
+    if (!selectionToPatchKey.has(selectionKey)) {
+      selectionToPatchKey.set(selectionKey, patchKey);
+    }
+  }
+  return { activePatchKeys, selectionToPatchKey };
+}
+
+function getScopedSnapshotKeyIndex(
+  snapshot: ReviewSnapshotDataResponse,
+  scope?: PatchKeyScope,
+): SnapshotKeyIndex {
+  if (!scope) return getSnapshotKeyIndex(snapshot);
+  return buildSnapshotKeyIndex(snapshot, scope);
+}
+
+function resolveActiveKeyIndex(
+  snapshot: ReviewSnapshotDataResponse | null,
+  activeFiles: DiffFileSummary[] | null | undefined,
+  scope?: PatchKeyScope,
+): SnapshotKeyIndex | null {
+  if (activeFiles !== null && activeFiles !== undefined) {
+    return buildKeyIndexForFiles(activeFiles, snapshot?.baseRefInfo.baseSha ?? null, scope);
+  }
+  if (!snapshot) return null;
+  return getScopedSnapshotKeyIndex(snapshot, scope);
 }
 
 export function getSelectedPatchKey(
@@ -84,7 +114,7 @@ export function isPatchKeyActiveInSnapshot(
   return getSnapshotKeyIndex(snapshot).activePatchKeys.has(patchKey);
 }
 
-export function trimCacheLru<T>(
+function trimCacheLru<T>(
   entries: Record<string, T | undefined>,
   maxEntries: number,
   protectedKeys: ReadonlySet<string>,
@@ -109,11 +139,12 @@ export function pruneCacheByKey<T>(
   selectedFileKey: string | null,
   maxEntries: number,
   onEvict?: (value: T | undefined) => void,
+  keyIndex?: SnapshotKeyIndex,
 ): Record<string, T | undefined> {
   const prevKeys = Object.keys(prev);
   if (prevKeys.length === 0) return prev;
 
-  const { activePatchKeys, selectionToPatchKey } = getSnapshotKeyIndex(res);
+  const { activePatchKeys, selectionToPatchKey } = keyIndex ?? getSnapshotKeyIndex(res);
   const selectedPatchKey = selectedFileKey
     ? (selectionToPatchKey.get(selectedFileKey) ?? null)
     : null;
@@ -188,6 +219,8 @@ export interface UsePrioritizedFetchQueueOptions<T> {
   mountedRef: RefObject<boolean>;
   snapshotRef: RefObject<ReviewSnapshotDataResponse | null>;
   selectedFileKeyRef: RefObject<string | null>;
+  patchKeyScopeRef?: RefObject<PatchKeyScope | undefined>;
+  activeFilesRef?: RefObject<DiffFileSummary[] | null>;
 }
 
 export interface PrioritizedFetchQueueResult<T> {
@@ -210,7 +243,14 @@ interface QueuedBatch {
 export function usePrioritizedFetchQueue<T>(
   options: UsePrioritizedFetchQueueOptions<T>,
 ): PrioritizedFetchQueueResult<T> {
-  const { diffEpochRef, mountedRef, snapshotRef, selectedFileKeyRef } = options;
+  const {
+    diffEpochRef,
+    mountedRef,
+    snapshotRef,
+    selectedFileKeyRef,
+    patchKeyScopeRef,
+    activeFilesRef,
+  } = options;
 
   const [cacheByKey, setCacheByKey] = useState<Record<string, T | undefined>>({});
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set());
@@ -299,8 +339,13 @@ export function usePrioritizedFetchQueue<T>(
 
           const activeResults: Record<string, T | undefined> = {};
           const currentSnap = snapshotRef.current;
+          const activeIndex = resolveActiveKeyIndex(
+            currentSnap,
+            activeFilesRef?.current,
+            patchKeyScopeRef?.current,
+          );
           for (const key of Object.keys(results)) {
-            if (isPatchKeyActiveInSnapshot(currentSnap, key)) {
+            if (activeIndex?.activePatchKeys.has(key)) {
               activeResults[key] = results[key];
             } else {
               onEvict?.(results[key]);
@@ -320,7 +365,10 @@ export function usePrioritizedFetchQueue<T>(
               next[key] = activeResults[key];
             }
             const protectedKeys = new Set<string>(keysReturned);
-            const selectedPatchKey = getSelectedPatchKey(currentSnap, selectedFileKeyRef.current);
+            const selectedKey = selectedFileKeyRef.current;
+            const selectedPatchKey = selectedKey
+              ? (activeIndex?.selectionToPatchKey.get(selectedKey) ?? null)
+              : null;
             if (selectedPatchKey) protectedKeys.add(selectedPatchKey);
             trimCacheLru(next, maxCacheEntries, protectedKeys, onEvict);
             commitCache(next);
@@ -375,7 +423,15 @@ export function usePrioritizedFetchQueue<T>(
           }
         });
     }
-  }, [commitCache, diffEpochRef, mountedRef, selectedFileKeyRef, snapshotRef]);
+  }, [
+    activeFilesRef,
+    commitCache,
+    diffEpochRef,
+    mountedRef,
+    patchKeyScopeRef,
+    selectedFileKeyRef,
+    snapshotRef,
+  ]);
 
   const request = useCallback(
     (files: DiffFileSummary[], opts?: QueueRequestOptions) => {
@@ -385,12 +441,13 @@ export function usePrioritizedFetchQueue<T>(
 
       const { isEligible, batchSize, initialFastBatch } = configRef.current;
       const currentBaseSha = currentSnapshot.baseRefInfo.baseSha;
+      const currentScope = patchKeyScopeRef?.current;
       const seen = new Set<string>();
       const pendingItems: QueuedFetchItem[] = [];
 
       for (const file of files) {
         if (!isEligible(file)) continue;
-        const patchKey = getFilePatchKey(currentBaseSha, file);
+        const patchKey = getFilePatchKey(currentBaseSha, file, currentScope);
         if (
           seen.has(patchKey) ||
           (!opts?.force && cacheByKeyRef.current[patchKey]) ||
@@ -466,7 +523,7 @@ export function usePrioritizedFetchQueue<T>(
 
       drainQueue();
     },
-    [diffEpochRef, drainQueue, selectedFileKeyRef, snapshotRef],
+    [diffEpochRef, drainQueue, patchKeyScopeRef, selectedFileKeyRef, snapshotRef],
   );
 
   const requestOne = useCallback(
@@ -505,18 +562,22 @@ export function usePrioritizedFetchQueue<T>(
   const prune = useCallback(
     (snapshot: ReviewSnapshotDataResponse) => {
       const { maxCacheEntries, onEvict } = configRef.current;
+      const keyIndex =
+        resolveActiveKeyIndex(snapshot, activeFilesRef?.current, patchKeyScopeRef?.current) ??
+        undefined;
       const pruned = pruneCacheByKey(
         cacheByKeyRef.current,
         snapshot,
         selectedFileKeyRef.current,
         maxCacheEntries,
         onEvict,
+        keyIndex,
       );
       if (pruned !== cacheByKeyRef.current) {
         commitCache(pruned);
       }
     },
-    [commitCache, selectedFileKeyRef],
+    [activeFilesRef, commitCache, patchKeyScopeRef, selectedFileKeyRef],
   );
 
   return {

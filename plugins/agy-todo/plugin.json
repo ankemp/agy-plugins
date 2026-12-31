@@ -1,7 +1,7 @@
 {
   "name": "agy-todo",
   "displayName": "AGY Todo",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "description": "Personal per-project scratchpad sidecar for quick links, todo lists, and notes.",
-  "logo": "assets/logo.svg"
+  "logo": "assets/logo.png"
 }

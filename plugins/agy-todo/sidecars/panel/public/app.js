@@ -16,6 +16,7 @@
     haveFilesListChanged,
     scratchpadRenderSignature,
     filePathToUri,
+    trapModalFocus,
   } = window.AGYTodoHelpers;
 
   const sidecarUi = window.AGYSidecarUI;
@@ -976,50 +977,7 @@
     if (typeof sidecarUi?.copyTextSafe === 'function') {
       return sidecarUi.copyTextSafe(text);
     }
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        // Fall back to hidden textarea + execCommand below
-      }
-    }
-    if (typeof document.execCommand !== 'function' || !document.body) {
-      return false;
-    }
-    const textarea = document.createElement('textarea');
-    textarea.value = String(text ?? '');
-    textarea.setAttribute('readonly', '');
-    textarea.setAttribute('aria-hidden', 'true');
-    textarea.style.position = 'fixed';
-    textarea.style.top = '0';
-    textarea.style.left = '-9999px';
-    textarea.style.opacity = '0';
-    const previousFocus = document.activeElement;
-    document.body.appendChild(textarea);
-    try {
-      if (typeof textarea.focus === 'function') {
-        textarea.focus();
-      }
-      if (typeof textarea.select === 'function') {
-        textarea.select();
-      }
-      if (typeof textarea.setSelectionRange === 'function') {
-        textarea.setSelectionRange(0, textarea.value.length);
-      }
-      return Boolean(document.execCommand('copy'));
-    } catch {
-      return false;
-    } finally {
-      textarea.remove();
-      if (
-        previousFocus &&
-        previousFocus.isConnected !== false &&
-        typeof previousFocus.focus === 'function'
-      ) {
-        previousFocus.focus();
-      }
-    }
+    return false;
   }
 
   function closeExportModal() {
@@ -1044,6 +1002,7 @@
     modalEl.setAttribute('role', 'dialog');
     modalEl.setAttribute('aria-modal', 'true');
     modalEl.setAttribute('aria-labelledby', 'export-modal-title');
+    modalEl.setAttribute('tabindex', '-1');
 
     const headerEl = document.createElement('div');
     headerEl.className = 'kanban-modal-header';
@@ -1097,6 +1056,12 @@
 
     let closed = false;
     function onKeyDown(event) {
+      if (event && event.key === 'Tab') {
+        if (typeof trapModalFocus === 'function') {
+          trapModalFocus(modalEl, event, document);
+        }
+        return;
+      }
       if (event && event.key === 'Escape') {
         if (typeof event.preventDefault === 'function') {
           event.preventDefault();
@@ -1191,6 +1156,12 @@
     filesTabGlobalEl.classList.toggle('is-active', !isProject);
     filesTabGlobalEl.setAttribute('aria-selected', isProject ? 'false' : 'true');
     filesTabGlobalEl.setAttribute('tabindex', isProject ? '-1' : '0');
+    if (filesListEl) {
+      filesListEl.setAttribute(
+        'aria-labelledby',
+        isProject ? 'files-tab-project' : 'files-tab-global',
+      );
+    }
   }
 
   function selectFilesScope(scope, { moveFocus = false } = {}) {
@@ -1451,6 +1422,13 @@
         }
 
         menu.addEventListener('keydown', (event) => {
+          if (event.key === 'Tab') {
+            const targetFile = openMenuForFile;
+            openMenuForFile = null;
+            renderFiles();
+            restoreOpenMenuFocus(targetFile);
+            return;
+          }
           const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
           if (items.length === 0) return;
           const currentIndex = items.indexOf(document.activeElement);
@@ -1469,8 +1447,19 @@
           }
           if (nextIndex !== null) {
             event.preventDefault();
+            event.stopPropagation();
             items[nextIndex].focus();
           }
+        });
+
+        menu.addEventListener('focusout', (event) => {
+          if (openMenuForFile !== file.name) return;
+          const nextTarget = event.relatedTarget;
+          if (nextTarget && menu.contains(nextTarget)) {
+            return;
+          }
+          openMenuForFile = null;
+          renderFiles();
         });
 
         openSplit.appendChild(menu);
@@ -1514,13 +1503,21 @@
     renderNotes({ resetHistory });
   }
 
-  function closeLinkForm() {
+  function closeLinkForm({ restoreFocus = false } = {}) {
     linkFormEl.hidden = true;
     toggleLinkFormBtnEl.setAttribute('aria-expanded', 'false');
     linkLabelInputEl.value = '';
     linkUrlInputEl.value = '';
     linkErrorEl.textContent = '';
     linkErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      toggleLinkFormBtnEl &&
+      toggleLinkFormBtnEl.isConnected !== false &&
+      typeof toggleLinkFormBtnEl.focus === 'function'
+    ) {
+      toggleLinkFormBtnEl.focus();
+    }
   }
 
   function openLinkForm() {
@@ -1531,13 +1528,21 @@
     linkLabelInputEl.focus();
   }
 
-  function closeNewFileForm() {
+  function closeNewFileForm({ restoreFocus = false } = {}) {
     fileNewFormEl.hidden = true;
     fileNewBtnEl.setAttribute('aria-expanded', 'false');
     fileNewNameInputEl.value = '';
     fileNewContentInputEl.value = '';
     fileNewErrorEl.textContent = '';
     fileNewErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      fileNewBtnEl &&
+      fileNewBtnEl.isConnected !== false &&
+      typeof fileNewBtnEl.focus === 'function'
+    ) {
+      fileNewBtnEl.focus();
+    }
   }
 
   function openNewFileForm() {
@@ -1550,12 +1555,20 @@
     fileNewNameInputEl.focus();
   }
 
-  function closePathImportForm() {
+  function closePathImportForm({ restoreFocus = false } = {}) {
     filePathFormEl.hidden = true;
     filePathBtnEl.setAttribute('aria-expanded', 'false');
     filePathInputEl.value = '';
     filePathErrorEl.textContent = '';
     filePathErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      filePathBtnEl &&
+      filePathBtnEl.isConnected !== false &&
+      typeof filePathBtnEl.focus === 'function'
+    ) {
+      filePathBtnEl.focus();
+    }
   }
 
   function openPathImportForm() {
@@ -1568,11 +1581,19 @@
     filePathInputEl.focus();
   }
 
-  function closeEditorSettingsPanel() {
+  function closeEditorSettingsPanel({ restoreFocus = false } = {}) {
     editorSettingsPanelEl.hidden = true;
     editorSettingsBtnEl.setAttribute('aria-expanded', 'false');
     editorSettingsErrorEl.textContent = '';
     editorSettingsErrorEl.hidden = true;
+    if (
+      restoreFocus &&
+      editorSettingsBtnEl &&
+      editorSettingsBtnEl.isConnected !== false &&
+      typeof editorSettingsBtnEl.focus === 'function'
+    ) {
+      editorSettingsBtnEl.focus();
+    }
   }
 
   function openEditorSettingsPanel() {
@@ -1583,6 +1604,9 @@
     editorSettingsBtnEl.setAttribute('aria-expanded', 'true');
     editorSettingsErrorEl.textContent = '';
     editorSettingsErrorEl.hidden = true;
+    if (editorDefaultSelectEl && typeof editorDefaultSelectEl.focus === 'function') {
+      editorDefaultSelectEl.focus();
+    }
   }
 
   function closeAllFilePanels() {
@@ -2085,13 +2109,14 @@
   });
 
   linkCancelBtnEl.addEventListener('click', () => {
-    closeLinkForm();
+    closeLinkForm({ restoreFocus: true });
   });
 
   linkFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeLinkForm();
+      event.stopPropagation();
+      closeLinkForm({ restoreFocus: true });
     }
   });
 
@@ -2108,7 +2133,7 @@
 
     try {
       await applyMutation((uri) => postJson('/api/links/add', { workspaceUri: uri, label, url }));
-      closeLinkForm();
+      closeLinkForm({ restoreFocus: true });
     } catch (err) {
       linkErrorEl.textContent = err.message || 'Invalid link URL';
       linkErrorEl.hidden = false;
@@ -2326,13 +2351,14 @@
   });
 
   fileNewCancelBtnEl.addEventListener('click', () => {
-    closeNewFileForm();
+    closeNewFileForm({ restoreFocus: true });
   });
 
   fileNewFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeNewFileForm();
+      event.stopPropagation();
+      closeNewFileForm({ restoreFocus: true });
     }
   });
 
@@ -2367,7 +2393,7 @@
         filesList = Array.isArray(res?.files) ? res.files : filesList;
         renderFiles();
       }
-      closeNewFileForm();
+      closeNewFileForm({ restoreFocus: true });
     } catch (err) {
       fileNewErrorEl.textContent = err.message || 'Failed to save file';
       fileNewErrorEl.hidden = false;
@@ -2393,13 +2419,14 @@
   });
 
   filePathCancelBtnEl.addEventListener('click', () => {
-    closePathImportForm();
+    closePathImportForm({ restoreFocus: true });
   });
 
   filePathFormEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closePathImportForm();
+      event.stopPropagation();
+      closePathImportForm({ restoreFocus: true });
     }
   });
 
@@ -2431,7 +2458,7 @@
         filesList = Array.isArray(res?.files) ? res.files : filesList;
         renderFiles();
       }
-      closePathImportForm();
+      closePathImportForm({ restoreFocus: true });
     } catch (err) {
       filePathErrorEl.textContent = err.message || 'Failed to import file';
       filePathErrorEl.hidden = false;
@@ -2449,7 +2476,8 @@
   editorSettingsPanelEl.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeEditorSettingsPanel();
+      event.stopPropagation();
+      closeEditorSettingsPanel({ restoreFocus: true });
     }
   });
 
@@ -2532,15 +2560,20 @@
     renderFiles();
   });
 
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && openMenuForFile !== null) {
-      event.preventDefault();
-      const targetFile = openMenuForFile;
-      openMenuForFile = null;
-      renderFiles();
-      restoreOpenMenuFocus(targetFile);
-    }
-  });
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.key === 'Escape' && openMenuForFile !== null) {
+        event.preventDefault();
+        event.stopPropagation();
+        const targetFile = openMenuForFile;
+        openMenuForFile = null;
+        renderFiles();
+        restoreOpenMenuFocus(targetFile);
+      }
+    },
+    true,
+  );
 
   filesListEl.addEventListener('scroll', () => {
     if (openMenuForFile !== null) {
@@ -2688,16 +2721,12 @@
   }
 
   async function resolveWorkspaceFromConversation() {
-    const cid =
-      window.sidecar?.conversationId ||
-      new URLSearchParams(window.location?.search || '').get('conversationId') ||
-      '';
-    const getMeta = window.sidecar?.agent?.getConversationMetadata;
-    if (!cid || typeof getMeta !== 'function') {
+    const cid = sidecarClient?.conversationId || '';
+    if (!cid || typeof sidecarClient?.getConversationMetadata !== 'function') {
       return [];
     }
     try {
-      const data = await getMeta(cid);
+      const data = await sidecarClient.getConversationMetadata(cid);
       return extractWorkspaceUrisFromMetadata(data);
     } catch (err) {
       console.error('Failed to resolve workspace from conversation metadata:', err);
@@ -2711,33 +2740,40 @@
     }
   }
 
-  if (window.sidecar?.onWorkspaceChange) {
-    window.sidecar.onWorkspaceChange((uris) => {
-      const list = Array.isArray(uris) ? uris.filter(Boolean) : [];
-      if (list.length > 0 || hasHostWorkspace) {
-        hasHostWorkspace = true;
-        void enqueueWorkspaceUris(list);
-      }
-    });
-  }
-
-  if (window.sidecar?.getWorkspaceUris) {
-    window.sidecar.getWorkspaceUris().then((uris) => {
-      const list = Array.isArray(uris) ? uris.filter(Boolean) : [];
-      if (list.length > 0) {
-        hasHostWorkspace = true;
-        void enqueueWorkspaceUris(list);
-      } else if (workspaceUris.length === 0) {
-        void enqueueWorkspaceUris([]);
-      }
-    });
-  }
-
-  void resolveWorkspaceFromConversation().then((uris) => {
-    if (uris.length > 0 && workspaceUris.length === 0) {
-      void enqueueWorkspaceUris(uris);
-    } else if (!window.sidecar?.getWorkspaceUris && uris.length === 0) {
-      void enqueueWorkspaceUris([]);
+  sidecarClient?.onWorkspaceChange?.((uris) => {
+    const list = Array.isArray(uris) ? uris.filter(Boolean) : [];
+    if (list.length > 0 || hasHostWorkspace) {
+      hasHostWorkspace = true;
+      void enqueueWorkspaceUris(list);
     }
   });
+
+  async function initWorkspaces() {
+    let initialUris = [];
+    if (typeof sidecarClient?.getWorkspaceUris === 'function') {
+      try {
+        const uris = await sidecarClient.getWorkspaceUris();
+        initialUris = Array.isArray(uris) ? uris.filter(Boolean) : [];
+      } catch {
+        initialUris = [];
+      }
+    }
+
+    if (initialUris.length > 0) {
+      hasHostWorkspace = true;
+      void enqueueWorkspaceUris(initialUris);
+      return;
+    }
+
+    const conversationUris = await resolveWorkspaceFromConversation();
+    if (conversationUris.length > 0) {
+      if (workspaceUris.length === 0 && !hasHostWorkspace) {
+        void enqueueWorkspaceUris(conversationUris);
+      }
+    } else if (workspaceUris.length === 0 && !hasHostWorkspace) {
+      void enqueueWorkspaceUris([]);
+    }
+  }
+
+  void initWorkspaces();
 })();

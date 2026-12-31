@@ -1,13 +1,19 @@
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import {
   attachHttpRouter,
   createMockPreloadScript,
+  hasJsonContentType,
   hasSidecarEnv,
+  isAllowedLoopbackRequest,
   isDirectExecution,
   isTokenValid,
   readRequestBody,
+  resolveServerPort,
   sendGzippableResponse,
 } from '@agy/sidecar-server';
 
@@ -21,9 +27,8 @@ const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 const PANEL_DIR = import.meta.dirname;
 const LOCAL_PUBLIC_DIR = join(PANEL_DIR, 'public');
 const BUILT_PUBLIC_DIR = join(PANEL_DIR, '../../../../dist/plugins/agy-todo/sidecars/panel/public');
-const PUBLIC_DIR = existsSync(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'))
-  ? LOCAL_PUBLIC_DIR
-  : BUILT_PUBLIC_DIR;
+const gzipAsync = promisify(gzip);
+let staticAssetsPromise = null;
 
 const STATIC_ROUTES = [
   { path: '/', file: 'index.html', contentType: 'text/html; charset=utf-8' },
@@ -67,8 +72,40 @@ function pickDefined(source, keys) {
   return out;
 }
 
-function readPublicAsset(filename) {
-  return readFileSync(join(PUBLIC_DIR, filename), 'utf8');
+async function resolvePublicDir() {
+  try {
+    await fsp.access(join(LOCAL_PUBLIC_DIR, 'vendor', 'cm6-bundle.js'));
+    return LOCAL_PUBLIC_DIR;
+  } catch {
+    return BUILT_PUBLIC_DIR;
+  }
+}
+
+async function loadStaticAssets() {
+  if (!staticAssetsPromise) {
+    staticAssetsPromise = (async () => {
+      const publicDir = await resolvePublicDir();
+      const entries = await Promise.all(
+        STATIC_ROUTES.map(async (route) => {
+          const body = await fsp.readFile(join(publicDir, route.file));
+          const gzipBody = await gzipAsync(body);
+          return [
+            route.path,
+            {
+              contentType: route.contentType,
+              body,
+              gzipBody,
+            },
+          ];
+        }),
+      );
+      return new Map(entries);
+    })().catch((err) => {
+      staticAssetsPromise = null;
+      throw err;
+    });
+  }
+  return staticAssetsPromise;
 }
 
 function buildResponse(ResponseCtor, status, contentType, body) {
@@ -247,8 +284,10 @@ export function createApiRoutes(
         if (d.editor !== undefined && typeof d.editor !== 'string') {
           throw new ValidationError('editor must be a string');
         }
-        if (d.customCommand !== undefined && typeof d.customCommand !== 'string') {
-          throw new ValidationError('customCommand must be a string');
+        if (d.customCommand !== undefined) {
+          throw new ValidationError(
+            'customCommand override is not allowed; configure customEditorCommand in settings',
+          );
         }
 
         const filePath = await fileStore.resolveManagedFilePath({
@@ -258,14 +297,14 @@ export function createApiRoutes(
         });
 
         let editor = typeof d.editor === 'string' ? d.editor.trim() : '';
-        let customCommand = typeof d.customCommand === 'string' ? d.customCommand : '';
+        let customCommand = '';
 
-        if (!editor || (editor === 'custom' && !customCommand)) {
+        if (!editor || editor === 'custom') {
           const settings = await fileStore.getSettings();
           if (!editor) {
             editor = settings.defaultEditor;
           }
-          if (!customCommand) {
+          if (editor === 'custom') {
             customCommand = settings.customEditorCommand;
           }
         }
@@ -312,19 +351,14 @@ function sendJson(req, res, statusCode, payload) {
   });
 }
 
-function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '') {
+function startStandaloneServer(store, port, fileStore, editorRunner, staticAssets, uiToken = '') {
+  const sessionToken =
+    uiToken || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || randomBytes(16).toString('hex');
   const mockPreloadJs = createMockPreloadScript({
-    token: uiToken,
+    token: sessionToken,
     includeUi: true,
     includeAuth: true,
   });
-
-  const staticHandlers = new Map();
-  for (const route of STATIC_ROUTES) {
-    staticHandlers.set(route.path, () =>
-      buildResponse(null, 200, route.contentType, readPublicAsset(route.file)),
-    );
-  }
 
   const apiHandlers = new Map();
   for (const route of createApiRoutes(store, null, fileStore, editorRunner)) {
@@ -337,7 +371,9 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
   const server = createServer();
   attachHttpRouter(server, {
     fallbackHandler: (req, res) => {
-      const url = new URL(req.url || '/', `http://${BIND_HOST}`);
+      const addr = server.address();
+      const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+      const url = new URL(req.url || '/', `http://${BIND_HOST}:${boundPort}`);
       const method = (req.method || 'GET').toUpperCase();
       if (method === 'GET' && url.pathname === '/preload.js') {
         sendGzippableResponse(req, res, {
@@ -345,6 +381,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
           headers: {
             'Content-Type': 'application/javascript; charset=utf-8',
             'Cache-Control': 'no-store',
+            'Cross-Origin-Resource-Policy': 'same-origin',
           },
           body: mockPreloadJs,
         });
@@ -354,24 +391,36 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
     },
     handler: async (req, res, resolvedFallback) => {
       try {
-        const url = new URL(req.url || '/', `http://${BIND_HOST}`);
+        const boundPort = resolveServerPort(server, req, port);
+        const url = new URL(req.url || '/', `http://${BIND_HOST}:${boundPort}`);
         const method = (req.method || 'GET').toUpperCase();
 
-        if (method !== 'GET' && !isTokenValid(req, url, uiToken)) {
+        if (url.pathname.startsWith('/api/')) {
+          if (!isAllowedLoopbackRequest(req, boundPort, { requireHost: true })) {
+            sendJson(req, res, 403, { error: 'Forbidden' });
+            return;
+          }
+
+          if (!isTokenValid(req, url, sessionToken)) {
+            sendJson(req, res, 401, { error: 'Unauthorized' });
+            return;
+          }
+        } else if (method !== 'GET' && !isTokenValid(req, url, sessionToken)) {
           sendJson(req, res, 401, { error: 'Unauthorized' });
           return;
         }
 
-        if (staticHandlers.has(url.pathname)) {
+        if (staticAssets.has(url.pathname)) {
           if (method !== 'GET') {
             sendJson(req, res, 405, { error: 'Method Not Allowed' });
             return;
           }
-          const result = staticHandlers.get(url.pathname)();
+          const asset = staticAssets.get(url.pathname);
           sendGzippableResponse(req, res, {
-            statusCode: result.status,
-            headers: { 'Content-Type': result.contentType },
-            body: result.body,
+            statusCode: 200,
+            headers: { 'Content-Type': asset.contentType },
+            body: asset.body,
+            gzipBody: asset.gzipBody,
           });
           return;
         }
@@ -380,6 +429,13 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
           const methodMap = apiHandlers.get(url.pathname);
           if (!methodMap.has(method)) {
             sendJson(req, res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+
+          const contentLength = Number(req.headers['content-length']);
+          const hasDeclaredBody = Number.isFinite(contentLength) && contentLength > 0;
+          if (method === 'POST' && hasDeclaredBody && !hasJsonContentType(req)) {
+            sendJson(req, res, 415, { error: 'Unsupported Media Type' });
             return;
           }
 
@@ -403,6 +459,10 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
             throw err;
           }
           if (rawBody.trim() !== '') {
+            if (method === 'POST' && !hasJsonContentType(req)) {
+              sendJson(req, res, 415, { error: 'Unsupported Media Type' });
+              return;
+            }
             let parsed;
             try {
               parsed = JSON.parse(rawBody);
@@ -450,6 +510,7 @@ function startStandaloneServer(store, port, fileStore, editorRunner, uiToken = '
       resolveServer({
         mode: 'standalone',
         port: addr && typeof addr === 'object' ? addr.port : port,
+        uiToken: sessionToken,
         server,
         close: () =>
           new Promise((resolveClose) => {
@@ -468,7 +529,10 @@ export async function startServer(options = {}) {
   const store = createStore({ dataDir: options.dataDir });
   const fileStore = createFileStore({ dataDir: options.dataDir });
   const editorRunner = options.editorRunner || openFileInEditor;
-  const sidecarSdk = await loadSidecarSdk(options.sidecarSdk);
+  const [sidecarSdk, staticAssets] = await Promise.all([
+    loadSidecarSdk(options.sidecarSdk),
+    loadStaticAssets(),
+  ]);
   const useSidecarSdk = Boolean(
     sidecarSdk?.SidecarApp && (options.forceSidecarSdk || hasSidecarEnv()),
   );
@@ -478,9 +542,8 @@ export async function startServer(options = {}) {
     const app = new sidecarSdk.SidecarApp();
 
     for (const route of STATIC_ROUTES) {
-      app.page(route.path, () =>
-        buildResponse(ResponseCtor, 200, route.contentType, readPublicAsset(route.file)),
-      );
+      const asset = staticAssets.get(route.path);
+      app.page(route.path, () => buildResponse(ResponseCtor, 200, asset.contentType, asset.body));
     }
 
     for (const route of createApiRoutes(store, ResponseCtor, fileStore, editorRunner)) {
@@ -507,16 +570,21 @@ export async function startServer(options = {}) {
     (process.env.PORT !== undefined && process.env.PORT !== ''
       ? Number(process.env.PORT)
       : DEFAULT_STANDALONE_PORT);
-  const uiToken = options.uiToken ?? '';
+  const uiToken =
+    (typeof options.uiToken === 'string' && options.uiToken.length > 0 ? options.uiToken : '') ||
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+    randomBytes(16).toString('hex');
 
-  return startStandaloneServer(store, port, fileStore, editorRunner, uiToken);
+  return startStandaloneServer(store, port, fileStore, editorRunner, staticAssets, uiToken);
 }
 
 if (isDirectExecution(import.meta.url)) {
-  startServer({ uiToken: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '' })
-    .then(({ mode, port }) => {
+  startServer()
+    .then(({ mode, port, uiToken }) => {
       if (mode === 'standalone') {
-        console.log(`[agy-todo] standalone server listening on http://${BIND_HOST}:${port}`);
+        console.log(
+          `[agy-todo] standalone server listening on http://${BIND_HOST}:${port}/?token=${encodeURIComponent(uiToken)}`,
+        );
       }
     })
     .catch((err) => {

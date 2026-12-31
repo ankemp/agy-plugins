@@ -235,7 +235,7 @@
 }
 
 .live.stale {
-  color: var(--ui-warning);
+  color: color-mix(in srgb, var(--ui-warning) 80%, var(--ui-fg));
 }
 
 .live.stale .status-dot {
@@ -482,7 +482,7 @@
 }
 
 .link-anchor:hover {
-  color: var(--ui-primary);
+  color: color-mix(in srgb, var(--ui-primary) 80%, var(--ui-fg));
   text-decoration: underline;
 }
 
@@ -515,7 +515,7 @@
 }
 
 .link-remove-btn:hover {
-  color: var(--ui-error);
+  color: color-mix(in srgb, var(--ui-error) 85%, var(--ui-fg));
   background: var(--ui-hover);
 }
 
@@ -592,6 +592,12 @@
 
 .todos-section.is-kanban {
   padding: 12px var(--pad-x);
+}
+
+.todos-section.is-kanban .todos-header {
+  width: 100%;
+  max-width: var(--col);
+  margin-inline: auto;
 }
 
 .todos-header {
@@ -925,7 +931,7 @@
 
 .todo-delete-btn:hover,
 .file-delete-btn:hover {
-  color: var(--ui-error);
+  color: color-mix(in srgb, var(--ui-error) 85%, var(--ui-fg));
   background: var(--ui-hover);
 }
 
@@ -945,6 +951,7 @@
 .kanban-jump-pills {
   display: flex;
   align-items: center;
+  justify-content: safe center;
   gap: 6px;
   overflow-x: auto;
   overscroll-behavior-x: contain;
@@ -989,6 +996,9 @@
 }
 
 .kanban-lanes-drawer {
+  width: 100%;
+  max-width: var(--col);
+  margin-inline: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1072,6 +1082,7 @@
 .todos-board-track {
   display: flex;
   align-items: flex-start;
+  justify-content: safe center;
   gap: 10px;
   min-width: 0;
   overflow-x: auto;
@@ -1646,7 +1657,7 @@
 }
 
 .file-name:hover {
-  color: var(--ui-primary);
+  color: color-mix(in srgb, var(--ui-primary) 80%, var(--ui-fg));
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -2062,7 +2073,7 @@
 }
 
 .notes-editor .cm-md-link {
-  color: var(--ui-primary);
+  color: color-mix(in srgb, var(--ui-primary) 85%, var(--ui-fg));
   text-decoration: underline;
   text-underline-offset: 2px;
   text-decoration-color: color-mix(in srgb, var(--ui-primary) 50%, transparent);

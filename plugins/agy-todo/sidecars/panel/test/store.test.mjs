@@ -196,7 +196,7 @@ test('4. Read-before-write returns empty scratchpad without touching disk, and C
   const index = JSON.parse(readFileSync(indexFile, 'utf8'));
   assert.equal(index[info.projectKey].canonicalPath, info.canonicalPath);
   assert.equal(index[info.projectKey].displayName, info.displayName);
-  assert.equal(index[info.projectKey].updatedAt, afterNotes.updatedAt);
+  assert.equal(index[info.projectKey].updatedAt, afterLink.updatedAt);
 
   // Unknown todo/link IDs throw NotFoundError
   await assert.rejects(
@@ -1111,6 +1111,82 @@ test('18. hardened board invariants: 1-lane setDoneLane, 2-lane deleteLane promo
     false,
   );
   assert.equal(loaded.board.lanes.length, 3);
+});
+
+test('14. Repeat writes skip index.json rewrites and mutateProject releases project lock before index registration', async (t) => {
+  const root = makeTempDir('agy-todo-index-reg-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const ws1 = join(root, 'ws-one');
+  const ws2 = join(root, 'ws-two');
+  const dataDir = join(root, 'data');
+  mkdirSync(ws1, { recursive: true });
+  mkdirSync(ws2, { recursive: true });
+  const uri1 = pathToFileURL(ws1).href;
+  const uri2 = pathToFileURL(ws2).href;
+
+  const store = createStore({ dataDir });
+  const info1 = await store.resolveProjectAsync(uri1);
+  const info2 = await store.resolveProjectAsync(uri2);
+  const indexFile = join(dataDir, 'index.json');
+  const indexLock = `${indexFile}.lock`;
+  const proj2File = join(dataDir, 'projects', `${info2.projectKey}.json`);
+  const proj2Lock = `${proj2File}.lock`;
+
+  // Seed corrupt index.json to verify quarantine still runs on first project registration
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(indexFile, '{not valid json', 'utf8');
+
+  const first = await store.saveNotes(uri1, 'first write');
+  assert.equal(existsSync(indexFile), true);
+  const quarantined = readdirSync(dataDir).filter((name) => name.startsWith('index.corrupt.'));
+  assert.equal(quarantined.length, 1);
+
+  const indexBefore = readFileSync(indexFile, 'utf8');
+  const parsedBefore = JSON.parse(indexBefore);
+  assert.equal(parsedBefore[info1.projectKey].canonicalPath, info1.canonicalPath);
+  assert.equal(parsedBefore[info1.projectKey].displayName, info1.displayName);
+  assert.equal(parsedBefore[info1.projectKey].updatedAt, first.updatedAt);
+
+  // Hold index.json.lock externally: repeat saveNotes on registered ws1 must succeed
+  // immediately without touching index.json.lock or rewriting index.json.
+  writeFileSync(indexLock, String(process.pid), { flag: 'wx' });
+  try {
+    const second = await store.saveNotes(uri1, 'second write');
+    assert.equal(second.notes, 'second write');
+    const third = await store.saveNotes(uri1, 'third write');
+    assert.equal(third.notes, 'third write');
+    assert.equal(readFileSync(indexFile, 'utf8'), indexBefore);
+
+    // For an unregistered workspace (ws2), mutateProject writes <projectKey>.json and
+    // releases <projectKey>.json.lock BEFORE waiting on index.json.lock.
+    const ws2Promise = store.saveNotes(uri2, 'ws2 initial');
+    const deadline = Date.now() + 2000;
+    while ((!existsSync(proj2File) || existsSync(proj2Lock)) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(
+      existsSync(proj2File),
+      true,
+      'Expected ws2 project file written while index lock held',
+    );
+    assert.equal(
+      existsSync(proj2Lock),
+      false,
+      'Expected ws2 project lock released before index lock',
+    );
+
+    // Release index.json.lock so ws2 registration completes cleanly
+    rmSync(indexLock, { force: true });
+    await ws2Promise;
+  } finally {
+    rmSync(indexLock, { force: true });
+  }
+
+  const indexAfter = JSON.parse(readFileSync(indexFile, 'utf8'));
+  assert.equal(indexAfter[info2.projectKey].canonicalPath, info2.canonicalPath);
+  assert.equal(indexAfter[info2.projectKey].displayName, info2.displayName);
+  assert.equal(existsSync(indexLock), false);
 });
 
 test('appendNotes preserves separator semantics, validates input, and serializes concurrent appends without lost updates', async (t) => {

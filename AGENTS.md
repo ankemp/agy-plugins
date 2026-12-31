@@ -15,13 +15,13 @@ All code is Node ESM (`"type": "module"`, Node `>=22.20.0`). `pnpm` workspaces o
   - `@agy/plugin-utils` — atomic file/JSON writes, advisory locks, `file://` URI decoding, git repo root canonicalization, SHA-256 keys, and path containment checks.
   - `@agy/sidecar-server` — `sidecar_sdk` env detection, direct-execution guard, bounded body reader, MIME lookup, constant-time token check, mock `/preload.js`, gzip responses, HTTP router attachment, and SSE helpers.
   - `@agy/sidecar-ui` — canonical 20-token `--ui-*` Hub CSS ([`packages/sidecar-ui/src/tokens.css`](packages/sidecar-ui/src/tokens.css)), luminance-based `syncScheme()` / `observeHostTheme()`, and `createSidecarClient()` ([`packages/sidecar-ui/src/client.mjs`](packages/sidecar-ui/src/client.mjs)).
-  - `@agy/mcp-app` — `APP_MIME_TYPE`, `APP_ONLY_META`, `createEntrypointMeta()`, `registerSingleFileUiResource()`, and `connectInMemoryMcpPair()`.
+  - `@agy/mcp-app` — `APP_MIME_TYPE`, `APP_ONLY_META`, `createEntrypointMeta()`, and `registerSingleFileUiResource()`.
 - **`plugins/*` (shippable plugins & UI surfaces):**
   - `agy-todo` — `AUX_PANE` sidecar + stdio MCP server + `/todo` skill.
   - `agy-review-board` — `AUX_PANE` launcher + standalone full-width React/Vite diff SPA (`/review`) + `Stop` hook.
   - `agy-project-manager` — MCP server + single-file MCP App UI.
 
-**UI routing:** Before editing any UI surface, CSS token sheet, or theme sync code, read [`DESIGN.md`](DESIGN.md) to stay within that surface's contract. For `AUX_PANE` sidecar webviews (`agy-todo`, `agy-review-board` launcher), also read [`.agents/skills/agy-sidecar-ui/SKILL.md`](.agents/skills/agy-sidecar-ui/SKILL.md).
+**UI routing:** Before editing any UI surface, CSS token sheet, or theme sync code, read [`DESIGN.md`](DESIGN.md) to stay within that surface's contract. For `AUX_PANE` sidecar webviews (`agy-todo`, `agy-review-board` launcher), also read [`.agents/skills/agy-sidecar-ui/SKILL.md`](.agents/skills/agy-sidecar-ui/SKILL.md). For `@agy/site` (`apps/site/`) layout, markup, CSS, or copy changes, load and follow the `gemini-frontend-design` skill and verify the rendered page visually across desktop and mobile (`390×844`) viewports via `pnpm --filter @agy/site preview` (port `4322`).
 
 ---
 
@@ -64,6 +64,11 @@ Run checks through root `pnpm` scripts so builds, tests, and validators run in a
   AGY_SKIP_CLI_VALIDATE=1 pnpm run check:ci
   ```
   CI runs `pnpm lint`, `pnpm format:check`, and `AGY_SKIP_CLI_VALIDATE=1 pnpm run check:ci` on both `main` pushes and pull requests (`verify` runs on `ubuntu-latest` and `macos-latest`, with lint and format checks scoped to Linux).
+- **Single-plugin verification (including transitive `@agy/*` dependencies):**
+  ```bash
+  pnpm --filter "<plugin>..." --if-present run <script>
+  ```
+  Use the trailing `...` dependency selector when running `typecheck`, `build`, `test`, or `validate` for a single plugin (matching `.github/workflows/release.yml` and `scripts/release-plugin.mjs`; prefix with `AGY_SKIP_CLI_VALIDATE=1` when `agy` CLI is unavailable).
 
 ---
 
@@ -74,6 +79,7 @@ Each plugin exposes an isolated preview server (`scripts/preview.mjs`) bound str
 - `pnpm --filter agy-todo preview` — port `4810` (`plugins/agy-todo/scripts/preview.mjs`)
 - `pnpm --filter agy-review-board preview` — port `4173` (`plugins/agy-review-board/scripts/preview.mjs`, serves launcher `/` and SPA `/review`)
 - `pnpm --filter agy-project-manager preview` — port `4820` (`plugins/agy-project-manager/scripts/preview.mjs`, serves mock MCP Apps host iframe)
+- `pnpm --filter @agy/site preview` — port `4322` (`http://127.0.0.1:4322/agy-plugins/`, built static preview of `dist/site/`)
 
 Open the exact URLs printed to stdout (including generated `workspace=`, `repo=`, and `token=` query params). See [`DESIGN.md`](DESIGN.md) for the viewport and theme-switching matrix.
 

@@ -38,6 +38,7 @@ const REQUIRED_CM6_EXPORTS = [
   'historyKeymap',
   'undo',
   'redo',
+  'ensureSyntaxTree',
   'syntaxTree',
   'HighlightStyle',
   'syntaxHighlighting',
@@ -64,7 +65,7 @@ function loadNotesEditor(options = {}) {
   new vm.Script(code, { filename: 'public/notes-editor.js' });
 
   const hasNavigator = Object.hasOwn(options, 'navigator');
-  const browserCtx = { window: {}, globalThis: null, self: null, console };
+  const browserCtx = { window: {}, globalThis: null, self: null, console, URL };
   if (hasNavigator) {
     browserCtx.navigator = options.navigator;
   }
@@ -93,7 +94,7 @@ function loadNotesEditor(options = {}) {
   };
 }
 
-test('vendor/cm6-bundle.js parses as classic script, has no unsafe HTML sinks, and exposes all 27 CodeMirror 6 + Markdown exports', () => {
+test('vendor/cm6-bundle.js parses as classic script, has no unsafe HTML sinks, and exposes all 28 CodeMirror 6 + Markdown exports', () => {
   const { code, cm } = loadVendorBundle();
   assert.equal(
     UNSAFE_HTML_SINK_RE.test(code),
@@ -128,12 +129,24 @@ test('notes-editor.js parses as classic UMD script without unsafe HTML sinks', (
   );
 });
 
+function ensureFullSyntaxTree(cm, state) {
+  if (state.doc.length > 0 && typeof cm.ensureSyntaxTree === 'function') {
+    assert.ok(
+      cm.ensureSyntaxTree(state, state.doc.length, 5000),
+      `Expected full syntax tree for ${state.doc.length}-char document`,
+    );
+    return state.update().state;
+  }
+  return state;
+}
+
 function createMarkdownState(cm, doc, anchor = 0, head = anchor) {
-  return cm.EditorState.create({
+  const state = cm.EditorState.create({
     doc,
     selection: { anchor, head },
     extensions: [cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] })],
   });
+  return ensureFullSyntaxTree(cm, state);
 }
 
 function loadEditorWithCmInContext() {
@@ -170,7 +183,7 @@ test('AGYNotesEditor exports Task 2 helpers in both browser global and CommonJS 
     assert.equal(typeof target.isSelectionOnLine, 'function');
     assert.equal(typeof target.computeLivePreviewSpecs, 'function');
   }
-  // Verify isSafeHttpUrl also works inside a bare vm context without global URL
+  // Verify isSafeHttpUrl works inside the browser vm context
   assert.equal(browserGlobal.isSafeHttpUrl('https://example.com'), true);
   assert.equal(browserGlobal.isSafeHttpUrl('javascript:alert(1)'), false);
 });
@@ -1046,15 +1059,16 @@ test('createNotesKeymap binds all 7 Obsidian chords and prevents Hub forwarding 
 
   const byKey = new Map(capturedBindings.map((b) => [b.key, b]));
   const makeView = (doc, anchor, head = anchor, extraExts = []) => {
+    const state = cm.EditorState.create({
+      doc,
+      selection: { anchor, head },
+      extensions: [
+        cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] }),
+        ...extraExts,
+      ],
+    });
     const view = {
-      state: cm.EditorState.create({
-        doc,
-        selection: { anchor, head },
-        extensions: [
-          cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] }),
-          ...extraExts,
-        ],
-      }),
+      state: ensureFullSyntaxTree(cm, state),
       dispatched: 0,
       dispatch(spec) {
         view.dispatched += 1;
@@ -2636,12 +2650,7 @@ test('Live Preview ViewPlugin scopes decorations to view.visibleRanges on mount 
   const doc = ['# Heading One', '- Item A', '  - Nested B', '> Quote C', '## Heading Two'].join(
     '\n',
   );
-  const mdExt = cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] });
-  const state = cm.EditorState.create({
-    doc,
-    selection: { anchor: 0 },
-    extensions: [mdExt],
-  });
+  const state = createMarkdownState(cm, doc, 0);
 
   const collectLineClasses = (decoSet) => {
     const classes = [];

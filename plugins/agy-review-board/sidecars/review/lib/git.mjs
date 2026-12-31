@@ -1,10 +1,20 @@
 import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { sha256Prefix } from '@agy/plugin-utils';
 import { tryRealpath } from './env.mjs';
 import { lruGet, lruSet } from './lru.mjs';
+import {
+  MAX_TURN_BLOB_BYTES,
+  captureRepoState,
+  computeGitBlobSha,
+  createTurnStore,
+  overlayIdentity,
+  parseStatusPorcelainZ,
+  reconcileSnapshotDiff,
+} from './turns.mjs';
 
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 export const MAX_IMAGE_BLOB_BYTES = 10 * 1024 * 1024;
@@ -19,10 +29,15 @@ const MAX_SHA_CACHE_ENTRIES = 1024;
 const MAX_FILE_HASH_CACHE = 512;
 const MAX_COMMIT_LIST_CACHE = 128;
 const MAX_PATCH_CACHE = 128;
+const SNAPSHOT_PATHSPEC_CHUNK = 200;
 const DEFAULT_EMPTY_TREE_MAX_COMMITS = 500;
 const ZERO_OID_RE = /^0+$/;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,40}$/i;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: detects characters git C-quotes in diff headers even with core.quotepath=false
+const GIT_QUOTED_PATH_RE = /["\\\x00-\x1f\x7f]/;
+const LS_TREE_LONG_RE = /^(\d{6}) (\S+) ([0-9a-fA-F]{40})[ ]+(\S+)$/;
+const CAT_FILE_HEADER_RE = /^([0-9a-fA-F]{40}) (\S+) (\d+)$/;
 const TRACKED_STATUS_SET = new Set(['A', 'M', 'D', 'R', 'C']);
 const GIT_ENV = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
 
@@ -30,6 +45,8 @@ const shaCache = new Map();
 const fileHashCache = new Map();
 const commitListCache = new Map();
 const patchCache = new Map();
+const snapshotPatchCache = new Map();
+const snapshotNumstatCache = new Map();
 
 let activeGitSlots = 0;
 const gitWaitQueue = [];
@@ -170,6 +187,8 @@ export function isVanishedError(err, worktreePath) {
   return false;
 }
 
+const GIT_NO_COLOR_ARGS = ['-c', 'color.ui=false', '-c', 'color.diff=false'];
+
 /**
  * Executes a `git` command asynchronously with explicit timeout, buffer limits,
  * concurrency cap (`MAX_CONCURRENT_GIT`), `GIT_OPTIONAL_LOCKS=0`, and optional `AbortSignal`.
@@ -190,7 +209,7 @@ export async function runGit(cwd, args, opts = {}) {
     return await new Promise((resolve, reject) => {
       execFile(
         'git',
-        args,
+        [...GIT_NO_COLOR_ARGS, ...args],
         { cwd, timeout, maxBuffer, encoding: 'utf8', env: GIT_ENV, signal },
         (err, stdout, stderr) => {
           if (err) {
@@ -1287,31 +1306,6 @@ function parseCombinedDiffZ(stdout) {
   return { rawEntries, numstats };
 }
 
-function parseStatusPorcelainZ(stdout) {
-  const dirtyPaths = new Set();
-  const untrackedPaths = [];
-  if (!stdout) return { dirtyPaths, untrackedPaths };
-  const tokens = stdout.split('\0');
-  let i = 0;
-  while (i < tokens.length) {
-    const token = tokens[i++];
-    if (token.length < 4) continue;
-    const x = token[0];
-    const y = token[1];
-    const filePath = token.slice(3);
-    if (x === '?' && y === '?') {
-      if (filePath) untrackedPaths.push(filePath);
-    } else {
-      if (filePath) dirtyPaths.add(filePath);
-      if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
-        const oldPath = tokens[i++];
-        if (oldPath) dirtyPaths.add(oldPath);
-      }
-    }
-  }
-  return { dirtyPaths, untrackedPaths };
-}
-
 async function hashWorkingTreeFileAsync(
   absPath,
   status,
@@ -1629,7 +1623,7 @@ function detectBinaryPatch(patchText) {
   return false;
 }
 
-function normalizeNoIndexPatchHeader(patchText, relPath) {
+export function normalizeNoIndexPatchHeader(patchText, relPath) {
   if (!patchText) return patchText;
   const hunkIdx = patchText.indexOf('\n@@ ');
   const headerPart = hunkIdx === -1 ? patchText : patchText.slice(0, hunkIdx);
@@ -1640,8 +1634,17 @@ function normalizeNoIndexPatchHeader(patchText, relPath) {
     if (line.startsWith('diff --git ')) {
       return `diff --git a/${relPath} b/${relPath}`;
     }
-    if (line.startsWith('+++ b/') || line.startsWith('+++ ')) {
-      return `+++ b/${relPath}`;
+    if (line.startsWith('--- ')) {
+      return line === '--- /dev/null' ? line : `--- a/${relPath}`;
+    }
+    if (line.startsWith('+++ ')) {
+      return line === '+++ /dev/null' ? line : `+++ b/${relPath}`;
+    }
+    const binMatch = /^Binary files (.+) and (.+) differ$/.exec(line);
+    if (binMatch) {
+      const oldLabel = binMatch[1] === '/dev/null' ? '/dev/null' : `a/${relPath}`;
+      const newLabel = binMatch[2] === '/dev/null' ? '/dev/null' : `b/${relPath}`;
+      return `Binary files ${oldLabel} and ${newLabel} differ`;
     }
     return line;
   });
@@ -1709,6 +1712,21 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
     }
   }
 
+  const finalizePatchResult = (patchText, overflowTruncated) => {
+    const isBinary = detectBinaryPatch(patchText);
+    const truncatedResult = truncateUtf8(patchText, maxPatchBytes);
+    const result = {
+      path: filePath,
+      patch: truncatedResult.text,
+      isBinary,
+      truncated: overflowTruncated || truncatedResult.truncated,
+    };
+    if (patchCacheKey !== null) {
+      lruSet(patchCache, patchCacheKey, { ...result }, MAX_PATCH_CACHE);
+    }
+    return result;
+  };
+
   let rawPatch = '';
   let bufferOverflowTruncated = false;
 
@@ -1760,18 +1778,7 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
         }
       }
       rawPatch = normalizeNoIndexPatchHeader(rawPatch, filePath);
-      const isBinary = detectBinaryPatch(rawPatch);
-      const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
-      const result = {
-        path: filePath,
-        patch: truncatedResult.text,
-        isBinary,
-        truncated: bufferOverflowTruncated || truncatedResult.truncated,
-      };
-      if (patchCacheKey !== null) {
-        lruSet(patchCache, patchCacheKey, { ...result }, MAX_PATCH_CACHE);
-      }
-      return result;
+      return finalizePatchResult(rawPatch, bufferOverflowTruncated);
     }
   } else {
     const headSha = await resolveCommitOrNull(repoRoot, effectiveHeadRef, { signal });
@@ -1783,28 +1790,17 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
   const diffBase = !baseSha || baseSha === EMPTY_TREE_SHA ? EMPTY_TREE_SHA : baseSha;
   const renameArgs = !oldPath || diffBase === EMPTY_TREE_SHA ? ['--no-renames'] : ['-M', '-l200'];
   const pathspecs = oldPath ? [oldPath, filePath] : [filePath];
-  const args = includeUncommitted
-    ? [
-        '--literal-pathspecs',
-        '-c',
-        'core.quotepath=false',
-        'diff',
-        ...renameArgs,
-        diffBase,
-        '--',
-        ...pathspecs,
-      ]
-    : [
-        '--literal-pathspecs',
-        '-c',
-        'core.quotepath=false',
-        'diff',
-        ...renameArgs,
-        diffBase,
-        effectiveHeadRef,
-        '--',
-        ...pathspecs,
-      ];
+  const args = [
+    '--literal-pathspecs',
+    '-c',
+    'core.quotepath=false',
+    'diff',
+    ...renameArgs,
+    diffBase,
+    ...(includeUncommitted ? [] : [effectiveHeadRef]),
+    '--',
+    ...pathspecs,
+  ];
 
   try {
     const res = await runGit(repoRoot, args, { maxBuffer, signal });
@@ -1818,18 +1814,7 @@ export async function getFilePatch(repoRoot, baseSha, headRef, filePath, opts = 
     }
   }
 
-  const isBinary = detectBinaryPatch(rawPatch);
-  const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
-  const result = {
-    path: filePath,
-    patch: truncatedResult.text,
-    isBinary,
-    truncated: bufferOverflowTruncated || truncatedResult.truncated,
-  };
-  if (patchCacheKey !== null) {
-    lruSet(patchCache, patchCacheKey, { ...result }, MAX_PATCH_CACHE);
-  }
-  return result;
+  return finalizePatchResult(rawPatch, bufferOverflowTruncated);
 }
 
 async function formatUntrackedPatch(repoRoot, filePath, maxPatchBytes) {
@@ -1917,7 +1902,11 @@ async function formatUntrackedPatch(repoRoot, filePath, maxPatchBytes) {
   };
 }
 
-async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, signal }) {
+async function runGitDiffBatch(
+  repoRoot,
+  args,
+  { itemByHeader, maxPatchBytes, signal, allowExitCode1 = false, transformPatch = null },
+) {
   const matched = new Map();
   if (itemByHeader.size === 0) return matched;
 
@@ -1926,7 +1915,7 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
   await acquireGitSlot(signal);
   try {
     await new Promise((resolve, reject) => {
-      const child = spawn('git', args, {
+      const child = spawn('git', [...GIT_NO_COLOR_ARGS, ...args], {
         cwd: repoRoot,
         env: GIT_ENV,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -2020,7 +2009,7 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
           finish(makeAbortError(signal));
           return;
         }
-        if (code !== 0 || killSignal) {
+        if ((code !== 0 && !(allowExitCode1 && code === 1)) || killSignal) {
           const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
           const err = new Error(
             stderr ||
@@ -2036,7 +2025,8 @@ async function runGitDiffBatch(repoRoot, args, { itemByHeader, maxPatchBytes, si
           remainder = '';
         }
         for (const sec of sectionsByKey.values()) {
-          const rawPatch = Buffer.concat(sec.chunks).toString('utf8');
+          const rawPatch0 = Buffer.concat(sec.chunks).toString('utf8');
+          const rawPatch = transformPatch ? transformPatch(rawPatch0, sec.item) : rawPatch0;
           const isBinary = detectBinaryPatch(rawPatch);
           const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
           matched.set(sec.item.key, {
@@ -2670,6 +2660,101 @@ async function readWorkingTreeBlob(repoRoot, relPath, maxBytes) {
 }
 
 /**
+ * Probes metadata and up to `probeBytes` (default 8 KiB) of a working-tree file
+ * without reading the full file body.
+ *
+ * @param {string} repoRoot
+ * @param {string} relPath
+ * @param {{
+ *   maxBytes?: number,
+ *   probeBytes?: number,
+ *   signal?: AbortSignal,
+ * }} [opts]
+ * @returns {Promise<
+ *   | { status: 'ok', probeBuffer: Buffer, byteLength: number }
+ *   | { status: 'missing' }
+ *   | { status: 'too_large', byteLength: number, maxBytes: number }
+ *   | { status: 'non_regular' }
+ * >}
+ */
+export async function probeWorkingTreeFile(repoRoot, relPath, opts = {}) {
+  const { maxBytes = MAX_IMAGE_BLOB_BYTES, probeBytes = BINARY_PROBE_BYTES, signal } = opts ?? {};
+
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  if (!relPath || typeof relPath !== 'string') {
+    return { status: 'missing' };
+  }
+
+  const absPath = path.resolve(repoRoot, relPath);
+  let lstat;
+  try {
+    lstat = await fs.promises.lstat(absPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { status: 'missing' };
+    }
+    throw err;
+  }
+
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  if (!lstat.isFile()) {
+    return { status: 'non_regular' };
+  }
+  if (lstat.size > maxBytes) {
+    return { status: 'too_large', byteLength: lstat.size, maxBytes };
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fh;
+  try {
+    fh = await fs.promises.open(absPath, openFlags);
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'EISDIR') {
+      return { status: 'non_regular' };
+    }
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { status: 'missing' };
+    }
+    throw err;
+  }
+
+  try {
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    const st = await fh.stat();
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    if (!st.isFile()) {
+      return { status: 'non_regular' };
+    }
+    if (st.size > maxBytes) {
+      return { status: 'too_large', byteLength: st.size, maxBytes };
+    }
+
+    const readLen = Math.min(st.size, Math.max(0, Math.floor(probeBytes)));
+    if (readLen === 0) {
+      return { status: 'ok', probeBuffer: Buffer.alloc(0), byteLength: st.size };
+    }
+
+    const buf = Buffer.allocUnsafe(readLen);
+    const { bytesRead } = await fh.read(buf, 0, readLen, 0);
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    const probeBuffer = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
+    return { status: 'ok', probeBuffer, byteLength: st.size };
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
  * Reads the raw binary contents of either the `'old'` (at `baseSha`) or `'new'`
  * (at `headRef` or working tree when `includeUncommitted: true`) side of a file.
  *
@@ -2727,4 +2812,1675 @@ export async function readFileBlob(repoRoot, baseSha, headRef, filePath, opts = 
   }
 
   throw new Error(`Invalid blob side: ${String(side)}`);
+}
+
+function normalizeGitRelPath(relPath) {
+  return path.posix.normalize(relPath.replaceAll('\\', '/')).replace(/^\.\//, '');
+}
+
+async function batchLsTreeCommitted(repoRoot, commitSha, relPaths, { signal } = {}) {
+  const result = new Map();
+  if (!commitSha || commitSha === EMPTY_TREE_SHA || relPaths.length === 0) {
+    for (const relPath of relPaths) result.set(relPath, { status: 'missing' });
+    return result;
+  }
+  assertSafeRef(commitSha, 'commitSha');
+
+  const queryPaths = [];
+  const expectedByRelPath = new Map();
+  const seenQueryPaths = new Set();
+
+  for (const relPath of relPaths) {
+    if (relPath.endsWith('/') || relPath.endsWith('\\')) {
+      result.set(relPath, { status: 'non_regular' });
+      continue;
+    }
+    const expected = normalizeGitRelPath(relPath);
+    expectedByRelPath.set(relPath, expected);
+    if (!seenQueryPaths.has(relPath)) {
+      seenQueryPaths.add(relPath);
+      queryPaths.push(relPath);
+    }
+  }
+
+  const entriesByPath = new Map();
+  const dirPrefixes = new Set();
+
+  for (let i = 0; i < queryPaths.length; i += SNAPSHOT_PATHSPEC_CHUNK) {
+    if (signal?.aborted) throw makeAbortError(signal);
+    const chunk = queryPaths.slice(i, i + SNAPSHOT_PATHSPEC_CHUNK);
+    let stdout;
+    try {
+      ({ stdout } = await runGit(
+        repoRoot,
+        ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', commitSha, '--', ...chunk],
+        { signal },
+      ));
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err;
+      if (
+        err?.code === 128 &&
+        /not a valid object name|not a tree object/i.test(err.stderr || err.message)
+      ) {
+        for (const relPath of relPaths) {
+          if (!result.has(relPath)) result.set(relPath, { status: 'missing' });
+        }
+        return result;
+      }
+      throw err;
+    }
+    if (!stdout) continue;
+    for (const record of stdout.split('\0')) {
+      if (!record) continue;
+      const tabIdx = record.indexOf('\t');
+      if (tabIdx === -1) continue;
+      const meta = record.slice(0, tabIdx);
+      const entryPath = record.slice(tabIdx + 1);
+      let slashIdx = entryPath.indexOf('/');
+      while (slashIdx !== -1) {
+        dirPrefixes.add(entryPath.slice(0, slashIdx));
+        slashIdx = entryPath.indexOf('/', slashIdx + 1);
+      }
+      const match = LS_TREE_LONG_RE.exec(meta);
+      if (!match) {
+        entriesByPath.set(entryPath, { status: 'non_regular' });
+        continue;
+      }
+      const [, mode, type, blobSha, sizeStr] = match;
+      if (type !== 'blob') {
+        entriesByPath.set(entryPath, { status: 'non_regular' });
+        continue;
+      }
+      if (mode === '120000') {
+        entriesByPath.set(entryPath, {
+          status: 'symlink',
+          blobSha: blobSha.toLowerCase(),
+          mode,
+        });
+        continue;
+      }
+      if (mode !== '100644' && mode !== '100755') {
+        entriesByPath.set(entryPath, { status: 'non_regular' });
+        continue;
+      }
+      const size = Number(sizeStr);
+      if (!Number.isFinite(size) || size < 0) {
+        entriesByPath.set(entryPath, { status: 'non_regular' });
+        continue;
+      }
+      entriesByPath.set(entryPath, {
+        status: 'blob',
+        blobSha: blobSha.toLowerCase(),
+        size,
+        mode,
+      });
+    }
+  }
+
+  for (const [relPath, expected] of expectedByRelPath) {
+    const entry = entriesByPath.get(expected);
+    if (entry) {
+      result.set(relPath, entry);
+    } else if (dirPrefixes.has(expected)) {
+      result.set(relPath, { status: 'non_regular' });
+    } else {
+      result.set(relPath, { status: 'missing' });
+    }
+  }
+
+  return result;
+}
+
+async function batchCatFileBlobs(
+  repoRoot,
+  blobShas,
+  { maxBytes = MAX_TURN_BLOB_BYTES, timeoutMs = DEFAULT_TIMEOUT_MS, signal } = {},
+) {
+  const results = new Map();
+  const uniqueShas = [...new Set(blobShas.map((s) => s.toLowerCase()))].filter((s) =>
+    FULL_SHA_RE.test(s),
+  );
+  if (uniqueShas.length === 0) return results;
+
+  const MAX_STDERR_BYTES = 8192;
+
+  await acquireGitSlot(signal);
+  try {
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let onAbort = null;
+      const stderrChunks = [];
+      let stderrBytes = 0;
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = null;
+        }
+      };
+
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const child = spawn('git', ['cat-file', '--batch'], {
+        cwd: repoRoot,
+        env: GIT_ENV,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      child.on('error', (err) => {
+        if (signal?.aborted) {
+          fail(makeAbortError(signal));
+          return;
+        }
+        fail(err);
+      });
+      child.stdin.on('error', () => {});
+      child.stdout.on('error', () => {});
+
+      onAbort = signal
+        ? () => {
+            child.kill('SIGKILL');
+            fail(makeAbortError(signal));
+          }
+        : null;
+
+      if (signal) {
+        if (signal.aborted) {
+          child.kill('SIGKILL');
+          fail(makeAbortError(signal));
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        const err = new Error(`git cat-file --batch timed out after ${timeoutMs}ms`);
+        err.code = 'ETIMEDOUT';
+        fail(err);
+      }, timeoutMs);
+
+      // Binary state machine for `git cat-file --batch`
+      // State: 'header' | 'body' | 'trailing_nl'
+      let state = 'header';
+      let headerBuf = Buffer.alloc(0);
+      let currentOid = '';
+      let currentType = '';
+      let currentSize = 0;
+      let currentRemaining = 0;
+      let currentSkip = false;
+      let currentBody = null;
+      let currentOffset = 0;
+
+      const processChunk = (chunk) => {
+        let pos = 0;
+        while (pos < chunk.length) {
+          if (state === 'header') {
+            const nlIdx = chunk.indexOf(0x0a, pos);
+            if (nlIdx === -1) {
+              const part = chunk.subarray(pos);
+              headerBuf =
+                headerBuf.length === 0 ? Buffer.from(part) : Buffer.concat([headerBuf, part]);
+              pos = chunk.length;
+            } else {
+              const part = chunk.subarray(pos, nlIdx);
+              const lineBuf = headerBuf.length === 0 ? part : Buffer.concat([headerBuf, part]);
+              headerBuf = Buffer.alloc(0);
+              pos = nlIdx + 1;
+
+              const line = lineBuf.toString('utf8');
+              if (line.endsWith(' missing')) {
+                const missingSha = line.slice(0, -' missing'.length).trim().toLowerCase();
+                results.set(missingSha, { status: 'missing' });
+                continue;
+              }
+              const match = CAT_FILE_HEADER_RE.exec(line);
+              if (!match) {
+                child.kill('SIGKILL');
+                fail(new Error(`Unexpected git cat-file --batch header: ${line}`));
+                return;
+              }
+              currentOid = match[1].toLowerCase();
+              currentType = match[2];
+              currentSize = Number(match[3]);
+              currentRemaining = currentSize;
+              currentOffset = 0;
+              if (currentType !== 'blob' || currentSize > maxBytes) {
+                currentSkip = true;
+                currentBody = null;
+              } else {
+                currentSkip = false;
+                currentBody = Buffer.allocUnsafe(currentSize);
+              }
+              state = currentSize > 0 ? 'body' : 'trailing_nl';
+            }
+          } else if (state === 'body') {
+            const take = Math.min(currentRemaining, chunk.length - pos);
+            if (!currentSkip && currentBody) {
+              chunk.copy(currentBody, currentOffset, pos, pos + take);
+              currentOffset += take;
+            }
+            pos += take;
+            currentRemaining -= take;
+            if (currentRemaining === 0) {
+              state = 'trailing_nl';
+            }
+          } else if (state === 'trailing_nl') {
+            // Consume the single '\n' delimiter after object content
+            pos += 1;
+            if (currentType !== 'blob') {
+              results.set(currentOid, { status: 'non_regular' });
+            } else if (currentSkip) {
+              results.set(currentOid, { status: 'too_large', byteLength: currentSize, maxBytes });
+            } else {
+              results.set(currentOid, {
+                status: 'ok',
+                buffer: currentBody,
+                byteLength: currentSize,
+              });
+            }
+            currentBody = null;
+            state = 'header';
+          }
+        }
+      };
+
+      child.stdout.on('data', (chunk) => {
+        if (settled) return;
+        processChunk(chunk);
+      });
+
+      child.stderr.on('data', (chunk) => {
+        if (stderrBytes >= MAX_STDERR_BYTES) return;
+        const remaining = MAX_STDERR_BYTES - stderrBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        stderrChunks.push(slice);
+        stderrBytes += slice.length;
+      });
+
+      child.on('close', (code, exitSignal) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (code !== 0 || exitSignal) {
+          const stderrStr = Buffer.concat(stderrChunks).toString('utf8');
+          const detail = stderrStr.trim() || 'git cat-file --batch failed';
+          const wrapped = new Error(
+            `git cat-file --batch failed (code ${code ?? exitSignal ?? 'UNKNOWN'}): ${detail}`,
+          );
+          wrapped.code = code ?? exitSignal ?? null;
+          wrapped.stderr = stderrStr;
+          reject(wrapped);
+          return;
+        }
+        resolve();
+      });
+
+      child.stdin.end(`${uniqueShas.join('\n')}\n`);
+    });
+  } finally {
+    releaseGitSlot();
+  }
+
+  return results;
+}
+
+function parseBatchCommitNumstatZ(stdout) {
+  const stats = new Map();
+  if (!stdout) return stats;
+  for (const record of stdout.split('\0')) {
+    if (!record) continue;
+    const firstTab = record.indexOf('\t');
+    if (firstTab === -1) continue;
+    const secondTab = record.indexOf('\t', firstTab + 1);
+    if (secondTab === -1) continue;
+    const addStr = record.slice(0, firstTab);
+    const delStr = record.slice(firstTab + 1, secondTab);
+    const relPath = record.slice(secondTab + 1);
+    if (!relPath) continue;
+    if (addStr === '-' || delStr === '-') {
+      stats.set(relPath, { additions: 0, deletions: 0, isBinary: true });
+    } else {
+      const additions = Number.parseInt(addStr, 10);
+      const deletions = Number.parseInt(delStr, 10);
+      stats.set(relPath, {
+        additions: Number.isFinite(additions) ? additions : 0,
+        deletions: Number.isFinite(deletions) ? deletions : 0,
+        isBinary: false,
+      });
+    }
+  }
+  return stats;
+}
+
+function parseBatchNoIndexNumstatZ(stdout) {
+  const stats = new Map();
+  if (!stdout) return stats;
+  const tokens = stdout.split('\0');
+  let i = 0;
+  while (i < tokens.length) {
+    const token = tokens[i++];
+    if (!token) continue;
+    const firstTab = token.indexOf('\t');
+    if (firstTab === -1) continue;
+    const secondTab = token.indexOf('\t', firstTab + 1);
+    if (secondTab === -1) continue;
+    const addStr = token.slice(0, firstTab);
+    const delStr = token.slice(firstTab + 1, secondTab);
+    const rest = token.slice(secondTab + 1);
+    let pathToken = rest;
+    if (rest.length === 0) {
+      const oldPath = tokens[i++] ?? '';
+      const newPath = tokens[i++] ?? '';
+      pathToken = newPath && newPath !== '/dev/null' ? newPath : oldPath;
+    }
+    const idxMatch = /^(?:old|new)\/(\d+)$/.exec(pathToken);
+    if (!idxMatch) continue;
+    const idx = Number.parseInt(idxMatch[1], 10);
+    if (!Number.isFinite(idx)) continue;
+    if (addStr === '-' || delStr === '-') {
+      stats.set(idx, { additions: 0, deletions: 0, isBinary: true });
+    } else {
+      const additions = Number.parseInt(addStr, 10);
+      const deletions = Number.parseInt(delStr, 10);
+      stats.set(idx, {
+        additions: Number.isFinite(additions) ? additions : 0,
+        deletions: Number.isFinite(deletions) ? deletions : 0,
+        isBinary: false,
+      });
+    }
+  }
+  return stats;
+}
+
+function snapshotSideCacheId(state, filePath) {
+  if (!state) return 'LIVE';
+  const overlays = state.overlays;
+  if (overlays && Object.hasOwn(overlays, filePath)) {
+    return `overlay:${overlayIdentity(overlays[filePath])}`;
+  }
+  return `git:${state.headSha ?? EMPTY_TREE_SHA}`;
+}
+
+function wtResultToSide(wt) {
+  if (wt.status === 'ok') return { kind: 'buffer', buffer: wt.buffer };
+  if (wt.status === 'missing') return { kind: 'missing' };
+  if (wt.status === 'too_large') return { kind: 'oversized', size: wt.byteLength };
+  return { kind: 'non_regular' };
+}
+
+function liveSideCacheId(side) {
+  if (side.kind === 'buffer') return `live:${computeGitBlobSha(side.buffer)}`;
+  if (side.kind === 'missing') return 'live:missing';
+  if (side.kind === 'oversized') return `live:oversized:${side.size}`;
+  return `live:${side.kind}`;
+}
+
+async function resolveSnapshotSide(repoRoot, turnStore, state, filePath, maxBytes, signal) {
+  if (state === null) {
+    const wt = await readWorkingTreeBlob(repoRoot, filePath, maxBytes);
+    return wtResultToSide(wt);
+  }
+
+  const overlays = state.overlays;
+  if (overlays && Object.hasOwn(overlays, filePath)) {
+    const entry = overlays[filePath];
+    if (!entry || entry.kind === 'deleted') {
+      return { kind: 'missing' };
+    }
+    if (entry.kind === 'oversized') {
+      return { kind: 'oversized', size: entry.size ?? maxBytes + 1 };
+    }
+    if (entry.kind === 'symlink') {
+      return { kind: 'symlink', target: entry.target ?? '' };
+    }
+    if (entry.kind === 'live') {
+      const wt = await readWorkingTreeBlob(repoRoot, filePath, maxBytes);
+      return wtResultToSide(wt);
+    }
+    if (entry.kind === 'blob') {
+      if (!turnStore || typeof entry.sha256 !== 'string') {
+        return { kind: 'expired' };
+      }
+      const buffer = await turnStore.readBlobBufferAsync(entry.sha256);
+      if (!buffer) {
+        return { kind: 'expired' };
+      }
+      if (buffer.byteLength > maxBytes) {
+        return { kind: 'oversized', size: buffer.byteLength };
+      }
+      return { kind: 'buffer', buffer };
+    }
+    return { kind: 'missing' };
+  }
+
+  if (!state.headSha) {
+    return { kind: 'missing' };
+  }
+
+  const resolvedCommit = await resolveCommitOrNull(repoRoot, state.headSha, { signal });
+  if (!resolvedCommit) {
+    return { kind: 'expired' };
+  }
+
+  const committed = await readCommittedBlob(repoRoot, resolvedCommit, filePath, maxBytes, signal);
+  if (committed.status === 'ok') return { kind: 'buffer', buffer: committed.buffer };
+  if (committed.status === 'missing') return { kind: 'missing' };
+  if (committed.status === 'too_large') return { kind: 'oversized', size: committed.byteLength };
+  return { kind: 'non_regular' };
+}
+
+/**
+ * Batch-resolves snapshot sides across working-tree reads, async overlay blob reads,
+ * chunked `ls-tree -r -l -z`, and a single `git cat-file --batch` call.
+ *
+ * Each request: `{ id, state, filePath, preResolved?, treeEntry?, knownCommitValid? }`
+ */
+async function resolveStateSidesBatch(
+  repoRoot,
+  turnStore,
+  requests,
+  { maxBytes = MAX_TURN_BLOB_BYTES, signal } = {},
+) {
+  const resolved = new Map();
+  if (requests.length === 0) return resolved;
+
+  const wtQueue = [];
+  const blobOverlayQueue = [];
+  const needLsTreeByCommit = new Map();
+  const pendingCatFile = []; // { id, blobSha }
+  const commitsToValidate = new Set();
+
+  for (const req of requests) {
+    if (req.preResolved) {
+      resolved.set(req.id, req.preResolved);
+      continue;
+    }
+    const { id, state, filePath } = req;
+    if (state === null) {
+      wtQueue.push(req);
+      continue;
+    }
+
+    const overlays = state.overlays;
+    if (overlays && Object.hasOwn(overlays, filePath)) {
+      const entry = overlays[filePath];
+      if (!entry || entry.kind === 'deleted') {
+        resolved.set(id, { kind: 'missing' });
+      } else if (entry.kind === 'oversized') {
+        resolved.set(id, { kind: 'oversized', size: entry.size ?? maxBytes + 1 });
+      } else if (entry.kind === 'symlink') {
+        resolved.set(id, { kind: 'symlink', target: entry.target ?? '' });
+      } else if (entry.kind === 'live') {
+        wtQueue.push(req);
+      } else if (entry.kind === 'blob') {
+        if (!turnStore || typeof entry.sha256 !== 'string') {
+          resolved.set(id, { kind: 'expired' });
+        } else {
+          blobOverlayQueue.push({ id, sha256: entry.sha256 });
+        }
+      } else {
+        resolved.set(id, { kind: 'missing' });
+      }
+      continue;
+    }
+
+    if (!state.headSha) {
+      resolved.set(id, { kind: 'missing' });
+      continue;
+    }
+
+    if (req.knownCommitValid === false) {
+      resolved.set(id, { kind: 'expired' });
+      continue;
+    }
+
+    if (req.treeEntry) {
+      const te = req.treeEntry;
+      if (te.kind === 'missing') {
+        resolved.set(id, { kind: 'missing' });
+      } else if (te.kind === 'symlink') {
+        resolved.set(id, { kind: 'symlink', target: '' });
+      } else if (te.kind === 'git' && typeof te.gitBlobSha === 'string') {
+        if (typeof te.size === 'number' && te.size > maxBytes) {
+          resolved.set(id, { kind: 'oversized', size: te.size });
+        } else {
+          pendingCatFile.push({ id, blobSha: te.gitBlobSha.toLowerCase() });
+        }
+      } else {
+        resolved.set(id, { kind: 'non_regular' });
+      }
+      continue;
+    }
+
+    if (req.knownCommitValid !== true) {
+      commitsToValidate.add(state.headSha);
+    }
+    let list = needLsTreeByCommit.get(state.headSha);
+    if (!list) {
+      list = [];
+      needLsTreeByCommit.set(state.headSha, list);
+    }
+    list.push(req);
+  }
+
+  // Validate distinct commits once (if not already validated)
+  const validCommitByRef = new Map();
+  if (commitsToValidate.size > 0) {
+    await Promise.all(
+      [...commitsToValidate].map(async (ref) => {
+        const sha = await resolveCommitOrNull(repoRoot, ref, { signal });
+        validCommitByRef.set(ref, sha);
+      }),
+    );
+  }
+
+  // Run working-tree reads, overlay blob reads, and batched ls-tree lookups in parallel
+  const lsTreeTasks = [];
+  for (const [commitRef, reqList] of needLsTreeByCommit) {
+    const resolvedSha = commitsToValidate.has(commitRef)
+      ? validCommitByRef.get(commitRef)
+      : commitRef;
+    if (!resolvedSha) {
+      for (const req of reqList) resolved.set(req.id, { kind: 'expired' });
+      continue;
+    }
+    lsTreeTasks.push({ resolvedSha, reqList });
+  }
+
+  await Promise.all([
+    mapWithConcurrency(wtQueue, MAX_CONCURRENT_GIT, async (req) => {
+      if (signal?.aborted) throw makeAbortError(signal);
+      const wt = await readWorkingTreeBlob(repoRoot, req.filePath, maxBytes);
+      resolved.set(req.id, wtResultToSide(wt));
+    }),
+    mapWithConcurrency(blobOverlayQueue, MAX_CONCURRENT_GIT, async (item) => {
+      if (signal?.aborted) throw makeAbortError(signal);
+      const buffer = await turnStore.readBlobBufferAsync(item.sha256);
+      if (!buffer) {
+        resolved.set(item.id, { kind: 'expired' });
+      } else if (buffer.byteLength > maxBytes) {
+        resolved.set(item.id, { kind: 'oversized', size: buffer.byteLength });
+      } else {
+        resolved.set(item.id, { kind: 'buffer', buffer });
+      }
+    }),
+    ...lsTreeTasks.map(async ({ resolvedSha, reqList }) => {
+      const paths = reqList.map((r) => r.filePath);
+      const lsMap = await batchLsTreeCommitted(repoRoot, resolvedSha, paths, { signal });
+      for (const req of reqList) {
+        const entry = lsMap.get(req.filePath) ?? { status: 'missing' };
+        if (entry.status === 'missing') {
+          resolved.set(req.id, { kind: 'missing' });
+        } else if (entry.status === 'symlink') {
+          resolved.set(req.id, { kind: 'symlink', target: '' });
+        } else if (entry.status === 'non_regular') {
+          resolved.set(req.id, { kind: 'non_regular' });
+        } else if (entry.size > maxBytes) {
+          resolved.set(req.id, { kind: 'oversized', size: entry.size });
+        } else {
+          pendingCatFile.push({ id: req.id, blobSha: entry.blobSha });
+        }
+      }
+    }),
+  ]);
+
+  if (pendingCatFile.length > 0) {
+    const shas = pendingCatFile.map((p) => p.blobSha);
+    const blobs = await batchCatFileBlobs(repoRoot, shas, { maxBytes, signal });
+    for (const { id, blobSha } of pendingCatFile) {
+      const blob = blobs.get(blobSha);
+      if (!blob || blob.status === 'missing') {
+        resolved.set(id, { kind: 'missing' });
+      } else if (blob.status === 'too_large') {
+        resolved.set(id, { kind: 'oversized', size: blob.byteLength });
+      } else if (blob.status === 'ok') {
+        resolved.set(id, { kind: 'buffer', buffer: blob.buffer });
+      } else {
+        resolved.set(id, { kind: 'non_regular' });
+      }
+    }
+  }
+
+  return resolved;
+}
+
+async function runNoIndexSnapshotDiff(
+  repoRoot,
+  beforeSide,
+  afterSide,
+  diffArgs,
+  { maxBuffer, signal } = {},
+) {
+  if (signal?.aborted) throw makeAbortError(signal);
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agy-snap-diff-'));
+  try {
+    const oldArg = beforeSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'old');
+    const newArg = afterSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'new');
+    const writes = [];
+    if (beforeSide.kind === 'buffer') writes.push(fs.promises.writeFile(oldArg, beforeSide.buffer));
+    if (afterSide.kind === 'buffer') writes.push(fs.promises.writeFile(newArg, afterSide.buffer));
+    if (writes.length > 0) await Promise.all(writes);
+
+    const gitOpts = maxBuffer !== undefined ? { maxBuffer, signal } : { signal };
+    try {
+      const res = await runGit(
+        repoRoot,
+        [
+          '-c',
+          'core.quotepath=false',
+          'diff',
+          '--no-index',
+          '--no-ext-diff',
+          '--no-renames',
+          ...diffArgs,
+          '--',
+          oldArg,
+          newArg,
+        ],
+        gitOpts,
+      );
+      return { stdout: res.stdout, truncated: false };
+    } catch (err) {
+      if (err && err.code === 1 && typeof err.stdout === 'string') {
+        return { stdout: err.stdout, truncated: false };
+      }
+      if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && maxBuffer !== undefined) {
+        return { stdout: err.stdout || '', truncated: true };
+      }
+      throw err;
+    }
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function runNoIndexSnapshotNumstatBatch(pairs, { signal } = {}) {
+  const statsByKey = new Map();
+  if (pairs.length === 0) return statsByKey;
+  if (signal?.aborted) throw makeAbortError(signal);
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agy-snap-diff-'));
+  try {
+    const oldDir = path.join(tmpDir, 'old');
+    const newDir = path.join(tmpDir, 'new');
+    await Promise.all([fs.promises.mkdir(oldDir), fs.promises.mkdir(newDir)]);
+
+    await mapWithConcurrency(pairs, MAX_CONCURRENT_GIT, async (pair, idx) => {
+      if (signal?.aborted) throw makeAbortError(signal);
+      const writes = [];
+      if (pair.beforeSide.kind === 'buffer') {
+        writes.push(fs.promises.writeFile(path.join(oldDir, String(idx)), pair.beforeSide.buffer));
+      }
+      if (pair.afterSide.kind === 'buffer') {
+        writes.push(fs.promises.writeFile(path.join(newDir, String(idx)), pair.afterSide.buffer));
+      }
+      if (writes.length > 0) await Promise.all(writes);
+    });
+
+    let stdout = '';
+    try {
+      const res = await runGit(
+        tmpDir,
+        [
+          '-c',
+          'core.quotepath=false',
+          'diff',
+          '--no-index',
+          '--no-ext-diff',
+          '--no-renames',
+          '--numstat',
+          '-z',
+          '--',
+          'old',
+          'new',
+        ],
+        { signal },
+      );
+      stdout = res.stdout;
+    } catch (err) {
+      if (err && err.code === 1 && typeof err.stdout === 'string') {
+        stdout = err.stdout;
+      } else {
+        throw err;
+      }
+    }
+
+    const parsedByIdx = parseBatchNoIndexNumstatZ(stdout);
+    for (let idx = 0; idx < pairs.length; idx += 1) {
+      const hit = parsedByIdx.get(idx);
+      if (hit) {
+        statsByKey.set(pairs[idx].key, hit);
+      }
+    }
+    return statsByKey;
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function runNoIndexSnapshotPatchBatch(pairs, { maxPatchBytes, signal } = {}) {
+  const resultsByKey = new Map();
+  if (pairs.length === 0) return resultsByKey;
+  if (signal?.aborted) throw makeAbortError(signal);
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agy-snap-diff-'));
+  try {
+    const oldDir = path.join(tmpDir, 'old');
+    const newDir = path.join(tmpDir, 'new');
+    await Promise.all([fs.promises.mkdir(oldDir), fs.promises.mkdir(newDir)]);
+
+    const itemByHeader = new Map();
+    await mapWithConcurrency(pairs, MAX_CONCURRENT_GIT, async (pair, idx) => {
+      if (signal?.aborted) throw makeAbortError(signal);
+      const writes = [];
+      if (pair.beforeSide.kind === 'buffer') {
+        writes.push(fs.promises.writeFile(path.join(oldDir, String(idx)), pair.beforeSide.buffer));
+      }
+      if (pair.afterSide.kind === 'buffer') {
+        writes.push(fs.promises.writeFile(path.join(newDir, String(idx)), pair.afterSide.buffer));
+      }
+      if (writes.length > 0) await Promise.all(writes);
+
+      const batchItem = { key: pair.key, filePath: pair.filePath };
+      itemByHeader.set(`diff --git a/old/${idx} b/new/${idx}`, [batchItem]);
+      itemByHeader.set(`diff --git a/new/${idx} b/new/${idx}`, [batchItem]);
+      itemByHeader.set(`diff --git a/old/${idx} b/old/${idx}`, [batchItem]);
+    });
+
+    const matched = await runGitDiffBatch(
+      tmpDir,
+      [
+        '-c',
+        'core.quotepath=false',
+        'diff',
+        '--no-index',
+        '--no-ext-diff',
+        '--no-renames',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
+        '--',
+        'old',
+        'new',
+      ],
+      {
+        itemByHeader,
+        maxPatchBytes,
+        signal,
+        allowExitCode1: true,
+        transformPatch: (rawPatch, item) => normalizeNoIndexPatchHeader(rawPatch, item.filePath),
+      },
+    );
+
+    for (const pair of pairs) {
+      const hit = matched.get(pair.key);
+      resultsByKey.set(
+        pair.key,
+        hit ?? { path: pair.filePath, patch: '', isBinary: false, truncated: false },
+      );
+    }
+    return resultsByKey;
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Reconciles two `StateSnapshot` objects (or live working tree when `afterState === null`)
+ * and returns `DiffFileSummary[]` with optional lazy/cached batched numstats.
+ *
+ * @param {string} repoRoot
+ * @param {string} dataDir
+ * @param {{ headSha: string | null, overlays?: Record<string, any> }} beforeState
+ * @param {{ headSha: string | null, overlays?: Record<string, any> } | null} afterState
+ * @param {{ includeNumstat?: boolean, signal?: AbortSignal }} [opts]
+ * @returns {Promise<{ files: Array<any>, totalAdditions: number, totalDeletions: number, expiredHead: boolean }>}
+ */
+export async function getSnapshotDiffSummary(
+  repoRoot,
+  dataDir,
+  beforeState,
+  afterState,
+  opts = {},
+) {
+  const includeNumstat = opts.includeNumstat !== false;
+  const signal = opts.signal;
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  const isLiveRightSide = afterState === null;
+  const knownValidCommits = new Set();
+  const effectiveAfterState = isLiveRightSide
+    ? (
+        await captureRepoState(repoRoot, null, {
+          writeBlobs: false,
+          includeBranch: false,
+          signal,
+        })
+      ).state
+    : afterState;
+  if (isLiveRightSide && effectiveAfterState?.headSha) {
+    knownValidCommits.add(effectiveAfterState.headSha);
+  }
+
+  const {
+    files: reconciled,
+    expiredHead,
+    sideMeta,
+  } = await reconcileSnapshotDiff(repoRoot, beforeState, effectiveAfterState, {
+    includeSideMeta: true,
+    knownValidCommits,
+    signal,
+  });
+
+  const turnStore =
+    typeof dataDir === 'string' && dataDir.length > 0 ? createTurnStore(dataDir) : null;
+  const stats = new Array(reconciled.length);
+
+  if (includeNumstat && reconciled.length > 0) {
+    const committedItems = [];
+    const noIndexItems = [];
+
+    for (let idx = 0; idx < reconciled.length; idx += 1) {
+      const file = reconciled[idx];
+      if (file.oversized) {
+        stats[idx] = { additions: 0, deletions: 0, isBinary: Boolean(file.isBinary) };
+        continue;
+      }
+
+      const meta = sideMeta?.get(file.path);
+      const beforeId = meta?.beforeId ?? snapshotSideCacheId(beforeState, file.path);
+      const afterId = meta?.afterId ?? snapshotSideCacheId(effectiveAfterState, file.path);
+      const cacheKey = `${repoRoot}\0${beforeId}\0${afterId}\0${file.path}`;
+
+      if (!expiredHead) {
+        const cached = lruGet(snapshotNumstatCache, cacheKey);
+        if (cached !== undefined) {
+          stats[idx] = { ...cached };
+          continue;
+        }
+      }
+
+      const beforeInOverlay = Boolean(
+        beforeState?.overlays && Object.hasOwn(beforeState.overlays, file.path),
+      );
+      const afterInOverlay = Boolean(
+        effectiveAfterState?.overlays && Object.hasOwn(effectiveAfterState.overlays, file.path),
+      );
+
+      if (!beforeInOverlay && !afterInOverlay && !expiredHead) {
+        committedItems.push({ idx, file, cacheKey });
+      } else if (!file.isBinary) {
+        noIndexItems.push({ idx, file, cacheKey, meta });
+      } else {
+        const binStat = { additions: 0, deletions: 0, isBinary: true };
+        stats[idx] = binStat;
+        if (!expiredHead && !signal?.aborted) {
+          lruSet(snapshotNumstatCache, cacheKey, { ...binStat }, MAX_PATCH_CACHE);
+        }
+      }
+    }
+
+    const computeCommittedStats = async () => {
+      if (committedItems.length === 0) return;
+      const beforeTree = beforeState?.headSha ?? EMPTY_TREE_SHA;
+      const afterTree = effectiveAfterState?.headSha ?? EMPTY_TREE_SHA;
+
+      if (beforeTree === afterTree) {
+        for (const item of committedItems) {
+          const stat = { additions: 0, deletions: 0, isBinary: Boolean(item.file.isBinary) };
+          stats[item.idx] = stat;
+          if (!expiredHead && !signal?.aborted) {
+            lruSet(snapshotNumstatCache, item.cacheKey, { ...stat }, MAX_PATCH_CACHE);
+          }
+        }
+        return;
+      }
+
+      for (let i = 0; i < committedItems.length; i += SNAPSHOT_PATHSPEC_CHUNK) {
+        if (signal?.aborted) throw makeAbortError(signal);
+        const chunk = committedItems.slice(i, i + SNAPSHOT_PATHSPEC_CHUNK);
+        const chunkPaths = chunk.map((c) => c.file.path);
+        let parsedMap = null;
+        let failed = false;
+        try {
+          const { stdout } = await runGit(
+            repoRoot,
+            [
+              '--literal-pathspecs',
+              '-c',
+              'core.quotepath=false',
+              'diff',
+              '--no-ext-diff',
+              '--no-renames',
+              '--numstat',
+              '-z',
+              beforeTree,
+              afterTree,
+              '--',
+              ...chunkPaths,
+            ],
+            { signal },
+          );
+          parsedMap = parseBatchCommitNumstatZ(stdout);
+        } catch (err) {
+          if (isAbortError(err, signal)) throw err;
+          failed = true;
+        }
+        for (const item of chunk) {
+          const stat = parsedMap?.get(item.file.path) ?? {
+            additions: 0,
+            deletions: 0,
+            isBinary: Boolean(item.file.isBinary),
+          };
+          stats[item.idx] = stat;
+          if (!failed && !expiredHead && !signal?.aborted) {
+            lruSet(snapshotNumstatCache, item.cacheKey, { ...stat }, MAX_PATCH_CACHE);
+          }
+        }
+      }
+    };
+
+    const computeNoIndexStats = async () => {
+      if (noIndexItems.length === 0) return;
+      const sideRequests = [];
+      for (const item of noIndexItems) {
+        sideRequests.push({
+          id: `b:${item.idx}`,
+          state: beforeState,
+          filePath: item.file.path,
+          treeEntry: item.meta?.beforeEntry,
+          knownCommitValid: !expiredHead,
+        });
+        sideRequests.push({
+          id: `a:${item.idx}`,
+          state: effectiveAfterState,
+          filePath: item.file.path,
+          treeEntry: item.meta?.afterEntry,
+          knownCommitValid: !expiredHead,
+        });
+      }
+
+      const resolvedSides = await resolveStateSidesBatch(repoRoot, turnStore, sideRequests, {
+        maxBytes: MAX_TURN_BLOB_BYTES,
+        signal,
+      });
+
+      const diffPairs = [];
+      for (const item of noIndexItems) {
+        const beforeSide = resolvedSides.get(`b:${item.idx}`) ?? { kind: 'missing' };
+        const afterSide = resolvedSides.get(`a:${item.idx}`) ?? { kind: 'missing' };
+        if (
+          (beforeSide.kind === 'buffer' || beforeSide.kind === 'missing') &&
+          (afterSide.kind === 'buffer' || afterSide.kind === 'missing') &&
+          !(beforeSide.kind === 'missing' && afterSide.kind === 'missing')
+        ) {
+          diffPairs.push({
+            key: item.idx,
+            filePath: item.file.path,
+            beforeSide,
+            afterSide,
+          });
+        }
+      }
+
+      const batchStats = await runNoIndexSnapshotNumstatBatch(diffPairs, { signal });
+      for (const item of noIndexItems) {
+        const stat = batchStats.get(item.idx) ?? {
+          additions: 0,
+          deletions: 0,
+          isBinary: Boolean(item.file.isBinary),
+        };
+        stats[item.idx] = stat;
+        if (!expiredHead && !signal?.aborted) {
+          lruSet(snapshotNumstatCache, item.cacheKey, { ...stat }, MAX_PATCH_CACHE);
+        }
+      }
+    };
+
+    await Promise.all([computeCommittedStats(), computeNoIndexStats()]);
+  }
+
+  const files = new Array(reconciled.length);
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+
+  for (let i = 0; i < reconciled.length; i += 1) {
+    const file = reconciled[i];
+    const stat = includeNumstat
+      ? (stats[i] ?? { additions: 0, deletions: 0, isBinary: Boolean(file.isBinary) })
+      : { additions: 0, deletions: 0, isBinary: file.isBinary };
+    files[i] = {
+      path: file.path,
+      status: file.status,
+      additions: stat.additions,
+      deletions: stat.deletions,
+      isBinary: stat.isBinary,
+      isImage: file.isImage,
+      ...(file.oversized ? { oversized: true } : {}),
+      contentHash: file.contentHash,
+      hasUncommitted: isLiveRightSide ? Boolean(effectiveAfterState.overlays?.[file.path]) : false,
+    };
+    totalAdditions += stat.additions;
+    totalDeletions += stat.deletions;
+  }
+
+  return { files, totalAdditions, totalDeletions, expiredHead };
+}
+
+/**
+ * Generates a unified diff patch for `filePath` between two `StateSnapshot` objects
+ * (or against the live working tree when `afterState === null`, using content-keyed caching).
+ *
+ * @param {string} repoRoot
+ * @param {string} dataDir
+ * @param {{ headSha: string | null, overlays?: Record<string, any> }} beforeState
+ * @param {{ headSha: string | null, overlays?: Record<string, any> } | null} afterState
+ * @param {string} filePath
+ * @param {{ maxPatchBytes?: number, signal?: AbortSignal }} [opts]
+ * @returns {Promise<{ path: string, patch: string, isBinary: boolean, truncated: boolean, notice?: 'oversized' | 'expired' }>}
+ */
+export async function getSnapshotFilePatch(
+  repoRoot,
+  dataDir,
+  beforeState,
+  afterState,
+  filePath,
+  opts = {},
+) {
+  if (typeof filePath !== 'string' || filePath.length === 0 || filePath.includes('\0')) {
+    throw new Error('Invalid filePath');
+  }
+
+  const maxPatchBytes = opts.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
+  const maxBuffer = Math.max(DEFAULT_MAX_BUFFER, maxPatchBytes * 2);
+  const signal = opts.signal;
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+
+  const beforeInOverlay = Boolean(
+    beforeState?.overlays && Object.hasOwn(beforeState.overlays, filePath),
+  );
+  const afterInOverlay = Boolean(
+    afterState?.overlays && Object.hasOwn(afterState.overlays, filePath),
+  );
+  const beforeIsLive = beforeInOverlay && beforeState.overlays[filePath]?.kind === 'live';
+  const afterIsLive =
+    afterState === null || (afterInOverlay && afterState.overlays[filePath]?.kind === 'live');
+
+  let preResolvedBefore = null;
+  let preResolvedAfter = null;
+  let beforeId;
+  let afterId;
+
+  if (beforeIsLive) {
+    const wt = await readWorkingTreeBlob(repoRoot, filePath, MAX_TURN_BLOB_BYTES);
+    preResolvedBefore = wtResultToSide(wt);
+    beforeId = liveSideCacheId(preResolvedBefore);
+  } else {
+    beforeId = snapshotSideCacheId(beforeState, filePath);
+  }
+
+  if (afterIsLive) {
+    const wt = await readWorkingTreeBlob(repoRoot, filePath, MAX_TURN_BLOB_BYTES);
+    preResolvedAfter = wtResultToSide(wt);
+    afterId = liveSideCacheId(preResolvedAfter);
+  } else {
+    afterId = snapshotSideCacheId(afterState, filePath);
+  }
+
+  const cacheKey = `${repoRoot}\0${beforeId}\0${afterId}\0${filePath}\0${maxPatchBytes}`;
+  const cached = lruGet(snapshotPatchCache, cacheKey);
+  if (cached !== undefined) {
+    return { ...cached };
+  }
+
+  // Commit-to-commit fast path (neither side is an overlay, and afterState is not live)
+  if (afterState !== null && !beforeInOverlay && !afterInOverlay) {
+    const beforeHead = beforeState?.headSha ?? null;
+    const afterHead = afterState?.headSha ?? null;
+
+    if (beforeHead !== null) {
+      const validBefore = await resolveCommitOrNull(repoRoot, beforeHead, { signal });
+      if (!validBefore) {
+        return { path: filePath, patch: '', isBinary: false, truncated: true, notice: 'expired' };
+      }
+    }
+    if (afterHead !== null && afterHead !== beforeHead) {
+      const validAfter = await resolveCommitOrNull(repoRoot, afterHead, { signal });
+      if (!validAfter) {
+        return { path: filePath, patch: '', isBinary: false, truncated: true, notice: 'expired' };
+      }
+    }
+
+    const beforeTree = beforeHead ?? EMPTY_TREE_SHA;
+    const afterTree = afterHead ?? EMPTY_TREE_SHA;
+    if (beforeTree === afterTree) {
+      const result = { path: filePath, patch: '', isBinary: false, truncated: false };
+      if (!signal?.aborted) {
+        lruSet(snapshotPatchCache, cacheKey, { ...result }, MAX_PATCH_CACHE);
+      }
+      return result;
+    }
+
+    let rawPatch = '';
+    let bufferOverflowTruncated = false;
+    try {
+      const res = await runGit(
+        repoRoot,
+        [
+          '--literal-pathspecs',
+          '-c',
+          'core.quotepath=false',
+          'diff',
+          '--no-ext-diff',
+          '--no-renames',
+          beforeTree,
+          afterTree,
+          '--',
+          filePath,
+        ],
+        { maxBuffer, signal },
+      );
+      rawPatch = res.stdout;
+    } catch (err) {
+      if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+        rawPatch = err.stdout || '';
+        bufferOverflowTruncated = true;
+      } else {
+        throw err;
+      }
+    }
+
+    const isBinary = detectBinaryPatch(rawPatch);
+    const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+    const result = {
+      path: filePath,
+      patch: truncatedResult.text,
+      isBinary,
+      truncated: bufferOverflowTruncated || truncatedResult.truncated,
+    };
+    if (!signal?.aborted) {
+      lruSet(snapshotPatchCache, cacheKey, { ...result }, MAX_PATCH_CACHE);
+    }
+    return result;
+  }
+
+  const turnStore =
+    typeof dataDir === 'string' && dataDir.length > 0 ? createTurnStore(dataDir) : null;
+  const [beforeSide, afterSide] = await Promise.all([
+    preResolvedBefore
+      ? Promise.resolve(preResolvedBefore)
+      : resolveSnapshotSide(
+          repoRoot,
+          turnStore,
+          beforeState,
+          filePath,
+          MAX_TURN_BLOB_BYTES,
+          signal,
+        ),
+    preResolvedAfter
+      ? Promise.resolve(preResolvedAfter)
+      : resolveSnapshotSide(repoRoot, turnStore, afterState, filePath, MAX_TURN_BLOB_BYTES, signal),
+  ]);
+
+  if (beforeSide.kind === 'expired' || afterSide.kind === 'expired') {
+    return { path: filePath, patch: '', isBinary: false, truncated: true, notice: 'expired' };
+  }
+  if (beforeSide.kind === 'oversized' || afterSide.kind === 'oversized') {
+    return { path: filePath, patch: '', isBinary: false, truncated: true, notice: 'oversized' };
+  }
+  if (beforeSide.kind === 'missing' && afterSide.kind === 'missing') {
+    const result = { path: filePath, patch: '', isBinary: false, truncated: false };
+    if (!signal?.aborted) {
+      lruSet(snapshotPatchCache, cacheKey, { ...result }, MAX_PATCH_CACHE);
+    }
+    return result;
+  }
+  if (
+    beforeSide.kind === 'symlink' ||
+    afterSide.kind === 'symlink' ||
+    beforeSide.kind === 'non_regular' ||
+    afterSide.kind === 'non_regular'
+  ) {
+    const result = { path: filePath, patch: '', isBinary: false, truncated: false };
+    if (!signal?.aborted) {
+      lruSet(snapshotPatchCache, cacheKey, { ...result }, MAX_PATCH_CACHE);
+    }
+    return result;
+  }
+
+  const { stdout: rawPatchRaw, truncated: bufferOverflowTruncated } = await runNoIndexSnapshotDiff(
+    repoRoot,
+    beforeSide,
+    afterSide,
+    [],
+    { maxBuffer, signal },
+  );
+  const rawPatch = normalizeNoIndexPatchHeader(rawPatchRaw, filePath);
+  const isBinary = detectBinaryPatch(rawPatch);
+  const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+  const result = {
+    path: filePath,
+    patch: truncatedResult.text,
+    isBinary,
+    truncated: bufferOverflowTruncated || truncatedResult.truncated,
+  };
+  if (!signal?.aborted) {
+    lruSet(snapshotPatchCache, cacheKey, { ...result }, MAX_PATCH_CACHE);
+  }
+  return result;
+}
+
+/**
+ * Fetches unified patches for a batch of snapshot files using batched streaming `git diff`,
+ * batched `ls-tree` + `cat-file --batch`, async shared temp-dir `--no-index` diffing,
+ * and content-keyed caching.
+ *
+ * @param {string} repoRoot
+ * @param {string} dataDir
+ * @param {{ headSha: string | null, overlays?: Record<string, any> }} beforeState
+ * @param {{ headSha: string | null, overlays?: Record<string, any> } | null} afterState
+ * @param {Array<{ key: string, filePath: string }>} items
+ * @param {{ maxPatchBytes?: number, signal?: AbortSignal }} [opts]
+ * @returns {Promise<Record<string, { path: string, patch: string, isBinary: boolean, truncated: boolean, notice?: 'oversized' | 'expired' }>>}
+ */
+export async function getSnapshotFilePatchesBatch(
+  repoRoot,
+  dataDir,
+  beforeState,
+  afterState,
+  items,
+  opts = {},
+) {
+  const signal = opts.signal;
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  const results = {};
+  if (!Array.isArray(items) || items.length === 0) return results;
+
+  const maxPatchBytes = opts.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
+
+  for (const raw of items) {
+    if (
+      !raw ||
+      typeof raw.filePath !== 'string' ||
+      raw.filePath.length === 0 ||
+      raw.filePath.includes('\0')
+    ) {
+      throw new Error('Invalid filePath');
+    }
+  }
+
+  const commitItems = [];
+  const overlayItems = [];
+
+  for (const raw of items) {
+    const filePath = raw.filePath;
+    const beforeInOverlay = Boolean(
+      beforeState?.overlays && Object.hasOwn(beforeState.overlays, filePath),
+    );
+    const afterInOverlay = Boolean(
+      afterState?.overlays && Object.hasOwn(afterState.overlays, filePath),
+    );
+
+    if (afterState !== null && !beforeInOverlay && !afterInOverlay) {
+      const cacheKey = `${repoRoot}\0${snapshotSideCacheId(beforeState, filePath)}\0${snapshotSideCacheId(afterState, filePath)}\0${filePath}\0${maxPatchBytes}`;
+      const cached = lruGet(snapshotPatchCache, cacheKey);
+      if (cached !== undefined) {
+        results[raw.key] = { ...cached };
+      } else {
+        commitItems.push({ key: raw.key, filePath, cacheKey });
+      }
+    } else {
+      overlayItems.push({
+        key: raw.key,
+        filePath,
+        beforeInOverlay,
+        afterInOverlay,
+        beforeIsLive: beforeInOverlay && beforeState.overlays[filePath]?.kind === 'live',
+        afterIsLive:
+          afterState === null || (afterInOverlay && afterState.overlays[filePath]?.kind === 'live'),
+      });
+    }
+  }
+
+  // Deduplicated commit validation across both commitItems and overlayItems
+  const beforeHead = beforeState?.headSha ?? null;
+  const afterHead = afterState?.headSha ?? null;
+  const needBeforeCommitCheck =
+    (commitItems.length > 0 && beforeHead !== null) ||
+    (overlayItems.some((it) => !it.beforeInOverlay) && beforeHead !== null);
+  const needAfterCommitCheck =
+    afterState !== null &&
+    afterHead !== null &&
+    (commitItems.length > 0 || overlayItems.some((it) => !it.afterInOverlay));
+
+  let resolvedBeforeHead = beforeHead === null ? null : undefined;
+  let resolvedAfterHead = afterHead === null ? null : undefined;
+
+  if (needBeforeCommitCheck && needAfterCommitCheck && beforeHead === afterHead) {
+    const sha = await resolveCommitOrNull(repoRoot, beforeHead, { signal });
+    resolvedBeforeHead = sha;
+    resolvedAfterHead = sha;
+  } else {
+    const [bSha, aSha] = await Promise.all([
+      needBeforeCommitCheck
+        ? resolveCommitOrNull(repoRoot, beforeHead, { signal })
+        : resolvedBeforeHead,
+      needAfterCommitCheck
+        ? resolveCommitOrNull(repoRoot, afterHead, { signal })
+        : resolvedAfterHead,
+    ]);
+    resolvedBeforeHead = bSha;
+    resolvedAfterHead = aSha;
+  }
+
+  const beforeHeadExpired = needBeforeCommitCheck && !resolvedBeforeHead;
+  const afterHeadExpired = needAfterCommitCheck && !resolvedAfterHead;
+
+  const fallbackItems = [];
+
+  // 1. Batched commit-to-commit patches
+  const runCommitBatch = async () => {
+    if (commitItems.length === 0) return;
+    if (beforeHeadExpired || afterHeadExpired) {
+      for (const item of commitItems) {
+        results[item.key] = {
+          path: item.filePath,
+          patch: '',
+          isBinary: false,
+          truncated: true,
+          notice: 'expired',
+        };
+      }
+      return;
+    }
+
+    const beforeTree = beforeHead ?? EMPTY_TREE_SHA;
+    const afterTree = afterHead ?? EMPTY_TREE_SHA;
+    if (beforeTree === afterTree) {
+      for (const item of commitItems) {
+        const res = { path: item.filePath, patch: '', isBinary: false, truncated: false };
+        results[item.key] = res;
+        if (!signal?.aborted) {
+          lruSet(snapshotPatchCache, item.cacheKey, { ...res }, MAX_PATCH_CACHE);
+        }
+      }
+      return;
+    }
+
+    for (let i = 0; i < commitItems.length; i += SNAPSHOT_PATHSPEC_CHUNK) {
+      if (signal?.aborted) throw makeAbortError(signal);
+      const chunk = commitItems.slice(i, i + SNAPSHOT_PATHSPEC_CHUNK);
+      const pathspecSet = new Set();
+      const itemByHeader = new Map();
+      for (const item of chunk) {
+        pathspecSet.add(item.filePath);
+        const header = `diff --git a/${item.filePath} b/${item.filePath}`;
+        let list = itemByHeader.get(header);
+        if (!list) {
+          list = [];
+          itemByHeader.set(header, list);
+        }
+        list.push(item);
+      }
+
+      const matched = await runGitDiffBatch(
+        repoRoot,
+        [
+          '--literal-pathspecs',
+          '-c',
+          'core.quotepath=false',
+          'diff',
+          '--no-ext-diff',
+          '--no-renames',
+          '--src-prefix=a/',
+          '--dst-prefix=b/',
+          beforeTree,
+          afterTree,
+          '--',
+          ...pathspecSet,
+        ],
+        { itemByHeader, maxPatchBytes, signal },
+      );
+
+      for (const item of chunk) {
+        const hit = matched.get(item.key);
+        if (hit) {
+          results[item.key] = hit;
+          if (!signal?.aborted) {
+            lruSet(snapshotPatchCache, item.cacheKey, { ...hit }, MAX_PATCH_CACHE);
+          }
+        } else if (GIT_QUOTED_PATH_RE.test(item.filePath)) {
+          fallbackItems.push(item);
+        } else {
+          const emptyRes = { path: item.filePath, patch: '', isBinary: false, truncated: false };
+          results[item.key] = emptyRes;
+          if (!signal?.aborted) {
+            lruSet(snapshotPatchCache, item.cacheKey, { ...emptyRes }, MAX_PATCH_CACHE);
+          }
+        }
+      }
+    }
+  };
+
+  // 2. Batched overlay & live patches with content-keyed cache lookup before fetching committed blobs
+  const runOverlayBatch = async () => {
+    if (overlayItems.length === 0) return;
+
+    // Pre-read live working-tree blobs in parallel so we have content-based cache keys
+    const liveReads = new Map();
+    const livePathsNeeded = [
+      ...new Set(
+        overlayItems.filter((it) => it.beforeIsLive || it.afterIsLive).map((it) => it.filePath),
+      ),
+    ];
+    if (livePathsNeeded.length > 0) {
+      await mapWithConcurrency(livePathsNeeded, MAX_CONCURRENT_GIT, async (filePath) => {
+        if (signal?.aborted) throw makeAbortError(signal);
+        const wt = await readWorkingTreeBlob(repoRoot, filePath, MAX_TURN_BLOB_BYTES);
+        liveReads.set(filePath, wtResultToSide(wt));
+      });
+    }
+
+    const uncached = [];
+    for (const item of overlayItems) {
+      const preBefore = item.beforeIsLive ? liveReads.get(item.filePath) : null;
+      const preAfter = item.afterIsLive ? liveReads.get(item.filePath) : null;
+
+      // Check expired committed heads before serving cache
+      if (
+        (!item.beforeInOverlay && beforeHeadExpired) ||
+        (!item.afterInOverlay && afterHeadExpired)
+      ) {
+        results[item.key] = {
+          path: item.filePath,
+          patch: '',
+          isBinary: false,
+          truncated: true,
+          notice: 'expired',
+        };
+        continue;
+      }
+
+      const beforeId = preBefore
+        ? liveSideCacheId(preBefore)
+        : snapshotSideCacheId(beforeState, item.filePath);
+      const afterId = preAfter
+        ? liveSideCacheId(preAfter)
+        : snapshotSideCacheId(afterState, item.filePath);
+      const cacheKey = `${repoRoot}\0${beforeId}\0${afterId}\0${item.filePath}\0${maxPatchBytes}`;
+      const cached = lruGet(snapshotPatchCache, cacheKey);
+      if (cached !== undefined) {
+        results[item.key] = { ...cached };
+        continue;
+      }
+      uncached.push({ ...item, preBefore, preAfter, cacheKey });
+    }
+
+    if (uncached.length === 0) return;
+
+    const turnStore =
+      typeof dataDir === 'string' && dataDir.length > 0 ? createTurnStore(dataDir) : null;
+    const sideRequests = [];
+    for (const item of uncached) {
+      sideRequests.push({
+        id: `b:${item.key}`,
+        state: beforeState,
+        filePath: item.filePath,
+        preResolved: item.preBefore,
+        knownCommitValid: !item.beforeInOverlay ? !beforeHeadExpired : undefined,
+      });
+      sideRequests.push({
+        id: `a:${item.key}`,
+        state: afterState,
+        filePath: item.filePath,
+        preResolved: item.preAfter,
+        knownCommitValid: !item.afterInOverlay ? !afterHeadExpired : undefined,
+      });
+    }
+
+    const resolvedSides = await resolveStateSidesBatch(repoRoot, turnStore, sideRequests, {
+      maxBytes: MAX_TURN_BLOB_BYTES,
+      signal,
+    });
+
+    const diffPairs = [];
+    for (const item of uncached) {
+      const beforeSide = resolvedSides.get(`b:${item.key}`) ?? { kind: 'missing' };
+      const afterSide = resolvedSides.get(`a:${item.key}`) ?? { kind: 'missing' };
+
+      if (beforeSide.kind === 'expired' || afterSide.kind === 'expired') {
+        results[item.key] = {
+          path: item.filePath,
+          patch: '',
+          isBinary: false,
+          truncated: true,
+          notice: 'expired',
+        };
+        continue;
+      }
+      if (beforeSide.kind === 'oversized' || afterSide.kind === 'oversized') {
+        results[item.key] = {
+          path: item.filePath,
+          patch: '',
+          isBinary: false,
+          truncated: true,
+          notice: 'oversized',
+        };
+        continue;
+      }
+      if (
+        (beforeSide.kind === 'missing' && afterSide.kind === 'missing') ||
+        beforeSide.kind === 'symlink' ||
+        afterSide.kind === 'symlink' ||
+        beforeSide.kind === 'non_regular' ||
+        afterSide.kind === 'non_regular'
+      ) {
+        const emptyRes = { path: item.filePath, patch: '', isBinary: false, truncated: false };
+        results[item.key] = emptyRes;
+        if (!signal?.aborted) {
+          lruSet(snapshotPatchCache, item.cacheKey, { ...emptyRes }, MAX_PATCH_CACHE);
+        }
+        continue;
+      }
+      diffPairs.push({
+        key: item.key,
+        filePath: item.filePath,
+        beforeSide,
+        afterSide,
+        cacheKey: item.cacheKey,
+      });
+    }
+
+    if (diffPairs.length > 0) {
+      const patched = await runNoIndexSnapshotPatchBatch(diffPairs, { maxPatchBytes, signal });
+      for (const pair of diffPairs) {
+        const res = patched.get(pair.key) ?? {
+          path: pair.filePath,
+          patch: '',
+          isBinary: false,
+          truncated: false,
+        };
+        results[pair.key] = res;
+        if (!signal?.aborted) {
+          lruSet(snapshotPatchCache, pair.cacheKey, { ...res }, MAX_PATCH_CACHE);
+        }
+      }
+    }
+  };
+
+  await Promise.all([runCommitBatch(), runOverlayBatch()]);
+
+  // 3. Fallback for quoted/unmatched edge-case paths
+  if (fallbackItems.length > 0) {
+    await mapWithConcurrency(fallbackItems, MAX_CONCURRENT_GIT, async (item) => {
+      results[item.key] = await getSnapshotFilePatch(
+        repoRoot,
+        dataDir,
+        beforeState,
+        afterState,
+        item.filePath,
+        opts,
+      );
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Reads the raw binary contents of `filePath` from a `StateSnapshot` (or from the live
+ * working tree when `state === null`).
+ *
+ * @param {string} repoRoot
+ * @param {string} dataDir
+ * @param {{ headSha: string | null, overlays?: Record<string, any> } | null} state
+ * @param {string} filePath
+ * @param {{ maxBytes?: number, signal?: AbortSignal }} [opts]
+ * @returns {Promise<
+ *   | { status: 'ok', buffer: Buffer, byteLength: number }
+ *   | { status: 'missing' }
+ *   | { status: 'expired' }
+ *   | { status: 'too_large', byteLength: number, maxBytes: number }
+ *   | { status: 'non_regular' }
+ * >}
+ */
+export async function readSnapshotFileBlob(repoRoot, dataDir, state, filePath, opts = {}) {
+  const maxBytes = opts?.maxBytes ?? MAX_IMAGE_BLOB_BYTES;
+  const signal = opts?.signal;
+
+  if (!filePath) {
+    return { status: 'missing' };
+  }
+
+  const turnStore =
+    typeof dataDir === 'string' && dataDir.length > 0 ? createTurnStore(dataDir) : null;
+  const side = await resolveSnapshotSide(repoRoot, turnStore, state, filePath, maxBytes, signal);
+  if (side.kind === 'buffer') {
+    return { status: 'ok', buffer: side.buffer, byteLength: side.buffer.byteLength };
+  }
+  if (side.kind === 'oversized') {
+    return { status: 'too_large', byteLength: side.size, maxBytes };
+  }
+  if (side.kind === 'symlink' || side.kind === 'non_regular') {
+    return { status: 'non_regular' };
+  }
+  if (side.kind === 'expired') {
+    return { status: 'expired' };
+  }
+  return { status: 'missing' };
 }

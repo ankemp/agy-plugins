@@ -44,6 +44,21 @@ export function getErrorMessage(
   return fallback;
 }
 
+export function formatShortTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+export {
+  isActiveUnresolvedComment,
+  isAgentReply,
+  isDismissedComment,
+  isProposedComment,
+  isRoundEligibleComment,
+  isSendableComment,
+  isTopLevelComment,
+} from '../../../sidecars/review/shared/comment-rules';
 export {
   buildCodeFence,
   buildRoundMarkdownPreview,
@@ -51,12 +66,58 @@ export {
 
 export function formatCommentLocation(
   comment: Pick<ReviewComment, 'filePath' | 'side' | 'lineNumber' | 'endLineNumber'>,
+  options: { isOutsideDiff?: boolean } = {},
 ): string {
   if (!comment.filePath) return 'General comment';
-  if (comment.lineNumber <= 0) return `${comment.filePath} (file)`;
+  const outsideSuffix = options.isOutsideDiff ? ' (outside diff)' : '';
+  if (comment.lineNumber <= 0) return `${comment.filePath} (file)${outsideSuffix}`;
   const range =
     comment.endLineNumber && comment.endLineNumber > comment.lineNumber
       ? `${comment.lineNumber}-${comment.endLineNumber}`
       : `${comment.lineNumber}`;
-  return `${comment.filePath}:${range} (${comment.side})`;
+  return `${comment.filePath}:${range} (${comment.side})${outsideSuffix}`;
+}
+
+export const EMPTY_TURN_PROMPT_LABEL = '(Automated / subagent turn)';
+
+export function formatTurnPrompt(
+  prompt: string | null | undefined,
+  opts?: { preserveWhitespace?: boolean },
+): string {
+  const raw = typeof prompt === 'string' ? prompt : '';
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return EMPTY_TURN_PROMPT_LABEL;
+  return opts?.preserveWhitespace ? raw : trimmed;
+}
+
+export function areCommentArraysShallowEqual(
+  prev: ReviewComment[],
+  next: ReviewComment[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      a.body !== b.body ||
+      a.resolved !== b.resolved ||
+      a.resolvedBy !== b.resolvedBy ||
+      a.roundId !== b.roundId ||
+      a.lineNumber !== b.lineNumber ||
+      a.endLineNumber !== b.endLineNumber ||
+      a.side !== b.side ||
+      a.quote !== b.quote ||
+      a.triageStatus !== b.triageStatus ||
+      a.author !== b.author ||
+      a.source !== b.source ||
+      a.severity !== b.severity ||
+      a.category !== b.category ||
+      a.parentId !== b.parentId
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

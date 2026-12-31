@@ -6,6 +6,7 @@ import type {
   DiffFileSummary,
   ReviewRound,
   ReviewSnapshotDataResponse,
+  TurnSummary,
 } from '../api/types';
 import { ScopeSidebar, type ScopeSidebarProps } from './ScopeSidebar';
 
@@ -41,10 +42,10 @@ function makeCommit(sha: string, overrides: Partial<CommitInfo> = {}): CommitInf
   };
 }
 
-function makeRound(roundId: string): ReviewRound {
+function makeRound(roundId: string, index = 1): ReviewRound {
   return {
     roundId,
-    index: 1,
+    index,
     createdAt: '2026-12-23T20:00:00Z',
     mode: 'quick-fix',
     preReviewSha: '1111111111111111111111111111111111111111',
@@ -56,7 +57,26 @@ function makeRound(roundId: string): ReviewRound {
   };
 }
 
-function makeSnapshot(files: DiffFileSummary[]): ReviewSnapshotDataResponse {
+function makeTurn(overrides: Partial<TurnSummary> = {}): TurnSummary {
+  const index = overrides.index ?? 1;
+  return {
+    turnId: overrides.turnId ?? `turn-${index}`,
+    index,
+    conversationId: overrides.conversationId ?? 'conv-1',
+    prompt: overrides.prompt ?? `Update file for turn ${index}`,
+    startedAt: overrides.startedAt ?? '2026-12-29T19:00:00Z',
+    endedAt: overrides.endedAt ?? '2026-12-29T19:01:00Z',
+    terminationReason: overrides.terminationReason ?? 'NO_TOOL_CALL',
+    roundId: overrides.roundId ?? null,
+    changedFileCount: overrides.changedFileCount ?? 2,
+    hasImages: overrides.hasImages ?? false,
+  };
+}
+
+function makeSnapshot(
+  files: DiffFileSummary[],
+  overrides: Partial<ReviewSnapshotDataResponse> = {},
+): ReviewSnapshotDataResponse {
   return {
     unchanged: false,
     conversationId: 'conv-1',
@@ -87,19 +107,22 @@ function makeSnapshot(files: DiffFileSummary[]): ReviewSnapshotDataResponse {
     commits: [makeCommit('2222222222222222222222222222222222222222')],
     worktrees: [],
     swarm: null,
+    turns: [],
     comments: [],
     viewed: {},
-    rounds: [makeRound('round-1')],
+    rounds: [makeRound('round-1', 1)],
     openRound: null,
     artifacts: { implementationPlan: true, designSpec: false, walkthrough: false },
+    ...overrides,
   };
 }
 
 function makeProps(
   files: DiffFileSummary[],
   overrides: Partial<ScopeSidebarProps> = {},
+  snapshotOverrides: Partial<ReviewSnapshotDataResponse> = {},
 ): ScopeSidebarProps {
-  const snapshot = makeSnapshot(files);
+  const snapshot = makeSnapshot(files, snapshotOverrides);
   return {
     pivot: 'all',
     snapshot,
@@ -119,7 +142,7 @@ function makeProps(
   };
 }
 
-describe('ScopeSidebar accessibility', () => {
+describe('ScopeSidebar accessibility & turns', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -203,7 +226,7 @@ describe('ScopeSidebar accessibility', () => {
     expect(document.activeElement).toBe(fileButtons[0]);
   });
 
-  it('exposes aria-pressed on wave, worker, provenance, and round filter buttons', async () => {
+  it('exposes aria-pressed on wave and worker filter buttons', async () => {
     const files = [makeFile('src/a.ts')];
 
     // Wave pivot
@@ -237,45 +260,562 @@ describe('ScopeSidebar accessibility', () => {
       (b) => b.textContent?.includes('worker-1'),
     )!;
     expect(workerBtn.getAttribute('aria-pressed')).toBe('false');
+  });
 
-    // Provenance pivot
+  it('renders turns newest-first with Review #N badge, img indicator, and aria-pressed selection', async () => {
+    const files = [makeFile('src/a.ts')];
+    const onSelectScope = vi.fn();
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, prompt: 'Initial sprite pass', hasImages: true, changedFileCount: 1 }),
+      makeTurn({
+        index: 2,
+        prompt: 'Apply review feedback',
+        roundId: 'round-1',
+        changedFileCount: 3,
+      }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-2', mode: 'turn' },
+              onSelectScope,
+            },
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    const turnButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[aria-pressed]'),
+    );
+    expect(turnButtons).toHaveLength(2);
+    expect(turnButtons[0].textContent).toContain('#2');
+    expect(turnButtons[0].textContent).toContain('Review #1');
+    expect(turnButtons[0].getAttribute('aria-pressed')).toBe('true');
+
+    expect(turnButtons[1].textContent).toContain('#1');
+    expect(turnButtons[1].textContent).toContain('img');
+    expect(turnButtons[1].getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      turnButtons[1].click();
+    });
+    expect(onSelectScope).toHaveBeenCalledWith({
+      kind: 'turn',
+      turnId: 'turn-1',
+      mode: 'turn',
+    });
+  });
+
+  it('supports This chat / All chats and Show no-edit turns toggles and renders empty state', async () => {
+    const files = [makeFile('src/a.ts')];
+    const onToggleScopeAllChats = vi.fn();
+    const onToggleShowNoEditTurns = vi.fn();
+
+    // Empty state
     await act(async () => {
       root.render(
         <ScopeSidebar
           {...makeProps(files, {
-            pivot: 'provenance',
-            selectedScope: { kind: 'provenance', bucket: 'plan' },
+            pivot: 'turns',
+            selectedScope: { kind: 'all' },
           })}
         />,
       );
     });
-    const provBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.includes('Plan'),
-    )!;
-    expect(provBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(container.textContent).toContain('No turns recorded yet');
 
-    // Round pivot
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, conversationId: 'conv-1', prompt: 'Chat 1 edit', changedFileCount: 1 }),
+      makeTurn({ index: 2, conversationId: 'conv-1', prompt: 'Chat 1 recon', changedFileCount: 0 }),
+      makeTurn({
+        index: 3,
+        conversationId: 'conv-2',
+        prompt: 'Other chat edit',
+        changedFileCount: 2,
+      }),
+    ];
+
     await act(async () => {
       root.render(
         <ScopeSidebar
-          {...makeProps(files, {
-            pivot: 'round',
-            selectedScope: { kind: 'round', roundId: 'round-1', point: 'post' },
-          })}
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+              turnsFilter: {
+                activeConversationId: 'conv-1',
+                scopeAllChats: false,
+                onToggleScopeAllChats,
+                showNoEditTurns: false,
+                onToggleShowNoEditTurns,
+              },
+            },
+            { turns },
+          )}
         />,
       );
     });
-    const roundBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.includes('round-1'),
+
+    // Only conv-1 edit turn shown by default.
+    expect(container.textContent).toContain('Chat 1 edit');
+    expect(container.textContent).not.toContain('Chat 1 recon');
+    expect(container.textContent).not.toContain('Other chat edit');
+
+    const chatToggleBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('Show all chats'),
     )!;
-    const postBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent?.trim() === 'post',
+    const noEditBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('Show 1 no-edit turn'),
     )!;
-    const preBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent?.trim() === 'pre',
-    )!;
-    expect(roundBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(postBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(preBtn.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      chatToggleBtn.click();
+      noEditBtn.click();
+    });
+    expect(onToggleScopeAllChats).toHaveBeenCalledTimes(1);
+    expect(onToggleShowNoEditTurns).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides viewed checkboxes when canToggleViewed is false', async () => {
+    const files = [makeFile('src/a.ts'), makeFile('src/b.ts')];
+    await act(async () => {
+      root.render(<ScopeSidebar {...makeProps(files, { canToggleViewed: false })} />);
+    });
+
+    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+  });
+
+  it('displays scoped visibleFiles line totals in .summary instead of whole-branch totals', async () => {
+    const scopedFiles = [makeFile('src/only.ts', { additions: 2, deletions: 1 })];
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            scopedFiles,
+            { canToggleViewed: false },
+            { totalAdditions: 999, totalDeletions: 555 },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('1 file');
+    expect(container.textContent).toContain('+2');
+    expect(container.textContent).toContain('-1');
+    expect(container.textContent).not.toContain('+999');
+    expect(container.textContent).not.toContain('-555');
+  });
+
+  it('hides "This chat" toggle when active conversation has 0 turns and another chat has turns', async () => {
+    const files = [makeFile('src/a.ts')];
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, conversationId: 'conv-other', prompt: 'Other chat edit' }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+              turnsFilter: {
+                activeConversationId: 'conv-empty',
+                scopeAllChats: false,
+                onToggleScopeAllChats: vi.fn(),
+                showNoEditTurns: false,
+                onToggleShowNoEditTurns: vi.fn(),
+              },
+            },
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    const toggleBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.includes('Show this chat') || b.textContent?.includes('Show all chats'),
+    );
+    expect(toggleBtn).toBeUndefined();
+  });
+
+  it('renders cached +X -Y stats on turn cards when turnStatsById is provided', async () => {
+    const files = [makeFile('src/a.ts')];
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, turnId: 'turn-1', prompt: 'Cached turn', changedFileCount: 2 }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+              turnStatsById: {
+                'turn-1': { fileCount: 2, totalAdditions: 14, totalDeletions: 5 },
+              },
+            } as Partial<ScopeSidebarProps>,
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('+14');
+    expect(container.textContent).toContain('-5');
+  });
+
+  it('renders fallback label for empty, whitespace-only, null, or undefined turn prompts', async () => {
+    const files = [makeFile('src/a.ts')];
+    const turns: TurnSummary[] = [
+      makeTurn({ index: 1, turnId: 'turn-1', prompt: '', changedFileCount: 1 }),
+      makeTurn({ index: 2, turnId: 'turn-2', prompt: '   \n\t  ', changedFileCount: 2 }),
+      {
+        ...makeTurn({ index: 3, turnId: 'turn-3', changedFileCount: 1 }),
+        prompt: null as unknown as string,
+      },
+      {
+        ...makeTurn({ index: 4, turnId: 'turn-4', changedFileCount: 1 }),
+        prompt: undefined as unknown as string,
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            {
+              pivot: 'turns',
+              selectedScope: { kind: 'turn', turnId: 'turn-1', mode: 'turn' },
+            },
+            { turns },
+          )}
+        />,
+      );
+    });
+
+    const matches = container.textContent?.match(/\(Automated \/ subagent turn\)/g) ?? [];
+    expect(matches).toHaveLength(4);
+  });
+
+  it('computes per-file unresolved and proposed badges using canonical predicates (excluding dismissed and agent replies)', async () => {
+    const files = [makeFile('src/a.ts'), makeFile('src/b.ts'), makeFile('src/c.ts')];
+    const comments = [
+      // src/a.ts: 1 active unresolved human, 1 proposed AI, 1 dismissed AI, 1 agent reply
+      {
+        id: 'c-1',
+        filePath: 'src/a.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'a',
+        anchor: { before: [], after: [] },
+        body: 'Human open',
+        createdAt: '2026-12-30T10:00:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'human' as const,
+      },
+      {
+        id: 'c-2',
+        filePath: 'src/a.ts',
+        side: 'additions' as const,
+        lineNumber: 2,
+        quote: 'b',
+        anchor: { before: [], after: [] },
+        body: 'Proposed AI',
+        createdAt: '2026-12-30T10:01:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'proposed' as const,
+        source: 'software-review',
+      },
+      {
+        id: 'c-3',
+        filePath: 'src/a.ts',
+        side: 'additions' as const,
+        lineNumber: 3,
+        quote: 'c',
+        anchor: { before: [], after: [] },
+        body: 'Dismissed AI',
+        createdAt: '2026-12-30T10:02:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'dismissed' as const,
+      },
+      {
+        id: 'c-4',
+        filePath: 'src/a.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'a',
+        anchor: { before: [], after: [] },
+        body: 'Agent reply',
+        createdAt: '2026-12-30T10:03:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        parentId: 'c-1',
+      },
+      // src/b.ts: proposed-only
+      {
+        id: 'c-5',
+        filePath: 'src/b.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'x',
+        anchor: { before: [], after: [] },
+        body: 'Only proposed',
+        createdAt: '2026-12-30T10:04:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'proposed' as const,
+      },
+      // src/c.ts: dismissed-only
+      {
+        id: 'c-6',
+        filePath: 'src/c.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'y',
+        anchor: { before: [], after: [] },
+        body: 'Only dismissed',
+        createdAt: '2026-12-30T10:05:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'dismissed' as const,
+      },
+    ];
+
+    await act(async () => {
+      root.render(<ScopeSidebar {...makeProps(files, { showDismissed: false }, { comments })} />);
+    });
+
+    const rowA = container.querySelector('button[title="src/a.ts"]')!;
+    expect(rowA.textContent).toContain('1 proposed');
+    // Unresolved badge should be "1" (NOT 3 or 4)
+    expect(rowA.querySelector('[title="1 unresolved / 2 total comments"]')?.textContent).toBe('1');
+
+    const rowB = container.querySelector('button[title="src/b.ts"]')!;
+    expect(rowB.textContent).toContain('1 proposed');
+    expect(rowB.querySelector('[title*="unresolved"]')).toBeNull();
+
+    const rowC = container.querySelector('button[title="src/c.ts"]')!;
+    expect(rowC.textContent).not.toContain('proposed');
+    expect(rowC.querySelector('[title*="unresolved"]')).toBeNull();
+  });
+
+  it('renders Outside Diff (Context) section in all pivot, respects showDismissed and Agent resolved, and fires onSelectFile("context:<path>")', async () => {
+    const files = [makeFile('src/a.ts')];
+    const onSelectFile = vi.fn();
+    const contextFiles = [
+      { path: 'src/caller.ts', exists: true, isBinary: false, sizeBytes: 100 },
+      { path: 'src/resolved.ts', exists: true, isBinary: false, sizeBytes: 100 },
+      { path: 'src/dismissed.ts', exists: true, isBinary: false, sizeBytes: 100 },
+      { path: 'src/missing.ts', exists: false, isBinary: false, sizeBytes: 0 },
+    ];
+    const comments = [
+      {
+        id: 'ctx-1',
+        filePath: 'src/caller.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'call()',
+        anchor: { before: [], after: [] },
+        body: 'Caller proposed',
+        createdAt: '2026-12-30T10:00:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'proposed' as const,
+      },
+      {
+        id: 'ctx-2',
+        filePath: 'src/resolved.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'res()',
+        anchor: { before: [], after: [] },
+        body: 'Resolved by agent',
+        createdAt: '2026-12-30T10:01:00Z',
+        resolved: true,
+        resolvedBy: 'agent' as const,
+        roundId: null,
+      },
+      {
+        id: 'ctx-3',
+        filePath: 'src/dismissed.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'dis()',
+        anchor: { before: [], after: [] },
+        body: 'Dismissed finding',
+        createdAt: '2026-12-30T10:02:00Z',
+        resolved: false,
+        roundId: null,
+        author: 'agent' as const,
+        triageStatus: 'dismissed' as const,
+      },
+      {
+        id: 'ctx-4',
+        filePath: 'src/missing.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'gone()',
+        anchor: { before: [], after: [] },
+        body: 'Missing file comment',
+        createdAt: '2026-12-30T10:03:00Z',
+        resolved: false,
+        roundId: null,
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            { onSelectFile, contextFiles, showDismissed: false },
+            { comments, contextFiles },
+          )}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Outside Diff (Context)');
+    expect(container.querySelector('button[title="src/caller.ts"]')).not.toBeNull();
+    expect(container.querySelector('button[title="src/resolved.ts"]')).not.toBeNull();
+    expect(container.querySelector('button[title="src/dismissed.ts"]')).toBeNull();
+    expect(container.querySelector('button[title="src/missing.ts"]')).toBeNull();
+
+    const callerBtn = container.querySelector<HTMLButtonElement>('button[title="src/caller.ts"]')!;
+    await act(async () => {
+      callerBtn.click();
+    });
+    expect(onSelectFile).toHaveBeenCalledWith('context:src/caller.ts');
+
+    // When showDismissed is true, dismissed-only context file appears
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            { onSelectFile, contextFiles, showDismissed: true },
+            { comments, contextFiles },
+          )}
+        />,
+      );
+    });
+    expect(container.querySelector('button[title="src/dismissed.ts"]')).not.toBeNull();
+
+    // Hidden outside pivot === 'all'
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(
+            files,
+            { pivot: 'wave', onSelectFile, contextFiles, showDismissed: true },
+            { comments, contextFiles },
+          )}
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain('Outside Diff (Context)');
+    expect(container.querySelector('button[title="src/caller.ts"]')).toBeNull();
+  });
+
+  it('navigates seamlessly via ArrowDown/ArrowUp/Home/End across diff files and Outside-Diff context files', async () => {
+    const files = [makeFile('src/a.ts'), makeFile('src/b.ts')];
+    const contextFiles = [
+      { path: 'src/caller-1.ts', exists: true, isBinary: false, sizeBytes: 10 },
+      { path: 'src/caller-2.ts', exists: true, isBinary: false, sizeBytes: 10 },
+    ];
+    const comments = [
+      {
+        id: 'c-1',
+        filePath: 'src/caller-1.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'a();',
+        anchor: { before: [], after: [] },
+        body: 'Caller 1 comment',
+        createdAt: '2026-12-30T10:00:00Z',
+        resolved: false,
+        roundId: null,
+      },
+      {
+        id: 'c-2',
+        filePath: 'src/caller-2.ts',
+        side: 'additions' as const,
+        lineNumber: 1,
+        quote: 'b();',
+        anchor: { before: [], after: [] },
+        body: 'Caller 2 comment',
+        createdAt: '2026-12-30T10:01:00Z',
+        resolved: false,
+        roundId: null,
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps(files, { contextFiles, showDismissed: false }, { comments, contextFiles })}
+        />,
+      );
+    });
+
+    const diffA = container.querySelector<HTMLButtonElement>('button[title="src/a.ts"]')!;
+    const diffB = container.querySelector<HTMLButtonElement>('button[title="src/b.ts"]')!;
+    const ctx1 = container.querySelector<HTMLButtonElement>('button[title="src/caller-1.ts"]')!;
+    const ctx2 = container.querySelector<HTMLButtonElement>('button[title="src/caller-2.ts"]')!;
+
+    // ArrowDown from last diff file enters first context file
+    diffB.focus();
+    await act(async () => {
+      diffB.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(ctx1);
+
+    // ArrowDown within context files moves to second context file
+    await act(async () => {
+      ctx1.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(ctx2);
+
+    // ArrowUp from first context file returns to last diff file
+    ctx1.focus();
+    await act(async () => {
+      ctx1.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(diffB);
+
+    // Home from last context file jumps to first diff file
+    ctx2.focus();
+    await act(async () => {
+      ctx2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(diffA);
+
+    // End from first diff file jumps to last context file
+    await act(async () => {
+      diffA.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(ctx2);
   });
 });

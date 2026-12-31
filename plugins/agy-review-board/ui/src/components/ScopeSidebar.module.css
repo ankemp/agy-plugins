@@ -93,6 +93,9 @@
   border-radius: var(--r-md);
   background: transparent;
   overflow: hidden;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
 }
 
 .scopeCardActive {
@@ -184,6 +187,46 @@
   color: var(--ui-primary);
 }
 
+.turnNum {
+  font-family: var(--ui-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ui-fg);
+}
+
+.turnTime {
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--ui-fg-muted);
+  white-space: nowrap;
+}
+
+.turnPrompt {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--ui-fg-2);
+}
+
+.imgBadge {
+  padding: 0 4px;
+  border-radius: var(--r-sm);
+  background: var(--ui-fill);
+  color: var(--ui-fg-2);
+  font-family: var(--ui-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.turnsFooter {
+  display: flex;
+  justify-content: flex-start;
+  padding: 4px var(--space-2) 0;
+}
+
 .workerActions {
   display: flex;
   align-items: center;
@@ -247,6 +290,7 @@
   padding: var(--space-1) var(--space-3);
   font-size: var(--text-2xs);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--ui-fg-muted);
@@ -374,9 +418,58 @@
   font-variant-numeric: tabular-nums;
 }
 
+.fileRowSelected .commentBadge {
+  border: 1px solid color-mix(in srgb, var(--ui-primary) 35%, transparent);
+}
+
 .commentBadgeResolved {
   background: var(--ui-fill);
   color: var(--ui-fg-muted);
+}
+
+.proposedBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px dashed var(--ui-primary);
+  background: var(--ui-primary-soft);
+  color: var(--ui-primary);
+  font-family: var(--ui-font);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.contextSection {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--ui-border-subtle);
+}
+
+.contextBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-fill);
+  color: var(--ui-fg-2);
+  font-family: var(--ui-mono);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.fileSelectBtn:focus-visible,
+.linkBtn:focus-visible,
+.folderRow:focus-visible,
+.scopeBtn:focus-visible {
+  outline: 2px solid var(--ui-ring);
+  outline-offset: -1px;
 }
 
 .worktreeTag {
@@ -397,4 +490,10 @@
 
 .mono {
   font-family: var(--ui-mono);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scopeCard {
+    transition: none;
+  }
 }

@@ -29,7 +29,7 @@ const ARTIFACT_LIST: Array<{ name: PlanArtifactName; flag: keyof PlanArtifactFla
 
 const TASK_NUMBER_RE = /\bTask\s+(\d+)\b/i;
 
-export function slugifyHeading(text: string): string {
+function slugifyHeading(text: string): string {
   const normalized = text
     .toLowerCase()
     .trim()
@@ -99,7 +99,7 @@ function renderSanitizedMarkdown(markdown: string): string {
   }
 }
 
-export function resolvePlanAnchorHeading(
+function resolvePlanAnchorHeading(
   container: HTMLElement,
   targetAnchor: string,
   swarm: SwarmSnapshot | null,

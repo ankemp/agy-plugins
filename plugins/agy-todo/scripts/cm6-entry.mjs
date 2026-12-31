@@ -27,6 +27,7 @@ export {
 } from '@codemirror/commands';
 
 export {
+  ensureSyntaxTree,
   syntaxTree,
   HighlightStyle,
   syntaxHighlighting,

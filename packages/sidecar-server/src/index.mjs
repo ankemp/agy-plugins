@@ -111,21 +111,168 @@ export function getMimeType(filePath) {
 }
 
 /**
- * Constant-time check for `X-Sidecar-Token` header or `?token=` query param.
- * Returns true if `expectedToken` is empty/unset.
+ * Constant-time check for `X-Sidecar-Token` header (and optionally `?token=` query param).
+ * Pass `{ allowQuery: false }` on state-changing `POST` endpoints to require the
+ * `X-Sidecar-Token` header.
+ * Fails closed and returns `false` if `expectedToken` is missing, empty, or not a string.
  * @param {import('node:http').IncomingMessage} req
  * @param {URL} url
  * @param {string} expectedToken
+ * @param {{ allowQuery?: boolean }} [options]
+ * @returns {boolean}
  */
-export function isTokenValid(req, url, expectedToken) {
-  if (!expectedToken) return true;
-  const rawHeader = req.headers['x-sidecar-token'];
+export function isTokenValid(req, url, expectedToken, { allowQuery = true } = {}) {
+  if (typeof expectedToken !== 'string' || expectedToken.length === 0) {
+    return false;
+  }
+  const rawHeader = req?.headers?.['x-sidecar-token'];
   const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-  const candidate = String(headerVal || url.searchParams.get('token') || '');
+  const queryVal = allowQuery ? url?.searchParams?.get('token') : '';
+  const candidate = String(headerVal || queryVal || '');
   const a = Buffer.from(candidate, 'utf8');
   const b = Buffer.from(expectedToken, 'utf8');
   if (a.length !== b.length) return false;
   return timingSafeEqual(a, b);
+}
+
+/**
+ * Safely normalize a single HTTP request header value (string or string[]) to a trimmed string.
+ * @param {import('node:http').IncomingMessage | { headers?: Record<string, string | string[] | undefined> }} req
+ * @param {string} name Lowercase header name
+ * @returns {string}
+ */
+export function getSingleHeader(req, name) {
+  const raw = req?.headers?.[name];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * Resolve the bound TCP port for a request using `server.address()`, `req.socket.localPort`,
+ * and an optional fallback port. Returns `0` if no valid port (> 0) can be determined.
+ * @param {import('node:http').Server | { address?: () => unknown } | null | undefined} server
+ * @param {import('node:http').IncomingMessage | { socket?: { localPort?: number } } | null | undefined} req
+ * @param {number} [fallbackPort=0]
+ * @returns {number}
+ */
+export function resolveServerPort(server, req, fallbackPort = 0) {
+  const addr = server?.address?.();
+  if (addr && typeof addr === 'object' && Number.isInteger(addr.port) && addr.port > 0) {
+    return addr.port;
+  }
+  const socketPort = req?.socket?.localPort;
+  if (Number.isInteger(socketPort) && socketPort > 0) {
+    return socketPort;
+  }
+  if (Number.isInteger(fallbackPort) && fallbackPort > 0) {
+    return fallbackPort;
+  }
+  return 0;
+}
+
+/**
+ * Return true when `host` is a loopback `Host` header (`127.0.0.1`, `localhost`, or `[::1]`)
+ * matching `port` (DNS rebinding guard).
+ * @param {string} host
+ * @param {number} port
+ * @returns {boolean}
+ */
+export function isAllowedLoopbackHost(host, port) {
+  if (typeof host !== 'string' || !Number.isInteger(port) || port <= 0) {
+    return false;
+  }
+  const normalized = host.trim().toLowerCase();
+  if (!normalized) return false;
+  if (
+    normalized === `127.0.0.1:${port}` ||
+    normalized === `localhost:${port}` ||
+    normalized === `[::1]:${port}`
+  ) {
+    return true;
+  }
+  return (
+    port === 80 &&
+    (normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '[::1]')
+  );
+}
+
+/**
+ * Return true when `origin` is an `http://` loopback origin (`127.0.0.1`, `localhost`, or `[::1]`)
+ * matching `port`. Rejects `'null'` and cross-origin values.
+ * @param {string} origin
+ * @param {number} port
+ * @returns {boolean}
+ */
+export function isAllowedLoopbackOrigin(origin, port) {
+  if (typeof origin !== 'string' || !origin || !Number.isInteger(port) || port <= 0) {
+    return false;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:') return false;
+    const effectivePort = parsed.port || '80';
+    if (effectivePort !== String(port)) return false;
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate loopback `Host` (DNS rebinding), `Origin`, and `Sec-Fetch-Site` headers for a request.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number} port
+ * @param {{
+ *   requireHost?: boolean,
+ *   checkSecFetchSite?: boolean,
+ *   allowCrossSiteWithValidOrigin?: boolean,
+ * }} [options]
+ * @returns {boolean}
+ */
+export function isAllowedLoopbackRequest(
+  req,
+  port,
+  { requireHost = false, checkSecFetchSite = true, allowCrossSiteWithValidOrigin = true } = {},
+) {
+  const host = getSingleHeader(req, 'host');
+  if ((requireHost || host || req?.httpVersion === '1.1') && !isAllowedLoopbackHost(host, port)) {
+    return false;
+  }
+
+  const origin = getSingleHeader(req, 'origin');
+  const hasAllowedOrigin = origin ? isAllowedLoopbackOrigin(origin, port) : false;
+  if (origin && !hasAllowedOrigin) {
+    return false;
+  }
+
+  if (checkSecFetchSite) {
+    const secFetchSite = getSingleHeader(req, 'sec-fetch-site').toLowerCase();
+    if (allowCrossSiteWithValidOrigin) {
+      if (!origin && secFetchSite === 'cross-site') {
+        return false;
+      }
+    } else if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Return true when the request's `Content-Type` media type is `application/json`
+ * (ignoring parameters such as `; charset=utf-8`).
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {boolean}
+ */
+export function hasJsonContentType(req) {
+  const contentType = getSingleHeader(req, 'content-type').toLowerCase();
+  const mediaType = contentType.split(';', 1)[0].trim();
+  return mediaType === 'application/json';
 }
 
 /**
@@ -234,7 +381,30 @@ export function createMockPreloadScript({
       }
       const activeToken =
         new URLSearchParams(window.location.search).get('token') || DEFAULT_TOKEN;
-      if (activeToken && !headers.has('X-Sidecar-Token')) {
+      let isSameOrigin = false;
+      try {
+        const rawUrl =
+          typeof url === 'string'
+            ? url
+            : typeof URL === 'function' && url instanceof URL
+              ? url.href
+              : url?.url;
+        if (typeof rawUrl === 'string') {
+          const baseHref = window.location?.href;
+          const rawOrigin = window.location?.origin;
+          if (rawOrigin || baseHref) {
+            const pageOrigin = rawOrigin || new URL(baseHref).origin;
+            const resolved = new URL(rawUrl, baseHref || rawOrigin);
+            isSameOrigin = pageOrigin !== 'null' && resolved.origin === pageOrigin;
+          } else {
+            isSameOrigin =
+              rawUrl.startsWith('/') && !rawUrl.startsWith('//') && !rawUrl.startsWith('/\\\\');
+          }
+        }
+      } catch {
+        isSameOrigin = false;
+      }
+      if (isSameOrigin && activeToken && !headers.has('X-Sidecar-Token')) {
         headers.set('X-Sidecar-Token', activeToken);
       }
       return window.fetch(url, { ...options, headers });

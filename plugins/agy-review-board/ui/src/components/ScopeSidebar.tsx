@@ -9,24 +9,45 @@ import {
 } from 'react';
 import {
   getFileSelectionKey,
+  type ContextFileSummary,
   type DiffFileSummary,
   type PivotMode,
   type ReviewSnapshotDataResponse,
-  type RoundPoint,
   type ScopeSelection,
 } from '../api/types';
 import { formatAutoCollapseLabel, shouldAutoCollapse } from '../lib/autoCollapse';
-import { formatRoundStatus, statusBadgeKey } from '../lib/format';
+import {
+  formatTurnPrompt,
+  isActiveUnresolvedComment,
+  isDismissedComment,
+  isProposedComment,
+  isTopLevelComment,
+  statusBadgeKey,
+} from '../lib/format';
 import { isPreviewableRasterFile } from '../lib/imageFiles';
 import {
-  buildProvenanceGroups,
   buildWaveGroups,
   buildWorkerGroups,
+  filterTurnsForScope,
   isSameScope,
   type ScopedViewResult,
 } from '../lib/scope';
 import styles from './ScopeSidebar.module.css';
 import statusBadges from './statusBadge.module.css';
+
+export interface TurnsFilterProps {
+  activeConversationId: string | null;
+  scopeAllChats: boolean;
+  onToggleScopeAllChats: () => void;
+  showNoEditTurns: boolean;
+  onToggleShowNoEditTurns: () => void;
+}
+
+export interface TurnCachedStats {
+  fileCount: number;
+  totalAdditions: number;
+  totalDeletions: number;
+}
 
 export interface ScopeSidebarProps {
   pivot: PivotMode;
@@ -38,6 +59,11 @@ export interface ScopeSidebarProps {
   onSelectFile: (fileKey: string) => void;
   onToggleViewed: (file: DiffFileSummary, viewed: boolean) => void;
   onJumpToPlanSection: (rosterName: string) => void;
+  turnsFilter?: TurnsFilterProps;
+  canToggleViewed?: boolean;
+  turnStatsById?: Record<string, TurnCachedStats>;
+  contextFiles?: ContextFileSummary[];
+  showDismissed?: boolean;
 }
 
 interface TreeFolderNode {
@@ -169,8 +195,17 @@ function collectVisibleFileKeys(nodes: TreeNode[], collapsedFolders: Set<string>
   return keys;
 }
 
-function shortSha(sha: string | null): string {
-  return sha ? sha.slice(0, 7) : 'none';
+function formatRelativeTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
 }
 
 interface ScopeCardProps {
@@ -207,22 +242,48 @@ export const ScopeSidebar = memo(function ScopeSidebar({
   onSelectFile,
   onToggleViewed,
   onJumpToPlanSection,
+  turnsFilter,
+  canToggleViewed = true,
+  turnStatsById,
+  contextFiles,
+  showDismissed = false,
 }: ScopeSidebarProps) {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [expandedBriefs, setExpandedBriefs] = useState<Set<string>>(() => new Set());
   const fileBtnRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
 
   const commentStatsByFile = useMemo(() => {
-    const map = new Map<string, { total: number; unresolved: number }>();
+    const map = new Map<string, { total: number; unresolved: number; proposed: number }>();
     for (const comment of snapshot.comments) {
-      if (!comment.filePath) continue;
-      const prev = map.get(comment.filePath) ?? { total: 0, unresolved: 0 };
+      if (!comment.filePath || !isTopLevelComment(comment)) continue;
+      if (isDismissedComment(comment) && !showDismissed) continue;
+      const prev = map.get(comment.filePath) ?? { total: 0, unresolved: 0, proposed: 0 };
       prev.total += 1;
-      if (!comment.resolved) prev.unresolved += 1;
+      if (isActiveUnresolvedComment(comment)) prev.unresolved += 1;
+      if (isProposedComment(comment)) prev.proposed += 1;
       map.set(comment.filePath, prev);
     }
     return map;
-  }, [snapshot.comments]);
+  }, [showDismissed, snapshot.comments]);
+
+  const effectiveContextFiles = contextFiles ?? snapshot.contextFiles ?? [];
+  const visibleContextFiles = useMemo(() => {
+    if (pivot !== 'all' || effectiveContextFiles.length === 0) return [];
+    const diffPathSet = new Set(snapshot.files.map((f) => f.path));
+    return effectiveContextFiles.filter((cf) => {
+      if (!cf.exists || diffPathSet.has(cf.path)) return false;
+      const stats = commentStatsByFile.get(cf.path);
+      return Boolean(stats && stats.total > 0);
+    });
+  }, [commentStatsByFile, effectiveContextFiles, pivot, snapshot.files]);
+
+  const roundIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of snapshot.rounds) {
+      map.set(r.roundId, r.index);
+    }
+    return map;
+  }, [snapshot.rounds]);
 
   const waveGroups = useMemo(
     () => (pivot === 'wave' ? buildWaveGroups(snapshot) : []),
@@ -232,9 +293,23 @@ export const ScopeSidebar = memo(function ScopeSidebar({
     () => (pivot === 'worker' ? buildWorkerGroups(snapshot) : []),
     [pivot, snapshot],
   );
-  const provenanceGroups = useMemo(
-    () => (pivot === 'provenance' ? buildProvenanceGroups(snapshot) : []),
-    [pivot, snapshot],
+  const turnFilterResult = useMemo(
+    () =>
+      pivot === 'turns'
+        ? filterTurnsForScope(snapshot.turns, {
+            activeConversationId: turnsFilter?.activeConversationId ?? snapshot.conversationId,
+            scopeAllChats: turnsFilter?.scopeAllChats ?? false,
+            showNoEditTurns: turnsFilter?.showNoEditTurns ?? false,
+          })
+        : null,
+    [
+      pivot,
+      snapshot.conversationId,
+      snapshot.turns,
+      turnsFilter?.activeConversationId,
+      turnsFilter?.scopeAllChats,
+      turnsFilter?.showNoEditTurns,
+    ],
   );
 
   const visibleFiles = useMemo(
@@ -248,31 +323,35 @@ export const ScopeSidebar = memo(function ScopeSidebar({
     () => collectVisibleFileKeys(tree, collapsedFolders),
     [collapsedFolders, tree],
   );
+  const allVisibleNavKeys = useMemo(
+    () => [...visibleFileKeys, ...visibleContextFiles.map((cf) => `context:${cf.path}`)],
+    [visibleContextFiles, visibleFileKeys],
+  );
 
   const handleFileRowKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>, fileKey: string) => {
-      if (visibleFileKeys.length === 0) return;
-      const idx = visibleFileKeys.indexOf(fileKey);
+      if (allVisibleNavKeys.length === 0) return;
+      const idx = allVisibleNavKeys.indexOf(fileKey);
       if (idx === -1) return;
 
       let nextIdx = -1;
       if (e.key === 'ArrowDown') {
-        nextIdx = Math.min(idx + 1, visibleFileKeys.length - 1);
+        nextIdx = Math.min(idx + 1, allVisibleNavKeys.length - 1);
       } else if (e.key === 'ArrowUp') {
         nextIdx = Math.max(idx - 1, 0);
       } else if (e.key === 'Home') {
         nextIdx = 0;
       } else if (e.key === 'End') {
-        nextIdx = visibleFileKeys.length - 1;
+        nextIdx = allVisibleNavKeys.length - 1;
       } else {
         return;
       }
 
       e.preventDefault();
-      const nextKey = visibleFileKeys[nextIdx];
+      const nextKey = allVisibleNavKeys[nextIdx];
       fileBtnRefs.current.get(nextKey)?.focus();
     },
-    [visibleFileKeys],
+    [allVisibleNavKeys],
   );
 
   const viewedCount = useMemo(
@@ -281,6 +360,16 @@ export const ScopeSidebar = memo(function ScopeSidebar({
         .length,
     [snapshot.viewed, visibleFiles],
   );
+
+  const visibleLineTotals = useMemo(() => {
+    let additions = 0;
+    let deletions = 0;
+    for (const file of visibleFiles) {
+      additions += file.additions;
+      deletions += file.deletions;
+    }
+    return { additions, deletions };
+  }, [visibleFiles]);
 
   const toggleFolder = (key: string) => {
     setCollapsedFolders((prev) => {
@@ -299,8 +388,6 @@ export const ScopeSidebar = memo(function ScopeSidebar({
       return next;
     });
   };
-
-  const activeRoundScope = selectedScope.kind === 'round' ? selectedScope : null;
 
   const renderResetScopeButton = (label: string) =>
     selectedScope.kind !== 'all' ? (
@@ -352,17 +439,19 @@ export const ScopeSidebar = memo(function ScopeSidebar({
         <div
           key={`file:${node.key}`}
           className={`${styles.fileRow} ${isSelected ? styles.fileRowSelected : ''} ${
-            isViewed ? styles.fileRowViewed : ''
+            canToggleViewed && isViewed ? styles.fileRowViewed : ''
           }`}
           style={{ paddingLeft }}
         >
-          <input
-            type="checkbox"
-            className={styles.viewedCheckbox}
-            checked={isViewed}
-            aria-label={`Mark ${file.path} as viewed`}
-            onChange={(e) => onToggleViewed(file, e.target.checked)}
-          />
+          {canToggleViewed ? (
+            <input
+              type="checkbox"
+              className={styles.viewedCheckbox}
+              checked={isViewed}
+              aria-label={`Mark ${file.path} as viewed`}
+              onChange={(e) => onToggleViewed(file, e.target.checked)}
+            />
+          ) : null}
           <button
             type="button"
             ref={(el) => {
@@ -392,7 +481,17 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                   wt
                 </span>
               ) : null}
-              {commentStats && commentStats.total > 0 ? (
+              {commentStats && commentStats.proposed > 0 ? (
+                <span
+                  className={styles.proposedBadge}
+                  title={`${commentStats.proposed} proposed ${commentStats.proposed === 1 ? 'finding' : 'findings'}`}
+                >
+                  {commentStats.proposed} proposed
+                </span>
+              ) : null}
+              {commentStats &&
+              (commentStats.unresolved > 0 ||
+                (commentStats.total > 0 && commentStats.proposed === 0)) ? (
                 <span
                   className={`${styles.commentBadge} ${
                     commentStats.unresolved === 0 ? styles.commentBadgeResolved : ''
@@ -427,15 +526,117 @@ export const ScopeSidebar = memo(function ScopeSidebar({
     <aside className={styles.sidebar} aria-label="Review scope and file tree">
       <div className={styles.summary}>
         <span>
-          {viewedCount} / {visibleFiles.length} viewed
+          {canToggleViewed
+            ? `${viewedCount} / ${visibleFiles.length} viewed`
+            : `${visibleFiles.length} ${visibleFiles.length === 1 ? 'file' : 'files'}`}
         </span>
         <span className={styles.statTotals}>
-          <span className={styles.addCount}>+{snapshot.totalAdditions}</span>
-          <span className={styles.delCount}>-{snapshot.totalDeletions}</span>
+          <span className={styles.addCount}>+{visibleLineTotals.additions}</span>
+          <span className={styles.delCount}>-{visibleLineTotals.deletions}</span>
         </span>
       </div>
 
       <div className={styles.scrollArea}>
+        {pivot === 'turns' && turnFilterResult ? (
+          <div className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <span>Turns</span>
+              {turnFilterResult.canToggleChatScope && turnsFilter ? (
+                <button
+                  type="button"
+                  className={styles.linkBtn}
+                  onClick={turnsFilter.onToggleScopeAllChats}
+                >
+                  {turnFilterResult.effectiveAllChats ? 'Show this chat' : 'Show all chats'}
+                </button>
+              ) : null}
+            </div>
+
+            {snapshot.turns.length === 0 ? (
+              <div className={styles.emptyState}>
+                No turns recorded yet. Turns appear automatically after your next prompt modifies
+                files.
+              </div>
+            ) : turnFilterResult.visibleTurns.length === 0 ? (
+              <div className={styles.emptyState}>Only no-edit turns recorded so far.</div>
+            ) : (
+              <div className={styles.scopeList}>
+                {turnFilterResult.visibleTurns.map((turn) => {
+                  const active =
+                    selectedScope.kind === 'turn' && selectedScope.turnId === turn.turnId;
+                  const roundIndex = turn.roundId ? roundIndexById.get(turn.roundId) : undefined;
+                  const relTime = formatRelativeTime(turn.endedAt || turn.startedAt);
+                  const mode =
+                    active && selectedScope.kind === 'turn' ? selectedScope.mode : 'turn';
+                  const cachedStats = turnStatsById?.[turn.turnId];
+                  return (
+                    <ScopeCard
+                      key={turn.turnId}
+                      active={active}
+                      onToggle={() =>
+                        onSelectScope({
+                          kind: 'turn',
+                          turnId: turn.turnId,
+                          mode,
+                        })
+                      }
+                      titleRow={
+                        <>
+                          <span className={styles.turnNum}>#{turn.index}</span>
+                          {turn.roundId ? (
+                            <span className={`${styles.pill} ${styles.pillPurple}`}>
+                              Review #{roundIndex ?? turn.roundId}
+                            </span>
+                          ) : null}
+                          {relTime ? <span className={styles.turnTime}>{relTime}</span> : null}
+                        </>
+                      }
+                      subtitle={
+                        <span className={styles.turnPrompt}>{formatTurnPrompt(turn.prompt)}</span>
+                      }
+                      meta={
+                        <>
+                          <span>
+                            {turn.changedFileCount} {turn.changedFileCount === 1 ? 'file' : 'files'}
+                          </span>
+                          {cachedStats ? (
+                            <span className={styles.statTotals}>
+                              <span className={styles.addCount}>+{cachedStats.totalAdditions}</span>
+                              <span className={styles.delCount}>-{cachedStats.totalDeletions}</span>
+                            </span>
+                          ) : null}
+                          {turn.hasImages ? (
+                            <span className={styles.imgBadge} title="Includes image changes">
+                              img
+                            </span>
+                          ) : null}
+                        </>
+                      }
+                    />
+                  );
+                })}
+              </div>
+            )}
+
+            {turnsFilter &&
+            (turnFilterResult.hiddenNoEditCount > 0 ||
+              (turnsFilter.showNoEditTurns &&
+                turnFilterResult.visibleTurns.some((t) => t.changedFileCount === 0))) ? (
+              <div className={styles.turnsFooter}>
+                <button
+                  type="button"
+                  className={styles.linkBtn}
+                  onClick={turnsFilter.onToggleShowNoEditTurns}
+                >
+                  {turnsFilter.showNoEditTurns
+                    ? 'Hide no-edit turns'
+                    : `Show ${turnFilterResult.hiddenNoEditCount} no-edit ${turnFilterResult.hiddenNoEditCount === 1 ? 'turn' : 'turns'}`}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         {pivot === 'wave' ? (
           <div className={styles.section}>
             <div className={styles.sectionHeader}>
@@ -544,133 +745,6 @@ export const ScopeSidebar = memo(function ScopeSidebar({
           </div>
         ) : null}
 
-        {pivot === 'provenance' ? (
-          <div className={styles.section}>
-            <div className={styles.sectionHeader}>
-              <span>Provenance</span>
-              {renderResetScopeButton('Show all')}
-            </div>
-            <div className={styles.scopeList}>
-              {provenanceGroups.map((group) => {
-                const provScope: ScopeSelection = { kind: 'provenance', bucket: group.id };
-                const active = isSameScope(selectedScope, provScope);
-                const badgeClass =
-                  group.id === 'plan'
-                    ? styles.pillPrimary
-                    : group.id === 'review-followup'
-                      ? styles.pillPurple
-                      : group.id === 'one-off'
-                        ? styles.pillWarning
-                        : '';
-                return (
-                  <ScopeCard
-                    key={group.id}
-                    active={active}
-                    onToggle={() => onSelectScope(active ? { kind: 'all' } : provScope)}
-                    titleRow={<span className={`${styles.pill} ${badgeClass}`}>{group.label}</span>}
-                    subtitle={
-                      group.id !== 'uncommitted' ? (
-                        <span>{group.commitCount} commits</span>
-                      ) : undefined
-                    }
-                    meta={`${group.files.length} files`}
-                  />
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
-
-        {pivot === 'round' ? (
-          <div className={styles.section}>
-            <div className={styles.sectionHeader}>
-              <span>Review Rounds</span>
-              {renderResetScopeButton('Clear')}
-            </div>
-            {snapshot.rounds.length === 0 ? (
-              <div className={styles.emptyState}>No review rounds recorded yet.</div>
-            ) : (
-              <div className={styles.scopeList}>
-                {snapshot.rounds.map((round) => {
-                  const isActive = activeRoundScope?.roundId === round.roundId;
-                  const activePoint: RoundPoint =
-                    isActive && activeRoundScope
-                      ? activeRoundScope.point
-                      : round.postReviewSha
-                        ? 'post'
-                        : 'pre';
-                  const defaultPoint: RoundPoint = round.postReviewSha ? 'post' : 'pre';
-
-                  return (
-                    <ScopeCard
-                      key={round.roundId}
-                      active={isActive}
-                      onToggle={() =>
-                        onSelectScope(
-                          isActive
-                            ? { kind: 'all' }
-                            : { kind: 'round', roundId: round.roundId, point: defaultPoint },
-                        )
-                      }
-                      titleRow={
-                        <>
-                          <span className={`${styles.scopeTitle} ${styles.mono}`}>
-                            {round.roundId}
-                          </span>
-                          <span className={styles.pill}>{formatRoundStatus(round.status)}</span>
-                        </>
-                      }
-                      subtitle={
-                        <span className={styles.mono}>
-                          {shortSha(round.preReviewSha)}..{shortSha(round.postReviewSha)}
-                        </span>
-                      }
-                      meta={`${round.reportedShas.length} shas`}
-                    >
-                      <div className={styles.roundToggleRow}>
-                        <button
-                          type="button"
-                          className={`${styles.miniBtn} ${
-                            isActive && activePoint === 'post' ? styles.miniBtnActive : ''
-                          }`}
-                          aria-pressed={isActive && activePoint === 'post'}
-                          disabled={!round.postReviewSha}
-                          onClick={() =>
-                            onSelectScope({
-                              kind: 'round',
-                              roundId: round.roundId,
-                              point: 'post',
-                            })
-                          }
-                        >
-                          post
-                        </button>
-                        <button
-                          type="button"
-                          className={`${styles.miniBtn} ${
-                            isActive && activePoint === 'pre' ? styles.miniBtnActive : ''
-                          }`}
-                          aria-pressed={isActive && activePoint === 'pre'}
-                          disabled={!round.preReviewSha}
-                          onClick={() =>
-                            onSelectScope({
-                              kind: 'round',
-                              roundId: round.roundId,
-                              point: 'pre',
-                            })
-                          }
-                        >
-                          pre
-                        </button>
-                      </div>
-                    </ScopeCard>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        ) : null}
-
         <div className={styles.treeHeader}>
           <span>Files ({visibleFiles.length})</span>
           {allFolderKeys.length > 0 ? (
@@ -698,6 +772,70 @@ export const ScopeSidebar = memo(function ScopeSidebar({
         ) : (
           renderTreeNodes(tree, 0)
         )}
+
+        {visibleContextFiles.length > 0 ? (
+          <section className={styles.contextSection} aria-label="Outside Diff (Context)">
+            <div className={styles.treeHeader}>
+              <span>Outside Diff (Context)</span>
+              <span>{visibleContextFiles.length}</span>
+            </div>
+            {visibleContextFiles.map((cf) => {
+              const ctxKey = `context:${cf.path}`;
+              const isSelected = selectedFileKey === ctxKey;
+              const stats = commentStatsByFile.get(cf.path);
+              const normalized = cf.path.replaceAll('\\', '/');
+              const slash = normalized.lastIndexOf('/');
+              const baseName = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+              return (
+                <div
+                  key={ctxKey}
+                  className={`${styles.fileRow} ${isSelected ? styles.fileRowSelected : ''}`}
+                  style={{ paddingLeft: 8 }}
+                >
+                  <button
+                    ref={(el) => {
+                      if (el) {
+                        fileBtnRefs.current.set(ctxKey, el);
+                      } else {
+                        fileBtnRefs.current.delete(ctxKey);
+                      }
+                    }}
+                    type="button"
+                    className={styles.fileSelectBtn}
+                    title={cf.path}
+                    aria-current={isSelected ? 'true' : undefined}
+                    onClick={() => onSelectFile(ctxKey)}
+                    onKeyDown={(e) => handleFileRowKeyDown(e, ctxKey)}
+                  >
+                    <span className={styles.contextBadge}>ctx</span>
+                    <span className={styles.fileName}>{baseName}</span>
+                    <span className={styles.fileIndicators}>
+                      {stats && stats.proposed > 0 ? (
+                        <span
+                          className={styles.proposedBadge}
+                          title={`${stats.proposed} proposed ${stats.proposed === 1 ? 'finding' : 'findings'}`}
+                        >
+                          {stats.proposed} proposed
+                        </span>
+                      ) : null}
+                      {stats &&
+                      (stats.unresolved > 0 || (stats.total > 0 && stats.proposed === 0)) ? (
+                        <span
+                          className={`${styles.commentBadge} ${
+                            stats.unresolved === 0 ? styles.commentBadgeResolved : ''
+                          }`}
+                          title={`${stats.unresolved} unresolved / ${stats.total} total comments`}
+                        >
+                          {stats.unresolved > 0 ? stats.unresolved : stats.total}
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+          </section>
+        ) : null}
       </div>
     </aside>
   );

@@ -156,20 +156,33 @@ export function resolveAppDataDir(env = process.env) {
 
 /**
  * Resolves the sidecar's writable data directory.
+ * Precedence: `options.dataDir` → `AGY_REVIEW_BOARD_DATA_DIR` →
+ * `ANTIGRAVITY_EXECUTABLE_DATA_DIR` →
+ * `~/.gemini/antigravity/sidecar_data/agy-review-board/review/data`.
  *
  * @param {NodeJS.ProcessEnv} [env]
+ * @param {{ dataDir?: string }} [options]
  * @returns {string}
  */
-export function resolveDataDir(env = process.env) {
-  const execDataDir = env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  if (typeof execDataDir === 'string' && execDataDir.length > 0 && !execDataDir.includes('\0')) {
-    return path.resolve(execDataDir);
+export function resolveDataDir(env = process.env, { dataDir } = {}) {
+  for (const candidate of [
+    dataDir,
+    env?.AGY_REVIEW_BOARD_DATA_DIR,
+    env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR,
+  ]) {
+    if (typeof candidate === 'string' && candidate.length > 0 && !candidate.includes('\0')) {
+      return path.resolve(candidate);
+    }
   }
-  const override = env?.AGY_REVIEW_BOARD_DATA_DIR;
-  if (typeof override === 'string' && override.length > 0 && !override.includes('\0')) {
-    return path.resolve(override);
-  }
-  return path.join(os.tmpdir(), 'agy-review-board-data');
+  return path.join(
+    os.homedir(),
+    '.gemini',
+    'antigravity',
+    'sidecar_data',
+    'agy-review-board',
+    'review',
+    'data',
+  );
 }
 
 /**

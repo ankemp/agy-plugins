@@ -2,9 +2,13 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import esbuild from 'esbuild';
+import { discoverPlugins } from './discover.mjs';
+import { ALLOWED_LOGO_EXTENSIONS, validateLogoFile } from './logo.mjs';
 
-export const DEFAULT_MAX_HTML_BYTES = 10 * 1024 * 1024;
-export const CREATE_REQUIRE_BANNER =
+export { ALLOWED_LOGO_EXTENSIONS, discoverPlugins, validateLogoFile };
+
+const DEFAULT_MAX_HTML_BYTES = 10 * 1024 * 1024;
+const CREATE_REQUIRE_BANNER =
   "import { createRequire as __agyCreateRequire } from 'node:module'; const require = __agyCreateRequire(import.meta.url);";
 
 const ALLOWED_MANIFEST_KEYS = new Set([
@@ -34,11 +38,6 @@ function isPlainObject(value) {
 /** Remove directory if present and recreate it empty. */
 export function cleanDir(dirPath) {
   fs.rmSync(dirPath, { recursive: true, force: true });
-  fs.mkdirSync(dirPath, { recursive: true });
-}
-
-/** Ensure a directory exists. */
-export function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true });
 }
 
@@ -144,7 +143,7 @@ export async function bundleBrowserEntry({
  * @param {{ maxBytes?: number }} [options]
  * @returns {string[]} errors
  */
-export function validateSelfContainedHtml(htmlPath, options = {}) {
+function validateSelfContainedHtml(htmlPath, options = {}) {
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_HTML_BYTES;
   const errors = [];
   if (!fs.existsSync(htmlPath)) {
@@ -322,12 +321,9 @@ export function validatePluginBundle(pluginDir, options = {}) {
           }
         }
         if (typeof manifest.logo === 'string' && manifest.logo.trim() !== '') {
-          const resolvedRoot = path.resolve(pluginDir);
-          const resolvedLogo = path.resolve(pluginDir, manifest.logo);
-          if (path.isAbsolute(manifest.logo) || !resolvedLogo.startsWith(resolvedRoot + path.sep)) {
-            errors.push(`plugin.json logo path escapes plugin directory: ${manifest.logo}`);
-          } else if (!fs.existsSync(resolvedLogo) || fs.statSync(resolvedLogo).size === 0) {
-            errors.push(`plugin.json logo file missing or empty: ${manifest.logo}`);
+          const logoCheck = validateLogoFile(pluginDir, manifest.logo);
+          if (!logoCheck.ok) {
+            errors.push(`plugin.json ${logoCheck.error}`);
           }
         }
       }
@@ -399,7 +395,7 @@ export function validatePluginBundle(pluginDir, options = {}) {
  * @param {string} target
  * @param {{ strict?: boolean }} [options]
  */
-export function runAgyValidate(target, options = {}) {
+function runAgyValidate(target, options = {}) {
   const strict = options.strict ?? true;
   const args = ['plugin', 'validate', ...(strict ? ['--strict'] : []), target];
   const res = spawnSync('agy', args, { stdio: 'inherit' });

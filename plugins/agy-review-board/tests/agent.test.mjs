@@ -212,6 +212,10 @@ describe('agent.mjs', () => {
       assert.match(prompt, /\/repo\/my-app/);
       assert.match(prompt, /feat\/login/);
       assert.match(prompt, /commit/i);
+      assert.match(
+        prompt,
+        /After applying and verifying each fix, call Review Board MCP reply_to_comment with a brief fix note and resolve_comment for each addressed \[id: \.\.\.\] from the feedback file\./,
+      );
 
       assert.equal(sendCall.opts.env.ANTIGRAVITY_PROJECT_ID, 'proj-xyz');
       assert.equal(sendCall.opts.env.EXISTING_VAR, 'keep-me');

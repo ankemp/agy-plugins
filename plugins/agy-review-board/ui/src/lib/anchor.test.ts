@@ -2,9 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AnchoredComment, ReviewComment } from '../api/types';
 import {
   extractQuoteAndAnchor,
+  extractRawQuoteAndAnchor,
   groupAnnotationsByLine,
   parsePatchLines,
   reanchorComments,
+  reanchorRawFileComments,
+  splitTopLevelAndReplies,
 } from './anchor';
 
 function makeComment(overrides: Partial<ReviewComment> = {}): ReviewComment {
@@ -357,5 +360,212 @@ describe('groupAnnotationsByLine', () => {
       { side: 'deletions', lineNumber: 10, comments: [c3] },
       { side: 'additions', lineNumber: 10, comments: [c1, c2] },
     ]);
+  });
+});
+
+describe('raw file anchoring and reply threading', () => {
+  const SAMPLE_FILE = [
+    'const first = 1;',
+    'const second = 2;',
+    'const target = 3;',
+    'const fourth = 4;',
+    'const fifth = 5;',
+    'const sixth = 6;',
+    '',
+  ].join('\n');
+
+  it('extractRawQuoteAndAnchor extracts 1-based lines with 2-line context and ignores trailing newline', () => {
+    expect(extractRawQuoteAndAnchor(SAMPLE_FILE, 3, 4)).toEqual({
+      quote: 'const target = 3;\nconst fourth = 4;',
+      anchor: {
+        before: ['const first = 1;', 'const second = 2;'],
+        after: ['const fifth = 5;', 'const sixth = 6;'],
+      },
+    });
+
+    expect(extractRawQuoteAndAnchor(SAMPLE_FILE, 6, 6)).toEqual({
+      quote: 'const sixth = 6;',
+      anchor: {
+        before: ['const fourth = 4;', 'const fifth = 5;'],
+        after: [],
+      },
+    });
+
+    expect(extractRawQuoteAndAnchor(SAMPLE_FILE, 1, 1)).toEqual({
+      quote: 'const first = 1;',
+      anchor: {
+        before: [],
+        after: ['const second = 2;', 'const target = 3;'],
+      },
+    });
+  });
+
+  it('reanchorRawFileComments anchors exact and shifted matches, normalizes side to additions, separates file-level/orphaned, and skips child replies', () => {
+    const exact = makeComment({
+      id: 'raw-exact',
+      filePath: 'src/billing-worker.ts',
+      side: 'deletions',
+      lineNumber: 3,
+      quote: 'const target = 3;',
+      anchor: { before: ['const second = 2;'], after: ['const fourth = 4;'] },
+    });
+
+    const dupContents = [
+      'function a() {',
+      '  return run();',
+      '  endA();',
+      '}',
+      'function b() {',
+      '  return run();',
+      '  endB();',
+      '}',
+    ].join('\n');
+    const shifted = makeComment({
+      id: 'raw-shifted',
+      filePath: 'src/billing-worker.ts',
+      side: 'additions',
+      lineNumber: 3, // closer to alpha (line 2), but context matches beta (line 6)
+      quote: '  return run();',
+      anchor: { before: ['function b() {'], after: ['  endB();', '}'] },
+    });
+
+    const fileLevel = makeComment({
+      id: 'raw-file',
+      filePath: 'src/billing-worker.ts',
+      lineNumber: 0,
+    });
+    const general = makeComment({
+      id: 'raw-gen',
+      filePath: '',
+      lineNumber: 0,
+    });
+    const missingQuote = makeComment({
+      id: 'raw-orphan',
+      filePath: 'src/billing-worker.ts',
+      lineNumber: 2,
+      quote: 'removed line',
+    });
+    const reply = makeComment({
+      id: 'raw-reply',
+      parentId: 'raw-exact',
+      author: 'agent',
+      filePath: 'src/billing-worker.ts',
+      lineNumber: 99,
+      quote: 'should not anchor or orphan',
+    });
+
+    const exactRes = reanchorRawFileComments(
+      [exact, fileLevel, general, missingQuote, reply],
+      SAMPLE_FILE,
+    );
+    expect(exactRes.anchored).toEqual([
+      {
+        ...exact,
+        side: 'additions',
+        resolvedLineNumber: 3,
+        resolvedEndLineNumber: 3,
+        shifted: false,
+      },
+    ]);
+    expect(exactRes.fileLevel).toEqual([fileLevel]);
+    expect(exactRes.orphaned).toEqual([missingQuote]);
+
+    const shiftedRes = reanchorRawFileComments([shifted], dupContents);
+    expect(shiftedRes.orphaned).toEqual([]);
+    expect(shiftedRes.anchored).toEqual([
+      {
+        ...shifted,
+        side: 'additions',
+        resolvedLineNumber: 6,
+        resolvedEndLineNumber: 6,
+        shifted: true,
+      },
+    ]);
+
+    const nullRes = reanchorRawFileComments([exact, fileLevel, reply], null);
+    expect(nullRes.anchored).toEqual([]);
+    expect(nullRes.fileLevel).toEqual([fileLevel]);
+    expect(nullRes.orphaned).toEqual([exact]);
+  });
+
+  it('reanchorComments skips child parentId replies so they never produce duplicate anchors or orphans', () => {
+    const parent = makeComment({
+      id: 'p1',
+      side: 'additions',
+      lineNumber: 5,
+      quote: 'const updated = 30;',
+    });
+    const replyAnchored = makeComment({
+      id: 'r1',
+      parentId: 'p1',
+      author: 'agent',
+      side: 'additions',
+      lineNumber: 5,
+      quote: 'const updated = 30;',
+    });
+    const replyOrphan = makeComment({
+      id: 'r2',
+      parentId: 'p1',
+      author: 'agent',
+      side: 'additions',
+      lineNumber: 99,
+      quote: 'nonexistent text',
+    });
+    const replyFileLevel = makeComment({
+      id: 'r3',
+      parentId: 'p1',
+      author: 'agent',
+      lineNumber: 0,
+    });
+
+    const result = reanchorComments(
+      [parent, replyAnchored, replyOrphan, replyFileLevel],
+      SAMPLE_PATCH,
+    );
+    expect(result.anchored.map((c) => c.id)).toEqual(['p1']);
+    expect(result.fileLevel).toEqual([]);
+    expect(result.orphaned).toEqual([]);
+  });
+
+  it('splitTopLevelAndReplies partitions top-level comments and sorts replies per parent by createdAt asc', () => {
+    const p1 = makeComment({ id: 'p1', createdAt: '2026-12-23T19:00:00Z' });
+    const p2 = makeComment({ id: 'p2', createdAt: '2026-12-23T19:01:00Z' });
+    const rLate = makeComment({
+      id: 'r-late',
+      parentId: 'p1',
+      author: 'agent',
+      createdAt: '2026-12-23T19:05:00Z',
+    });
+    const rEarly = makeComment({
+      id: 'r-early',
+      parentId: 'p1',
+      author: 'agent',
+      createdAt: '2026-12-23T19:02:00Z',
+    });
+    const rTieA = makeComment({
+      id: 'r-a',
+      parentId: 'p2',
+      author: 'agent',
+      createdAt: '2026-12-23T19:03:00Z',
+    });
+    const rTieB = makeComment({
+      id: 'r-b',
+      parentId: 'p2',
+      author: 'agent',
+      createdAt: '2026-12-23T19:03:00Z',
+    });
+
+    const { topLevel, repliesByParentId } = splitTopLevelAndReplies([
+      p1,
+      rLate,
+      rTieB,
+      p2,
+      rEarly,
+      rTieA,
+    ]);
+
+    expect(topLevel.map((c) => c.id)).toEqual(['p1', 'p2']);
+    expect(repliesByParentId.get('p1')?.map((c) => c.id)).toEqual(['r-early', 'r-late']);
+    expect(repliesByParentId.get('p2')?.map((c) => c.id)).toEqual(['r-a', 'r-b']);
   });
 });

@@ -3,26 +3,14 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { discoverPlugins } from '../packages/plugin-build/src/discover.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const pluginsSourceDir = path.join(repoRoot, 'plugins');
 const distPluginsDir = path.join(repoRoot, 'dist', 'plugins');
 const outDir = path.join(repoRoot, 'dist', 'releases');
 
-function discoverPlugins() {
-  if (!fs.existsSync(pluginsSourceDir)) return [];
-  return fs
-    .readdirSync(pluginsSourceDir, { withFileTypes: true })
-    .filter(
-      (entry) =>
-        entry.isDirectory() &&
-        fs.existsSync(path.join(pluginsSourceDir, entry.name, 'plugin.json')),
-    )
-    .map((entry) => entry.name)
-    .sort();
-}
-
-const knownPlugins = discoverPlugins();
+const knownPlugins = discoverPlugins(pluginsSourceDir);
 const args = process.argv.slice(2);
 const requested = args.filter((a) => !a.startsWith('--'));
 const plugins = requested.length > 0 ? requested : knownPlugins;
