@@ -9,6 +9,7 @@ import {
   EMPTY_TREE_SHA,
   MAX_IMAGE_BLOB_BYTES,
   isVanishedError,
+  probeWorkingTreeFile,
   readFileBlob,
   assertSafeRef,
   runGit,
@@ -2032,6 +2033,118 @@ describe('git.mjs', () => {
       await assert.rejects(
         () => promise,
         (err) => err && err.name === 'AbortError',
+      );
+    });
+  });
+
+  describe('probeWorkingTreeFile', () => {
+    let probeRoot;
+
+    before(() => {
+      probeRoot = path.join(tmpRoot, 'probe-wt-files');
+      fs.mkdirSync(path.join(probeRoot, 'subdir'), { recursive: true });
+
+      fs.writeFileSync(path.join(probeRoot, 'small.txt'), 'hello world\n', 'utf8');
+      fs.writeFileSync(path.join(probeRoot, 'large-text.txt'), 'a'.repeat(32 * 1024), 'utf8');
+
+      const binEarly = Buffer.alloc(16 * 1024, 0x41);
+      binEarly[100] = 0x00;
+      fs.writeFileSync(path.join(probeRoot, 'binary-early.bin'), binEarly);
+
+      const nulPastProbe = Buffer.alloc(16 * 1024, 0x42);
+      nulPastProbe[8192] = 0x00;
+      fs.writeFileSync(path.join(probeRoot, 'nul-past-8k.txt'), nulPastProbe);
+
+      fs.writeFileSync(path.join(probeRoot, 'over-1mib.txt'), Buffer.alloc(1024 * 1024 + 17, 0x61));
+      fs.writeFileSync(path.join(probeRoot, 'empty.txt'), Buffer.alloc(0));
+      fs.symlinkSync('small.txt', path.join(probeRoot, 'link.txt'));
+    });
+
+    it('probes small and >8 KiB text files capped at 8,192 bytes while preserving full byteLength', async () => {
+      const smallRes = await probeWorkingTreeFile(probeRoot, 'small.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(smallRes.status, 'ok');
+      assert.equal(smallRes.byteLength, 12);
+      assert.equal(smallRes.probeBuffer.toString('utf8'), 'hello world\n');
+
+      const largeRes = await probeWorkingTreeFile(probeRoot, 'large-text.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(largeRes.status, 'ok');
+      assert.equal(largeRes.byteLength, 32 * 1024);
+      assert.equal(largeRes.probeBuffer.length, 8192);
+      assert.equal(largeRes.probeBuffer.includes(0), false);
+    });
+
+    it('detects NUL bytes within first 8 KiB and ignores NUL bytes past 8 KiB', async () => {
+      const binRes = await probeWorkingTreeFile(probeRoot, 'binary-early.bin', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(binRes.status, 'ok');
+      assert.equal(binRes.byteLength, 16 * 1024);
+      assert.equal(binRes.probeBuffer.length, 8192);
+      assert.equal(binRes.probeBuffer.includes(0), true);
+
+      const pastRes = await probeWorkingTreeFile(probeRoot, 'nul-past-8k.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(pastRes.status, 'ok');
+      assert.equal(pastRes.byteLength, 16 * 1024);
+      assert.equal(pastRes.probeBuffer.length, 8192);
+      assert.equal(pastRes.probeBuffer.includes(0), false);
+    });
+
+    it('returns too_large for files exceeding maxBytes without reading content', async () => {
+      const res = await probeWorkingTreeFile(probeRoot, 'over-1mib.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(res, {
+        status: 'too_large',
+        byteLength: 1024 * 1024 + 17,
+        maxBytes: 1024 * 1024,
+      });
+    });
+
+    it('returns non_regular for symlinks and directories, missing for absent paths, and ok for empty files', async () => {
+      const linkRes = await probeWorkingTreeFile(probeRoot, 'link.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(linkRes, { status: 'non_regular' });
+
+      const dirRes = await probeWorkingTreeFile(probeRoot, 'subdir', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(dirRes, { status: 'non_regular' });
+
+      const missingRes = await probeWorkingTreeFile(probeRoot, 'does-not-exist.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(missingRes, { status: 'missing' });
+
+      const notDirRes = await probeWorkingTreeFile(probeRoot, 'small.txt/child', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(notDirRes, { status: 'missing' });
+
+      const emptyRes = await probeWorkingTreeFile(probeRoot, 'empty.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(emptyRes.status, 'ok');
+      assert.equal(emptyRes.byteLength, 0);
+      assert.equal(emptyRes.probeBuffer.length, 0);
+    });
+
+    it('rejects with AbortError when signal is already aborted', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        () =>
+          probeWorkingTreeFile(probeRoot, 'small.txt', {
+            maxBytes: 1024 * 1024,
+            signal: controller.signal,
+          }),
+        (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'),
       );
     });
   });

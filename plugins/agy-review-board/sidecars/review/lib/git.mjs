@@ -2660,6 +2660,101 @@ async function readWorkingTreeBlob(repoRoot, relPath, maxBytes) {
 }
 
 /**
+ * Probes metadata and up to `probeBytes` (default 8 KiB) of a working-tree file
+ * without reading the full file body.
+ *
+ * @param {string} repoRoot
+ * @param {string} relPath
+ * @param {{
+ *   maxBytes?: number,
+ *   probeBytes?: number,
+ *   signal?: AbortSignal,
+ * }} [opts]
+ * @returns {Promise<
+ *   | { status: 'ok', probeBuffer: Buffer, byteLength: number }
+ *   | { status: 'missing' }
+ *   | { status: 'too_large', byteLength: number, maxBytes: number }
+ *   | { status: 'non_regular' }
+ * >}
+ */
+export async function probeWorkingTreeFile(repoRoot, relPath, opts = {}) {
+  const { maxBytes = MAX_IMAGE_BLOB_BYTES, probeBytes = BINARY_PROBE_BYTES, signal } = opts ?? {};
+
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  if (!relPath || typeof relPath !== 'string') {
+    return { status: 'missing' };
+  }
+
+  const absPath = path.resolve(repoRoot, relPath);
+  let lstat;
+  try {
+    lstat = await fs.promises.lstat(absPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { status: 'missing' };
+    }
+    throw err;
+  }
+
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  if (!lstat.isFile()) {
+    return { status: 'non_regular' };
+  }
+  if (lstat.size > maxBytes) {
+    return { status: 'too_large', byteLength: lstat.size, maxBytes };
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fh;
+  try {
+    fh = await fs.promises.open(absPath, openFlags);
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'EISDIR') {
+      return { status: 'non_regular' };
+    }
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { status: 'missing' };
+    }
+    throw err;
+  }
+
+  try {
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    const st = await fh.stat();
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    if (!st.isFile()) {
+      return { status: 'non_regular' };
+    }
+    if (st.size > maxBytes) {
+      return { status: 'too_large', byteLength: st.size, maxBytes };
+    }
+
+    const readLen = Math.min(st.size, Math.max(0, Math.floor(probeBytes)));
+    if (readLen === 0) {
+      return { status: 'ok', probeBuffer: Buffer.alloc(0), byteLength: st.size };
+    }
+
+    const buf = Buffer.allocUnsafe(readLen);
+    const { bytesRead } = await fh.read(buf, 0, readLen, 0);
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    const probeBuffer = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
+    return { status: 'ok', probeBuffer, byteLength: st.size };
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
  * Reads the raw binary contents of either the `'old'` (at `baseSha`) or `'new'`
  * (at `headRef` or working tree when `includeUncommitted: true`) side of a file.
  *
