@@ -30,7 +30,7 @@
   --ui-primary-fg: #ffffff;
   --ui-primary-badge-bg: rgba(0, 0, 0, 0.2);
   --ui-primary-soft: color-mix(in srgb, var(--ui-primary) 10%, var(--ui-surface));
-  --ui-ring: rgba(5, 80, 174, 0.45);
+  --ui-ring: rgba(5, 80, 174, 0.75);
 
   --ui-success: #116329;
   --ui-success-soft: color-mix(in srgb, var(--ui-success) 10%, var(--ui-surface));
@@ -106,7 +106,7 @@
   --ui-primary-fg: #0d1117;
   --ui-primary-badge-bg: rgba(255, 255, 255, 0.22);
   --ui-primary-soft: color-mix(in srgb, var(--ui-primary) 14%, var(--ui-surface));
-  --ui-ring: rgba(88, 166, 255, 0.55);
+  --ui-ring: rgba(88, 166, 255, 0.75);
 
   --ui-success: #3fb950;
   --ui-success-soft: color-mix(in srgb, var(--ui-success) 14%, var(--ui-surface));
