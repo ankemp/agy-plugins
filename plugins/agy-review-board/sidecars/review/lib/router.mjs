@@ -26,6 +26,7 @@ const ALLOWED_RECLASSIFY_KINDS = new Set(['one-off', 'plan']);
 const MAX_STATIC_ASSET_BYTES = 10 * 1024 * 1024;
 const MIN_STATIC_GZIP_BYTES = 1024;
 const MAX_BATCH_FILE_DIFFS = 30;
+const MAX_CONTEXT_FILE_PROBE_CONCURRENCY = 8;
 const MAX_GIT_LAYER_CACHE_ENTRIES = 32;
 const COMPRESSIBLE_MIME_RE =
   /^(?:text\/|application\/javascript|application\/json|image\/svg\+xml)/i;
@@ -469,6 +470,23 @@ function createAbortError() {
   err.name = 'AbortError';
   err.code = 'ABORT_ERR';
   return err;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        results[idx] = await fn(items[idx], idx);
+      }
+    }),
+  );
+  return results;
 }
 
 function coalesceInFlight(map, key, fn, callerSignal) {
@@ -1254,7 +1272,9 @@ export function createReviewRouter({
     if (paths.length === 0) {
       return [];
     }
-    if (typeof git.readFileBlob !== 'function') {
+    const hasProbe = typeof git.probeWorkingTreeFile === 'function';
+    const hasReadBlob = typeof git.readFileBlob === 'function';
+    if (!hasProbe && !hasReadBlob) {
       return paths.map((p) => ({
         path: p,
         exists: false,
@@ -1263,37 +1283,38 @@ export function createReviewRouter({
       }));
     }
 
-    return Promise.all(
-      paths.map(async (filePath) => {
-        if (filePath.includes('\0') || path.isAbsolute(filePath)) {
-          return { path: filePath, exists: false, isBinary: false, sizeBytes: 0 };
-        }
-        try {
-          pathGuard.assertAllowedPath(path.resolve(repoRoot, filePath), 'workspace');
-        } catch {
-          return { path: filePath, exists: false, isBinary: false, sizeBytes: 0 };
-        }
-        try {
-          const blobRes = await git.readFileBlob(repoRoot, null, 'HEAD', filePath, {
-            side: 'new',
-            includeUncommitted: true,
+    return mapWithConcurrency(paths, MAX_CONTEXT_FILE_PROBE_CONCURRENCY, async (filePath) => {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      if (filePath.includes('\0') || path.isAbsolute(filePath)) {
+        return { path: filePath, exists: false, isBinary: false, sizeBytes: 0 };
+      }
+      try {
+        pathGuard.assertAllowedPath(path.resolve(repoRoot, filePath), 'workspace');
+      } catch {
+        return { path: filePath, exists: false, isBinary: false, sizeBytes: 0 };
+      }
+      try {
+        if (hasProbe) {
+          const probeRes = await git.probeWorkingTreeFile(repoRoot, filePath, {
             maxBytes: MAX_CONTEXT_FILE_BYTES,
             signal,
           });
-          if (blobRes.status === 'ok') {
+          if (probeRes.status === 'ok') {
             return {
               path: filePath,
               exists: true,
-              isBinary: hasBinaryBytes(blobRes.buffer),
-              sizeBytes: blobRes.byteLength,
+              isBinary: hasBinaryBytes(probeRes.probeBuffer),
+              sizeBytes: probeRes.byteLength,
             };
           }
-          if (blobRes.status === 'too_large') {
+          if (probeRes.status === 'too_large') {
             return {
               path: filePath,
               exists: true,
               isBinary: false,
-              sizeBytes: blobRes.byteLength,
+              sizeBytes: probeRes.byteLength,
             };
           }
           return {
@@ -1302,14 +1323,43 @@ export function createReviewRouter({
             isBinary: false,
             sizeBytes: 0,
           };
-        } catch (err) {
-          if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
-            throw err;
-          }
-          return { path: filePath, exists: false, isBinary: false, sizeBytes: 0 };
         }
-      }),
-    );
+
+        const blobRes = await git.readFileBlob(repoRoot, null, 'HEAD', filePath, {
+          side: 'new',
+          includeUncommitted: true,
+          maxBytes: MAX_CONTEXT_FILE_BYTES,
+          signal,
+        });
+        if (blobRes.status === 'ok') {
+          return {
+            path: filePath,
+            exists: true,
+            isBinary: hasBinaryBytes(blobRes.buffer),
+            sizeBytes: blobRes.byteLength,
+          };
+        }
+        if (blobRes.status === 'too_large') {
+          return {
+            path: filePath,
+            exists: true,
+            isBinary: false,
+            sizeBytes: blobRes.byteLength,
+          };
+        }
+        return {
+          path: filePath,
+          exists: false,
+          isBinary: false,
+          sizeBytes: 0,
+        };
+      } catch (err) {
+        if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+          throw err;
+        }
+        return { path: filePath, exists: false, isBinary: false, sizeBytes: 0 };
+      }
+    });
   }
 
   function hasBaseStateDrifted(branchState, cached) {
@@ -1894,17 +1944,27 @@ export function createReviewRouter({
       : null;
 
     const pathGuard = makeGuard(conversationId, [], [activeRepo.repoRoot]);
-    const contextFiles = await buildContextFilesSummary(
-      activeRepo.repoRoot,
-      diffSummary.files,
-      branchState.comments,
-      pathGuard,
-      signal,
-    );
     const contextPathsKey = computeNonDiffCommentedPathsKey(
       diffSummary.files,
       branchState.comments,
     );
+    const contextFilesKey = `contextFiles:${activeRepo.repoRoot}\0${activeRepo.headSha ?? ''}\0${epochBefore}\0${contextPathsKey}`;
+    const contextFiles =
+      contextPathsKey === '[]'
+        ? []
+        : await coalesceInFlight(
+            inFlight,
+            contextFilesKey,
+            (sharedSignal) =>
+              buildContextFilesSummary(
+                activeRepo.repoRoot,
+                diffSummary.files,
+                branchState.comments,
+                pathGuard,
+                sharedSignal,
+              ),
+            signal,
+          );
 
     const streamCache = {
       repos,

@@ -14,7 +14,6 @@ import {
   addComment,
   bulkTriageComments,
   deleteComment,
-  fetchContextFile,
   fetchFileDiffs,
   fetchFileImageDiff,
   fetchPlanArtifact,
@@ -57,7 +56,6 @@ import {
   createSseReconnectLoop,
   type SseReconnectLoop,
 } from '../../sidecars/review/shared/sse-client';
-import type { ContextFileLoadState } from './components/ContextFileCard';
 import {
   DiffWorkspace,
   type ActiveTurnInfo,
@@ -75,6 +73,11 @@ import {
   isSameScope,
   resolveScopedView,
 } from './lib/scope';
+import {
+  DEFAULT_MAX_CONCURRENT_CONTEXT_FILE_LOADS,
+  DEFAULT_MAX_CONTEXT_FILE_CACHE_ENTRIES,
+  useContextFileQueue,
+} from './lib/useContextFileQueue';
 import { usePrioritizedFetchQueue } from './lib/usePrioritizedFetchQueue';
 
 function createLazyPlanDrawer() {
@@ -131,7 +134,8 @@ const MAX_BATCH_FILES = 10;
 const MAX_PATCH_CACHE_ENTRIES = 50;
 const MAX_IMAGE_CACHE_ENTRIES = 25;
 const MAX_CONCURRENT_IMAGE_LOADS = 4;
-const MAX_CONTEXT_FILE_BYTES = 1024 * 1024;
+const MAX_CONCURRENT_CONTEXT_FILE_LOADS = DEFAULT_MAX_CONCURRENT_CONTEXT_FILE_LOADS;
+const MAX_CONTEXT_FILE_CACHE_ENTRIES = DEFAULT_MAX_CONTEXT_FILE_CACHE_ENTRIES;
 const EMPTY_CONTEXT_FILES: ContextFileSummary[] = [];
 
 function isSameActiveRepoBranch(
@@ -256,9 +260,6 @@ export function App() {
   const [modalOpen, setModalOpen] = useState(false);
   const [modalMode, setModalMode] = useState<'send' | 'reclassify'>('send');
   const [showDismissed, setShowDismissed] = useState(false);
-  const [contextFilesByPath, setContextFilesByPath] = useState<
-    Record<string, ContextFileLoadState>
-  >({});
   const [uiUpdateAvailable, setUiUpdateAvailable] = useState(false);
 
   // Refs for SSE stream lifecycle and avoiding stale closures / race conditions.
@@ -268,8 +269,6 @@ export function App() {
   const streamLoopRef = useRef<SseReconnectLoop | null>(null);
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef<boolean>(true);
-  const inFlightContextPathsRef = useRef<Set<string>>(new Set());
-  const contextEpochRef = useRef<number>(0);
   const initialUiBuildIdRef = useRef<string | null>(null);
   const latestUiBuildIdRef = useRef<string | null>(null);
   const dismissedUiBuildIdRef = useRef<string | null>(null);
@@ -403,6 +402,21 @@ export function App() {
     activeFilesRef,
   });
 
+  const {
+    contextFilesByPath,
+    request: requestContextFiles,
+    requestOne: requestContextFile,
+    cancel: cancelContextQueue,
+    prune: pruneContextFiles,
+  } = useContextFileQueue({
+    maxConcurrent: MAX_CONCURRENT_CONTEXT_FILE_LOADS,
+    maxCacheEntries: MAX_CONTEXT_FILE_CACHE_ENTRIES,
+    mountedRef,
+    snapshotRef,
+    selectedFileKeyRef,
+    onUnauthorized: () => onUnauthorizedRef.current(),
+  });
+
   useEffect(() => {
     snapshotRef.current = snapshot;
   }, [snapshot]);
@@ -437,6 +451,7 @@ export function App() {
 
   onUnauthorizedRef.current = () => {
     cancelAllDiffRequests(true);
+    cancelContextQueue(true);
     setAuthError(
       'Session expired or unauthorized (401). Reopen Review Board from the Antigravity AUX_PANE launcher.',
     );
@@ -480,42 +495,12 @@ export function App() {
           setTurnFilesState({ key: null, data: null, loading: false, error: null });
           setTurnStatsById({});
         }
-        contextEpochRef.current += 1;
-        inFlightContextPathsRef.current.clear();
-        setContextFilesByPath({});
+        cancelContextQueue(true);
         cancelAllDiffRequests(true);
       } else {
         prunePatches(res);
         pruneImages(res);
-        const summaryByPath = new Map(
-          (res.contextFiles ?? EMPTY_CONTEXT_FILES).map((cf) => [cf.path, cf]),
-        );
-        setContextFilesByPath((prev) => {
-          let changed = false;
-          let next: Record<string, ContextFileLoadState> | null = null;
-          for (const [path, entry] of Object.entries(prev)) {
-            const summary = summaryByPath.get(path);
-            let shouldDrop = !summary;
-            if (!shouldDrop && summary && entry.status === 'loaded' && entry.data) {
-              const { data } = entry;
-              if (
-                !data.missing !== summary.exists ||
-                data.isBinary !== summary.isBinary ||
-                data.sizeBytes !== summary.sizeBytes ||
-                (summary.sizeBytes <= MAX_CONTEXT_FILE_BYTES && data.truncated)
-              ) {
-                shouldDrop = true;
-              }
-            }
-            if (shouldDrop) {
-              if (!next) next = { ...prev };
-              delete next[path];
-              inFlightContextPathsRef.current.delete(path);
-              changed = true;
-            }
-          }
-          return changed && next ? next : prev;
-        });
+        pruneContextFiles(res);
       }
 
       snapshotRef.current = res;
@@ -527,7 +512,7 @@ export function App() {
         setSelectedRepoRoot(res.activeRepo.repoRoot);
       }
     },
-    [cancelAllDiffRequests, pruneImages, prunePatches],
+    [cancelAllDiffRequests, cancelContextQueue, pruneContextFiles, pruneImages, prunePatches],
   );
 
   // One-shot refresh used immediately after local mutations (base-ref, rounds).
@@ -959,10 +944,21 @@ export function App() {
     }
   }, [activeRepoRoot, activeTurnKey, baseSha, requestImages, requestPatches, stableScopedFiles]);
 
-  // Always ensure the explicitly selected file loads its patch or image.
+  // Always ensure the explicitly selected file loads its patch, image, or context contents.
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-trigger selected file loading when baseSha or activeTurnKey changes
   useEffect(() => {
     if (!selectedFileKey || !activeRepoRoot) return;
+    if (selectedFileKey.startsWith('context:')) {
+      const ctxPath = selectedFileKey.slice('context:'.length);
+      if (
+        (snapshot?.contextFiles ?? EMPTY_CONTEXT_FILES).some(
+          (cf) => cf.path === ctxPath && cf.exists,
+        )
+      ) {
+        requestContextFile(ctxPath, { prioritize: true });
+      }
+      return;
+    }
     const file = stableScopedFiles.find((f) => getFileSelectionKey(f) === selectedFileKey);
     if (!file) return;
     if (isPreviewableImagePath(file.path)) {
@@ -975,9 +971,11 @@ export function App() {
     activeRepoRoot,
     activeTurnKey,
     baseSha,
+    requestContextFile,
     requestImage,
     requestPatch,
     selectedFileKey,
+    snapshot?.contextFiles,
     stableScopedFiles,
   ]);
 
@@ -1061,9 +1059,7 @@ export function App() {
       turnFilesReqGenRef.current += 1;
       setTurnFilesState({ key: null, data: null, loading: false, error: null });
       setTurnStatsById({});
-      contextEpochRef.current += 1;
-      inFlightContextPathsRef.current.clear();
-      setContextFilesByPath({});
+      cancelContextQueue(true);
       cancelAllDiffRequests(true);
       setSelectedRepoRoot(repoRoot);
       setStreamRepoRoot(repoRoot);
@@ -1071,7 +1067,7 @@ export function App() {
       setSelectedFileKey(null);
       setPivot('all');
     },
-    [cancelAllDiffRequests],
+    [cancelAllDiffRequests, cancelContextQueue],
   );
 
   const handleChangePivot = useCallback(
@@ -1382,51 +1378,12 @@ export function App() {
     [],
   );
 
-  const requestContextFile = useCallback((filePath: string) => {
-    const repo = snapshotRef.current?.activeRepo;
-    if (!repo || !filePath) return;
-    if (inFlightContextPathsRef.current.has(filePath)) return;
-
-    const epoch = contextEpochRef.current;
-    inFlightContextPathsRef.current.add(filePath);
-    setContextFilesByPath((prev) => ({
-      ...prev,
-      [filePath]: { status: 'loading' },
-    }));
-
-    void (async () => {
-      try {
-        const data = await fetchContextFile({
-          repoRoot: repo.repoRoot,
-          branch: repo.branch,
-          filePath,
-        });
-        if (!mountedRef.current || contextEpochRef.current !== epoch) return;
-        setContextFilesByPath((prev) => ({
-          ...prev,
-          [filePath]: { status: 'loaded', data },
-        }));
-      } catch (err) {
-        if (isAbortError(err)) return;
-        if (!mountedRef.current || contextEpochRef.current !== epoch) return;
-        if (err instanceof ApiError && err.status === 401) {
-          onUnauthorizedRef.current();
-          return;
-        }
-        setContextFilesByPath((prev) => ({
-          ...prev,
-          [filePath]: {
-            status: 'error',
-            error: err instanceof Error ? err.message : `Failed to load ${filePath}.`,
-          },
-        }));
-      } finally {
-        if (contextEpochRef.current === epoch) {
-          inFlightContextPathsRef.current.delete(filePath);
-        }
-      }
-    })();
-  }, []);
+  const handleRequestContextFile = useCallback(
+    (filePath: string) => {
+      requestContextFile(filePath, { prioritize: true });
+    },
+    [requestContextFile],
+  );
 
   const handleToggleShowDismissed = useCallback(() => {
     setShowDismissed((prev) => !prev);
@@ -1878,7 +1835,8 @@ export function App() {
               onBulkTriageComments={handleBulkTriageComments}
               contextFiles={contextFiles}
               contextFilesByPath={contextFilesByPath}
-              onRequestContextFile={requestContextFile}
+              onRequestContextFile={handleRequestContextFile}
+              onRequestContextFiles={requestContextFiles}
               showDismissed={showDismissed}
               onToggleShowDismissed={handleToggleShowDismissed}
               showContextFiles={pivot === 'all'}

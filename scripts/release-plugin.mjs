@@ -244,7 +244,7 @@ for (const f of filesToUpdate) {
   console.log(`    - ${path.relative(repoRoot, f)}`);
 }
 console.log(
-  `  Verify:  pnpm --filter ${opts.plugin} --if-present run typecheck && build && test && validate; pnpm -w run validate:contrast`,
+  `  Verify:  pnpm --filter "${opts.plugin}..." --if-present run typecheck && build && test && validate; pnpm -w run validate:contrast`,
 );
 console.log(`  Package: node scripts/zip-plugins.mjs ${opts.plugin}`);
 console.log(`  Commit:  chore(release): bump ${opts.plugin} to ${nextVersion}`);
@@ -268,7 +268,7 @@ const verifyEnv = { ...process.env };
 delete verifyEnv.AGY_SKIP_CLI_VALIDATE;
 
 for (const script of ['typecheck', 'build', 'test', 'validate']) {
-  runInherit('pnpm', ['--filter', opts.plugin, '--if-present', 'run', script], {
+  runInherit('pnpm', ['--filter', `${opts.plugin}...`, '--if-present', 'run', script], {
     env: verifyEnv,
   });
 }
