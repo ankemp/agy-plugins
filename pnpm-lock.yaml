@@ -17,6 +17,9 @@ importers:
 
   apps/site:
     devDependencies:
+      '@agy/plugin-build':
+        specifier: workspace:*
+        version: link:../../packages/plugin-build
       jsdom:
         specifier: ^26.0.0
         version: 26.1.0

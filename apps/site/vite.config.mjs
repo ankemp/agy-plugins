@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { discoverPlugins } from '@agy/plugin-build';
 import { defineConfig } from 'vitest/config';
-import { discoverPlugins } from '../../packages/plugin-build/src/discover.mjs';
 import { loadCatalog, normalizeBase } from './scripts/load-catalog.mjs';
 
 const __dirname = import.meta.dirname;
