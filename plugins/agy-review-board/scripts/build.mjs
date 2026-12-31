@@ -1,7 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { bundleBrowserEntry, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
+import {
+  bundleBrowserEntry,
+  bundleNodeEntry,
+  cleanDir,
+  copyFiltered,
+  runPluginBuildCli,
+} from '@agy/plugin-build';
 import { BASE_CSS_PATH, CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(import.meta.dirname, '..');
@@ -98,16 +104,11 @@ export async function build() {
   console.log(`Built agy-review-board -> ${path.relative(repoRoot, outDir)}`);
 }
 
-if (process.argv.includes('--watch')) {
-  await build();
-  let timer = null;
-  const trigger = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      build().catch((err) => console.error(err));
-    }, 200);
-  };
-  for (const rel of [
+await runPluginBuildCli({
+  name: 'agy-review-board',
+  build,
+  pluginRoot,
+  watchPaths: [
     'sidecars/review',
     'hooks',
     'mcp',
@@ -117,10 +118,5 @@ if (process.argv.includes('--watch')) {
     'plugin.json',
     'mcp_config.json',
     'hooks.json',
-  ]) {
-    fs.watch(path.join(pluginRoot, rel), { recursive: true }, trigger);
-  }
-  console.log('Watching agy-review-board for changes...');
-} else {
-  await build();
-}
+  ],
+});
