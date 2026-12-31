@@ -1,7 +1,14 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CommitInfo, ReviewComment, ReviewRound, SendReviewRoundResponse } from '../api/types';
+import type {
+  CommitInfo,
+  ModelsResponse,
+  ReviewComment,
+  ReviewPreferences,
+  ReviewRound,
+  SendReviewRoundResponse,
+} from '../api/types';
 import { ReclassifyRoundModal } from './ReclassifyRoundModal';
 import { SendReviewModal } from './SendReviewModal';
 
@@ -375,7 +382,7 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     });
 
     const sendBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Quick Fix (Send to Agent)',
+      (btn) => btn.textContent?.trim() === 'Send Quick Fix',
     );
     expect(sendBtn).toBeDefined();
 
@@ -534,7 +541,7 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
 
     // Start in-flight submission; Escape, backdrop click, and close button are blocked.
     const sendBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Quick Fix (Send to Agent)',
+      (btn) => btn.textContent?.trim() === 'Send Quick Fix',
     )!;
     await act(async () => {
       sendBtn.click();
@@ -605,7 +612,7 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
 
     // Trigger error to verify role="alert".
     const quickFixBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent?.trim() === 'Quick Fix (Send to Agent)',
+      (b) => b.textContent?.trim() === 'Send Quick Fix',
     )!;
     await act(async () => {
       quickFixBtn.click();
@@ -892,7 +899,7 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
 
     // Submitting sends only the 2 eligible selected IDs.
     const quickFixBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Quick Fix (Send to Agent)',
+      (btn) => btn.textContent?.trim() === 'Send Quick Fix',
     )!;
     await act(async () => {
       quickFixBtn.click();
@@ -902,6 +909,8 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
       mode: 'quick-fix',
       commentIds: ['c-human', 'c-approved'],
       generalNote: '',
+      model: null,
+      target: 'current',
     });
   });
 
@@ -929,5 +938,354 @@ describe('SendReviewModal & ReclassifyRoundModal', () => {
     expect(container.textContent).toContain(
       '1 proposed finding not yet reviewed (excluded from Send Review)',
     );
+  });
+
+  it('defaults to Quick Fix, preserves per-action overrides when switching segments, and falls back to DEFAULT_MODEL_TIERS', async () => {
+    const prefs: ReviewPreferences = {
+      version: 1,
+      dispatch: {
+        quickFix: { model: null, target: 'current' },
+        plan: { model: 'custom/plan-model:v1', target: 'new' },
+      },
+      navigation: { autoAdvanceTriage: true },
+    };
+    const onSubmitReview = vi.fn().mockResolvedValue(null);
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={[makeComment({ id: 'c-1' })]}
+          openRound={null}
+          preferences={prefs}
+          modelsState={null}
+          onSubmitReview={onSubmitReview}
+        />,
+      );
+    });
+
+    const getBtn = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === label,
+      )!;
+
+    expect(getBtn('Send Quick Fix')).toBeDefined();
+    const modelSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
+    expect(Array.from(modelSelect.options).map((o) => o.textContent)).toContain('Pro (tier)');
+
+    // Override Quick Fix model and target
+    const setSelect = (el: HTMLSelectElement, val: string) => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set?.call(el, val);
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    await act(async () => {
+      setSelect(modelSelect, 'flash');
+      getBtn('New chat').click();
+    });
+    expect(modelSelect.value).toBe('flash');
+
+    // Switch to Plan Follow-up (/plan) -> loads saved plan default including synthetic (saved) option
+    await act(async () => {
+      getBtn('Plan Follow-up (/plan)').click();
+    });
+    expect(getBtn('Send Plan Follow-up (/plan)')).toBeDefined();
+    expect(modelSelect.value).toBe('custom/plan-model:v1');
+    expect(Array.from(modelSelect.options).map((o) => o.textContent)).toContain(
+      'custom/plan-model:v1 (saved)',
+    );
+
+    // Switch back to Quick Fix -> user override preserved
+    await act(async () => {
+      getBtn('Quick Fix').click();
+    });
+    expect(modelSelect.value).toBe('flash');
+    expect(getBtn('New chat').getAttribute('aria-pressed')).toBe('true');
+
+    await act(async () => {
+      getBtn('Send Quick Fix').click();
+    });
+    expect(onSubmitReview).toHaveBeenCalledWith({
+      mode: 'quick-fix',
+      commentIds: ['c-1'],
+      generalNote: '',
+      model: 'flash',
+      target: 'new',
+    });
+  });
+
+  it('handles Save as default pending state and inline error when onSaveActionDefault rejects', async () => {
+    let rejectSave!: (err: Error) => void;
+    const onSaveActionDefault = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={[makeComment({ id: 'c-1' })]}
+          openRound={null}
+          onSaveActionDefault={onSaveActionDefault}
+          onSubmitReview={vi.fn()}
+        />,
+      );
+    });
+
+    const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'Save as default',
+    )!;
+
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(saveBtn.disabled).toBe(true);
+    expect(saveBtn.textContent).toBe('Saving…');
+    expect(onSaveActionDefault).toHaveBeenCalledWith('quick-fix', {
+      model: null,
+      target: 'current',
+    });
+
+    await act(async () => {
+      rejectSave(new Error('Disk full'));
+    });
+    expect(saveBtn.disabled).toBe(false);
+    expect(saveBtn.textContent).toBe('Save as default');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Disk full');
+  });
+
+  it('enables Send for New chat when conversationId is null and keeps Copy Markdown independent of custom model validation', async () => {
+    const modelsState: ModelsResponse = {
+      models: [{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }],
+      tiers: [{ id: 'pro', label: 'Pro (tier)' }],
+      source: 'cli',
+      cachedAt: null,
+      error: null,
+    };
+    const onSubmitReview = vi.fn().mockResolvedValue(null);
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId={null}
+          comments={[makeComment({ id: 'c-1' })]}
+          openRound={null}
+          modelsState={modelsState}
+          onSubmitReview={onSubmitReview}
+        />,
+      );
+    });
+
+    const getBtn = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === label,
+      )!;
+
+    // Current chat with null conversationId disables Send
+    expect(getBtn('Send Quick Fix').disabled).toBe(true);
+    expect(getBtn('Copy Markdown').disabled).toBe(false);
+
+    // Switching to New chat enables Send
+    await act(async () => {
+      getBtn('New chat').click();
+    });
+    expect(getBtn('Send Quick Fix').disabled).toBe(false);
+
+    // Entering invalid custom model disables Send, while Copy Markdown stays enabled and omits model/target
+    const modelSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set?.call(
+        modelSelect,
+        '__custom__',
+      );
+      modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const customInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Custom model ID"]',
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        customInput,
+        '--bad-flag',
+      );
+      customInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(getBtn('Send Quick Fix').disabled).toBe(true);
+    expect(getBtn('Copy Markdown').disabled).toBe(false);
+
+    await act(async () => {
+      getBtn('Copy Markdown').click();
+    });
+    expect(onSubmitReview).toHaveBeenCalledWith({
+      mode: 'copy',
+      commentIds: ['c-1'],
+      generalNote: '',
+    });
+  });
+
+  it('syncs untouched action drafts once initial preferencesLoaded transitions false -> true while preserving modified drafts', async () => {
+    const defaultPrefs: ReviewPreferences = {
+      version: 1,
+      dispatch: {
+        quickFix: { model: null, target: 'current' },
+        plan: { model: null, target: 'current' },
+      },
+      navigation: { autoAdvanceTriage: true },
+    };
+    const hydratedPrefs: ReviewPreferences = {
+      version: 1,
+      dispatch: {
+        quickFix: { model: 'pro', target: 'new' },
+        plan: { model: 'flash', target: 'new' },
+      },
+      navigation: { autoAdvanceTriage: false },
+    };
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={[makeComment({ id: 'c-1' })]}
+          openRound={null}
+          preferences={defaultPrefs}
+          preferencesLoaded={false}
+          onSubmitReview={vi.fn()}
+        />,
+      );
+    });
+
+    const getBtn = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === label,
+      )!;
+    const modelSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
+
+    // User modifies Quick Fix before hydration completes
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set?.call(
+        modelSelect,
+        'flash_lite',
+      );
+      modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(modelSelect.value).toBe('flash_lite');
+
+    // Hydration finishes: Quick Fix keeps user edit, untouched Plan gets hydrated defaults
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={vi.fn()}
+          conversationId="conv-1"
+          comments={[makeComment({ id: 'c-1' })]}
+          openRound={null}
+          preferences={hydratedPrefs}
+          preferencesLoaded={true}
+          onSubmitReview={vi.fn()}
+        />,
+      );
+    });
+
+    expect(modelSelect.value).toBe('flash_lite');
+    expect(getBtn('Current chat').getAttribute('aria-pressed')).toBe('true');
+
+    await act(async () => {
+      getBtn('Plan Follow-up (/plan)').click();
+    });
+    expect(modelSelect.value).toBe('flash');
+    expect(getBtn('New chat').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('disables switchers, dispatch controls, submit, Copy Markdown, and dismissal while savingDefault is pending and guards duplicate clicks', async () => {
+    let resolveSave!: () => void;
+    const onSaveActionDefault = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <SendReviewModal
+          open
+          onClose={onClose}
+          conversationId="conv-1"
+          comments={[makeComment({ id: 'c-1' })]}
+          openRound={null}
+          onSaveActionDefault={onSaveActionDefault}
+          onSubmitReview={vi.fn()}
+        />,
+      );
+    });
+
+    const getBtn = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === label,
+      )!;
+    const modelSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
+
+    // Switch model to custom so custom input is mounted and verified disabled
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set?.call(
+        modelSelect,
+        '__custom__',
+      );
+      modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const customInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Custom model ID"]',
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        customInput,
+        'gemini-4-neon-high',
+      );
+      customInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const saveBtn = getBtn('Save as default');
+    await act(async () => {
+      saveBtn.click();
+      saveBtn.click();
+    });
+
+    expect(onSaveActionDefault).toHaveBeenCalledTimes(1);
+    expect(getBtn('Quick Fix').disabled).toBe(true);
+    expect(getBtn('Plan Follow-up (/plan)').disabled).toBe(true);
+    expect(modelSelect.disabled).toBe(true);
+    expect(getBtn('Current chat').disabled).toBe(true);
+    expect(getBtn('New chat').disabled).toBe(true);
+    expect(customInput.disabled).toBe(true);
+    expect(getBtn('Copy Markdown').disabled).toBe(true);
+    expect(getBtn('Send Quick Fix').disabled).toBe(true);
+
+    const closeModalBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close modal"]',
+    )!;
+    expect(closeModalBtn.disabled).toBe(true);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      closeModalBtn.click();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSave();
+    });
+    expect(getBtn('Quick Fix').disabled).toBe(false);
+    expect(closeModalBtn.disabled).toBe(false);
   });
 });

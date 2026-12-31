@@ -1,5 +1,20 @@
-import { useEffect, useState } from 'react';
-import type { ReviewComment, ReviewRound, RoundMode, SendReviewRoundResponse } from '../api/types';
+import { useEffect, useRef, useState } from 'react';
+import {
+  DEFAULT_MODEL_TIERS,
+  DEFAULT_PREFERENCES,
+  isValidModelId,
+} from '../../../sidecars/review/shared/preferences-schema';
+import type {
+  DispatchActionPreference,
+  DispatchTarget,
+  ModelOption,
+  ModelsResponse,
+  ReviewComment,
+  ReviewPreferences,
+  ReviewRound,
+  RoundMode,
+  SendReviewRoundResponse,
+} from '../api/types';
 import {
   buildRoundMarkdownPreview,
   formatCommentLocation,
@@ -14,6 +29,17 @@ import { ModalDialog } from './ModalDialog';
 import modalStyles from './ModalDialog.module.css';
 import styles from './SendReviewModal.module.css';
 
+const CUSTOM_MODEL_SENTINEL = '__custom__';
+
+type DispatchAction = 'quick-fix' | 'plan';
+
+interface ActionDraft {
+  model: string | null;
+  target: DispatchTarget;
+  customMode: boolean;
+  customInput: string;
+}
+
 export interface SendReviewModalProps {
   open: boolean;
   onClose: () => void;
@@ -21,11 +47,34 @@ export interface SendReviewModalProps {
   comments: ReviewComment[];
   openRound: ReviewRound | null;
   diffFilePaths?: ReadonlySet<string>;
+  preferences?: ReviewPreferences;
+  preferencesLoaded?: boolean;
+  modelsState?: ModelsResponse | null;
+  onSaveActionDefault?: (action: DispatchAction, pref: DispatchActionPreference) => Promise<void>;
   onSubmitReview: (payload: {
     mode: RoundMode;
     commentIds: string[];
     generalNote: string;
+    model?: string | null;
+    target?: DispatchTarget;
   }) => Promise<SendReviewRoundResponse | null>;
+}
+
+function makeDraftFromPref(pref: DispatchActionPreference): ActionDraft {
+  return {
+    model: pref.model,
+    target: pref.target,
+    customMode: false,
+    customInput: '',
+  };
+}
+
+function isModelKnown(
+  modelId: string,
+  tiers: readonly ModelOption[],
+  models: readonly ModelOption[],
+): boolean {
+  return tiers.some((t) => t.id === modelId) || models.some((m) => m.id === modelId);
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -46,26 +95,72 @@ export function SendReviewModal({
   conversationId,
   comments,
   diffFilePaths,
+  preferences,
+  preferencesLoaded = true,
+  modelsState = null,
+  onSaveActionDefault,
   onSubmitReview,
 }: SendReviewModalProps) {
+  const effectivePrefs = preferences ?? DEFAULT_PREFERENCES;
+  const preferencesLoadedRef = useRef(preferencesLoaded);
+  preferencesLoadedRef.current = preferencesLoaded;
+  const dirtyActionsRef = useRef<Set<DispatchAction>>(new Set());
+  const hydratedWhileOpenRef = useRef(false);
+  const [selectedAction, setSelectedAction] = useState<DispatchAction>('quick-fix');
+  const [drafts, setDrafts] = useState<Record<DispatchAction, ActionDraft>>(() => ({
+    'quick-fix': makeDraftFromPref(effectivePrefs.dispatch.quickFix),
+    plan: makeDraftFromPref(effectivePrefs.dispatch.plan),
+  }));
+  const [saveDefaultError, setSaveDefaultError] = useState<string | null>(null);
   const [selectedCommentIds, setSelectedCommentIds] = useState<Set<string>>(() => new Set());
   const [showOtherComments, setShowOtherComments] = useState(false);
   const [generalNote, setGeneralNote] = useState('');
   const { submitting, submittingRef, run: runSubmit } = useSubmitGuard();
+  const {
+    submitting: savingDefault,
+    submittingRef: savingDefaultRef,
+    run: runSaveDefault,
+  } = useSubmitGuard();
+  const busy = submitting || savingDefault;
+  const busyRef = useRef(false);
+  busyRef.current = submittingRef.current || savingDefaultRef.current;
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Initialize draft state only when the modal opens (never reset on background openRound updates).
+  // Initialize draft state only when the modal opens (never reset on background openRound/preferences updates).
   // biome-ignore lint/correctness/useExhaustiveDependencies: initialize draft state only when modal opens (never reset on background updates)
   useEffect(() => {
     if (!open) return;
+    dirtyActionsRef.current.clear();
+    hydratedWhileOpenRef.current = preferencesLoadedRef.current;
     setError(null);
     setToast(null);
+    setSaveDefaultError(null);
+    setSelectedAction('quick-fix');
+    setDrafts({
+      'quick-fix': makeDraftFromPref(effectivePrefs.dispatch.quickFix),
+      plan: makeDraftFromPref(effectivePrefs.dispatch.plan),
+    });
     const defaults = comments.filter(isSendableComment).map((c) => c.id);
     setSelectedCommentIds(new Set(defaults));
     setGeneralNote('');
     setShowOtherComments(false);
   }, [open]);
+
+  // Sync untouched action drafts once initial preferences hydration completes while modal is open.
+  useEffect(() => {
+    if (!open || !preferencesLoaded || hydratedWhileOpenRef.current) return;
+    hydratedWhileOpenRef.current = true;
+    const nextPrefs = preferences ?? DEFAULT_PREFERENCES;
+    setDrafts((prev) => ({
+      'quick-fix': dirtyActionsRef.current.has('quick-fix')
+        ? prev['quick-fix']
+        : makeDraftFromPref(nextPrefs.dispatch.quickFix),
+      plan: dirtyActionsRef.current.has('plan')
+        ? prev.plan
+        : makeDraftFromPref(nextPrefs.dispatch.plan),
+    }));
+  }, [open, preferencesLoaded, preferences]);
 
   // Prune deleted, missing, or ineligible comment IDs when comments list changes.
   useEffect(() => {
@@ -84,6 +179,24 @@ export function SendReviewModal({
 
   if (!open) return null;
 
+  const tiers = modelsState?.tiers ?? DEFAULT_MODEL_TIERS;
+  const models = modelsState?.models ?? [];
+  const activeDraft = drafts[selectedAction];
+  const trimmedCustom = activeDraft.customInput.trim();
+  const isCustomValid =
+    !activeDraft.customMode || (trimmedCustom.length > 0 && isValidModelId(trimmedCustom));
+  const isCustomInvalid =
+    activeDraft.customMode && trimmedCustom.length > 0 && !isValidModelId(trimmedCustom);
+  const effectiveModel = activeDraft.customMode
+    ? isCustomValid
+      ? trimmedCustom
+      : null
+    : activeDraft.model;
+  const showSavedSynthetic =
+    !activeDraft.customMode &&
+    activeDraft.model !== null &&
+    !isModelKnown(activeDraft.model, tiers, models);
+
   const unsentUnresolved = comments.filter(isSendableComment);
   const otherComments = comments.filter(
     (c) => isRoundEligibleComment(c) && (c.resolved || c.roundId !== null),
@@ -97,8 +210,61 @@ export function SendReviewModal({
     generalNote,
     diffFilePaths,
   });
+
+  const needsConversationForCurrent = activeDraft.target === 'current' && conversationId === null;
   const noConversationTooltip =
-    'No active conversation ID is attached to this review session. Open from the AGY Review Board launcher or use Copy Markdown.';
+    'No active conversation ID is attached to this review session. Switch target to New chat or use Copy Markdown.';
+  const primaryLabel = selectedAction === 'plan' ? 'Send Plan Follow-up (/plan)' : 'Send Quick Fix';
+  const sendDisabled = busy || needsConversationForCurrent || !isCustomValid;
+  const saveDefaultDisabled = busy || !isCustomValid;
+
+  const updateActiveDraft = (patch: Partial<ActionDraft>) => {
+    dirtyActionsRef.current.add(selectedAction);
+    setSaveDefaultError(null);
+    setDrafts((prev) => ({
+      ...prev,
+      [selectedAction]: { ...prev[selectedAction], ...patch },
+    }));
+  };
+
+  const handleSelectAction = (action: DispatchAction) => {
+    if (action === selectedAction) return;
+    setSaveDefaultError(null);
+    setSelectedAction(action);
+  };
+
+  const handleModelSelectChange = (value: string) => {
+    if (value === CUSTOM_MODEL_SENTINEL) {
+      updateActiveDraft({
+        customMode: true,
+        customInput: activeDraft.model ?? '',
+      });
+      return;
+    }
+    updateActiveDraft({
+      model: value === '' ? null : value,
+      customMode: false,
+      customInput: '',
+    });
+  };
+
+  const handleSaveDefault = () => {
+    if (!onSaveActionDefault || saveDefaultDisabled || submittingRef.current) return;
+    return runSaveDefault(async () => {
+      busyRef.current = true;
+      setSaveDefaultError(null);
+      try {
+        await onSaveActionDefault(selectedAction, {
+          model: effectiveModel,
+          target: activeDraft.target,
+        });
+      } catch (err) {
+        setSaveDefaultError(getErrorMessage(err, 'Failed to save default.'));
+      } finally {
+        busyRef.current = submittingRef.current;
+      }
+    });
+  };
 
   const toggleComment = (id: string) => {
     setSelectedCommentIds((prev) => {
@@ -109,8 +275,10 @@ export function SendReviewModal({
     });
   };
 
-  const handleSend = (submitMode: RoundMode) =>
-    runSubmit(async () => {
+  const handleSend = (submitMode: RoundMode) => {
+    if (savingDefaultRef.current) return;
+    return runSubmit(async () => {
+      busyRef.current = true;
       setError(null);
       setToast(null);
 
@@ -147,12 +315,17 @@ export function SendReviewModal({
           mode: submitMode,
           commentIds: orderedIds,
           generalNote,
+          model: effectiveModel,
+          target: activeDraft.target,
         });
         onClose();
       } catch (err) {
         setError(getErrorMessage(err, 'Failed to submit review round.'));
+      } finally {
+        busyRef.current = savingDefaultRef.current;
       }
     });
+  };
 
   const renderCommentRow = (comment: ReviewComment) => {
     const isOutsideDiff = Boolean(
@@ -186,38 +359,27 @@ export function SendReviewModal({
       onClose={onClose}
       title="Send Review Round"
       ariaLabel="Send review"
-      dismissDisabled={submitting}
-      dismissDisabledRef={submittingRef}
+      dismissDisabled={busy}
+      dismissDisabledRef={busyRef}
       footer={
         <>
           <button
             type="button"
             className={`${controls.btn} ${controls.btnLg}`}
-            disabled={submitting}
+            disabled={busy}
             onClick={() => void handleSend('copy')}
           >
             Copy Markdown
           </button>
-          <div className={styles.footerGroup}>
-            <button
-              type="button"
-              className={`${controls.btn} ${controls.btnLg}`}
-              disabled={submitting || conversationId === null}
-              title={conversationId === null ? noConversationTooltip : undefined}
-              onClick={() => void handleSend('plan')}
-            >
-              Plan Follow-up (/plan)
-            </button>
-            <button
-              type="button"
-              className={`${controls.btn} ${controls.btnLg} ${controls.btnPrimary}`}
-              disabled={submitting || conversationId === null}
-              title={conversationId === null ? noConversationTooltip : undefined}
-              onClick={() => void handleSend('quick-fix')}
-            >
-              Quick Fix (Send to Agent)
-            </button>
-          </div>
+          <button
+            type="button"
+            className={`${controls.btn} ${controls.btnLg} ${controls.btnPrimary}`}
+            disabled={sendDisabled}
+            title={needsConversationForCurrent ? noConversationTooltip : undefined}
+            onClick={() => void handleSend(selectedAction)}
+          >
+            {primaryLabel}
+          </button>
         </>
       }
     >
@@ -226,13 +388,145 @@ export function SendReviewModal({
           {error}
         </div>
       ) : null}
+      {saveDefaultError ? (
+        <div className={modalStyles.errorBox} role="alert">
+          {saveDefaultError}
+        </div>
+      ) : null}
       {toast ? (
         <div className={styles.toastBox} role="status">
           {toast}
         </div>
       ) : null}
 
-      {conversationId === null ? (
+      <div className={styles.dispatchPanel}>
+        <div className={styles.actionRow}>
+          {/* biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div */}
+          <div className={controls.segmented} role="group" aria-label="Dispatch action">
+            <button
+              type="button"
+              className={`${controls.segmentBtn} ${
+                selectedAction === 'quick-fix' ? controls.segmentBtnActive : ''
+              }`}
+              aria-pressed={selectedAction === 'quick-fix'}
+              disabled={busy}
+              onClick={() => handleSelectAction('quick-fix')}
+            >
+              Quick Fix
+            </button>
+            <button
+              type="button"
+              className={`${controls.segmentBtn} ${
+                selectedAction === 'plan' ? controls.segmentBtnActive : ''
+              }`}
+              aria-pressed={selectedAction === 'plan'}
+              disabled={busy}
+              onClick={() => handleSelectAction('plan')}
+            >
+              Plan Follow-up (/plan)
+            </button>
+          </div>
+          {onSaveActionDefault ? (
+            <button
+              type="button"
+              className={`${controls.btn} ${controls.btnSm}`}
+              disabled={saveDefaultDisabled}
+              onClick={() => void handleSaveDefault()}
+            >
+              {savingDefault ? 'Saving…' : 'Save as default'}
+            </button>
+          ) : null}
+        </div>
+
+        <div className={styles.dispatchGrid}>
+          <div className={styles.fieldGroup}>
+            <label className={modalStyles.label} htmlFor="dispatch-model-select">
+              Model
+            </label>
+            <select
+              id="dispatch-model-select"
+              className={styles.select}
+              aria-label="Model"
+              value={activeDraft.customMode ? CUSTOM_MODEL_SENTINEL : (activeDraft.model ?? '')}
+              disabled={busy}
+              onChange={(e) => handleModelSelectChange(e.target.value)}
+            >
+              <option value="">Active conversation model</option>
+              <optgroup label="Tiers">
+                {tiers.map((tier) => (
+                  <option key={tier.id} value={tier.id}>
+                    {tier.label}
+                  </option>
+                ))}
+              </optgroup>
+              {models.length > 0 ? (
+                <optgroup label="Available Models">
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+              {showSavedSynthetic ? (
+                <option value={activeDraft.model ?? ''}>{activeDraft.model} (saved)</option>
+              ) : null}
+              <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
+            </select>
+          </div>
+
+          <div className={styles.fieldGroup}>
+            <span className={modalStyles.label}>Chat target</span>
+            {/* biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div */}
+            <div className={controls.segmented} role="group" aria-label="Chat target">
+              <button
+                type="button"
+                className={`${controls.segmentBtn} ${
+                  activeDraft.target === 'current' ? controls.segmentBtnActive : ''
+                }`}
+                aria-pressed={activeDraft.target === 'current'}
+                disabled={busy}
+                onClick={() => updateActiveDraft({ target: 'current' })}
+              >
+                Current chat
+              </button>
+              <button
+                type="button"
+                className={`${controls.segmentBtn} ${
+                  activeDraft.target === 'new' ? controls.segmentBtnActive : ''
+                }`}
+                aria-pressed={activeDraft.target === 'new'}
+                disabled={busy}
+                onClick={() => updateActiveDraft({ target: 'new' })}
+              >
+                New chat
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {activeDraft.customMode ? (
+          <div className={styles.fieldGroup}>
+            <input
+              type="text"
+              className={styles.customInput}
+              aria-label="Custom model ID"
+              placeholder="e.g. gemini-4-neon-high"
+              value={activeDraft.customInput}
+              disabled={busy}
+              onChange={(e) => updateActiveDraft({ customInput: e.target.value })}
+            />
+            {isCustomInvalid ? (
+              <div className={styles.validationError} role="alert">
+                Invalid model ID (use alphanumeric characters, `.`, `_`, `:`, `@`, `/`, or `-`; max
+                128 chars).
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {needsConversationForCurrent ? (
         <div className={styles.noticeBox}>{noConversationTooltip}</div>
       ) : null}
 

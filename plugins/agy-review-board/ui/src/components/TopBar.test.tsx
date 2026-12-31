@@ -183,4 +183,27 @@ describe('TopBar smart pivots & accessibility', () => {
     });
     expect(buttonLabels()).toContain('Close Round (Awaiting Reply)');
   });
+
+  it('renders optional settingsSlot directly adjacent to the theme toggle button', async () => {
+    await act(async () => {
+      root.render(
+        <TopBar
+          {...makeProps({
+            settingsSlot: (
+              <button type="button" data-testid="settings-slot">
+                Settings
+              </button>
+            ),
+          })}
+        />,
+      );
+    });
+
+    const themeBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Switch to dark theme"]',
+    )!;
+    const settingsBtn = container.querySelector<HTMLButtonElement>('[data-testid="settings-slot"]');
+    expect(settingsBtn).not.toBeNull();
+    expect(themeBtn.nextElementSibling).toBe(settingsBtn);
+  });
 });

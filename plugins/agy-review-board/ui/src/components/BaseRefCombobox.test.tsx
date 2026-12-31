@@ -450,4 +450,44 @@ describe('BaseRefCombobox', () => {
     });
     expect(container.querySelector('input[role="combobox"]')).toBeNull();
   });
+
+  it('closes on capture-phase Escape dispatched on document.body while open and restores focus to trigger', async () => {
+    const info: BaseRefInfo = {
+      baseRef: 'main',
+      baseSha: '1111111222222222222222222222222222222222',
+      source: 'fork-point',
+      availableRefs: ['main', 'develop'],
+      localRefs: ['main', 'develop'],
+      remoteRefs: [],
+    };
+
+    await act(async () => {
+      root.render(
+        <BaseRefCombobox baseRefInfo={info} currentBranch="feat/x" onChangeBaseRef={vi.fn()} />,
+      );
+    });
+
+    const trigger = container.querySelector('button[aria-label="Base ref"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    // Simulate focus falling to document.body after clicking non-interactive chrome
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    expect(document.activeElement).toBe(document.body);
+
+    const bubbleDocSpy = vi.fn();
+    document.addEventListener('keydown', bubbleDocSpy);
+    await act(async () => {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    document.removeEventListener('keydown', bubbleDocSpy);
+
+    expect(container.querySelector('input[role="combobox"]')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(bubbleDocSpy).not.toHaveBeenCalled();
+  });
 });
