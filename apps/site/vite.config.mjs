@@ -3,12 +3,15 @@ import path from 'node:path';
 import { discoverPlugins } from '@agy/plugin-build';
 import { defineConfig } from 'vitest/config';
 import { loadCatalog, normalizeBase } from './scripts/load-catalog.mjs';
+import { loadReleases } from './scripts/load-releases.mjs';
 
 const __dirname = import.meta.dirname;
 const repoRoot = path.resolve(__dirname, '../..');
 
 const VIRTUAL_MODULE_ID = 'virtual:agy-catalog';
 const RESOLVED_VIRTUAL_MODULE_ID = `\0${VIRTUAL_MODULE_ID}`;
+const RELEASES_VIRTUAL_MODULE_ID = 'virtual:agy-releases';
+const RESOLVED_RELEASES_VIRTUAL_MODULE_ID = `\0${RELEASES_VIRTUAL_MODULE_ID}`;
 
 function collectCatalogWatchPaths(rootDir) {
   const paths = [path.join(rootDir, 'marketplace.json')];
@@ -103,6 +106,67 @@ function agyCatalogPlugin() {
   };
 }
 
+function collectReleaseWatchPaths(rootDir) {
+  const paths = [path.join(rootDir, 'marketplace.json')];
+  const pluginsDir = path.join(rootDir, 'plugins');
+
+  for (const name of discoverPlugins(pluginsDir)) {
+    const pluginDir = path.join(pluginsDir, name);
+    paths.push(path.join(pluginDir, 'plugin.json'));
+    paths.push(path.join(pluginDir, 'CHANGELOG.md'));
+  }
+
+  return paths;
+}
+
+function agyReleasesPlugin() {
+  const watchSet = new Set();
+
+  return {
+    name: 'agy-releases-plugin',
+    resolveId(id) {
+      if (id === RELEASES_VIRTUAL_MODULE_ID) {
+        return RESOLVED_RELEASES_VIRTUAL_MODULE_ID;
+      }
+      return undefined;
+    },
+    load(id) {
+      if (id !== RESOLVED_RELEASES_VIRTUAL_MODULE_ID) {
+        return undefined;
+      }
+      const releases = loadReleases(repoRoot);
+      for (const watchPath of collectReleaseWatchPaths(repoRoot)) {
+        watchSet.add(watchPath);
+        this.addWatchFile(watchPath);
+      }
+      return `export default ${JSON.stringify(releases)};`;
+    },
+    configureServer(server) {
+      const initialPaths = collectReleaseWatchPaths(repoRoot);
+      for (const watchPath of initialPaths) {
+        watchSet.add(watchPath);
+        server.watcher.add(watchPath);
+      }
+
+      const handleReleaseChange = (filePath) => {
+        const normalized = path.resolve(filePath);
+        if (!watchSet.has(normalized)) {
+          return;
+        }
+        const mod = server.moduleGraph.getModuleById(RESOLVED_RELEASES_VIRTUAL_MODULE_ID);
+        if (mod) {
+          server.moduleGraph.invalidateModule(mod);
+        }
+        server.ws.send({ type: 'full-reload' });
+      };
+
+      server.watcher.on('change', handleReleaseChange);
+      server.watcher.on('add', handleReleaseChange);
+      server.watcher.on('unlink', handleReleaseChange);
+    },
+  };
+}
+
 export default defineConfig({
   base: normalizeBase(process.env.SITE_BASE ?? '/agy-plugins/'),
   server: {
@@ -114,7 +178,7 @@ export default defineConfig({
     outDir: '../../dist/site',
     emptyOutDir: true,
   },
-  plugins: [agyCatalogPlugin()],
+  plugins: [agyCatalogPlugin(), agyReleasesPlugin()],
   test: {
     environment: 'jsdom',
     include: ['src/**/*.test.ts'],
