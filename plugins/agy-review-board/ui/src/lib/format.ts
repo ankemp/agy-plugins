@@ -89,3 +89,35 @@ export function formatTurnPrompt(
   if (trimmed.length === 0) return EMPTY_TURN_PROMPT_LABEL;
   return opts?.preserveWhitespace ? raw : trimmed;
 }
+
+export function areCommentArraysShallowEqual(
+  prev: ReviewComment[],
+  next: ReviewComment[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      a.body !== b.body ||
+      a.resolved !== b.resolved ||
+      a.resolvedBy !== b.resolvedBy ||
+      a.roundId !== b.roundId ||
+      a.lineNumber !== b.lineNumber ||
+      a.endLineNumber !== b.endLineNumber ||
+      a.side !== b.side ||
+      a.quote !== b.quote ||
+      a.triageStatus !== b.triageStatus ||
+      a.author !== b.author ||
+      a.source !== b.source ||
+      a.severity !== b.severity ||
+      a.category !== b.category ||
+      a.parentId !== b.parentId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
