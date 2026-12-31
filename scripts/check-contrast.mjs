@@ -750,6 +750,10 @@ function auditReviewBoardSurface() {
   pairs.push({ fg: '--ui-fg', bg: '--ui-hover', minRatio: TEXT_AA });
   pairs.push({ fg: '--ui-fg', bg: '--ui-press', minRatio: TEXT_AA });
   pairs.push({ fg: '--ui-fg', bg: '--ui-fill', minRatio: TEXT_AA });
+  // Focus ring (rgba compositing) over all surfaces
+  for (const bg of surfaces) {
+    pairs.push({ fg: '--ui-ring', bg, minRatio: ACCENT_AA });
+  }
   // Status & semantic accents over primary surfaces and soft tinted badges
   for (const accent of accentTokens) {
     pairs.push({ fg: accent, bg: '--ui-bg', minRatio: ACCENT_AA });
