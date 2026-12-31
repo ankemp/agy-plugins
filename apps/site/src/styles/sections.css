@@ -982,6 +982,10 @@
   background-color: var(--surface-subtle);
   border: 1px solid var(--border-subtle);
   color: var(--ink);
+  overflow-wrap: break-word;
+  word-break: normal;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .release-details {
@@ -1277,6 +1281,14 @@
 
   .header-link span {
     display: none;
+  }
+
+  .site-nav {
+    gap: 0.65rem;
+  }
+
+  .site-nav a {
+    font-size: 0.8125rem;
   }
 
   .hero h1 {
