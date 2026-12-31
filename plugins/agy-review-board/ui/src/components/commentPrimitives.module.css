@@ -47,8 +47,9 @@
   color: var(--ui-danger);
 }
 
-.commentResolved {
-  opacity: 0.78;
+.commentResolved,
+div.commentResolved {
+  background: var(--ui-surface-alt);
 }
 
 .commentProposed {
@@ -57,11 +58,11 @@
   background: var(--ui-primary-soft);
 }
 
-.commentDismissed {
+.commentDismissed,
+div.commentDismissed {
   border: 1px dashed var(--ui-border-strong);
   border-radius: var(--r-md);
   background: var(--ui-surface-alt);
-  opacity: 0.76;
 }
 
 .commentMetaRow {
@@ -87,6 +88,14 @@
   color: var(--ui-fg);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.commentResolved .commentBody {
+  color: var(--ui-fg-2);
+}
+
+.commentDismissed .commentBody {
+  color: var(--ui-fg-muted);
 }
 
 .badge {
@@ -196,6 +205,10 @@
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.commentResolved .replyBody {
+  color: var(--ui-fg-2);
 }
 
 .textarea {
