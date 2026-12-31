@@ -2,10 +2,11 @@ import path from 'node:path';
 import { sha256Prefix } from '@agy/plugin-utils';
 import { parsePatchLines } from '../shared/patch-lines.mjs';
 import { createPathGuard } from './env.mjs';
-import { getFilePatch, readFileBlob } from './git.mjs';
+import { getFilePatchesBatch, readFileBlob } from './git.mjs';
 
 export const MAX_CONTEXT_FILE_BYTES = 1024 * 1024;
 export const BINARY_PROBE_BYTES = 8192;
+const MAX_CONCURRENT_IO = 8;
 
 export { parsePatchLines };
 
@@ -13,6 +14,23 @@ function makePathAccessError(message) {
   const err = new Error(message);
   err.code = 'EACCES_PATH';
   return err;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(limit, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= items.length) return;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 export function hasBinaryBytes(buffer) {
@@ -59,47 +77,38 @@ export function computeFindingFingerprint({
   return sha256Prefix(`${normSource}\0${normPath}\0${normSide}\0${start}-${end}\0${normBody}`, 16);
 }
 
-/**
- * Extracts a quoted snippet and up to 2 lines of before/after context from raw file contents.
- * Clamps out-of-range line numbers cleanly; falls back to `lineNumber: 0` with warning when empty
- * or line <= 0.
- *
- * @param {string} contents
- * @param {number | undefined} startLine
- * @param {number | undefined} endLine
- * @returns {{
- *   lineNumber: number,
- *   endLineNumber?: number,
- *   quote: string,
- *   anchor: { before: string[], after: string[] },
- *   warning?: string,
- * }}
- */
-export function extractQuoteFromRawLines(contents, startLine, endLine) {
-  const emptyResult = (warning) => ({
+function makeEmptyRawResult(warning) {
+  return {
     lineNumber: 0,
     quote: '',
     anchor: { before: [], after: [] },
     ...(warning ? { warning } : {}),
-  });
+  };
+}
 
+function splitNormalizedLines(contents) {
   if (typeof contents !== 'string' || contents.length === 0) {
-    return emptyResult('File is empty; anchored at file level.');
+    return [];
   }
-
   const lines = contents.replace(/\r\n/g, '\n').split('\n');
   if (lines.length > 0 && lines[lines.length - 1] === '') {
     lines.pop();
   }
-  if (lines.length === 0) {
-    return emptyResult('File is empty; anchored at file level.');
+  return lines;
+}
+
+function extractQuoteFromNormalizedLines(lines, startLine, endLine) {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return makeEmptyRawResult('File is empty; anchored at file level.');
   }
 
   if (startLine === undefined || startLine === null) {
-    return emptyResult();
+    return makeEmptyRawResult();
   }
   if (!Number.isFinite(startLine) || startLine <= 0) {
-    return emptyResult(`Line number ${String(startLine)} is invalid; anchored at file level.`);
+    return makeEmptyRawResult(
+      `Line number ${String(startLine)} is invalid; anchored at file level.`,
+    );
   }
 
   const rawStart = Math.floor(startLine);
@@ -130,10 +139,11 @@ export function extractQuoteFromRawLines(contents, startLine, endLine) {
 }
 
 /**
- * Extracts a quoted snippet and up to 2 lines of before/after context from a unified diff patch.
+ * Extracts a quoted snippet and up to 2 lines of before/after context from raw file contents.
+ * Clamps out-of-range line numbers cleanly; falls back to `lineNumber: 0` with warning when empty
+ * or line <= 0.
  *
- * @param {string} patch
- * @param {'additions' | 'deletions'} side
+ * @param {string} contents
  * @param {number | undefined} startLine
  * @param {number | undefined} endLine
  * @returns {{
@@ -141,10 +151,14 @@ export function extractQuoteFromRawLines(contents, startLine, endLine) {
  *   endLineNumber?: number,
  *   quote: string,
  *   anchor: { before: string[], after: string[] },
- *   found: boolean,
+ *   warning?: string,
  * }}
  */
-export function extractQuoteFromUnifiedPatch(patch, side, startLine, endLine) {
+export function extractQuoteFromRawLines(contents, startLine, endLine) {
+  return extractQuoteFromNormalizedLines(splitNormalizedLines(contents), startLine, endLine);
+}
+
+function extractQuoteFromParsedPatch(parsed, side, startLine, endLine) {
   if (!Number.isInteger(startLine) || startLine <= 0) {
     return {
       lineNumber: 0,
@@ -154,7 +168,6 @@ export function extractQuoteFromUnifiedPatch(patch, side, startLine, endLine) {
     };
   }
 
-  const parsed = parsePatchLines(patch);
   const sideMap = side === 'deletions' ? parsed.deletions : parsed.additions;
   const rawEnd = Number.isInteger(endLine) && endLine > 0 ? endLine : startLine;
   const lo = Math.min(startLine, rawEnd);
@@ -207,7 +220,51 @@ export function extractQuoteFromUnifiedPatch(patch, side, startLine, endLine) {
   };
 }
 
+/**
+ * Extracts a quoted snippet and up to 2 lines of before/after context from a unified diff patch.
+ *
+ * @param {string} patch
+ * @param {'additions' | 'deletions'} side
+ * @param {number | undefined} startLine
+ * @param {number | undefined} endLine
+ * @returns {{
+ *   lineNumber: number,
+ *   endLineNumber?: number,
+ *   quote: string,
+ *   anchor: { before: string[], after: string[] },
+ *   found: boolean,
+ * }}
+ */
+export function extractQuoteFromUnifiedPatch(patch, side, startLine, endLine) {
+  if (!Number.isInteger(startLine) || startLine <= 0) {
+    return {
+      lineNumber: 0,
+      quote: '',
+      anchor: { before: [], after: [] },
+      found: false,
+    };
+  }
+
+  return extractQuoteFromParsedPatch(parsePatchLines(patch), side, startLine, endLine);
+}
+
+function prepareBlobEntry(blob) {
+  if (blob?.status !== 'ok') {
+    return blob;
+  }
+  const isBinary = hasBinaryBytes(blob.buffer);
+  const lines = isBinary ? null : splitNormalizedLines(blob.buffer.toString('utf8'));
+  return {
+    ...blob,
+    isBinary,
+    lines,
+  };
+}
+
 function applyBlobFallback(blob, filePath, lineNumber, endLineNumber, warnings, label) {
+  if (!blob) {
+    return null;
+  }
   if (blob.status === 'missing') {
     warnings.push(`${label} not found: ${filePath}; quote omitted.`);
     return null;
@@ -225,15 +282,15 @@ function applyBlobFallback(blob, filePath, lineNumber, endLineNumber, warnings, 
   if (blob.status !== 'ok') {
     return null;
   }
-  if (hasBinaryBytes(blob.buffer)) {
+  const isBinary = typeof blob.isBinary === 'boolean' ? blob.isBinary : hasBinaryBytes(blob.buffer);
+  if (isBinary) {
     warnings.push(`${label} appears to be binary: ${filePath}; quote omitted.`);
     return null;
   }
-  const rawExtracted = extractQuoteFromRawLines(
-    blob.buffer.toString('utf8'),
-    lineNumber,
-    endLineNumber,
-  );
+  const lines = Array.isArray(blob.lines)
+    ? blob.lines
+    : splitNormalizedLines(blob.buffer.toString('utf8'));
+  const rawExtracted = extractQuoteFromNormalizedLines(lines, lineNumber, endLineNumber);
   if (rawExtracted.warning) warnings.push(rawExtracted.warning);
   return rawExtracted;
 }
@@ -265,45 +322,11 @@ export async function extractAnchorsForFindings({
   const patchCache = new Map();
   const blobCache = new Map();
 
-  async function loadPatch(filePath, diffEntry) {
-    if (patchCache.has(filePath)) return patchCache.get(filePath);
-    const res = await getFilePatch(repoRoot, baseSha, 'HEAD', filePath, {
-      includeUncommitted: true,
-      status: diffEntry?.status,
-      oldPath: diffEntry?.oldPath,
-    });
-    patchCache.set(filePath, res);
-    return res;
-  }
+  const patchTargets = new Map();
+  const outsideBlobTargets = new Map();
+  const entries = [];
 
-  async function loadWorkingTreeBlob(filePath, status) {
-    const key = `new\0${filePath}\0${status ?? ''}`;
-    if (blobCache.has(key)) return blobCache.get(key);
-    const res = await readFileBlob(repoRoot, baseSha, 'HEAD', filePath, {
-      side: 'new',
-      status,
-      includeUncommitted: true,
-      maxBytes: MAX_CONTEXT_FILE_BYTES,
-    });
-    blobCache.set(key, res);
-    return res;
-  }
-
-  async function loadBaseBlob(filePath, diffEntry) {
-    const key = `old\0${diffEntry?.oldPath ?? filePath}\0${diffEntry?.status ?? ''}`;
-    if (blobCache.has(key)) return blobCache.get(key);
-    const res = await readFileBlob(repoRoot, baseSha, 'HEAD', filePath, {
-      side: 'old',
-      oldPath: diffEntry?.oldPath ?? null,
-      status: diffEntry?.status,
-      maxBytes: MAX_CONTEXT_FILE_BYTES,
-    });
-    blobCache.set(key, res);
-    return res;
-  }
-
-  const results = [];
-
+  // Pass 1: Synchronously validate/normalize every finding and collect initial I/O targets.
   for (const raw of findings) {
     const warnings = [];
     const rawFilePath = typeof raw?.filePath === 'string' ? raw.filePath.trim() : '';
@@ -334,7 +357,11 @@ export async function extractAnchorsForFindings({
         ? Math.floor(raw.endLineNumber)
         : undefined;
     let quote = '';
-    let anchor = { before: [], after: [] };
+    const anchor = { before: [], after: [] };
+
+    let diffEntry;
+    let needsPatch = false;
+    let outsideBlobKey = null;
 
     if (!filePath) {
       lineNumber = 0;
@@ -342,7 +369,7 @@ export async function extractAnchorsForFindings({
       side = 'additions';
       quote = typeof raw?.quote === 'string' ? raw.quote : '';
     } else {
-      const diffEntry = diffFilesByPath?.get(filePath);
+      diffEntry = diffFilesByPath?.get(filePath);
       if (diffEntry) {
         if (raw?.lineNumber !== undefined && raw?.lineNumber !== null && raw.lineNumber < 0) {
           lineNumber = 0;
@@ -351,46 +378,9 @@ export async function extractAnchorsForFindings({
             `Line number ${String(raw.lineNumber)} is invalid for ${filePath}; anchored at file level.`,
           );
         } else if (lineNumber > 0) {
-          const patchRes = await loadPatch(filePath, diffEntry);
-          if (patchRes?.isBinary) {
-            warnings.push(`File is binary: ${filePath}; quote omitted.`);
-          } else {
-            const extracted = extractQuoteFromUnifiedPatch(
-              patchRes?.patch ?? '',
-              side,
-              lineNumber,
-              endLineNumber,
-            );
-            if (extracted.found) {
-              lineNumber = extracted.lineNumber;
-              endLineNumber = extracted.endLineNumber;
-              quote = extracted.quote;
-              anchor = extracted.anchor;
-            } else {
-              const isDeletionFallback = side === 'deletions';
-              warnings.push(
-                isDeletionFallback
-                  ? `Line ${lineNumber} was not found in diff hunks for ${filePath}; extracted from base file.`
-                  : `Line ${lineNumber} was not found in diff hunks for ${filePath}; extracted from working-tree file.`,
-              );
-              const blob = isDeletionFallback
-                ? await loadBaseBlob(filePath, diffEntry)
-                : await loadWorkingTreeBlob(filePath, diffEntry.status);
-              const rawExtracted = applyBlobFallback(
-                blob,
-                filePath,
-                lineNumber,
-                endLineNumber,
-                warnings,
-                isDeletionFallback ? 'Base file' : 'Working-tree file',
-              );
-              if (rawExtracted) {
-                lineNumber = rawExtracted.lineNumber;
-                endLineNumber = rawExtracted.endLineNumber;
-                quote = rawExtracted.quote;
-                anchor = rawExtracted.anchor;
-              }
-            }
+          needsPatch = true;
+          if (!patchTargets.has(filePath)) {
+            patchTargets.set(filePath, diffEntry);
           }
         }
       } else {
@@ -400,65 +390,222 @@ export async function extractAnchorsForFindings({
             `Normalized side "deletions" to "additions" for outside-diff file ${filePath}.`,
           );
         }
-        const blob = await loadWorkingTreeBlob(filePath, undefined);
-        const queryLine =
-          lineNumber > 0
-            ? lineNumber
-            : raw?.lineNumber !== undefined && raw?.lineNumber !== null && raw.lineNumber < 0
-              ? raw.lineNumber
-              : undefined;
-        const rawExtracted = applyBlobFallback(
-          blob,
-          filePath,
-          queryLine,
-          endLineNumber,
-          warnings,
-          'Outside-diff file',
-        );
-        if (rawExtracted && lineNumber > 0) {
-          lineNumber = rawExtracted.lineNumber;
-          endLineNumber = rawExtracted.endLineNumber;
-          quote = rawExtracted.quote;
-          anchor = rawExtracted.anchor;
-        } else if (
-          raw?.lineNumber !== undefined &&
-          raw?.lineNumber !== null &&
-          raw.lineNumber < 0
-        ) {
-          lineNumber = 0;
-          endLineNumber = undefined;
+        outsideBlobKey = `new\0${filePath}\0`;
+        if (!outsideBlobTargets.has(outsideBlobKey)) {
+          outsideBlobTargets.set(outsideBlobKey, { key: outsideBlobKey, filePath });
         }
       }
     }
 
-    const fingerprint =
-      typeof raw?.fingerprint === 'string' && raw.fingerprint.trim().length > 0
-        ? raw.fingerprint.trim()
-        : computeFindingFingerprint({
-            source,
-            filePath,
-            side,
-            lineNumber,
-            endLineNumber,
-            body: raw?.body ?? '',
-          });
-
-    const finding = {
-      ...raw,
+    entries.push({
+      raw,
+      warnings,
       filePath,
       side,
       lineNumber,
+      endLineNumber,
       quote,
       anchor,
+      diffEntry,
+      needsPatch,
+      outsideBlobKey,
+      fallback: null,
+    });
+  }
+
+  // Pass 2: Batch-fetch diff patches and read outside-diff working-tree blobs in parallel.
+  const initialTasks = [];
+  if (patchTargets.size > 0) {
+    const patchItems = Array.from(patchTargets.entries(), ([filePath, diffEntry]) => ({
+      key: filePath,
+      filePath,
+      oldPath: diffEntry?.oldPath ?? null,
+      status: diffEntry?.status ?? null,
+    }));
+    initialTasks.push(
+      getFilePatchesBatch(repoRoot, baseSha, 'HEAD', patchItems, {
+        includeUncommitted: true,
+      }).then((batchPatches) => {
+        for (const [filePath] of patchTargets) {
+          const patchRes = Object.hasOwn(batchPatches, filePath) ? batchPatches[filePath] : null;
+          const isBinary = Boolean(patchRes?.isBinary);
+          patchCache.set(filePath, {
+            isBinary,
+            parsed: isBinary ? null : parsePatchLines(patchRes?.patch ?? ''),
+          });
+        }
+      }),
+    );
+  }
+  if (outsideBlobTargets.size > 0) {
+    initialTasks.push(
+      mapWithConcurrency(
+        Array.from(outsideBlobTargets.values()),
+        MAX_CONCURRENT_IO,
+        async (target) => {
+          const res = await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
+            side: 'new',
+            status: undefined,
+            includeUncommitted: true,
+            maxBytes: MAX_CONTEXT_FILE_BYTES,
+          });
+          blobCache.set(target.key, prepareBlobEntry(res));
+        },
+      ),
+    );
+  }
+  if (initialTasks.length > 0) {
+    await Promise.all(initialTasks);
+  }
+
+  // Pass 3: Extract quotes from parsed patches and collect hunk-miss fallback blob targets.
+  const fallbackBlobTargets = new Map();
+  for (const entry of entries) {
+    if (!entry.needsPatch) continue;
+
+    const patchEntry = patchCache.get(entry.filePath);
+    if (patchEntry?.isBinary) {
+      entry.warnings.push(`File is binary: ${entry.filePath}; quote omitted.`);
+      continue;
+    }
+
+    const extracted = extractQuoteFromParsedPatch(
+      patchEntry?.parsed ?? parsePatchLines(''),
+      entry.side,
+      entry.lineNumber,
+      entry.endLineNumber,
+    );
+    if (extracted.found) {
+      entry.lineNumber = extracted.lineNumber;
+      entry.endLineNumber = extracted.endLineNumber;
+      entry.quote = extracted.quote;
+      entry.anchor = extracted.anchor;
+    } else {
+      const isDeletionFallback = entry.side === 'deletions';
+      entry.warnings.push(
+        isDeletionFallback
+          ? `Line ${entry.lineNumber} was not found in diff hunks for ${entry.filePath}; extracted from base file.`
+          : `Line ${entry.lineNumber} was not found in diff hunks for ${entry.filePath}; extracted from working-tree file.`,
+      );
+      const key = isDeletionFallback
+        ? `old\0${entry.diffEntry?.oldPath ?? entry.filePath}\0${entry.diffEntry?.status ?? ''}`
+        : `new\0${entry.filePath}\0${entry.diffEntry?.status ?? ''}`;
+      entry.fallback = { key, isDeletionFallback };
+      if (!blobCache.has(key) && !fallbackBlobTargets.has(key)) {
+        fallbackBlobTargets.set(key, {
+          key,
+          filePath: entry.filePath,
+          diffEntry: entry.diffEntry,
+          isDeletionFallback,
+        });
+      }
+    }
+  }
+
+  // Pass 4: Read distinct missing fallback blobs with bounded concurrency.
+  if (fallbackBlobTargets.size > 0) {
+    await mapWithConcurrency(
+      Array.from(fallbackBlobTargets.values()),
+      MAX_CONCURRENT_IO,
+      async (target) => {
+        const res = target.isDeletionFallback
+          ? await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
+              side: 'old',
+              oldPath: target.diffEntry?.oldPath ?? null,
+              status: target.diffEntry?.status,
+              maxBytes: MAX_CONTEXT_FILE_BYTES,
+            })
+          : await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
+              side: 'new',
+              status: target.diffEntry?.status,
+              includeUncommitted: true,
+              maxBytes: MAX_CONTEXT_FILE_BYTES,
+            });
+        blobCache.set(target.key, prepareBlobEntry(res));
+      },
+    );
+  }
+
+  // Pass 5: Apply blob extractions and build final results in original finding order.
+  const results = [];
+  for (const entry of entries) {
+    if (entry.fallback) {
+      const blob = blobCache.get(entry.fallback.key);
+      const rawExtracted = applyBlobFallback(
+        blob,
+        entry.filePath,
+        entry.lineNumber,
+        entry.endLineNumber,
+        entry.warnings,
+        entry.fallback.isDeletionFallback ? 'Base file' : 'Working-tree file',
+      );
+      if (rawExtracted) {
+        entry.lineNumber = rawExtracted.lineNumber;
+        entry.endLineNumber = rawExtracted.endLineNumber;
+        entry.quote = rawExtracted.quote;
+        entry.anchor = rawExtracted.anchor;
+      }
+    } else if (entry.outsideBlobKey) {
+      const blob = blobCache.get(entry.outsideBlobKey);
+      const queryLine =
+        entry.lineNumber > 0
+          ? entry.lineNumber
+          : entry.raw?.lineNumber !== undefined &&
+              entry.raw?.lineNumber !== null &&
+              entry.raw.lineNumber < 0
+            ? entry.raw.lineNumber
+            : undefined;
+      const rawExtracted = applyBlobFallback(
+        blob,
+        entry.filePath,
+        queryLine,
+        entry.endLineNumber,
+        entry.warnings,
+        'Outside-diff file',
+      );
+      if (rawExtracted && entry.lineNumber > 0) {
+        entry.lineNumber = rawExtracted.lineNumber;
+        entry.endLineNumber = rawExtracted.endLineNumber;
+        entry.quote = rawExtracted.quote;
+        entry.anchor = rawExtracted.anchor;
+      } else if (
+        entry.raw?.lineNumber !== undefined &&
+        entry.raw?.lineNumber !== null &&
+        entry.raw.lineNumber < 0
+      ) {
+        entry.lineNumber = 0;
+        entry.endLineNumber = undefined;
+      }
+    }
+
+    const fingerprint =
+      typeof entry.raw?.fingerprint === 'string' && entry.raw.fingerprint.trim().length > 0
+        ? entry.raw.fingerprint.trim()
+        : computeFindingFingerprint({
+            source,
+            filePath: entry.filePath,
+            side: entry.side,
+            lineNumber: entry.lineNumber,
+            endLineNumber: entry.endLineNumber,
+            body: entry.raw?.body ?? '',
+          });
+
+    const finding = {
+      ...entry.raw,
+      filePath: entry.filePath,
+      side: entry.side,
+      lineNumber: entry.lineNumber,
+      quote: entry.quote,
+      anchor: entry.anchor,
       fingerprint,
     };
-    if (endLineNumber !== undefined && endLineNumber > lineNumber) {
-      finding.endLineNumber = endLineNumber;
+    if (entry.endLineNumber !== undefined && entry.endLineNumber > entry.lineNumber) {
+      finding.endLineNumber = entry.endLineNumber;
     } else {
       delete finding.endLineNumber;
     }
 
-    results.push({ finding, warnings });
+    results.push({ finding, warnings: entry.warnings });
   }
 
   return results;
