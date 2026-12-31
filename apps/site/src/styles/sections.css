@@ -1284,11 +1284,7 @@
   }
 
   .site-nav {
-    gap: 0.65rem;
-  }
-
-  .site-nav a {
-    font-size: 0.8125rem;
+    gap: 0.6rem;
   }
 
   .hero h1 {

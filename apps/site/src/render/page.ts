@@ -169,7 +169,6 @@ function renderPluginSection(
   activePlatform: InstallerPlatform,
   installerUrl: string,
   releases: AgyReleases,
-  releasesUrl: string,
 ): string {
   const copy = PLUGIN_COPY[plugin.name] ?? getFallbackCopy(plugin);
   const installCmd = buildInstallerCommand(activePlatform, installerUrl, [plugin.name]);
@@ -184,7 +183,7 @@ function renderPluginSection(
   );
   const versionLinkHtml = exactRelease
     ? `<a class="inline-link tabular-nums plugin-version" href="#${escapeHtml(exactRelease.id)}">v${escapeHtml(plugin.version)}</a>`
-    : `<a class="inline-link tabular-nums plugin-version" href="${escapeHtml(`${releasesUrl}/tag/${plugin.name}-v${plugin.version}`)}" target="_blank" rel="noopener noreferrer">v${escapeHtml(plugin.version)}</a>`;
+    : `<a class="inline-link tabular-nums plugin-version" href="${escapeHtml(`${releases.releasesUrl}/tag/${plugin.name}-v${plugin.version}`)}" target="_blank" rel="noopener noreferrer">v${escapeHtml(plugin.version)}</a>`;
 
   const capabilitiesHtml = copy.capabilities.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
 
@@ -293,11 +292,16 @@ function renderPluginSection(
 
 function renderInstallTableRows(
   orderedPlugins: readonly CatalogPlugin[],
-  releasesUrl: string,
+  releases: AgyReleases,
 ): string {
   return orderedPlugins
-    .map(
-      (plugin) => `
+    .map((plugin) => {
+      const exactRelease = releases.entries.find(
+        (entry) => entry.pluginName === plugin.name && entry.version === plugin.version,
+      );
+      const releaseTagUrl =
+        exactRelease?.releaseUrl ?? `${releases.releasesUrl}/tag/${plugin.name}-v${plugin.version}`;
+      return `
         <tr>
           <td class="col-select">
             <input
@@ -324,7 +328,7 @@ function renderInstallTableRows(
           <td>
             <a
               class="inline-link mono tabular-nums"
-              href="${escapeHtml(`${releasesUrl}/tag/${plugin.name}-v${plugin.version}`)}"
+              href="${escapeHtml(releaseTagUrl)}"
               target="_blank"
               rel="noopener noreferrer"
             >v${escapeHtml(plugin.version)}</a>
@@ -350,8 +354,8 @@ function renderInstallTableRows(
             <a class="inline-link" href="#install-${escapeHtml(plugin.name)}">Details</a>
           </td>
         </tr>
-      `,
-    )
+      `;
+    })
     .join('');
 }
 
@@ -575,11 +579,10 @@ export function renderPage(
         initialPlatform,
         activeInstallerUrl,
         resolvedReleases,
-        catalog.releasesUrl,
       ),
     )
     .join('');
-  const installRowsHtml = renderInstallTableRows(orderedPlugins, catalog.releasesUrl);
+  const installRowsHtml = renderInstallTableRows(orderedPlugins, resolvedReleases);
   const releasesSectionHtml = renderReleasesSection(orderedPlugins, resolvedReleases, pluginByName);
 
   const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;

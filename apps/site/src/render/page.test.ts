@@ -129,6 +129,7 @@ const sampleReleases: AgyReleases = {
       pluginName: 'agy-todo',
       version: '1.1.0',
       date: '2026-12-28',
+      summary: 'Includes **Bold `code` text** formatting.',
       details: [
         {
           heading: 'Changes',
@@ -592,6 +593,11 @@ describe('renderPage', () => {
     expect(first.id).toBe('release-agy-review-board-v0-5-0');
     expect(first.querySelector('time')?.getAttribute('datetime')).toBe('2026-12-30');
     expect(first.querySelector('time')?.textContent?.trim()).toBe('Dec 30, 2026');
+    const firstLink = first.querySelector<HTMLAnchorElement>('.release-entry-link');
+    expect(firstLink?.getAttribute('href')).toBe(sampleReleases.entries[0].releaseUrl);
+    expect(firstLink?.getAttribute('target')).toBe('_blank');
+    expect(firstLink?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(firstLink?.textContent?.trim()).toBe('GitHub release');
     expect(first.querySelector('.release-entry-summary strong')?.textContent).toBe('split diff');
     expect(first.querySelector('.release-entry-summary code')?.textContent).toBe('Jump to Plan');
     expect(
@@ -611,8 +617,39 @@ describe('renderPage', () => {
     expect(firstDetails?.textContent).toContain('Intro note with config.json.');
     expect(firstDetails?.textContent).toContain('Preserves keyboard focus.');
 
+    expect(entries[1].querySelector('.release-entry-summary')?.innerHTML).toContain(
+      '<strong>Bold <code>code</code> text</strong>',
+    );
     const secondDetails = entries[1].querySelector('details.release-details');
     expect(secondDetails?.querySelector('summary')?.textContent?.trim()).toBe('Full changes');
+
+    expect(entries[2].querySelector('details.release-details')).toBeNull();
+
+    const footerLink = section?.querySelector<HTMLAnchorElement>(
+      `.releases-footer a[href="${sampleReleases.releasesUrl}"]`,
+    );
+    expect(footerLink?.textContent?.trim()).toBe('View all releases and patch notes on GitHub');
+    expect(footerLink?.getAttribute('target')).toBe('_blank');
+    expect(footerLink?.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
+  it('uses releaseUrl from matching release entry with a tag override in table.release-table', () => {
+    const overrideUrl = 'https://github.com/ankemp/agy-plugins/releases/tag/v0.1.0';
+    const overrideReleases: AgyReleases = {
+      ...sampleReleases,
+      entries: sampleReleases.entries.map((entry) =>
+        entry.pluginName === 'agy-todo' && entry.version === '1.1.0'
+          ? { ...entry, tag: 'v0.1.0', releaseUrl: overrideUrl }
+          : entry,
+      ),
+    };
+    const doc = parseHtml(
+      renderPage(sampleCatalog, '/agy-plugins/', 'light', 'unix', overrideReleases),
+    );
+    const tableVersionLink = Array.from(
+      doc.querySelectorAll<HTMLAnchorElement>('table.release-table tbody tr a'),
+    ).find((link) => link.textContent?.trim() === 'v1.1.0');
+    expect(tableVersionLink?.getAttribute('href')).toBe(overrideUrl);
   });
 
   it('renders a clean empty-state fallback when releases are omitted or empty', () => {
