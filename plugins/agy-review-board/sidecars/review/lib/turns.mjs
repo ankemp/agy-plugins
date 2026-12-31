@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,7 +7,6 @@ import {
   sha256Prefix,
   tryRealpath,
   withFileLock,
-  writeBufferAtomic,
   writeJsonAtomic,
 } from '@agy/plugin-utils';
 import { normalizeRepoKey } from './env.mjs';
@@ -28,8 +27,11 @@ const MAX_TRANSCRIPT_SCAN_BYTES = 4 * 1024 * 1024;
 const DEFAULT_GIT_TIMEOUT_MS = 4_000;
 const DEFAULT_GIT_MAX_BUFFER = 10 * 1024 * 1024;
 const LS_TREE_PATH_CHUNK = 200;
+const CAPTURE_IO_CONCURRENCY = 8;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const RAW_DIFF_META_RE = /^:(\d{6}) (\d{6}) ([0-9a-fA-F]{40}) ([0-9a-fA-F]{40}) (\S+)$/;
+const LS_TREE_LONG_META_RE = /^(\d{6}) (\S+) ([0-9a-fA-F]{40})[ ]+(\S+)$/;
 const COMMON_BINARY_EXT_RE =
   /\.(png|jpe?g|webp|gif|avif|bmp|ico|pdf|zip|tar|gz|bz2|xz|7z|wasm|ttf|otf|woff2?|mp3|mp4|wav|ogg|webm|mov|avi|exe|dll|so|dylib|a|o|class|pyc|db|sqlite3?)$/i;
 
@@ -38,8 +40,38 @@ const GIT_READONLY_ENV = {
   GIT_OPTIONAL_LOCKS: '0',
 };
 
-function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
-  return new Promise((resolvePromise) => {
+function makeAbortError(signal) {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        results[idx] = await fn(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
+
+function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS, signal } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal));
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       'git',
       ['-C', cwd, '-c', 'color.ui=false', '-c', 'color.diff=false', ...args],
@@ -48,8 +80,13 @@ function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
         env: GIT_READONLY_ENV,
         timeout: timeoutMs,
         maxBuffer: DEFAULT_GIT_MAX_BUFFER,
+        signal,
       },
       (err, stdout = '', stderr = '') => {
+        if (err && (signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR')) {
+          rejectPromise(makeAbortError(signal));
+          return;
+        }
         resolvePromise({
           ok: !err,
           err: err ?? null,
@@ -73,25 +110,53 @@ function fileStatKey(filePath) {
   }
 }
 
-function readFileNoFollow(absPath, maxBytes) {
+async function readFileNoFollowAsync(absPath, maxBytes) {
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-  const fd = fs.openSync(absPath, flags);
+  const fh = await fs.promises.open(absPath, flags);
   try {
-    const stat = fs.fstatSync(fd);
+    const stat = await fh.stat();
     if (!stat.isFile()) {
       return { kind: 'non_file' };
     }
     if (stat.size > maxBytes) {
       return { kind: 'oversized', size: Number(stat.size) };
     }
-    const buf = fs.readFileSync(fd);
-    if (buf.byteLength > maxBytes) {
-      return { kind: 'oversized', size: buf.byteLength };
+    const cap = maxBytes + 1;
+    let totalRead = 0;
+    const chunks = [];
+    let buf = Buffer.allocUnsafe(Math.min(cap, Math.max(stat.size + 1, 1)));
+    while (totalRead < cap) {
+      const remaining = cap - totalRead;
+      if (buf.length < remaining && totalRead >= buf.length) {
+        buf = Buffer.allocUnsafe(Math.min(64 * 1024, remaining));
+      }
+      const space = Math.min(buf.length, remaining);
+      const { bytesRead } = await fh.read(buf, 0, space, null);
+      if (bytesRead === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      totalRead += bytesRead;
     }
+    if (totalRead > maxBytes) {
+      return { kind: 'oversized', size: totalRead };
+    }
+    const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
     const mode = (stat.mode & 0o111) !== 0 ? '100755' : '100644';
-    return { kind: 'file', buffer: buf, mode, size: buf.byteLength };
+    return { kind: 'file', buffer, mode, size: buffer.byteLength };
   } finally {
-    fs.closeSync(fd);
+    await fh.close();
+  }
+}
+
+async function writeBufferAtomicAsync(filePath, buffer) {
+  const dir = path.dirname(filePath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await fs.promises.writeFile(tmpPath, buffer);
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    throw err;
   }
 }
 
@@ -423,13 +488,19 @@ export async function discoverHookGitRoots(workspacePaths = [], cwd = null, opts
  */
 export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+  const signal = opts.signal;
+  const includeBranch = opts.includeBranch !== false;
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
   const writeBlobs = opts.writeBlobs !== false && typeof dataDir === 'string' && dataDir.length > 0;
-  const realRoot = tryRealpath(repoRoot) ?? path.resolve(repoRoot);
+  const realRoot = await fs.promises.realpath(repoRoot).catch(() => path.resolve(repoRoot));
 
+  const gitOpts = { timeoutMs, signal };
   const [branch, headSha, statusRes] = await Promise.all([
-    readBranchName(realRoot, { timeoutMs }),
-    readHeadSha(realRoot, { timeoutMs }),
-    runGit(realRoot, ['status', '--porcelain=v1', '-z', '-uall'], { timeoutMs }),
+    includeBranch ? readBranchName(realRoot, gitOpts) : Promise.resolve('HEAD'),
+    readHeadSha(realRoot, gitOpts),
+    runGit(realRoot, ['status', '--porcelain=v1', '-z', '-uall'], gitOpts),
   ]);
 
   if (!statusRes.ok) {
@@ -437,40 +508,43 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
   }
 
   const { dirtyPaths, untrackedPaths } = parseStatusPorcelainZ(statusRes.stdout);
-  const candidatePaths = new Set([...dirtyPaths, ...untrackedPaths]);
+  const candidatePaths = [...new Set([...dirtyPaths, ...untrackedPaths])];
   const overlays = {};
 
-  for (const relPath of candidatePaths) {
+  await mapWithConcurrency(candidatePaths, CAPTURE_IO_CONCURRENCY, async (relPath) => {
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
     const absPath = path.resolve(realRoot, relPath);
-    if (!isWithinRoot(absPath, realRoot)) continue;
+    if (!isWithinRoot(absPath, realRoot)) return;
 
     let lstat;
     try {
-      lstat = fs.lstatSync(absPath);
+      lstat = await fs.promises.lstat(absPath);
     } catch (err) {
       if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
         overlays[relPath] = { kind: 'deleted' };
-        continue;
+        return;
       }
-      continue;
+      return;
     }
 
     if (lstat.isSymbolicLink()) {
       try {
-        const target = fs.readlinkSync(absPath);
+        const target = await fs.promises.readlink(absPath);
         const gitBlobSha = computeGitBlobSha(Buffer.from(target, 'utf8'));
         overlays[relPath] = { kind: 'symlink', target, gitBlobSha };
       } catch {
         overlays[relPath] = { kind: 'deleted' };
       }
-      continue;
+      return;
     }
 
     if (!lstat.isFile()) {
       if (lstat.isDirectory() && dirtyPaths.has(relPath) && !relPath.endsWith('/')) {
         overlays[relPath] = { kind: 'deleted' };
       }
-      continue;
+      return;
     }
 
     if (lstat.size > MAX_TURN_BLOB_BYTES) {
@@ -479,18 +553,18 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
         size: Number(lstat.size),
         isBinary: COMMON_BINARY_EXT_RE.test(relPath),
       };
-      continue;
+      return;
     }
 
     let readResult;
     try {
-      readResult = readFileNoFollow(absPath, MAX_TURN_BLOB_BYTES);
+      readResult = await readFileNoFollowAsync(absPath, MAX_TURN_BLOB_BYTES);
     } catch (err) {
       if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
         overlays[relPath] = { kind: 'deleted' };
-        continue;
+        return;
       }
-      continue;
+      return;
     }
 
     if (readResult.kind === 'oversized') {
@@ -499,11 +573,11 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
         size: readResult.size,
         isBinary: COMMON_BINARY_EXT_RE.test(relPath),
       };
-      continue;
+      return;
     }
 
     if (readResult.kind !== 'file') {
-      continue;
+      return;
     }
 
     const { buffer, mode, size } = readResult;
@@ -513,23 +587,19 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
 
     if (writeBlobs) {
       const blobPath = path.join(dataDir, 'blobs', sha256.slice(0, 2), sha256);
-      if (!fs.existsSync(blobPath)) {
-        writeBufferAtomic(blobPath, buffer);
-      } else {
-        try {
-          const now = new Date();
-          fs.utimesSync(blobPath, now, now);
-        } catch (err) {
-          if (err?.code === 'ENOENT') {
-            writeBufferAtomic(blobPath, buffer);
-          }
+      const now = new Date();
+      try {
+        await fs.promises.utimes(blobPath, now, now);
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          await writeBufferAtomicAsync(blobPath, buffer);
         }
       }
       overlays[relPath] = { kind: 'blob', sha256, gitBlobSha, size, mode, isBinary };
     } else {
       overlays[relPath] = { kind: 'live', sha256, gitBlobSha, size, mode, isBinary };
     }
-  }
+  });
 
   return {
     repoRoot: realRoot,
@@ -545,23 +615,51 @@ async function commitExists(repoRoot, sha, opts) {
   return res.ok;
 }
 
-async function gitDiffRawPaths(repoRoot, beforeTree, afterTree, opts) {
+function makeRawDiffTreeEntry(mode, oid) {
+  if (mode === '120000') {
+    return {
+      kind: 'symlink',
+      gitBlobSha: oid.toLowerCase(),
+      mode,
+      isBinary: false,
+    };
+  }
+  if (mode === '100644' || mode === '100755') {
+    return {
+      kind: 'git',
+      gitBlobSha: oid.toLowerCase(),
+      mode,
+      size: null,
+      isBinary: null,
+    };
+  }
+  return { kind: 'missing' };
+}
+
+async function gitDiffRawEntries(repoRoot, beforeTree, afterTree, opts) {
   const res = await runGit(
     repoRoot,
-    ['diff', '--raw', '-z', '--no-renames', beforeTree, afterTree],
+    ['diff', '--raw', '--no-abbrev', '-z', '--no-renames', beforeTree, afterTree],
     opts,
   );
-  if (!res.ok || !res.stdout) return [];
-  const tokens = res.stdout.split('\0');
   const paths = [];
+  const beforeMap = new Map();
+  const afterMap = new Map();
+  if (!res.ok || !res.stdout) return { paths, beforeMap, afterMap };
+  const tokens = res.stdout.split('\0');
   for (let i = 0; i < tokens.length; i += 2) {
     const meta = tokens[i];
     const relPath = tokens[i + 1];
-    if (meta?.startsWith(':') && relPath) {
-      paths.push(relPath);
+    if (!meta?.startsWith(':') || !relPath) continue;
+    paths.push(relPath);
+    const match = RAW_DIFF_META_RE.exec(meta);
+    if (match) {
+      const [, oldMode, newMode, oldOid, newOid] = match;
+      beforeMap.set(relPath, makeRawDiffTreeEntry(oldMode, oldOid));
+      afterMap.set(relPath, makeRawDiffTreeEntry(newMode, newOid));
     }
   }
-  return paths;
+  return { paths, beforeMap, afterMap };
 }
 
 async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
@@ -572,7 +670,7 @@ async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
     const chunk = relPaths.slice(i, i + LS_TREE_PATH_CHUNK);
     const res = await runGit(
       repoRoot,
-      ['--literal-pathspecs', 'ls-tree', '-r', '-z', headSha, '--', ...chunk],
+      ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', headSha, '--', ...chunk],
       opts,
     );
     if (!res.ok || !res.stdout) continue;
@@ -583,19 +681,28 @@ async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
       if (tabIdx === -1) continue;
       const meta = record.slice(0, tabIdx);
       const relPath = record.slice(tabIdx + 1);
-      const parts = meta.split(' ');
-      if (parts.length !== 3) continue;
-      const [mode, type, oid] = parts;
+      const match = LS_TREE_LONG_META_RE.exec(meta);
+      if (!match) continue;
+      const [, mode, type, oid, sizeStr] = match;
       if (type !== 'blob') continue;
+      const parsedSize = Number(sizeStr);
+      const size = Number.isFinite(parsedSize) && parsedSize >= 0 ? parsedSize : null;
       if (mode === '120000') {
         map.set(relPath, {
           kind: 'symlink',
           gitBlobSha: oid.toLowerCase(),
           mode,
+          size,
           isBinary: false,
         });
       } else {
-        map.set(relPath, { kind: 'git', gitBlobSha: oid.toLowerCase(), mode, isBinary: null });
+        map.set(relPath, {
+          kind: 'git',
+          gitBlobSha: oid.toLowerCase(),
+          mode,
+          size,
+          isBinary: null,
+        });
       }
     }
   }
@@ -610,63 +717,95 @@ async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
  * @param {string} repoRoot
  * @param {{ headSha: string | null, overlays?: Record<string, any> }} beforeState
  * @param {{ headSha: string | null, overlays?: Record<string, any> }} afterState
- * @param {{ timeoutMs?: number }} [opts]
- * @returns {Promise<{ files: Array<{ path: string, status: 'A' | 'M' | 'D', isBinary: boolean, isImage: boolean, oversized?: boolean, contentHash: string }>, expiredHead: boolean }>}
+ * @param {{ timeoutMs?: number, signal?: AbortSignal, includeSideMeta?: boolean, knownValidCommits?: Set<string> }} [opts]
+ * @returns {Promise<{ files: Array<{ path: string, status: 'A' | 'M' | 'D', isBinary: boolean, isImage: boolean, oversized?: boolean, contentHash: string }>, expiredHead: boolean, sideMeta?: Map<string, any> }>}
  */
 export async function reconcileSnapshotDiff(repoRoot, beforeState, afterState, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-  const gitOpts = { timeoutMs };
+  const signal = opts.signal;
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  const gitOpts = { timeoutMs, signal };
+  const knownValid = opts.knownValidCommits instanceof Set ? opts.knownValidCommits : null;
   const beforeHead = beforeState?.headSha ?? null;
   const afterHead = afterState?.headSha ?? null;
   const beforeOverlays = beforeState?.overlays ?? {};
   const afterOverlays = afterState?.overlays ?? {};
 
-  const [beforeValid, afterValid] = await Promise.all([
-    commitExists(repoRoot, beforeHead, gitOpts),
-    commitExists(repoRoot, afterHead, gitOpts),
-  ]);
+  const checkCommit = (sha) => {
+    if (sha === null) return Promise.resolve(true);
+    if (knownValid?.has(sha)) return Promise.resolve(true);
+    return commitExists(repoRoot, sha, gitOpts);
+  };
+
+  let beforeValid;
+  let afterValid;
+  if (beforeHead === afterHead) {
+    beforeValid = await checkCommit(beforeHead);
+    afterValid = beforeValid;
+  } else {
+    [beforeValid, afterValid] = await Promise.all([
+      checkCommit(beforeHead),
+      checkCommit(afterHead),
+    ]);
+  }
   const expiredHead = !beforeValid || !afterValid;
 
   const beforeTree = beforeHead ?? EMPTY_TREE_SHA;
   const afterTree = afterHead ?? EMPTY_TREE_SHA;
 
   const candidateSet = new Set([...Object.keys(beforeOverlays), ...Object.keys(afterOverlays)]);
+  let beforeTreeMap = new Map();
+  let afterTreeMap = new Map();
 
   if (!expiredHead && beforeTree !== afterTree) {
-    const diffPaths = await gitDiffRawPaths(repoRoot, beforeTree, afterTree, gitOpts);
-    for (const p of diffPaths) candidateSet.add(p);
+    const rawDiff = await gitDiffRawEntries(repoRoot, beforeTree, afterTree, gitOpts);
+    for (const p of rawDiff.paths) candidateSet.add(p);
+    beforeTreeMap = rawDiff.beforeMap;
+    afterTreeMap = rawDiff.afterMap;
   }
 
   const candidates = [...candidateSet].sort();
   if (candidates.length === 0) {
-    return { files: [], expiredHead };
+    return opts.includeSideMeta
+      ? { files: [], expiredHead, sideMeta: new Map() }
+      : { files: [], expiredHead };
   }
 
   const needBeforeTree = beforeValid && beforeHead !== null;
   const needAfterTree = afterValid && afterHead !== null;
   const beforeLookupPaths = needBeforeTree
-    ? candidates.filter((p) => !Object.hasOwn(beforeOverlays, p))
+    ? candidates.filter((p) => !Object.hasOwn(beforeOverlays, p) && !beforeTreeMap.has(p))
     : [];
   const afterLookupPaths = needAfterTree
-    ? candidates.filter((p) => !Object.hasOwn(afterOverlays, p))
+    ? candidates.filter((p) => !Object.hasOwn(afterOverlays, p) && !afterTreeMap.has(p))
     : [];
-
-  let beforeTreeMap = new Map();
-  let afterTreeMap = new Map();
 
   if (needBeforeTree && needAfterTree && beforeHead === afterHead) {
     const union = [...new Set([...beforeLookupPaths, ...afterLookupPaths])];
-    const sharedMap = await lsTreeMap(repoRoot, beforeHead, union, gitOpts);
-    beforeTreeMap = sharedMap;
-    afterTreeMap = sharedMap;
+    if (union.length > 0) {
+      const sharedMap = await lsTreeMap(repoRoot, beforeHead, union, gitOpts);
+      for (const [k, v] of sharedMap) {
+        beforeTreeMap.set(k, v);
+        afterTreeMap.set(k, v);
+      }
+    }
   } else {
-    [beforeTreeMap, afterTreeMap] = await Promise.all([
-      needBeforeTree ? lsTreeMap(repoRoot, beforeHead, beforeLookupPaths, gitOpts) : new Map(),
-      needAfterTree ? lsTreeMap(repoRoot, afterHead, afterLookupPaths, gitOpts) : new Map(),
+    const [extraBefore, extraAfter] = await Promise.all([
+      beforeLookupPaths.length > 0
+        ? lsTreeMap(repoRoot, beforeHead, beforeLookupPaths, gitOpts)
+        : new Map(),
+      afterLookupPaths.length > 0
+        ? lsTreeMap(repoRoot, afterHead, afterLookupPaths, gitOpts)
+        : new Map(),
     ]);
+    for (const [k, v] of extraBefore) beforeTreeMap.set(k, v);
+    for (const [k, v] of extraAfter) afterTreeMap.set(k, v);
   }
 
   const files = [];
+  const sideMeta = opts.includeSideMeta ? new Map() : null;
   for (const relPath of candidates) {
     const beforeEntry = Object.hasOwn(beforeOverlays, relPath)
       ? beforeOverlays[relPath]
@@ -705,9 +844,12 @@ export async function reconcileSnapshotDiff(repoRoot, beforeState, afterState, o
       ...(oversized ? { oversized: true } : {}),
       contentHash,
     });
+    if (sideMeta) {
+      sideMeta.set(relPath, { beforeId, afterId, beforeEntry, afterEntry });
+    }
   }
 
-  return { files, expiredHead };
+  return sideMeta ? { files, expiredHead, sideMeta } : { files, expiredHead };
 }
 
 /**
@@ -748,6 +890,28 @@ export function createTurnStore(dataDir) {
     }
     try {
       return fs.readFileSync(realCandidate);
+    } catch {
+      return null;
+    }
+  }
+
+  async function readBlobBufferAsync(sha256) {
+    if (typeof sha256 !== 'string' || !SHA256_HEX_RE.test(sha256)) {
+      return null;
+    }
+    const candidate = getBlobPath(sha256);
+    if (!isWithinRoot(candidate, blobsRoot)) {
+      return null;
+    }
+    try {
+      const [realBlobsRoot, realCandidate] = await Promise.all([
+        fs.promises.realpath(blobsRoot),
+        fs.promises.realpath(candidate),
+      ]);
+      if (!isWithinRoot(realCandidate, realBlobsRoot)) {
+        return null;
+      }
+      return await fs.promises.readFile(realCandidate);
     } catch {
       return null;
     }
@@ -969,6 +1133,7 @@ export function createTurnStore(dataDir) {
     getPendingPath,
     getBlobPath,
     readBlobBuffer,
+    readBlobBufferAsync,
     loadTurns,
     loadTurnById,
     writePendingTurn,
