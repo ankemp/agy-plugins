@@ -898,15 +898,21 @@ export function App() {
     turnFilterResult.visibleTurns,
   ]);
 
-  const snapshotEtag = snapshot?.etag ?? null;
+  const snapshotDiffToken = useMemo(() => {
+    if (!snapshot) return null;
+    if (snapshot.diffEtag !== undefined) return snapshot.diffEtag;
+    if (!snapshot.activeRepo) return null;
+    const filesSig = snapshot.files.map((f) => `${f.path}:${f.status}:${f.contentHash}`).join('|');
+    return `${snapshot.activeRepo.repoRoot}:${snapshot.activeRepo.branch}:${snapshot.activeRepo.headSha ?? ''}:${filesSig}`;
+  }, [snapshot]);
   const selectedTurnId =
     pivot === 'turns' && selectedScope.kind === 'turn' ? selectedScope.turnId : null;
   const selectedTurnMode =
     pivot === 'turns' && selectedScope.kind === 'turn' ? selectedScope.mode : null;
-  const turnFilesRefreshToken = selectedTurnMode === 'since' ? snapshotEtag : null;
+  const turnFilesRefreshToken = selectedTurnMode === 'since' ? snapshotDiffToken : null;
 
   // Fetch turn files for active turn/mode with AbortController + generation guard.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-fetch automatically in 'since' mode when snapshot.etag changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-fetch automatically in 'since' mode when snapshot diffEtag changes
   useEffect(() => {
     if (
       !activeTurnKey ||

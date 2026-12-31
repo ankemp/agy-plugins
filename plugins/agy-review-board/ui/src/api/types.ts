@@ -273,6 +273,7 @@ export interface ReviewSnapshotUnchangedResponse {
 export interface ReviewSnapshotDataResponse {
   unchanged: false;
   etag: string;
+  diffEtag?: string | null;
   conversationId: string | null;
   repos: RepoInfo[];
   activeRepo: RepoInfo | null;

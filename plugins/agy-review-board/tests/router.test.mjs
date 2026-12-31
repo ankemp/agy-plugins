@@ -7858,6 +7858,149 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
     }
   });
 
+  test('diffEtag stays stable on comment and triage mutations, emits null without activeRepo, and changes on file edits or commits', async () => {
+    const localDataDir = makeTempDir('agy-router-diffetag-data-');
+    const localRepoDir = makeTempDir('agy-router-diffetag-repo-');
+    tmpRoots.push(localDataDir, localRepoDir);
+    const realLocalRepo = fs.realpathSync(localRepoDir);
+    initFixtureRepo(realLocalRepo);
+
+    const localState = createStateStore(localDataDir);
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: localState,
+      agent: { async sendReviewMessage() {} },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: localDataDir,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      // Without an activeRepo, diffEtag is null
+      const noRepoSnap = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID },
+        UI_TOKEN,
+      );
+      assert.equal(noRepoSnap.status, 200);
+      assert.equal(noRepoSnap.json.activeRepo, null);
+      assert.equal(noRepoSnap.json.diffEtag, null);
+
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realLocalRepo}`] },
+        UI_TOKEN,
+      );
+
+      const imported = await localState.importFindings(realLocalRepo, 'feat/review', {
+        source: 'software-review',
+        findings: [
+          {
+            filePath: 'plan-file.txt',
+            lineNumber: 1,
+            severity: 'warning',
+            body: 'Proposed finding for triage',
+          },
+        ],
+      });
+      const [findingId] = imported.commentIds;
+
+      const snap0 = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realLocalRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap0.status, 200);
+      assert.equal(typeof snap0.json.diffEtag, 'string');
+      assert.ok(snap0.json.diffEtag.length > 0);
+
+      // Adding a comment changes etag while keeping diffEtag stable
+      const addRes = await postJson(
+        url,
+        '/api/review/comments/add',
+        {
+          repoRoot: realLocalRepo,
+          branch: 'feat/review',
+          filePath: 'plan-file.txt',
+          side: 'additions',
+          lineNumber: 1,
+          body: 'Review note',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(addRes.status, 200);
+
+      const snap1 = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realLocalRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap1.status, 200);
+      assert.notEqual(snap1.json.etag, snap0.json.etag);
+      assert.equal(snap1.json.diffEtag, snap0.json.diffEtag);
+
+      // Triaging a finding changes etag while keeping diffEtag stable
+      const triageRes = await postJson(
+        url,
+        '/api/review/comments/triage',
+        {
+          repoRoot: realLocalRepo,
+          branch: 'feat/review',
+          id: findingId,
+          action: 'approve',
+          body: 'Approved finding',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(triageRes.status, 200);
+
+      const snap2 = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realLocalRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap2.status, 200);
+      assert.notEqual(snap2.json.etag, snap1.json.etag);
+      assert.equal(snap2.json.diffEtag, snap0.json.diffEtag);
+
+      // Editing a tracked file changes diffEtag
+      fs.writeFileSync(path.join(realLocalRepo, 'plan-file.txt'), 'from plan\nedited\n', 'utf8');
+      const snap3 = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realLocalRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap3.status, 200);
+      assert.notEqual(snap3.json.diffEtag, snap0.json.diffEtag);
+      assert.notEqual(snap3.json.etag, snap2.json.etag);
+
+      // Committing changes (updating HEAD) changes diffEtag again
+      runGitSync(realLocalRepo, ['add', 'plan-file.txt']);
+      runGitSync(realLocalRepo, ['commit', '-m', 'chore: update plan file']);
+      const snap4 = await postJson(
+        url,
+        '/api/review/snapshot',
+        { conversationId: CONV_ID, repoRoot: realLocalRepo },
+        UI_TOKEN,
+      );
+      assert.equal(snap4.status, 200);
+      assert.notEqual(snap4.json.diffEtag, snap3.json.diffEtag);
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
   test('buildContextFilesSummary bounds probe concurrency to 8, coalesces concurrent snapshot builds, and preserves payloads/ETags', async () => {
     const ctxDataDir = makeTempDir('agy-router-ctx-probe-data-');
     const ctxRepoDir = makeTempDir('agy-router-ctx-probe-repo-');
