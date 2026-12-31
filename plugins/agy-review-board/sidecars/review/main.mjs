@@ -18,6 +18,7 @@ import * as env from './lib/env.mjs';
 import * as git from './lib/git.mjs';
 import { createSwarmWatcher } from './lib/swarm.mjs';
 import { createStateStore } from './lib/state.mjs';
+import { createPreferencesStore } from './lib/preferences.mjs';
 import { createAgentClient } from './lib/agent.mjs';
 import { createReviewRouter, errorToResponse } from './lib/router.mjs';
 
@@ -73,9 +74,12 @@ async function readJsonRequestBody(req, res, url, onReady) {
     }
     try {
       const parsed = JSON.parse(body);
-      if (parsed && typeof parsed === 'object') {
-        Object.assign(data, parsed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'JSON body must be an object' }));
+        return;
       }
+      Object.assign(data, parsed);
     } catch {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Invalid JSON body' }));
@@ -327,6 +331,7 @@ async function startMain() {
   const dataDir = env.resolveDataDir(process.env);
   const swarm = createSwarmWatcher({ appDataDir });
   const state = createStateStore(dataDir);
+  const preferences = createPreferencesStore(dataDir);
   const launcherDir = path.join(__dirname, 'launcher');
   const distDir = path.join(__dirname, 'dist');
   const buildReviewRouter = ({ agent, getPort, uiToken }) =>
@@ -341,6 +346,7 @@ async function startMain() {
       launcherDir,
       distDir,
       dataDir,
+      preferences,
     });
 
   const hasSidecarEnv = hasHostSidecarEnv(process.env);

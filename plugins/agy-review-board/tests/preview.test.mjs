@@ -220,6 +220,33 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
       false,
       'expected distinct PNG bytes for side=old (v1) vs side=new (v2)',
     );
+
+    const modelsRes = await fetch(`${baseUrl}/api/review/models`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(modelsRes.status, 200);
+    const modelsPayload = await modelsRes.json();
+    assert.equal(modelsPayload.source, 'cli');
+    assert.ok(Array.isArray(modelsPayload.models) && modelsPayload.models.length >= 1);
+    assert.ok(Array.isArray(modelsPayload.tiers) && modelsPayload.tiers.length === 3);
+
+    const newChatSendRes = await fetch(`${baseUrl}/api/review/rounds/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoRoot: preview.repoDir,
+        branch: summary.activeRepo.branch,
+        mode: 'quick-fix',
+        target: 'new',
+        model: 'pro',
+      }),
+    });
+    assert.equal(newChatSendRes.status, 200);
+    const newChatSendPayload = await newChatSendRes.json();
+    assert.equal(newChatSendPayload.dispatched, true);
+    assert.equal(newChatSendPayload.targetConversationId, '11111111-2222-4333-8444-555555555555');
   } finally {
     await preview.close();
   }

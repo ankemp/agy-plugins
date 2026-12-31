@@ -10,6 +10,7 @@ import { extractAnchorsForFindings } from '../sidecars/review/lib/anchor-extract
 import { createReviewRouter } from '../sidecars/review/lib/router.mjs';
 import { createStateStore } from '../sidecars/review/lib/state.mjs';
 import { createSwarmWatcher } from '../sidecars/review/lib/swarm.mjs';
+import { DEFAULT_MODEL_TIERS } from '../sidecars/review/shared/preferences-schema.mjs';
 import {
   captureRepoState,
   createTurnStore,
@@ -542,7 +543,23 @@ export async function startPreview({
       swarm: createSwarmWatcher({ appDataDir: null }),
       state,
       agent: {
+        listModels: async () => ({
+          models: [
+            { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+            { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+            { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
+          ],
+          tiers: DEFAULT_MODEL_TIERS.map((tier) => ({ ...tier })),
+          source: 'cli',
+          cachedAt: new Date().toISOString(),
+          error: null,
+        }),
         sendReviewMessage: async () => ({ ok: true, preview: true }),
+        startReviewConversation: async () => ({
+          ok: true,
+          preview: true,
+          conversationId: '11111111-2222-4333-8444-555555555555',
+        }),
       },
       getPort: () => boundPort,
       uiToken,

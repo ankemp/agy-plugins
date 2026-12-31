@@ -540,6 +540,15 @@ export function createStateStore(dataDir) {
 
           // Never overwrite terminal rounds (completed/exported/failed); unlink stale result files.
           if (round.status !== 'open' && round.status !== 'awaiting_reply') {
+            const removed = removeMatchingOpenRounds(openRounds, {
+              conversationId: null,
+              repoHash: paths.repoHash,
+              branchSlug: paths.branchSlug,
+              roundId: round.roundId,
+            });
+            if (removed.changed) {
+              openRoundsChanged = true;
+            }
             filesToRemove.push(file.fullPath);
             continue;
           }
@@ -1093,6 +1102,8 @@ export function createStateStore(dataDir) {
       registerOpen,
       diffFilePaths = null,
       rejectIfOpen = false,
+      model,
+      target,
     },
   ) {
     return withLockedBranchState(repoRoot, branch, async ({ paths, state }) => {
@@ -1170,6 +1181,8 @@ export function createStateStore(dataDir) {
         turnId: null,
         exportMdPath,
         exportJsonPath,
+        ...(model !== undefined ? { model } : {}),
+        ...(target !== undefined ? { target } : {}),
       };
 
       const shouldRegisterOpen =
@@ -1379,6 +1392,45 @@ export function createStateStore(dataDir) {
     });
   }
 
+  async function registerOpenRound(
+    repoRoot,
+    branch,
+    conversationId,
+    roundId,
+    { preReviewSha, unbornHead } = {},
+  ) {
+    if (typeof conversationId !== 'string' || conversationId.length === 0) {
+      return null;
+    }
+    return withLockedBranchState(repoRoot, branch, async ({ paths, state }) => {
+      const round = state.rounds.find((r) => r.roundId === roundId);
+      if (!round || (round.status !== 'open' && round.status !== 'awaiting_reply')) {
+        return null;
+      }
+      const resultPath = path.join(paths.reviewsDir, `round-${round.index}-result.json`);
+      const resolvedPreReviewSha =
+        preReviewSha !== undefined ? normalizeSha(preReviewSha) : normalizeSha(round.preReviewSha);
+      await withLockedOpenRounds(async (openRounds) => {
+        openRounds[conversationId] = {
+          roundId: round.roundId,
+          index: round.index,
+          repoRoot,
+          branch,
+          repoHash: paths.repoHash,
+          branchSlug: paths.branchSlug,
+          preReviewSha: resolvedPreReviewSha,
+          ...(typeof unbornHead === 'boolean' ? { unbornHead } : {}),
+          resultPath,
+          createdAt: round.createdAt,
+        };
+        await writeOpenRoundsAsync(openRounds);
+      });
+      round.dispatchConversationId = conversationId;
+      await writeJsonCachedAsync(paths.statePath, state);
+      return round;
+    });
+  }
+
   function getOpenRoundForConversation(conversationId) {
     if (typeof conversationId !== 'string' || conversationId.length === 0) {
       return null;
@@ -1404,6 +1456,7 @@ export function createStateStore(dataDir) {
     resolveCommentByAgent,
     setFileViewed,
     createReviewRound,
+    registerOpenRound,
     markRoundFailed,
     closeOrReclassifyRound,
     getOpenRoundForConversation,

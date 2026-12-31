@@ -8101,4 +8101,676 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
       await new Promise((resolve) => fallbackSrv.close(resolve));
     }
   });
+
+  test('POST /api/review/models delegates to agent.listModels and falls back when stub omits listModels', async () => {
+    const tmpData = makeTempDir('agy-router-models-data-');
+    tmpRoots.push(tmpData);
+    const listCalls = [];
+    const routerWithModels = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(tmpData),
+      agent: {
+        async listModels(opts) {
+          listCalls.push(opts);
+          return {
+            models: [{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }],
+            tiers: [{ id: 'pro', label: 'Pro (tier)' }],
+            source: 'cli',
+            cachedAt: '2026-12-30T00:00:00.000Z',
+            error: null,
+          };
+        },
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    const srv1 = await createStandaloneServer({
+      router: routerWithModels,
+      uiToken: UI_TOKEN,
+      port: 0,
+    });
+    const url1 = `http://127.0.0.1:${srv1.address().port}`;
+    try {
+      const res1 = await postJson(url1, '/api/review/models', {}, UI_TOKEN);
+      assert.equal(res1.status, 200);
+      assert.equal(res1.json.source, 'cli');
+      assert.deepEqual(res1.json.models, [
+        { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+      ]);
+      assert.deepEqual(listCalls[0], { refresh: false });
+
+      const res2 = await postJson(url1, '/api/review/models', { refresh: true }, UI_TOKEN);
+      assert.equal(res2.status, 200);
+      assert.deepEqual(listCalls[1], { refresh: true });
+    } finally {
+      routerWithModels.close();
+      await new Promise((resolve) => srv1.close(resolve));
+    }
+
+    const routerFallback = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    const srv2 = await createStandaloneServer({
+      router: routerFallback,
+      uiToken: UI_TOKEN,
+      port: 0,
+    });
+    const url2 = `http://127.0.0.1:${srv2.address().port}`;
+    try {
+      const res = await postJson(url2, '/api/review/models', {}, UI_TOKEN);
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.json.models, []);
+      assert.equal(res.json.source, 'fallback');
+      assert.equal(res.json.cachedAt, null);
+      assert.equal(res.json.error, null);
+      assert.ok(Array.isArray(res.json.tiers) && res.json.tiers.length === 3);
+    } finally {
+      routerFallback.close();
+      await new Promise((resolve) => srv2.close(resolve));
+    }
+  });
+
+  test('POST /api/review/preferences and /update persist valid patches, reject invalid payloads with 400, and handle null preferences store', async () => {
+    const tmpData = makeTempDir('agy-router-prefs-data-');
+    tmpRoots.push(tmpData);
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      const initial = await postJson(url, '/api/review/preferences', {}, UI_TOKEN);
+      assert.equal(initial.status, 200);
+      assert.deepEqual(initial.json, {
+        version: 1,
+        dispatch: {
+          plan: { model: null, target: 'current' },
+          quickFix: { model: null, target: 'current' },
+        },
+        navigation: { autoAdvanceTriage: true },
+      });
+
+      const updated = await postJson(
+        url,
+        '/api/review/preferences/update',
+        {
+          dispatch: { plan: { model: 'gemini-4-neon-high', target: 'new' } },
+          navigation: { autoAdvanceTriage: false },
+        },
+        UI_TOKEN,
+      );
+      assert.equal(updated.status, 200);
+      assert.deepEqual(updated.json, {
+        version: 1,
+        dispatch: {
+          plan: { model: 'gemini-4-neon-high', target: 'new' },
+          quickFix: { model: null, target: 'current' },
+        },
+        navigation: { autoAdvanceTriage: false },
+      });
+
+      const reloaded = await postJson(url, '/api/review/preferences', {}, UI_TOKEN);
+      assert.equal(reloaded.status, 200);
+      assert.deepEqual(reloaded.json, updated.json);
+
+      const badModel = await postJson(
+        url,
+        '/api/review/preferences/update',
+        { dispatch: { quickFix: { model: '--inject' } } },
+        UI_TOKEN,
+      );
+      assert.equal(badModel.status, 400);
+      assert.equal(badModel.json.code, 'INVALID_PREFERENCE');
+
+      const badTarget = await postJson(
+        url,
+        '/api/review/preferences/update',
+        { dispatch: { quickFix: { target: 'sidecar' } } },
+        UI_TOKEN,
+      );
+      assert.equal(badTarget.status, 400);
+      assert.equal(badTarget.json.code, 'INVALID_PREFERENCE');
+
+      const unknownKey = await postJson(
+        url,
+        '/api/review/preferences/update',
+        { extra: true },
+        UI_TOKEN,
+      );
+      assert.equal(unknownKey.status, 400);
+      assert.equal(unknownKey.json.code, 'INVALID_PREFERENCE');
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+
+    // Without dataDir / preferences store
+    const routerNoPrefs = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: null,
+      preferences: null,
+    });
+    const srvNoPrefs = await createStandaloneServer({
+      router: routerNoPrefs,
+      uiToken: UI_TOKEN,
+      port: 0,
+    });
+    const urlNoPrefs = `http://127.0.0.1:${srvNoPrefs.address().port}`;
+    try {
+      const getRes = await postJson(urlNoPrefs, '/api/review/preferences', {}, UI_TOKEN);
+      assert.equal(getRes.status, 200);
+      assert.equal(getRes.json.version, 1);
+
+      const invalidRes = await postJson(
+        urlNoPrefs,
+        '/api/review/preferences/update',
+        { dispatch: { plan: { model: '--bad' } } },
+        UI_TOKEN,
+      );
+      assert.equal(invalidRes.status, 400);
+      assert.equal(invalidRes.json.code, 'INVALID_PREFERENCE');
+
+      const validRes = await postJson(
+        urlNoPrefs,
+        '/api/review/preferences/update',
+        { dispatch: { plan: { model: 'pro' } } },
+        UI_TOKEN,
+      );
+      assert.equal(validRes.status, 503);
+    } finally {
+      routerNoPrefs.close();
+      await new Promise((resolve) => srvNoPrefs.close(resolve));
+    }
+  });
+
+  test('POST /api/review/rounds/send validates model/target (except copy) and forwards model on current target', async () => {
+    const tmpData = makeTempDir('agy-router-send-cur-data-');
+    const tmpRepo = makeTempDir('agy-router-send-cur-repo-');
+    tmpRoots.push(tmpData, tmpRepo);
+    const realTmpRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realTmpRepo);
+
+    const localState = createStateStore(tmpData);
+    await localState.addComment(realTmpRepo, 'feat/review', {
+      filePath: 'oneoff.txt',
+      lineNumber: 1,
+      side: 'additions',
+      body: 'Fix this',
+      author: 'human',
+    });
+
+    const calls = [];
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: localState,
+      agent: {
+        async sendReviewMessage(conversationId, payload) {
+          calls.push({ conversationId, payload });
+          return { ok: true };
+        },
+      },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realTmpRepo}`] },
+        UI_TOKEN,
+      );
+
+      // Copy mode ignores invalid model & target
+      const copyRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          mode: 'copy',
+          model: '--bad',
+          target: 'invalid',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(copyRes.status, 200);
+      assert.equal(copyRes.json.dispatched, false);
+
+      // Invalid model/target on quick-fix rejected with 400
+      const badModel = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+          target: 'current',
+          model: '--bad',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(badModel.status, 400);
+      assert.equal(badModel.json.code, 'INVALID_PREFERENCE');
+
+      const badTarget = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+          target: 'popup',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(badTarget.status, 400);
+
+      // Valid model forwarded to sendReviewMessage and stored on round
+      const okRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realTmpRepo,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+          target: 'current',
+          model: 'gemini-4-neon-high',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.json.dispatched, true);
+      assert.equal(okRes.json.round.model, 'gemini-4-neon-high');
+      assert.equal(okRes.json.round.target, 'current');
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].conversationId, CONV_ID);
+      assert.equal(calls[0].payload.model, 'gemini-4-neon-high');
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('POST /api/review/rounds/send with target: new handles optional conversationId, cross-branch open rounds, concurrency, null returned conversationId, and rollback', async () => {
+    const tmpData = makeTempDir('agy-router-send-new-data-');
+    const tmpRepoA = makeTempDir('agy-router-send-new-repoA-');
+    const tmpRepoB = makeTempDir('agy-router-send-new-repoB-');
+    tmpRoots.push(tmpData, tmpRepoA, tmpRepoB);
+    const realRepoA = fs.realpathSync(tmpRepoA);
+    const realRepoB = fs.realpathSync(tmpRepoB);
+    initFixtureRepo(realRepoA);
+    initFixtureRepo(realRepoB);
+
+    const localState = createStateStore(tmpData);
+    await localState.addComment(realRepoA, 'feat/review', {
+      filePath: 'oneoff.txt',
+      lineNumber: 1,
+      side: 'additions',
+      body: 'Comment on A',
+      author: 'human',
+    });
+    await localState.addComment(realRepoB, 'feat/review', {
+      filePath: 'oneoff.txt',
+      lineNumber: 1,
+      side: 'additions',
+      body: 'Comment on B',
+      author: 'human',
+    });
+
+    // Existing open round on CONV_ID in repo B must NOT block target: 'new' on repo A
+    await localState.createReviewRound(realRepoB, 'feat/review', {
+      conversationId: CONV_ID,
+      mode: 'quick-fix',
+      preReviewSha: null,
+      registerOpen: true,
+      rejectIfOpen: true,
+    });
+
+    const newCalls = [];
+    let nextStartImpl = async () => ({
+      ok: true,
+      conversationId: '22222222-3333-4444-5555-666666666666',
+    });
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: localState,
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+        async startReviewConversation(payload) {
+          newCalls.push(payload);
+          return nextStartImpl(payload);
+        },
+      },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realRepoA}`] },
+        UI_TOKEN,
+      );
+
+      // Concurrent target: 'new' sends on the same branch -> exactly one 200 and one 409
+      let releaseFirst;
+      const firstStarted = new Promise((resolve) => {
+        nextStartImpl = async () => {
+          resolve();
+          await new Promise((r) => {
+            releaseFirst = r;
+          });
+          return { ok: true, conversationId: '22222222-3333-4444-5555-666666666666' };
+        };
+      });
+
+      const p1 = postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          conversationId: CONV_ID,
+          repoRoot: realRepoA,
+          branch: 'feat/review',
+          mode: 'plan',
+          target: 'new',
+          model: 'pro',
+        },
+        UI_TOKEN,
+      );
+      await firstStarted;
+      const p2 = postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          repoRoot: realRepoA,
+          branch: 'feat/review',
+          mode: 'plan',
+          target: 'new',
+          model: 'pro',
+        },
+        UI_TOKEN,
+      );
+      const res2 = await p2;
+      releaseFirst();
+      const res1 = await p1;
+
+      assert.equal(res2.status, 409);
+      assert.equal(res2.json.code, 'OPEN_ROUND_EXISTS');
+      assert.equal(res1.status, 200);
+      assert.equal(res1.json.dispatched, true);
+      assert.equal(res1.json.targetConversationId, '22222222-3333-4444-5555-666666666666');
+      assert.equal(res1.json.round.model, 'pro');
+      assert.equal(res1.json.round.target, 'new');
+      assert.equal(res1.json.round.dispatchConversationId, '22222222-3333-4444-5555-666666666666');
+      assert.equal(newCalls[0].sourceConversationId, CONV_ID);
+      assert.ok(localState.getOpenRoundForConversation('22222222-3333-4444-5555-666666666666'));
+
+      // Close round-1
+      const close1 = await postJson(
+        url,
+        '/api/review/rounds/update',
+        {
+          repoRoot: realRepoA,
+          branch: 'feat/review',
+          roundId: res1.json.round.roundId,
+          action: 'close',
+          keepShas: [],
+        },
+        UI_TOKEN,
+      );
+      assert.equal(close1.status, 200);
+
+      // Returns conversationId: null -> skips registerOpenRound, round remains open
+      nextStartImpl = async () => ({ ok: true, conversationId: null });
+      const nullRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          repoRoot: realRepoA,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+          target: 'new',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(nullRes.status, 200);
+      assert.equal(nullRes.json.dispatched, true);
+      assert.equal(nullRes.json.targetConversationId, null);
+      assert.equal(nullRes.json.round.status, 'open');
+      assert.equal(newCalls.at(-1).sourceConversationId, null);
+
+      const blockedRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          repoRoot: realRepoA,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+          target: 'new',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(blockedRes.status, 409);
+      assert.equal(blockedRes.json.code, 'OPEN_ROUND_EXISTS');
+
+      await postJson(
+        url,
+        '/api/review/rounds/update',
+        {
+          repoRoot: realRepoA,
+          branch: 'feat/review',
+          roundId: nullRes.json.round.roundId,
+          action: 'close',
+          keepShas: [],
+        },
+        UI_TOKEN,
+      );
+
+      // Throws -> rolls back via markRoundFailed
+      nextStartImpl = async () => {
+        throw new Error('agentapi exploded');
+      };
+      const failRes = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          repoRoot: realRepoA,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+          target: 'new',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(failRes.status, 500);
+      const afterFail = localState.loadBranchState(realRepoA, 'feat/review');
+      const failedRound = afterFail.rounds.at(-1);
+      assert.equal(failedRound.status, 'failed');
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('POST /api/review/rounds/send (target: new) returns 200 and notifies mutation when registerOpenRound throws after startReviewConversation succeeds', async () => {
+    const tmpData = makeTempDir('agy-router-reg-err-data-');
+    const tmpRepo = makeTempDir('agy-router-reg-err-repo-');
+    tmpRoots.push(tmpData, tmpRepo);
+    const realRepo = fs.realpathSync(tmpRepo);
+    initFixtureRepo(realRepo);
+
+    const realState = createStateStore(tmpData);
+    await realState.addComment(realRepo, 'feat/review', {
+      filePath: 'oneoff.txt',
+      lineNumber: 1,
+      side: 'additions',
+      body: 'Comment',
+      author: 'human',
+    });
+
+    const wrappedState = {
+      ...realState,
+      async registerOpenRound() {
+        throw new Error('open-rounds write failed');
+      },
+    };
+    const mutations = [];
+    const mockHub = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
+    const origNotify = mockHub.notifyMutation.bind(mockHub);
+    mockHub.notifyMutation = (payload) => {
+      mutations.push(payload);
+      return origNotify(payload);
+    };
+
+    const newConvId = '33333333-4444-4555-8666-777777777777';
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: wrappedState,
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+        async startReviewConversation() {
+          return { ok: true, conversationId: newConvId };
+        },
+      },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+      changeHub: mockHub,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await postJson(
+        url,
+        '/api/context',
+        { conversationId: CONV_ID, workspaceUris: [`file://${realRepo}`] },
+        UI_TOKEN,
+      );
+      const res = await postJson(
+        url,
+        '/api/review/rounds/send',
+        {
+          repoRoot: realRepo,
+          branch: 'feat/review',
+          mode: 'quick-fix',
+          target: 'new',
+        },
+        UI_TOKEN,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.json.dispatched, true);
+      assert.equal(res.json.targetConversationId, newConvId);
+      assert.ok(res.json.round?.roundId);
+      assert.ok(
+        mutations.some((m) => m?.scope === 'state' && m?.repoRoot === realRepo),
+        'expected hub.notifyMutation({ scope: "state", repoRoot }) to be called',
+      );
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('readJsonRequestBody rejects non-plain-object non-empty JSON payloads with 400 and keeps empty body as {}', async () => {
+    const tmpData = makeTempDir('agy-router-json-obj-');
+    tmpRoots.push(tmpData);
+    const router = createReviewRouter({
+      env,
+      git,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state: createStateStore(tmpData),
+      agent: {
+        async sendReviewMessage() {
+          return { ok: true };
+        },
+      },
+      getPort: () => 0,
+      uiToken: UI_TOKEN,
+      dataDir: tmpData,
+    });
+    const srv = await createStandaloneServer({ router, uiToken: UI_TOKEN, port: 0 });
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      for (const rawBody of ['null', '[]', '123']) {
+        const resp = await fetch(`${url}/api/review/preferences/update`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Sidecar-Token': UI_TOKEN,
+          },
+          body: rawBody,
+        });
+        assert.equal(resp.status, 400, `expected 400 for body ${rawBody}`);
+        const json = await resp.json();
+        assert.deepEqual(json, { error: 'JSON body must be an object' });
+      }
+
+      const emptyResp = await fetch(`${url}/api/review/preferences`, {
+        method: 'POST',
+        headers: { 'X-Sidecar-Token': UI_TOKEN },
+        body: '',
+      });
+      assert.equal(emptyResp.status, 200);
+    } finally {
+      router.close();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
 });

@@ -1968,4 +1968,225 @@ describe('state.mjs', () => {
     assert.ok(remaining.find((c) => c.id === idB));
     assert.ok(remaining.find((c) => c.id === keptReply.id));
   });
+
+  it('createReviewRound with conversationId: null, registerOpen: false, rejectIfOpen: true enforces branch-level OPEN_ROUND_EXISTS without writing open-rounds.json', async () => {
+    const { round } = await store.createReviewRound(targetRepo, branch, {
+      conversationId: null,
+      mode: 'quick-fix',
+      preReviewSha: 'abc1111',
+      unbornHead: false,
+      registerOpen: false,
+      rejectIfOpen: true,
+      model: 'pro',
+      target: 'new',
+    });
+    assert.equal(round.model, 'pro');
+    assert.equal(round.target, 'new');
+    assert.equal(round.status, 'open');
+
+    const openRoundsPath = path.join(dataDir, 'open-rounds.json');
+    assert.equal(
+      fs.existsSync(openRoundsPath),
+      false,
+      'open-rounds.json must not be created when registerOpen is false',
+    );
+
+    await assert.rejects(
+      () =>
+        store.createReviewRound(targetRepo, branch, {
+          conversationId: null,
+          mode: 'plan',
+          preReviewSha: 'abc2222',
+          registerOpen: false,
+          rejectIfOpen: true,
+          model: 'flash',
+          target: 'new',
+        }),
+      (err) => err && err.code === 'OPEN_ROUND_EXISTS',
+    );
+
+    // Also verify awaiting_reply blocks new branch rounds.
+    const { repoHash, branchSlug } = normalizeRepoKey(targetRepo, branch);
+    const reviewsDir = path.join(dataDir, 'reviews', repoHash, branchSlug);
+    fs.writeFileSync(
+      path.join(reviewsDir, `round-${round.index}-result.json`),
+      JSON.stringify({
+        roundId: round.roundId,
+        conversationId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: 'abc1111',
+        postReviewSha: 'abc1111',
+        reportedShas: [],
+        outcome: 'awaiting_reply',
+        recordedAt: '2026-12-23T12:00:00.000Z',
+      }),
+    );
+    await store.ingestPendingRoundResults(targetRepo, branch);
+    assert.equal(
+      store.loadBranchState(targetRepo, branch).rounds.find((r) => r.roundId === round.roundId)
+        .status,
+      'awaiting_reply',
+    );
+
+    await assert.rejects(
+      () =>
+        store.createReviewRound(targetRepo, branch, {
+          conversationId: null,
+          mode: 'quick-fix',
+          preReviewSha: 'abc3333',
+          registerOpen: false,
+          rejectIfOpen: true,
+        }),
+      (err) => err && err.code === 'OPEN_ROUND_EXISTS',
+    );
+  });
+
+  it('registerOpenRound writes open-rounds.json[newConvId] matching record-round.mjs and sets dispatchConversationId', async () => {
+    const newConvId = '77777777-8888-4999-aaaa-bbbbbbbbbbbb';
+    const { round } = await store.createReviewRound(targetRepo, branch, {
+      conversationId: null,
+      mode: 'quick-fix',
+      preReviewSha: 'deadbeef',
+      unbornHead: false,
+      registerOpen: false,
+      rejectIfOpen: true,
+      model: 'gemini-4-neon-high',
+      target: 'new',
+    });
+
+    const updated = await store.registerOpenRound(targetRepo, branch, newConvId, round.roundId, {
+      preReviewSha: 'deadbeef',
+      unbornHead: false,
+    });
+    assert.ok(updated);
+    assert.equal(updated.dispatchConversationId, newConvId);
+    assert.equal(updated.model, 'gemini-4-neon-high');
+    assert.equal(updated.target, 'new');
+
+    const persisted = store.loadBranchState(targetRepo, branch);
+    const savedRound = persisted.rounds.find((r) => r.roundId === round.roundId);
+    assert.equal(savedRound.dispatchConversationId, newConvId);
+
+    const openEntry = store.getOpenRoundForConversation(newConvId);
+    const { repoHash, branchSlug } = normalizeRepoKey(targetRepo, branch);
+    assert.ok(openEntry);
+    assert.equal(openEntry.roundId, round.roundId);
+    assert.equal(openEntry.index, round.index);
+    assert.equal(openEntry.repoRoot, targetRepo);
+    assert.equal(openEntry.branch, branch);
+    assert.equal(openEntry.repoHash, repoHash);
+    assert.equal(openEntry.branchSlug, branchSlug);
+    assert.equal(openEntry.preReviewSha, 'deadbeef');
+    assert.equal(openEntry.unbornHead, false);
+    assert.equal(
+      openEntry.resultPath,
+      path.join(dataDir, 'reviews', repoHash, branchSlug, `round-${round.index}-result.json`),
+    );
+    assert.equal(openEntry.createdAt, round.createdAt);
+
+    const missing = await store.registerOpenRound(targetRepo, branch, newConvId, 'round-999', {
+      preReviewSha: null,
+      unbornHead: false,
+    });
+    assert.equal(missing, null);
+  });
+
+  it('registerOpenRound is a no-op when target round is already terminal', async () => {
+    const newConvId = '88888888-9999-4aaa-bbbb-cccccccccccc';
+    const openRoundsPath = path.join(dataDir, 'open-rounds.json');
+    const { round } = await store.createReviewRound(targetRepo, branch, {
+      conversationId: null,
+      mode: 'quick-fix',
+      preReviewSha: 'abc1234',
+      registerOpen: false,
+      rejectIfOpen: true,
+    });
+
+    await store.markRoundFailed(targetRepo, branch, null, round.roundId);
+    const failedResult = await store.registerOpenRound(
+      targetRepo,
+      branch,
+      newConvId,
+      round.roundId,
+      { preReviewSha: 'abc1234', unbornHead: false },
+    );
+    assert.equal(failedResult, null);
+    assert.equal(fs.existsSync(openRoundsPath), false);
+    assert.equal(
+      store.loadBranchState(targetRepo, branch).rounds.find((r) => r.roundId === round.roundId)
+        .dispatchConversationId ?? null,
+      null,
+    );
+
+    const { round: round2 } = await store.createReviewRound(targetRepo, branch, {
+      conversationId: null,
+      mode: 'quick-fix',
+      preReviewSha: 'def5678',
+      registerOpen: false,
+      rejectIfOpen: true,
+    });
+    await store.closeOrReclassifyRound(targetRepo, branch, round2.roundId, {
+      action: 'close',
+      keepShas: [],
+    });
+    const completedResult = await store.registerOpenRound(
+      targetRepo,
+      branch,
+      newConvId,
+      round2.roundId,
+      { preReviewSha: 'def5678', unbornHead: false },
+    );
+    assert.equal(completedResult, null);
+    assert.equal(fs.existsSync(openRoundsPath), false);
+    assert.equal(
+      store.loadBranchState(targetRepo, branch).rounds.find((r) => r.roundId === round2.roundId)
+        .dispatchConversationId ?? null,
+      null,
+    );
+  });
+
+  it('ingestPendingRoundResults removes stale open-rounds.json entries when discarding terminal round results', async () => {
+    const staleConvId = '99999999-aaaa-4bbb-cccc-dddddddddddd';
+    const { round } = await store.createReviewRound(targetRepo, branch, {
+      conversationId: staleConvId,
+      mode: 'quick-fix',
+      preReviewSha: '1111111',
+      registerOpen: true,
+      rejectIfOpen: true,
+    });
+    assert.ok(store.getOpenRoundForConversation(staleConvId));
+
+    // Transition round to terminal while re-creating a stale open-rounds.json entry and result file.
+    const { repoHash, branchSlug } = normalizeRepoKey(targetRepo, branch);
+    const reviewsDir = path.join(dataDir, 'reviews', repoHash, branchSlug);
+    const openRoundsPath = path.join(dataDir, 'open-rounds.json');
+    const savedOpenRounds = JSON.parse(fs.readFileSync(openRoundsPath, 'utf8'));
+    await store.closeOrReclassifyRound(targetRepo, branch, round.roundId, {
+      action: 'close',
+      keepShas: [],
+    });
+    fs.writeFileSync(openRoundsPath, JSON.stringify(savedOpenRounds, null, 2));
+    assert.ok(store.getOpenRoundForConversation(staleConvId));
+
+    const resultPath = path.join(reviewsDir, `round-${round.index}-result.json`);
+    fs.writeFileSync(
+      resultPath,
+      JSON.stringify({
+        roundId: round.roundId,
+        conversationId: staleConvId,
+        repoRoot: targetRepo,
+        branch,
+        preReviewSha: '1111111',
+        postReviewSha: '2222222',
+        reportedShas: ['2222222'],
+        outcome: 'completed',
+        recordedAt: '2026-12-23T12:00:00.000Z',
+      }),
+    );
+
+    await store.ingestPendingRoundResults(targetRepo, branch);
+    assert.equal(fs.existsSync(resultPath), false);
+    assert.equal(store.getOpenRoundForConversation(staleConvId), null);
+  });
 });

@@ -12,6 +12,14 @@ import {
 } from '../shared/comment-rules.mjs';
 import { MAX_CONTEXT_FILE_BYTES, hasBinaryBytes } from './anchor-extract.mjs';
 import { lruGet, lruSet } from './lru.mjs';
+import {
+  DEFAULT_MODEL_TIERS,
+  VALID_DISPATCH_TARGETS,
+  cloneDefaultPreferences,
+  createPreferencesStore,
+  normalizeModelId,
+  validatePreferencesPatch,
+} from './preferences.mjs';
 import { createTurnStore, getBranchStateDir } from './turns.mjs';
 import { createChangeHub } from './watcher.mjs';
 
@@ -439,7 +447,8 @@ export function errorToResponse(err) {
       err.code === 'INVALID_ROUND_COMMENTS' ||
       err.code === 'INVALID_TRIAGE_ACTION' ||
       err.code === 'FORBIDDEN_TRIAGE_MUTATION' ||
-      err.code === 'INVALID_COMMENT_TARGET')
+      err.code === 'INVALID_COMMENT_TARGET' ||
+      err.code === 'INVALID_PREFERENCE')
   ) {
     return jsonResponse(400, { error: err.message || 'Invalid request', code: err.code });
   }
@@ -565,12 +574,13 @@ function coalesceInFlight(map, key, fn, callerSignal) {
  *   git: typeof import('./git.mjs'),
  *   swarm: ReturnType<typeof import('./swarm.mjs').createSwarmWatcher>,
  *   state: ReturnType<typeof import('./state.mjs').createStateStore>,
- *   agent: { sendReviewMessage: Function },
+ *   agent: { sendReviewMessage: Function, listModels?: Function, startReviewConversation?: Function },
  *   getPort: () => number,
  *   uiToken?: string,
  *   launcherDir?: string,
  *   distDir?: string,
  *   dataDir?: string | null,
+ *   preferences?: ReturnType<typeof createPreferencesStore> | null,
  *   changeHub?: ReturnType<typeof import('./watcher.mjs').createChangeHub> | null,
  *   sseKeepaliveMs?: number,
  * }} deps
@@ -586,6 +596,7 @@ export function createReviewRouter({
   launcherDir,
   distDir,
   dataDir = null,
+  preferences = dataDir ? createPreferencesStore(dataDir) : null,
   changeHub = null,
   sseKeepaliveMs = 20_000,
 }) {
@@ -2829,6 +2840,38 @@ export function createReviewRouter({
     };
   });
 
+  // 11b. POST /api/review/models
+  registerPost('/api/review/models', async (data) => {
+    const refresh = data.refresh === true;
+    if (typeof agent.listModels === 'function') {
+      return agent.listModels({ refresh });
+    }
+    return {
+      models: [],
+      tiers: DEFAULT_MODEL_TIERS.map((tier) => ({ ...tier })),
+      source: 'fallback',
+      cachedAt: null,
+      error: null,
+    };
+  });
+
+  // 11c. POST /api/review/preferences
+  registerPost('/api/review/preferences', async () => {
+    if (!preferences) {
+      return cloneDefaultPreferences();
+    }
+    return preferences.load();
+  });
+
+  // 11d. POST /api/review/preferences/update
+  registerPost('/api/review/preferences/update', async (data) => {
+    if (!preferences) {
+      validatePreferencesPatch(data);
+      throw new HttpError(503, 'Preferences persistence is unavailable');
+    }
+    return preferences.update(data);
+  });
+
   // 12. POST /api/review/rounds/send
   registerPost('/api/review/rounds/send', async (data, reqCtx) => {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
@@ -2839,23 +2882,41 @@ export function createReviewRouter({
       throw new HttpError(400, `Unsupported mode: ${mode}`);
     }
 
-    if (mode !== 'copy' && !conversationId) {
-      throw new HttpError(400, 'conversationId is required to send review to agent');
+    let target;
+    let model;
+    if (mode !== 'copy') {
+      const rawTarget = data.target === undefined ? 'current' : data.target;
+      if (typeof rawTarget !== 'string' || !VALID_DISPATCH_TARGETS.includes(rawTarget)) {
+        throw new HttpError(
+          400,
+          `Invalid dispatch target: expected one of ${VALID_DISPATCH_TARGETS.join(', ')}`,
+          { code: 'INVALID_PREFERENCE' },
+        );
+      }
+      target = rawTarget;
+      model = normalizeModelId(data.model);
+
+      if (target === 'current' && !conversationId) {
+        throw new HttpError(400, 'conversationId is required to send review to agent');
+      }
     }
 
     await state.ingestPendingRoundResults(realRepoRoot, branch);
 
     if (mode !== 'copy') {
       const currentBranchState = state.loadBranchState(realRepoRoot, branch);
-      let openEntry = state.getOpenRoundForConversation(conversationId);
-      if (openEntry?.repoRoot && openEntry?.branch) {
-        const currentKey = env.normalizeRepoKey(realRepoRoot, branch);
-        if (
-          openEntry.repoHash !== currentKey.repoHash ||
-          openEntry.branchSlug !== currentKey.branchSlug
-        ) {
-          await state.ingestPendingRoundResults(openEntry.repoRoot, openEntry.branch);
-          openEntry = state.getOpenRoundForConversation(conversationId);
+      let openEntry = null;
+      if (target === 'current') {
+        openEntry = state.getOpenRoundForConversation(conversationId);
+        if (openEntry?.repoRoot && openEntry?.branch) {
+          const currentKey = env.normalizeRepoKey(realRepoRoot, branch);
+          if (
+            openEntry.repoHash !== currentKey.repoHash ||
+            openEntry.branchSlug !== currentKey.branchSlug
+          ) {
+            await state.ingestPendingRoundResults(openEntry.repoRoot, openEntry.branch);
+            openEntry = state.getOpenRoundForConversation(conversationId);
+          }
         }
       }
       if (
@@ -2910,16 +2971,18 @@ export function createReviewRouter({
       diffFilePaths = new Set(diffSummary.files.map((f) => f.path));
     }
 
+    const isNewTarget = mode !== 'copy' && target === 'new';
     const { round, markdown } = await state.createReviewRound(realRepoRoot, branch, {
-      conversationId,
+      conversationId: isNewTarget ? null : conversationId,
       mode,
       preReviewSha,
       unbornHead,
       commentIds: Array.isArray(data.commentIds) ? data.commentIds : undefined,
       generalNote: typeof data.generalNote === 'string' ? data.generalNote : '',
-      registerOpen: mode !== 'copy',
+      registerOpen: mode !== 'copy' && !isNewTarget,
       rejectIfOpen: mode !== 'copy',
       diffFilePaths,
+      ...(mode !== 'copy' ? { model, target } : {}),
     });
 
     if (mode === 'copy') {
@@ -2932,6 +2995,60 @@ export function createReviewRouter({
       (c) => isTopLevelComment(c) && c.roundId === round.roundId,
     ).length;
 
+    if (isNewTarget) {
+      let startResult;
+      try {
+        if (typeof agent.startReviewConversation !== 'function') {
+          throw new Error('Starting a new review conversation is not supported');
+        }
+        startResult = await agent.startReviewConversation({
+          mode,
+          roundId: round.roundId,
+          roundMdPath: round.exportMdPath,
+          commentCount,
+          repoRoot: realRepoRoot,
+          branch,
+          model,
+          sourceConversationId: conversationId,
+        });
+      } catch (err) {
+        await state.markRoundFailed(realRepoRoot, branch, null, round.roundId);
+        hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
+        throw new HttpError(500, err?.message || 'Failed to start review conversation');
+      }
+
+      const rawTargetConvId = startResult?.conversationId ?? null;
+      const targetConversationId = env.isValidConversationId(rawTargetConvId)
+        ? rawTargetConvId
+        : null;
+      let updatedRound = null;
+      if (targetConversationId) {
+        try {
+          updatedRound = await state.registerOpenRound(
+            realRepoRoot,
+            branch,
+            targetConversationId,
+            round.roundId,
+            { preReviewSha, unbornHead },
+          );
+        } catch (err) {
+          console.warn(
+            '[agy-review-board] Failed to register open round after new-conversation dispatch:',
+            err instanceof Error ? err.message : String(err),
+          );
+          updatedRound = null;
+        }
+      }
+
+      hub.notifyMutation({ scope: 'state', repoRoot: realRepoRoot });
+      return {
+        round: updatedRound ?? round,
+        markdown,
+        dispatched: true,
+        targetConversationId,
+      };
+    }
+
     try {
       await agent.sendReviewMessage(conversationId, {
         mode,
@@ -2940,6 +3057,7 @@ export function createReviewRouter({
         commentCount,
         repoRoot: realRepoRoot,
         branch,
+        model,
       });
     } catch (err) {
       await state.markRoundFailed(realRepoRoot, branch, conversationId, round.roundId);
