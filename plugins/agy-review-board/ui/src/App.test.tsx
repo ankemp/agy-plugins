@@ -18,6 +18,7 @@ import {
 } from './api/types';
 import { App } from './App';
 import * as autoCollapseLib from './lib/autoCollapse';
+import * as commentNavLib from './lib/commentNav';
 import * as imageFilesLib from './lib/imageFiles';
 
 const fileDiffRenderSpy = vi.fn();
@@ -5798,6 +5799,76 @@ describe('App SSE diff memoization & stable callbacks', () => {
 
       expect(sidebar.textContent).toContain('ctx-security.ts');
       expect(sidebar.textContent).not.toContain('ctx-style.ts');
+    });
+
+    it('does not recompute buildCommentNavList when handleToggleViewed updates snapshot.viewed', async () => {
+      const files = [makeFile({ path: 'src/a.ts', contentHash: 'hash-a' })];
+      const comments = [
+        makeComment({
+          id: 'c-viewed-test',
+          filePath: 'src/a.ts',
+          lineNumber: 1,
+          quote: 'const a = 1;',
+          body: 'Check this line',
+        }),
+      ];
+
+      let viewedCalls = 0;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/review/stream') {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', makeSnapshot({ files, comments }));
+          return s.response;
+        }
+        if (url === '/api/review/file-diffs') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/viewed') {
+          viewedCalls += 1;
+          return jsonResponse({
+            viewed: {
+              'src/a.ts': {
+                shaOrHash: 'hash-a',
+                viewedAt: '2026-12-25T00:00:00Z',
+              },
+            },
+          });
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const buildNavSpy = vi.spyOn(commentNavLib, 'buildCommentNavList');
+      try {
+        await act(async () => {
+          root.render(<App />);
+        });
+        await flushMicrotasks();
+
+        expect(buildNavSpy).toHaveBeenCalled();
+        buildNavSpy.mockClear();
+
+        const viewedCheckbox = container.querySelector<HTMLInputElement>(
+          'section[aria-label="src/a.ts"] input[type="checkbox"]',
+        );
+        expect(viewedCheckbox).not.toBeNull();
+        expect(viewedCheckbox!.checked).toBe(false);
+
+        await act(async () => {
+          viewedCheckbox!.click();
+        });
+        await flushMicrotasks();
+
+        expect(viewedCalls).toBe(1);
+        expect(viewedCheckbox!.checked).toBe(true);
+        expect(buildNavSpy).not.toHaveBeenCalled();
+      } finally {
+        buildNavSpy.mockRestore();
+      }
     });
   });
 });
