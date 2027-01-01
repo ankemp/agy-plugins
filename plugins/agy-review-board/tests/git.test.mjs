@@ -2952,4 +2952,120 @@ describe('git.mjs', () => {
       );
     });
   });
+
+  describe('spawnGitProcess & snapshot patch finalization', () => {
+    it('runGitBuffer enforces ETIMEDOUT, AbortSignal SIGKILL cleanup, BLOB_TOO_LARGE, and 64 KiB stderr cap', async () => {
+      // 1. ETIMEDOUT
+      await assert.rejects(
+        () =>
+          runGitBuffer(
+            mainRepo,
+            ['-c', 'alias.hang=!node -e "setTimeout(() => {}, 1500)"', 'hang'],
+            { timeoutMs: 80 },
+          ),
+        (err) =>
+          err?.code === 'ETIMEDOUT' &&
+          Array.isArray(err.args) &&
+          err.message.includes('timed out after 80ms'),
+      );
+
+      // 2. AbortSignal SIGKILL cleanup mid-flight
+      const ac = new AbortController();
+      const started = Date.now();
+      const abortPromise = runGitBuffer(
+        mainRepo,
+        ['-c', 'alias.hang=!node -e "setTimeout(() => {}, 1500)"', 'hang'],
+        { timeoutMs: 5_000, signal: ac.signal },
+      );
+      setTimeout(() => ac.abort(), 50);
+      await assert.rejects(
+        () => abortPromise,
+        (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+      );
+      assert.ok(Date.now() - started < 3000, 'aborted git subprocess should terminate promptly');
+
+      // 3. BLOB_TOO_LARGE
+      await assert.rejects(
+        () =>
+          runGitBuffer(
+            mainRepo,
+            ['-c', 'alias.big=!node -e "process.stdout.write(\'a\'.repeat(1024))"', 'big'],
+            { maxBytes: 128 },
+          ),
+        (err) => err?.code === 'BLOB_TOO_LARGE' && Array.isArray(err.args),
+      );
+
+      // 4. Stderr truncation at 64 KiB
+      await assert.rejects(
+        () =>
+          runGitBuffer(
+            mainRepo,
+            [
+              '-c',
+              'alias.noisy=!node -e "process.stderr.write(\'e\'.repeat(80000)); process.exit(2)"',
+              'noisy',
+            ],
+            { timeoutMs: 5000 },
+          ),
+        (err) =>
+          err?.code === 2 &&
+          err?.signal === null &&
+          typeof err?.stderr === 'string' &&
+          Buffer.byteLength(err.stderr, 'utf8') === 64 * 1024 &&
+          Array.isArray(err.args),
+      );
+    });
+
+    it('getSnapshotFilePatch caches finalized patches across both commit and overlay branches', async () => {
+      const cacheRepo = path.join(tmpRoot, 'snap-cache-repo');
+      const cacheDataDir = path.join(tmpRoot, 'snap-cache-data');
+      initRepo(cacheRepo, 'main');
+      commitFile(cacheRepo, 'alpha.txt', 'v1\n', 'c1');
+      const beforeCap = await captureRepoState(cacheRepo, cacheDataDir);
+
+      // Commit branch (tree-diff fast path)
+      commitFile(cacheRepo, 'alpha.txt', 'v2-committed\n', 'c2');
+      const commitCap = await captureRepoState(cacheRepo, cacheDataDir);
+
+      const firstCommitPatch = await getSnapshotFilePatch(
+        cacheRepo,
+        cacheDataDir,
+        beforeCap.state,
+        commitCap.state,
+        'alpha.txt',
+      );
+      assert.ok(firstCommitPatch.patch.includes('+v2-committed'));
+      // Mutate returned object to verify cache stores a copy and serves cached hit
+      firstCommitPatch.patch = 'mutated';
+      const secondCommitPatch = await getSnapshotFilePatch(
+        cacheRepo,
+        cacheDataDir,
+        beforeCap.state,
+        commitCap.state,
+        'alpha.txt',
+      );
+      assert.ok(secondCommitPatch.patch.includes('+v2-committed'));
+
+      // Overlay branch (--no-index path)
+      fs.writeFileSync(path.join(cacheRepo, 'alpha.txt'), 'v3-overlay\n', 'utf8');
+      const overlayCap = await captureRepoState(cacheRepo, cacheDataDir);
+      const firstOverlayPatch = await getSnapshotFilePatch(
+        cacheRepo,
+        cacheDataDir,
+        commitCap.state,
+        overlayCap.state,
+        'alpha.txt',
+      );
+      assert.ok(firstOverlayPatch.patch.includes('+v3-overlay'));
+      firstOverlayPatch.patch = 'mutated';
+      const secondOverlayPatch = await getSnapshotFilePatch(
+        cacheRepo,
+        cacheDataDir,
+        commitCap.state,
+        overlayCap.state,
+        'alpha.txt',
+      );
+      assert.ok(secondOverlayPatch.patch.includes('+v3-overlay'));
+    });
+  });
 });
