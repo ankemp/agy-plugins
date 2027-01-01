@@ -139,10 +139,8 @@ export function useContextFileQueue(options: UseContextFileQueueOptions): Contex
         continue;
       }
 
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      if (controller) {
-        inFlightControllersRef.current.set(item.path, controller);
-      }
+      const controller = new AbortController();
+      inFlightControllersRef.current.set(item.path, controller);
 
       const doFetch = configRef.current.fetcher ?? fetchContextFile;
       void doFetch(
@@ -151,7 +149,7 @@ export function useContextFileQueue(options: UseContextFileQueueOptions): Contex
           branch: item.branch,
           filePath: item.path,
         },
-        controller ? { signal: controller.signal } : undefined,
+        { signal: controller.signal },
       )
         .then((data) => {
           if (!mountedRef.current || item.epoch !== epochRef.current) return;
@@ -199,7 +197,7 @@ export function useContextFileQueue(options: UseContextFileQueueOptions): Contex
           commitState(next);
         })
         .finally(() => {
-          if (controller && inFlightControllersRef.current.get(item.path) === controller) {
+          if (inFlightControllersRef.current.get(item.path) === controller) {
             inFlightControllersRef.current.delete(item.path);
           }
           if (mountedRef.current) {

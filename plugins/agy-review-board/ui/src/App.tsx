@@ -359,8 +359,8 @@ export function App() {
   // Hydrate persisted preferences and available models on mount; degrade silently if unavailable.
   useEffect(() => {
     let cancelled = false;
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const opts = controller ? { signal: controller.signal } : undefined;
+    const controller = new AbortController();
+    const opts = { signal: controller.signal };
 
     void fetchPreferences(opts)
       .then((prefs) => {
@@ -401,7 +401,7 @@ export function App() {
 
     return () => {
       cancelled = true;
-      controller?.abort();
+      controller.abort();
     };
   }, []);
 
@@ -627,7 +627,7 @@ export function App() {
     const gen = requestGenRef.current + 1;
     requestGenRef.current = gen;
     snapshotAbortRef.current?.abort();
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const controller = new AbortController();
     snapshotAbortRef.current = controller;
 
     try {
@@ -639,7 +639,7 @@ export function App() {
             snapshotRef.current?.activeRepo?.repoRoot ??
             selectedRepoRoot,
         },
-        controller ? { signal: controller.signal } : undefined,
+        { signal: controller.signal },
       );
       if (!mountedRef.current || gen !== requestGenRef.current) return;
       if (res.unchanged) {
@@ -932,7 +932,7 @@ export function App() {
     const gen = turnFilesReqGenRef.current + 1;
     turnFilesReqGenRef.current = gen;
     turnFilesAbortRef.current?.abort();
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const controller = new AbortController();
     turnFilesAbortRef.current = controller;
 
     const requestKey = activeTurnKey;
@@ -953,7 +953,7 @@ export function App() {
             turnId: selectedTurnId,
             mode: selectedTurnMode,
           },
-          controller ? { signal: controller.signal } : undefined,
+          { signal: controller.signal },
         );
         if (!mountedRef.current || gen !== turnFilesReqGenRef.current) return;
         setTurnFilesState({ key: requestKey, data: res, loading: false, error: null });
@@ -988,7 +988,7 @@ export function App() {
     })();
 
     return () => {
-      controller?.abort();
+      controller.abort();
     };
   }, [
     activeBranch,
