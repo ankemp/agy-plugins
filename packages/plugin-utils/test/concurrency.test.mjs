@@ -1,11 +1,6 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mapPool, mapWithConcurrency, normalizeConcurrency } from '../src/core/async-utils.mjs';
-import { mapPool as reExportedMapPool } from '../src/core/conversations-store.mjs';
-
-test('conversations-store re-exports the shared mapPool implementation', () => {
-  assert.equal(reExportedMapPool, mapPool);
-});
+import test from 'node:test';
+import { mapPool, mapWithConcurrency, normalizeConcurrency } from '../src/index.mjs';
 
 test('normalizeConcurrency floors finite values >= 1 and falls back to defaultLimit', () => {
   assert.equal(normalizeConcurrency(4, 8), 4);

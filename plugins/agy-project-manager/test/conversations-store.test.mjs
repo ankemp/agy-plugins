@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { mapPool } from '@agy/plugin-utils';
 import { getDefaultConfigPaths } from '../src/core/paths.mjs';
 import {
   createEmptyProjectConversationSummary,
@@ -9,8 +10,13 @@ import {
   parseSqliteTimestampMs,
   computeConversationDiskBytes,
   loadProjectConversations,
+  mapPool as reExportedMapPool,
 } from '../src/core/conversations-store.mjs';
 import { createTestSandbox, createConversationDb, writeAnnotationPbtxt } from './helpers.mjs';
+
+test('conversations-store re-exports the shared mapPool implementation', () => {
+  assert.equal(reExportedMapPool, mapPool);
+});
 
 test('getDefaultConfigPaths includes antigravityDir with env override', () => {
   const custom = getDefaultConfigPaths({

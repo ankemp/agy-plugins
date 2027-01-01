@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { mapPool } from '@agy/plugin-utils';
 import { fileUriToPath } from './paths.mjs';
-import { mapPool } from './async-utils.mjs';
 
 const EXCLUDED_PROJECT_FILES = new Set(['default-cli-project.json', 'outside-of-project.json']);
 

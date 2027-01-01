@@ -55,6 +55,9 @@ importers:
       '@agy/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
+      '@agy/plugin-utils':
+        specifier: workspace:*
+        version: link:../../packages/plugin-utils
       '@agy/sidecar-server':
         specifier: workspace:*
         version: link:../../packages/sidecar-server
