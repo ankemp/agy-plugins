@@ -172,19 +172,9 @@
   color: var(--ui-success);
 }
 
-.pillWarning {
-  background: var(--ui-warning-soft);
-  color: var(--ui-warning);
-}
-
 .pillPurple {
   background: var(--ui-purple-soft);
   color: var(--ui-purple);
-}
-
-.pillPrimary {
-  background: var(--ui-primary-soft);
-  color: var(--ui-primary);
 }
 
 .turnNum {
@@ -248,13 +238,6 @@
   overflow-wrap: anywhere;
   max-height: 220px;
   overflow-y: auto;
-}
-
-.roundToggleRow {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 var(--space-2) 6px;
 }
 
 .miniBtn {
