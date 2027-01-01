@@ -27,7 +27,6 @@ const SOURCE_TOOLTIPS: Record<BaseRefSource, string> = {
   'merge-base': 'Merge-base with default branch',
   override: 'Manual base ref override',
   'empty-tree': 'Comparing from empty tree (no common base)',
-  round: 'Comparing against review round snapshot',
 };
 
 export interface BaseRefComboboxProps {
@@ -121,19 +120,19 @@ export function BaseRefCombobox({
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listboxId = useId();
 
-  const isAutoActive = baseRefInfo.source !== 'override' && baseRefInfo.source !== 'round';
+  const isAutoActive = baseRefInfo.source !== 'override';
 
   const effectiveAutoBase: AutoBaseInfo | null = useMemo(() => {
     if (baseRefInfo.autoBase) return baseRefInfo.autoBase;
-    if (isAutoActive) {
+    if (baseRefInfo.source !== 'override') {
       return {
         baseRef: baseRefInfo.baseRef,
         baseSha: baseRefInfo.baseSha,
-        source: baseRefInfo.source as AutoBaseInfo['source'],
+        source: baseRefInfo.source,
       };
     }
     return null;
-  }, [baseRefInfo, isAutoActive]);
+  }, [baseRefInfo]);
 
   const autoTarget = useMemo(
     () =>

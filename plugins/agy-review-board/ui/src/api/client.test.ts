@@ -302,7 +302,6 @@ describe('api client auth & transport', () => {
       {
         conversationId: 'conv-1',
         repoRoot: '/repo',
-        compareRoundPoint: 'pre',
         lastEtag: 'e-0',
       },
       { onOpen, onSnapshot, onUnchanged },

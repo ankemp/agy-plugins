@@ -1291,7 +1291,7 @@ export function createStateStore(dataDir) {
     repoRoot,
     branch,
     roundId,
-    { action, keepShas, reclassifyKind, postReviewSha },
+    { action, keepShas, postReviewSha },
   ) {
     return withLockedBranchState(repoRoot, branch, async ({ paths, state }) => {
       const round = state.rounds.find((r) => r.roundId === roundId);
@@ -1337,41 +1337,6 @@ export function createStateStore(dataDir) {
             await writeOpenRoundsAsync(openRounds);
           }
         });
-      } else if (action === 'reclassify') {
-        if (reclassifyKind !== 'one-off' && reclassifyKind !== 'plan') {
-          throw createInvalidArgumentError(`Invalid reclassifyKind: ${String(reclassifyKind)}`);
-        }
-
-        const prevShas = normalizeShaList(round.reportedShas);
-        const finalShas = normalizeShaList(keepShas);
-        const keepSet = new Set(finalShas);
-        const removedShas = prevShas.filter((sha) => !keepSet.has(sha));
-
-        round.reportedShas = finalShas;
-        round.postReviewSha =
-          normalizeSha(postReviewSha) ??
-          finalShas.at(-1) ??
-          normalizeSha(round.preReviewSha) ??
-          null;
-
-        for (const sha of removedShas) {
-          if (reclassifyKind === 'one-off') {
-            delete state.provenance[sha];
-          } else if (reclassifyKind === 'plan') {
-            const existing = state.provenance[sha];
-            state.provenance[sha] = {
-              conversationId: existing?.conversationId ?? null,
-              task: existing?.task ?? null,
-              wave: existing?.wave ?? null,
-              kind: 'plan',
-              roundId: null,
-              baseSha: existing?.baseSha ?? state.recordedBaseSha ?? null,
-              recordedAt: existing?.recordedAt ?? now,
-            };
-          }
-        }
-
-        await writeJsonCachedAsync(paths.statePath, state);
       } else {
         throw new Error(`Unsupported round action: ${String(action)}`);
       }

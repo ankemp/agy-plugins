@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { sha256Prefix } from '@agy/plugin-utils';
 import { makeAbortError, tryRealpath } from './env.mjs';
+import { readFileHandleBounded, withNoFollowRegularFile } from './fs-safe.mjs';
 import { lruGet, lruSet } from './lru.mjs';
 import {
   MAX_TURN_BLOB_BYTES,
@@ -1892,6 +1893,174 @@ async function formatUntrackedPatch(repoRoot, filePath, maxPatchBytes) {
   };
 }
 
+function createBoundedStderrCollector(maxBytes) {
+  const chunks = [];
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= maxBytes) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = maxBytes - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      chunks.push(slice);
+      bytes += slice.length;
+    },
+    toString() {
+      return Buffer.concat(chunks).toString('utf8');
+    },
+  };
+}
+
+async function spawnGitProcess(
+  cwd,
+  args,
+  {
+    stdio = ['ignore', 'pipe', 'pipe'],
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    timeoutKillSignal = 'SIGKILL',
+    signal,
+    maxStderrBytes = 8192,
+    allowExitCode1 = false,
+    onSpawn = null,
+    onStdout = null,
+    formatTimeoutError = null,
+    formatExitError = null,
+    onClose = null,
+  } = {},
+) {
+  await acquireGitSlot(signal);
+  try {
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let onAbort = null;
+      const stderrCollector = createBoundedStderrCollector(maxStderrBytes);
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = null;
+        }
+      };
+
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const child = spawn('git', args, {
+        cwd,
+        env: GIT_ENV,
+        stdio,
+      });
+
+      child.on('error', (err) => {
+        if (isAbortError(err, signal)) {
+          fail(makeAbortError(signal));
+          return;
+        }
+        fail(err);
+      });
+      if (child.stdin) {
+        child.stdin.on('error', () => {});
+      }
+      if (child.stdout) {
+        child.stdout.on('error', () => {});
+      }
+
+      onAbort = signal
+        ? () => {
+            child.kill('SIGKILL');
+            fail(makeAbortError(signal));
+          }
+        : null;
+
+      if (signal) {
+        if (signal.aborted) {
+          child.kill('SIGKILL');
+          fail(makeAbortError(signal));
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      timer = setTimeout(() => {
+        if (settled) return;
+        if (timeoutKillSignal) {
+          child.kill(timeoutKillSignal);
+        } else {
+          child.kill();
+        }
+        if (formatTimeoutError) {
+          fail(formatTimeoutError(timeoutMs));
+        } else {
+          const err = new Error(`git ${args[0] ?? ''} timed out after ${timeoutMs}ms`);
+          err.code = 'ETIMEDOUT';
+          err.args = args;
+          fail(err);
+        }
+      }, timeoutMs);
+
+      if (child.stdout && onStdout) {
+        child.stdout.on('data', (chunk) => {
+          if (settled) return;
+          onStdout(chunk, { child, fail });
+        });
+      }
+
+      if (child.stderr) {
+        child.stderr.on('data', (chunk) => {
+          stderrCollector.append(chunk);
+        });
+      }
+
+      child.on('close', (code, exitSignal) => {
+        if (settled) return;
+        if (signal?.aborted) {
+          fail(makeAbortError(signal));
+          return;
+        }
+        const exitFailed = (code !== 0 && !(allowExitCode1 && code === 1)) || Boolean(exitSignal);
+        if (exitFailed) {
+          const stderrStr = stderrCollector.toString();
+          const err = formatExitError
+            ? formatExitError({ code, signal: exitSignal, stderr: stderrStr })
+            : Object.assign(
+                new Error(
+                  `git ${args[0] ?? ''} failed (code ${code ?? exitSignal ?? 'UNKNOWN'}): ${stderrStr.trim() || 'git command failed'}`,
+                ),
+                { code: code ?? null, signal: exitSignal ?? null, stderr: stderrStr, args },
+              );
+          fail(err);
+          return;
+        }
+        settled = true;
+        cleanup();
+        try {
+          resolve(onClose ? onClose() : undefined);
+        } catch (err) {
+          reject(err);
+        }
+      });
+
+      if (onSpawn) {
+        onSpawn(child, { fail });
+      }
+    });
+  } finally {
+    releaseGitSlot();
+  }
+}
+
 async function runGitDiffBatch(
   repoRoot,
   args,
@@ -1900,138 +2069,94 @@ async function runGitDiffBatch(
   const matched = new Map();
   if (itemByHeader.size === 0) return matched;
 
-  const MAX_STDERR_BYTES = 8192;
+  let remainder = '';
+  let currentItems = null;
+  const sectionsByKey = new Map();
 
-  await acquireGitSlot(signal);
-  try {
-    await new Promise((resolve, reject) => {
-      const child = spawn('git', [...GIT_NO_COLOR_ARGS, ...args], {
-        cwd: repoRoot,
-        env: GIT_ENV,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        signal,
-      });
+  const appendLine = (line) => {
+    if (!currentItems) return;
+    const lineBuf = Buffer.from(line, 'utf8');
+    for (const item of currentItems) {
+      let sec = sectionsByKey.get(item.key);
+      if (!sec) {
+        sec = { item, chunks: [], bytes: 0, truncated: false };
+        sectionsByKey.set(item.key, sec);
+      }
+      if (sec.truncated) continue;
+      sec.chunks.push(lineBuf);
+      sec.bytes += lineBuf.length;
+      if (sec.bytes > maxPatchBytes) {
+        sec.truncated = true;
+      }
+    }
+  };
 
-      let settled = false;
-      let remainder = '';
-      let currentItems = null;
-      const sectionsByKey = new Map();
-      const stderrChunks = [];
-      let stderrBytes = 0;
-
-      const timer = setTimeout(() => {
-        if (!settled) {
-          child.kill();
-          finish(new Error(`git diff batch timed out after ${DEFAULT_TIMEOUT_MS}ms`));
-        }
-      }, DEFAULT_TIMEOUT_MS);
-
-      const finish = (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (err) reject(err);
-        else resolve();
-      };
-
-      const appendLine = (line) => {
-        if (!currentItems) return;
-        const lineBuf = Buffer.from(line, 'utf8');
-        for (const item of currentItems) {
-          let sec = sectionsByKey.get(item.key);
-          if (!sec) {
-            sec = { item, chunks: [], bytes: 0, truncated: false };
-            sectionsByKey.set(item.key, sec);
-          }
-          if (sec.truncated) continue;
-          sec.chunks.push(lineBuf);
-          sec.bytes += lineBuf.length;
-          if (sec.bytes > maxPatchBytes) {
-            sec.truncated = true;
-          }
-        }
-      };
-
-      const processLine = (line) => {
-        if (line.startsWith('diff --git ')) {
-          const headerKey = line.endsWith('\n') ? line.slice(0, -1) : line;
-          const itemsForHeader = itemByHeader.get(headerKey);
-          if (itemsForHeader) {
-            currentItems = itemsForHeader;
-            appendLine(line);
-          } else {
-            currentItems = null;
-          }
-          return;
-        }
+  const processLine = (line) => {
+    if (line.startsWith('diff --git ')) {
+      const headerKey = line.endsWith('\n') ? line.slice(0, -1) : line;
+      const itemsForHeader = itemByHeader.get(headerKey);
+      if (itemsForHeader) {
+        currentItems = itemsForHeader;
         appendLine(line);
-      };
+      } else {
+        currentItems = null;
+      }
+      return;
+    }
+    appendLine(line);
+  };
 
+  await spawnGitProcess(repoRoot, [...GIT_NO_COLOR_ARGS, ...args], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutKillSignal: null,
+    signal,
+    maxStderrBytes: 8192,
+    allowExitCode1,
+    onSpawn: (child) => {
       child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (chunk) => {
-        const text = remainder + chunk;
-        let start = 0;
-        let nlIdx = text.indexOf('\n', start);
-        while (nlIdx !== -1) {
-          processLine(text.slice(start, nlIdx + 1));
-          start = nlIdx + 1;
-          nlIdx = text.indexOf('\n', start);
-        }
-        remainder = text.slice(start);
-      });
-      child.stderr.on('data', (chunk) => {
-        if (stderrBytes >= MAX_STDERR_BYTES) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        const remaining = MAX_STDERR_BYTES - stderrBytes;
-        const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
-        stderrChunks.push(slice);
-        stderrBytes += slice.length;
-      });
-      child.on('error', (err) => {
-        if (signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR') {
-          finish(makeAbortError(signal));
-          return;
-        }
-        finish(err);
-      });
-      child.on('close', (code, killSignal) => {
-        if (signal?.aborted) {
-          finish(makeAbortError(signal));
-          return;
-        }
-        if ((code !== 0 && !(allowExitCode1 && code === 1)) || killSignal) {
-          const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
-          const err = new Error(
-            stderr ||
-              `git diff batch failed (${killSignal ? `signal ${killSignal}` : `exit code ${code}`})`,
-          );
-          err.code = code ?? killSignal;
-          err.stderr = stderr;
-          finish(err);
-          return;
-        }
-        if (remainder.length > 0) {
-          processLine(remainder);
-          remainder = '';
-        }
-        for (const sec of sectionsByKey.values()) {
-          const rawPatch0 = Buffer.concat(sec.chunks).toString('utf8');
-          const rawPatch = transformPatch ? transformPatch(rawPatch0, sec.item) : rawPatch0;
-          const isBinary = detectBinaryPatch(rawPatch);
-          const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
-          matched.set(sec.item.key, {
-            path: sec.item.filePath,
-            patch: truncatedResult.text,
-            isBinary,
-            truncated: sec.truncated || truncatedResult.truncated,
-          });
-        }
-        finish(null);
-      });
-    });
-  } finally {
-    releaseGitSlot();
-  }
+    },
+    onStdout: (chunk) => {
+      const text = remainder + chunk;
+      let start = 0;
+      let nlIdx = text.indexOf('\n', start);
+      while (nlIdx !== -1) {
+        processLine(text.slice(start, nlIdx + 1));
+        start = nlIdx + 1;
+        nlIdx = text.indexOf('\n', start);
+      }
+      remainder = text.slice(start);
+    },
+    formatTimeoutError: (ms) => new Error(`git diff batch timed out after ${ms}ms`),
+    formatExitError: ({ code, signal: killSignal, stderr: rawStderr }) => {
+      const stderr = rawStderr.trim();
+      const err = new Error(
+        stderr ||
+          `git diff batch failed (${killSignal ? `signal ${killSignal}` : `exit code ${code}`})`,
+      );
+      err.code = code ?? killSignal;
+      err.stderr = stderr;
+      return err;
+    },
+    onClose: () => {
+      if (remainder.length > 0) {
+        processLine(remainder);
+        remainder = '';
+      }
+      for (const sec of sectionsByKey.values()) {
+        const rawPatch0 = Buffer.concat(sec.chunks).toString('utf8');
+        const rawPatch = transformPatch ? transformPatch(rawPatch0, sec.item) : rawPatch0;
+        const isBinary = detectBinaryPatch(rawPatch);
+        const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
+        matched.set(sec.item.key, {
+          path: sec.item.filePath,
+          patch: truncatedResult.text,
+          isBinary,
+          truncated: sec.truncated || truncatedResult.truncated,
+        });
+      }
+    },
+  });
 
   return matched;
 }
@@ -2374,121 +2499,41 @@ export async function runGitBuffer(cwd, args, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = opts.maxBytes ?? MAX_IMAGE_BLOB_BYTES;
   const signal = opts.signal;
-  const MAX_STDERR_BYTES = 64 * 1024;
 
-  await acquireGitSlot(signal);
-  try {
-    if (signal?.aborted) {
-      throw makeAbortError(signal);
-    }
-    return await new Promise((resolve, reject) => {
-      let settled = false;
-      let totalBytes = 0;
-      let stderrBytes = 0;
-      let timer = null;
-      let onAbort = null;
-      const chunks = [];
-      const stderrChunks = [];
+  let totalBytes = 0;
+  const chunks = [];
 
-      const cleanup = () => {
-        if (timer) clearTimeout(timer);
-        if (signal && onAbort) {
-          signal.removeEventListener('abort', onAbort);
-        }
-      };
-
-      const fail = (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      };
-
-      const child = spawn('git', args, {
-        cwd,
-        env: GIT_ENV,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-      child.on('error', (err) => {
-        if (signal?.aborted) {
-          fail(makeAbortError(signal));
-          return;
-        }
-        fail(err);
-      });
-      child.stdout.on('error', () => {});
-
-      onAbort = signal
-        ? () => {
-            child.kill('SIGKILL');
-            fail(makeAbortError(signal));
-          }
-        : null;
-
-      if (signal) {
-        if (signal.aborted) {
-          child.kill('SIGKILL');
-          fail(makeAbortError(signal));
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      timer = setTimeout(() => {
+  return spawnGitProcess(cwd, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeoutMs,
+    signal,
+    maxStderrBytes: 64 * 1024,
+    onStdout: (chunk, { child, fail }) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        child.stdout.destroy();
         child.kill('SIGKILL');
-        const err = new Error(`git ${args[0] ?? ''} timed out after ${timeoutMs}ms`);
-        err.code = 'ETIMEDOUT';
+        const err = new Error(`git blob exceeded maxBytes (${maxBytes})`);
+        err.code = 'BLOB_TOO_LARGE';
         err.args = args;
         fail(err);
-      }, timeoutMs);
-
-      child.stdout.on('data', (chunk) => {
-        if (settled) return;
-        totalBytes += chunk.length;
-        if (totalBytes > maxBytes) {
-          child.stdout.destroy();
-          child.kill('SIGKILL');
-          const err = new Error(`git blob exceeded maxBytes (${maxBytes})`);
-          err.code = 'BLOB_TOO_LARGE';
-          err.args = args;
-          fail(err);
-          return;
-        }
-        chunks.push(chunk);
-      });
-
-      child.stderr.on('data', (chunk) => {
-        if (stderrBytes >= MAX_STDERR_BYTES) return;
-        const remaining = MAX_STDERR_BYTES - stderrBytes;
-        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-        stderrChunks.push(slice);
-        stderrBytes += slice.length;
-      });
-
-      child.on('close', (code, exitSignal) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (code !== 0) {
-          const stderrStr = Buffer.concat(stderrChunks).toString('utf8');
-          const detail = stderrStr.trim() || 'git command failed';
-          const wrapped = new Error(
-            `git ${args[0] ?? ''} failed (code ${code ?? 'UNKNOWN'}): ${detail}`,
-          );
-          wrapped.code = code ?? null;
-          wrapped.signal = exitSignal ?? null;
-          wrapped.stderr = stderrStr;
-          wrapped.args = args;
-          reject(wrapped);
-          return;
-        }
-        resolve(Buffer.concat(chunks, totalBytes));
-      });
-    });
-  } finally {
-    releaseGitSlot();
-  }
+        return;
+      }
+      chunks.push(chunk);
+    },
+    formatExitError: ({ code, signal: exitSignal, stderr }) => {
+      const detail = stderr.trim() || 'git command failed';
+      const wrapped = new Error(
+        `git ${args[0] ?? ''} failed (code ${code ?? 'UNKNOWN'}): ${detail}`,
+      );
+      wrapped.code = code ?? null;
+      wrapped.signal = exitSignal ?? null;
+      wrapped.stderr = stderr;
+      wrapped.args = args;
+      return wrapped;
+    },
+    onClose: () => Buffer.concat(chunks, totalBytes),
+  });
 }
 
 async function readCommittedBlob(repoRoot, rev, relPath, maxBytes, signal) {
@@ -2581,72 +2626,9 @@ async function readCommittedBlob(repoRoot, rev, relPath, maxBytes, signal) {
 
 async function readWorkingTreeBlob(repoRoot, relPath, maxBytes) {
   const absPath = path.resolve(repoRoot, relPath);
-  let lstat;
-  try {
-    lstat = await fs.promises.lstat(absPath);
-  } catch (err) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      return { status: 'missing' };
-    }
-    throw err;
-  }
-
-  if (!lstat.isFile()) {
-    return { status: 'non_regular' };
-  }
-  if (lstat.size > maxBytes) {
-    return { status: 'too_large', byteLength: lstat.size, maxBytes };
-  }
-
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-  let fh;
-  try {
-    fh = await fs.promises.open(absPath, openFlags);
-  } catch (err) {
-    if (err?.code === 'ELOOP') {
-      return { status: 'non_regular' };
-    }
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      return { status: 'missing' };
-    }
-    throw err;
-  }
-
-  try {
-    const st = await fh.stat();
-    if (!st.isFile()) {
-      return { status: 'non_regular' };
-    }
-    if (st.size > maxBytes) {
-      return { status: 'too_large', byteLength: st.size, maxBytes };
-    }
-
-    const cap = maxBytes + 1;
-    const target = Buffer.allocUnsafe(Math.min(cap, Math.max(st.size + 1, 1)));
-    let totalRead = 0;
-    const chunks = [];
-    let buf = target;
-
-    while (totalRead < cap) {
-      const remaining = cap - totalRead;
-      if (buf.length < remaining && totalRead >= buf.length) {
-        buf = Buffer.allocUnsafe(Math.min(64 * 1024, remaining));
-      }
-      const space = Math.min(buf.length, remaining);
-      const { bytesRead } = await fh.read(buf, 0, space, null);
-      if (bytesRead === 0) break;
-      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
-      totalRead += bytesRead;
-    }
-
-    if (totalRead > maxBytes) {
-      return { status: 'too_large', byteLength: totalRead, maxBytes };
-    }
-    const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
-    return { status: 'ok', buffer, byteLength: buffer.length };
-  } finally {
-    await fh.close();
-  }
+  return withNoFollowRegularFile(absPath, { maxBytes }, (fh, st) =>
+    readFileHandleBounded(fh, st.size, maxBytes),
+  );
 }
 
 /**
@@ -2678,55 +2660,7 @@ export async function probeWorkingTreeFile(repoRoot, relPath, opts = {}) {
   }
 
   const absPath = path.resolve(repoRoot, relPath);
-  let lstat;
-  try {
-    lstat = await fs.promises.lstat(absPath);
-  } catch (err) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      return { status: 'missing' };
-    }
-    throw err;
-  }
-
-  if (signal?.aborted) {
-    throw makeAbortError(signal);
-  }
-  if (!lstat.isFile()) {
-    return { status: 'non_regular' };
-  }
-  if (lstat.size > maxBytes) {
-    return { status: 'too_large', byteLength: lstat.size, maxBytes };
-  }
-
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-  let fh;
-  try {
-    fh = await fs.promises.open(absPath, openFlags);
-  } catch (err) {
-    if (err?.code === 'ELOOP' || err?.code === 'EISDIR') {
-      return { status: 'non_regular' };
-    }
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      return { status: 'missing' };
-    }
-    throw err;
-  }
-
-  try {
-    if (signal?.aborted) {
-      throw makeAbortError(signal);
-    }
-    const st = await fh.stat();
-    if (signal?.aborted) {
-      throw makeAbortError(signal);
-    }
-    if (!st.isFile()) {
-      return { status: 'non_regular' };
-    }
-    if (st.size > maxBytes) {
-      return { status: 'too_large', byteLength: st.size, maxBytes };
-    }
-
+  return withNoFollowRegularFile(absPath, { maxBytes, signal }, async (fh, st) => {
     const readLen = Math.min(st.size, Math.max(0, Math.floor(probeBytes)));
     if (readLen === 0) {
       return { status: 'ok', probeBuffer: Buffer.alloc(0), byteLength: st.size };
@@ -2739,9 +2673,7 @@ export async function probeWorkingTreeFile(repoRoot, relPath, opts = {}) {
     }
     const probeBuffer = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
     return { status: 'ok', probeBuffer, byteLength: st.size };
-  } finally {
-    await fh.close();
-  }
+  });
 }
 
 /**
@@ -2932,195 +2864,116 @@ async function batchCatFileBlobs(
   );
   if (uniqueShas.length === 0) return results;
 
-  const MAX_STDERR_BYTES = 8192;
+  // Binary state machine for `git cat-file --batch`
+  // State: 'header' | 'body' | 'trailing_nl'
+  let state = 'header';
+  let headerBuf = Buffer.alloc(0);
+  let currentOid = '';
+  let currentType = '';
+  let currentSize = 0;
+  let currentRemaining = 0;
+  let currentSkip = false;
+  let currentBody = null;
+  let currentOffset = 0;
 
-  await acquireGitSlot(signal);
-  try {
-    await new Promise((resolve, reject) => {
-      let settled = false;
-      let timer = null;
-      let onAbort = null;
-      const stderrChunks = [];
-      let stderrBytes = 0;
+  const processChunk = (chunk, child, fail) => {
+    let pos = 0;
+    while (pos < chunk.length) {
+      if (state === 'header') {
+        const nlIdx = chunk.indexOf(0x0a, pos);
+        if (nlIdx === -1) {
+          const part = chunk.subarray(pos);
+          headerBuf = headerBuf.length === 0 ? Buffer.from(part) : Buffer.concat([headerBuf, part]);
+          pos = chunk.length;
+        } else {
+          const part = chunk.subarray(pos, nlIdx);
+          const lineBuf = headerBuf.length === 0 ? part : Buffer.concat([headerBuf, part]);
+          headerBuf = Buffer.alloc(0);
+          pos = nlIdx + 1;
 
-      const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        if (signal && onAbort) {
-          signal.removeEventListener('abort', onAbort);
-          onAbort = null;
-        }
-      };
-
-      const fail = (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      };
-
-      const child = spawn('git', ['cat-file', '--batch'], {
-        cwd: repoRoot,
-        env: GIT_ENV,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-
-      child.on('error', (err) => {
-        if (signal?.aborted) {
-          fail(makeAbortError(signal));
-          return;
-        }
-        fail(err);
-      });
-      child.stdin.on('error', () => {});
-      child.stdout.on('error', () => {});
-
-      onAbort = signal
-        ? () => {
+          const line = lineBuf.toString('utf8');
+          if (line.endsWith(' missing')) {
+            const missingSha = line.slice(0, -' missing'.length).trim().toLowerCase();
+            results.set(missingSha, { status: 'missing' });
+            continue;
+          }
+          const match = CAT_FILE_HEADER_RE.exec(line);
+          if (!match) {
             child.kill('SIGKILL');
-            fail(makeAbortError(signal));
+            fail(new Error(`Unexpected git cat-file --batch header: ${line}`));
+            return;
           }
-        : null;
-
-      if (signal) {
-        if (signal.aborted) {
-          child.kill('SIGKILL');
-          fail(makeAbortError(signal));
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        const err = new Error(`git cat-file --batch timed out after ${timeoutMs}ms`);
-        err.code = 'ETIMEDOUT';
-        fail(err);
-      }, timeoutMs);
-
-      // Binary state machine for `git cat-file --batch`
-      // State: 'header' | 'body' | 'trailing_nl'
-      let state = 'header';
-      let headerBuf = Buffer.alloc(0);
-      let currentOid = '';
-      let currentType = '';
-      let currentSize = 0;
-      let currentRemaining = 0;
-      let currentSkip = false;
-      let currentBody = null;
-      let currentOffset = 0;
-
-      const processChunk = (chunk) => {
-        let pos = 0;
-        while (pos < chunk.length) {
-          if (state === 'header') {
-            const nlIdx = chunk.indexOf(0x0a, pos);
-            if (nlIdx === -1) {
-              const part = chunk.subarray(pos);
-              headerBuf =
-                headerBuf.length === 0 ? Buffer.from(part) : Buffer.concat([headerBuf, part]);
-              pos = chunk.length;
-            } else {
-              const part = chunk.subarray(pos, nlIdx);
-              const lineBuf = headerBuf.length === 0 ? part : Buffer.concat([headerBuf, part]);
-              headerBuf = Buffer.alloc(0);
-              pos = nlIdx + 1;
-
-              const line = lineBuf.toString('utf8');
-              if (line.endsWith(' missing')) {
-                const missingSha = line.slice(0, -' missing'.length).trim().toLowerCase();
-                results.set(missingSha, { status: 'missing' });
-                continue;
-              }
-              const match = CAT_FILE_HEADER_RE.exec(line);
-              if (!match) {
-                child.kill('SIGKILL');
-                fail(new Error(`Unexpected git cat-file --batch header: ${line}`));
-                return;
-              }
-              currentOid = match[1].toLowerCase();
-              currentType = match[2];
-              currentSize = Number(match[3]);
-              currentRemaining = currentSize;
-              currentOffset = 0;
-              if (currentType !== 'blob' || currentSize > maxBytes) {
-                currentSkip = true;
-                currentBody = null;
-              } else {
-                currentSkip = false;
-                currentBody = Buffer.allocUnsafe(currentSize);
-              }
-              state = currentSize > 0 ? 'body' : 'trailing_nl';
-            }
-          } else if (state === 'body') {
-            const take = Math.min(currentRemaining, chunk.length - pos);
-            if (!currentSkip && currentBody) {
-              chunk.copy(currentBody, currentOffset, pos, pos + take);
-              currentOffset += take;
-            }
-            pos += take;
-            currentRemaining -= take;
-            if (currentRemaining === 0) {
-              state = 'trailing_nl';
-            }
-          } else if (state === 'trailing_nl') {
-            // Consume the single '\n' delimiter after object content
-            pos += 1;
-            if (currentType !== 'blob') {
-              results.set(currentOid, { status: 'non_regular' });
-            } else if (currentSkip) {
-              results.set(currentOid, { status: 'too_large', byteLength: currentSize, maxBytes });
-            } else {
-              results.set(currentOid, {
-                status: 'ok',
-                buffer: currentBody,
-                byteLength: currentSize,
-              });
-            }
+          currentOid = match[1].toLowerCase();
+          currentType = match[2];
+          currentSize = Number(match[3]);
+          currentRemaining = currentSize;
+          currentOffset = 0;
+          if (currentType !== 'blob' || currentSize > maxBytes) {
+            currentSkip = true;
             currentBody = null;
-            state = 'header';
+          } else {
+            currentSkip = false;
+            currentBody = Buffer.allocUnsafe(currentSize);
           }
+          state = currentSize > 0 ? 'body' : 'trailing_nl';
         }
-      };
-
-      child.stdout.on('data', (chunk) => {
-        if (settled) return;
-        processChunk(chunk);
-      });
-
-      child.stderr.on('data', (chunk) => {
-        if (stderrBytes >= MAX_STDERR_BYTES) return;
-        const remaining = MAX_STDERR_BYTES - stderrBytes;
-        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-        stderrChunks.push(slice);
-        stderrBytes += slice.length;
-      });
-
-      child.on('close', (code, exitSignal) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (code !== 0 || exitSignal) {
-          const stderrStr = Buffer.concat(stderrChunks).toString('utf8');
-          const detail = stderrStr.trim() || 'git cat-file --batch failed';
-          const wrapped = new Error(
-            `git cat-file --batch failed (code ${code ?? exitSignal ?? 'UNKNOWN'}): ${detail}`,
-          );
-          wrapped.code = code ?? exitSignal ?? null;
-          wrapped.stderr = stderrStr;
-          reject(wrapped);
-          return;
+      } else if (state === 'body') {
+        const take = Math.min(currentRemaining, chunk.length - pos);
+        if (!currentSkip && currentBody) {
+          chunk.copy(currentBody, currentOffset, pos, pos + take);
+          currentOffset += take;
         }
-        resolve();
-      });
+        pos += take;
+        currentRemaining -= take;
+        if (currentRemaining === 0) {
+          state = 'trailing_nl';
+        }
+      } else if (state === 'trailing_nl') {
+        // Consume the single '\n' delimiter after object content
+        pos += 1;
+        if (currentType !== 'blob') {
+          results.set(currentOid, { status: 'non_regular' });
+        } else if (currentSkip) {
+          results.set(currentOid, { status: 'too_large', byteLength: currentSize, maxBytes });
+        } else {
+          results.set(currentOid, {
+            status: 'ok',
+            buffer: currentBody,
+            byteLength: currentSize,
+          });
+        }
+        currentBody = null;
+        state = 'header';
+      }
+    }
+  };
 
+  await spawnGitProcess(repoRoot, ['cat-file', '--batch'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeoutMs,
+    signal,
+    maxStderrBytes: 8192,
+    onSpawn: (child) => {
       child.stdin.end(`${uniqueShas.join('\n')}\n`);
-    });
-  } finally {
-    releaseGitSlot();
-  }
+    },
+    onStdout: (chunk, { child, fail }) => {
+      processChunk(chunk, child, fail);
+    },
+    formatTimeoutError: (ms) => {
+      const err = new Error(`git cat-file --batch timed out after ${ms}ms`);
+      err.code = 'ETIMEDOUT';
+      return err;
+    },
+    formatExitError: ({ code, signal: exitSignal, stderr }) => {
+      const detail = stderr.trim() || 'git cat-file --batch failed';
+      const wrapped = new Error(
+        `git cat-file --batch failed (code ${code ?? exitSignal ?? 'UNKNOWN'}): ${detail}`,
+      );
+      wrapped.code = code ?? exitSignal ?? null;
+      wrapped.stderr = stderr;
+      return wrapped;
+    },
+  });
 
   return results;
 }
@@ -3993,18 +3846,12 @@ export async function getSnapshotFilePatch(
       }
     }
 
-    const isBinary = detectBinaryPatch(rawPatch);
-    const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
-    const result = {
-      path: filePath,
-      patch: truncatedResult.text,
-      isBinary,
-      truncated: bufferOverflowTruncated || truncatedResult.truncated,
-    };
-    if (!signal?.aborted) {
-      lruSet(snapshotPatchCache, cacheKey, { ...result }, MAX_PATCH_CACHE);
-    }
-    return result;
+    return finalizeSnapshotPatch(filePath, rawPatch, {
+      maxPatchBytes,
+      bufferOverflowTruncated,
+      cacheKey,
+      signal,
+    });
   }
 
   const turnStore =
@@ -4059,6 +3906,19 @@ export async function getSnapshotFilePatch(
     { maxBuffer, signal },
   );
   const rawPatch = normalizeNoIndexPatchHeader(rawPatchRaw, filePath);
+  return finalizeSnapshotPatch(filePath, rawPatch, {
+    maxPatchBytes,
+    bufferOverflowTruncated,
+    cacheKey,
+    signal,
+  });
+}
+
+function finalizeSnapshotPatch(
+  filePath,
+  rawPatch,
+  { maxPatchBytes, bufferOverflowTruncated, cacheKey, signal },
+) {
   const isBinary = detectBinaryPatch(rawPatch);
   const truncatedResult = truncateUtf8(rawPatch, maxPatchBytes);
   const result = {
