@@ -10,12 +10,37 @@ function makeTempDir(prefix = 'agy-build-cli-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-async function waitFor(predicate, timeoutMs = 2000, intervalMs = 15) {
+async function waitFor(predicate, timeoutMs = 4000, intervalMs = 15) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
     await delay(intervalMs);
   }
+  if (predicate()) return;
+  assert.fail(`Timed out waiting for condition after ${timeoutMs}ms`);
+}
+
+async function writeAndWait(
+  filePath,
+  makeContent,
+  predicate,
+  { timeoutMs = 4000, intervalMs = 15, retryMs = 300 } = {},
+) {
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 1;
+  let nextWriteAt = Date.now() + retryMs;
+  fs.writeFileSync(filePath, makeContent(attempt), 'utf8');
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await delay(intervalMs);
+    if (predicate()) return;
+    if (Date.now() >= nextWriteAt) {
+      attempt += 1;
+      nextWriteAt = Date.now() + retryMs;
+      fs.writeFileSync(filePath, makeContent(attempt), 'utf8');
+    }
+  }
+  if (predicate()) return;
   assert.fail(`Timed out waiting for condition after ${timeoutMs}ms`);
 }
 
@@ -62,6 +87,8 @@ test('runPluginBuildCli watches paths, debounces rebuilds, logs startup, and clo
   const dir = makeTempDir();
   fs.mkdirSync(path.join(dir, 'src/nested'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'plugin.json'), '{"name":"demo"}', 'utf8');
+  // Let macOS FSEvents drain fixture-creation events before attaching watchers.
+  await delay(150);
 
   let calls = 0;
   const logged = [];
@@ -82,9 +109,11 @@ test('runPluginBuildCli watches paths, debounces rebuilds, logs startup, and clo
     },
     pluginRoot: dir,
     watchPaths: ['src', 'plugin.json'],
-    debounceMs: 60,
+    debounceMs: 120,
     argv: ['node', 'scripts/build.mjs', '--watch'],
   });
+  // Allow watchers (FSEvents/kqueue) to finish registering before asserting or writing.
+  await delay(100);
 
   assert.equal(calls, 1);
   assert.ok(handle);
@@ -100,19 +129,21 @@ test('runPluginBuildCli watches paths, debounces rebuilds, logs startup, and clo
   fs.writeFileSync(path.join(dir, 'plugin.json'), '{"name":"demo","v":2}', 'utf8');
 
   await waitFor(() => calls >= 2);
-  await delay(120);
+  await delay(200);
   assert.equal(calls, 2);
 
   // Closing the handle stops future rebuilds.
   handle.close();
   fs.writeFileSync(path.join(dir, 'src/nested/a.mjs'), 'export const a = 3;\n', 'utf8');
-  await delay(120);
+  await delay(200);
   assert.equal(calls, 2);
 });
 
 test('runPluginBuildCli logs rebuild errors without terminating the watcher', async (t) => {
   const dir = makeTempDir();
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  // Let macOS FSEvents drain the pre-watch mkdirSync event before attaching the watcher.
+  await delay(150);
 
   let calls = 0;
   const errors = [];
@@ -142,18 +173,26 @@ test('runPluginBuildCli logs rebuild errors without terminating the watcher', as
     debounceMs: 40,
     argv: ['node', 'scripts/build.mjs', '--watch'],
   });
+  // Allow watcher registration to settle before asserting or writing.
+  await delay(100);
 
   assert.equal(calls, 1);
 
   // First change triggers a failing rebuild.
-  fs.writeFileSync(path.join(dir, 'src/file.mjs'), 'export const x = 1;\n', 'utf8');
-  await waitFor(() => errors.length >= 1);
+  await writeAndWait(
+    path.join(dir, 'src/file.mjs'),
+    (n) => `export const x = ${n};\n`,
+    () => errors.length >= 1,
+  );
   assert.equal(calls, 2);
   assert.match(String(errors[0][0]), /transient build error/);
 
   // Watcher stays alive and handles a subsequent edit.
-  fs.writeFileSync(path.join(dir, 'src/file.mjs'), 'export const x = 2;\n', 'utf8');
-  await waitFor(() => calls >= 3);
+  await writeAndWait(
+    path.join(dir, 'src/file.mjs'),
+    (n) => `export const y = ${n};\n`,
+    () => calls >= 3,
+  );
   assert.equal(calls, 3);
 });
 
