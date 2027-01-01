@@ -7,7 +7,6 @@ import {
 import type {
   DispatchActionPreference,
   DispatchTarget,
-  ModelOption,
   ModelsResponse,
   ReviewComment,
   ReviewPreferences,
@@ -25,11 +24,15 @@ import {
 } from '../lib/format';
 import { useSubmitGuard } from '../lib/useSubmitGuard';
 import controls from './controls.module.css';
+import {
+  ChatTargetToggle,
+  CUSTOM_MODEL_SENTINEL,
+  CustomModelInput,
+  ModelSelect,
+} from './DispatchControls';
 import { ModalDialog } from './ModalDialog';
 import modalStyles from './ModalDialog.module.css';
 import styles from './SendReviewModal.module.css';
-
-const CUSTOM_MODEL_SENTINEL = '__custom__';
 
 type DispatchAction = 'quick-fix' | 'plan';
 
@@ -67,14 +70,6 @@ function makeDraftFromPref(pref: DispatchActionPreference): ActionDraft {
     customMode: false,
     customInput: '',
   };
-}
-
-function isModelKnown(
-  modelId: string,
-  tiers: readonly ModelOption[],
-  models: readonly ModelOption[],
-): boolean {
-  return tiers.some((t) => t.id === modelId) || models.some((m) => m.id === modelId);
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -192,10 +187,6 @@ export function SendReviewModal({
       ? trimmedCustom
       : null
     : activeDraft.model;
-  const showSavedSynthetic =
-    !activeDraft.customMode &&
-    activeDraft.model !== null &&
-    !isModelKnown(activeDraft.model, tiers, models);
 
   const unsentUnresolved = comments.filter(isSendableComment);
   const otherComments = comments.filter(
@@ -443,85 +434,38 @@ export function SendReviewModal({
             <label className={modalStyles.label} htmlFor="dispatch-model-select">
               Model
             </label>
-            <select
+            <ModelSelect
               id="dispatch-model-select"
-              className={styles.select}
-              aria-label="Model"
+              ariaLabel="Model"
               value={activeDraft.customMode ? CUSTOM_MODEL_SENTINEL : (activeDraft.model ?? '')}
+              tiers={tiers}
+              models={models}
+              savedModel={activeDraft.customMode ? null : activeDraft.model}
               disabled={busy}
-              onChange={(e) => handleModelSelectChange(e.target.value)}
-            >
-              <option value="">Active conversation model</option>
-              <optgroup label="Tiers">
-                {tiers.map((tier) => (
-                  <option key={tier.id} value={tier.id}>
-                    {tier.label}
-                  </option>
-                ))}
-              </optgroup>
-              {models.length > 0 ? (
-                <optgroup label="Available Models">
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </optgroup>
-              ) : null}
-              {showSavedSynthetic ? (
-                <option value={activeDraft.model ?? ''}>{activeDraft.model} (saved)</option>
-              ) : null}
-              <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
-            </select>
+              onChange={handleModelSelectChange}
+            />
           </div>
 
           <div className={styles.fieldGroup}>
             <span className={modalStyles.label}>Chat target</span>
-            {/* biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div */}
-            <div className={controls.segmented} role="group" aria-label="Chat target">
-              <button
-                type="button"
-                className={`${controls.segmentBtn} ${
-                  activeDraft.target === 'current' ? controls.segmentBtnActive : ''
-                }`}
-                aria-pressed={activeDraft.target === 'current'}
-                disabled={busy}
-                onClick={() => updateActiveDraft({ target: 'current' })}
-              >
-                Current chat
-              </button>
-              <button
-                type="button"
-                className={`${controls.segmentBtn} ${
-                  activeDraft.target === 'new' ? controls.segmentBtnActive : ''
-                }`}
-                aria-pressed={activeDraft.target === 'new'}
-                disabled={busy}
-                onClick={() => updateActiveDraft({ target: 'new' })}
-              >
-                New chat
-              </button>
-            </div>
+            <ChatTargetToggle
+              ariaLabel="Chat target"
+              value={activeDraft.target}
+              disabled={busy}
+              onChange={(target) => updateActiveDraft({ target })}
+            />
           </div>
         </div>
 
         {activeDraft.customMode ? (
           <div className={styles.fieldGroup}>
-            <input
-              type="text"
-              className={styles.customInput}
-              aria-label="Custom model ID"
-              placeholder="e.g. gemini-4-neon-high"
+            <CustomModelInput
+              ariaLabel="Custom model ID"
               value={activeDraft.customInput}
               disabled={busy}
-              onChange={(e) => updateActiveDraft({ customInput: e.target.value })}
+              invalid={isCustomInvalid}
+              onChange={(customInput) => updateActiveDraft({ customInput })}
             />
-            {isCustomInvalid ? (
-              <div className={styles.validationError} role="alert">
-                Invalid model ID (use alphanumeric characters, `.`, `_`, `:`, `@`, `/`, or `-`; max
-                128 chars).
-              </div>
-            ) : null}
           </div>
         ) : null}
       </div>

@@ -5,16 +5,19 @@ import {
 } from '../../../sidecars/review/shared/preferences-schema';
 import type {
   DispatchTarget,
-  ModelOption,
   ModelsResponse,
   ReviewPreferences,
   UpdatePreferencesRequest,
 } from '../api/types';
 import { getErrorMessage } from '../lib/format';
 import controls from './controls.module.css';
+import {
+  ChatTargetToggle,
+  CUSTOM_MODEL_SENTINEL,
+  CustomModelInput,
+  ModelSelect,
+} from './DispatchControls';
 import styles from './SettingsPopover.module.css';
-
-const CUSTOM_MODEL_SENTINEL = '__custom__';
 
 type ActionKey = 'quickFix' | 'plan';
 
@@ -31,14 +34,6 @@ export interface SettingsPopoverProps {
   error?: string | null;
   onUpdatePreferences: (patch: UpdatePreferencesRequest) => Promise<void>;
   onRefreshModels: () => Promise<void>;
-}
-
-function isModelKnown(
-  modelId: string,
-  tiers: readonly ModelOption[],
-  models: readonly ModelOption[],
-): boolean {
-  return tiers.some((t) => t.id === modelId) || models.some((m) => m.id === modelId);
 }
 
 export function SettingsPopover({
@@ -226,11 +221,6 @@ export function SettingsPopover({
             const pref = preferences.dispatch[key];
             const draft = customDrafts[key];
             const savedModel = pref.model;
-            const showSavedSynthetic =
-              savedModel !== null && !isModelKnown(savedModel, tiers, models);
-            const trimmedCustom = draft.value.trim();
-            const isCustomInvalid = trimmedCustom.length > 0 && !isValidModelId(trimmedCustom);
-            const canApplyCustom = trimmedCustom.length > 0 && isValidModelId(trimmedCustom);
             const selectValue = draft.active ? CUSTOM_MODEL_SENTINEL : (savedModel ?? '');
 
             return (
@@ -240,110 +230,45 @@ export function SettingsPopover({
                   <label className={styles.fieldLabel} htmlFor={`${dialogId}-${key}-model`}>
                     Default model
                   </label>
-                  <select
+                  <ModelSelect
                     id={`${dialogId}-${key}-model`}
-                    className={styles.select}
-                    aria-label={`${label} default model`}
+                    ariaLabel={`${label} default model`}
                     value={selectValue}
+                    tiers={tiers}
+                    models={models}
+                    savedModel={savedModel}
                     disabled={saving}
-                    onChange={(e) => handleModelSelectChange(key, e.target.value)}
-                  >
-                    <option value="">Active conversation model</option>
-                    <optgroup label="Tiers">
-                      {tiers.map((tier) => (
-                        <option key={tier.id} value={tier.id}>
-                          {tier.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                    {models.length > 0 ? (
-                      <optgroup label="Available Models">
-                        {models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ) : null}
-                    {showSavedSynthetic ? (
-                      <option value={savedModel}>{savedModel} (saved)</option>
-                    ) : null}
-                    <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
-                  </select>
+                    onChange={(nextValue) => handleModelSelectChange(key, nextValue)}
+                  />
                 </div>
 
                 {draft.active ? (
                   <div className={styles.fieldRow}>
-                    <div className={styles.customRow}>
-                      <input
-                        type="text"
-                        className={styles.customInput}
-                        aria-label={`${label} custom model ID`}
-                        placeholder="e.g. gemini-4-neon-high"
-                        value={draft.value}
-                        disabled={saving}
-                        onChange={(e) =>
-                          setCustomDrafts((prev) => ({
-                            ...prev,
-                            [key]: { active: true, value: e.target.value },
-                          }))
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void handleApplyCustomModel(key);
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className={`${controls.btn} ${controls.btnSm}`}
-                        disabled={saving || !canApplyCustom}
-                        onClick={() => void handleApplyCustomModel(key)}
-                      >
-                        Apply
-                      </button>
-                    </div>
-                    {isCustomInvalid ? (
-                      <div className={styles.validationError} role="alert">
-                        Invalid model ID (use alphanumeric characters, `.`, `_`, `:`, `@`, `/`, or
-                        `-`; max 128 chars).
-                      </div>
-                    ) : null}
+                    <CustomModelInput
+                      ariaLabel={`${label} custom model ID`}
+                      value={draft.value}
+                      disabled={saving}
+                      size="sm"
+                      onChange={(value) =>
+                        setCustomDrafts((prev) => ({
+                          ...prev,
+                          [key]: { active: true, value },
+                        }))
+                      }
+                      onApply={() => void handleApplyCustomModel(key)}
+                    />
                   </div>
                 ) : null}
 
                 <div className={styles.fieldRow}>
                   <span className={styles.fieldLabel}>Default chat target</span>
-                  {/* biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div */}
-                  <div
-                    className={controls.segmented}
-                    role="group"
-                    aria-label={`${label} default chat target`}
-                  >
-                    <button
-                      type="button"
-                      className={`${controls.segmentBtn} ${controls.segmentBtnSm} ${
-                        pref.target === 'current' ? controls.segmentBtnActive : ''
-                      }`}
-                      aria-pressed={pref.target === 'current'}
-                      disabled={saving}
-                      onClick={() => handleTargetChange(key, 'current')}
-                    >
-                      Current chat
-                    </button>
-                    <button
-                      type="button"
-                      className={`${controls.segmentBtn} ${controls.segmentBtnSm} ${
-                        pref.target === 'new' ? controls.segmentBtnActive : ''
-                      }`}
-                      aria-pressed={pref.target === 'new'}
-                      disabled={saving}
-                      onClick={() => handleTargetChange(key, 'new')}
-                    >
-                      New chat
-                    </button>
-                  </div>
+                  <ChatTargetToggle
+                    ariaLabel={`${label} default chat target`}
+                    value={pref.target}
+                    disabled={saving}
+                    size="sm"
+                    onChange={(target) => handleTargetChange(key, target)}
+                  />
                 </div>
               </div>
             );
