@@ -1,7 +1,13 @@
 import { useState, type KeyboardEvent } from 'react';
-import type { AnchoredComment, CommentSide } from '../api/types';
-import { getErrorMessage } from '../lib/format';
+import type { AnchoredComment, CommentSide, ReviewComment, TriageAction } from '../api/types';
+import {
+  formatShortTimestamp,
+  getErrorMessage,
+  isProposedComment,
+  isRoundEligibleComment,
+} from '../lib/format';
 import { CommentItem } from './CommentItem';
+import commentStyles from './commentPrimitives.module.css';
 import styles from './CommentThread.module.css';
 import controls from './controls.module.css';
 
@@ -13,10 +19,14 @@ export interface CommentThreadData {
 
 export interface CommentThreadProps {
   thread: CommentThreadData;
+  repliesByParentId?: ReadonlyMap<string, ReviewComment[]>;
+  hideSideBadge?: boolean;
+  highlightedCommentId?: string | null;
   onReply: (body: string) => Promise<void> | void;
   onResolveToggle: (id: string, resolved: boolean) => Promise<void> | void;
   onEdit: (id: string, body: string) => Promise<void> | void;
   onDelete: (id: string) => Promise<void> | void;
+  onTriage?: (id: string, action: TriageAction, body?: string) => Promise<void> | void;
 }
 
 function formatRangeBadge(comment: AnchoredComment): string {
@@ -31,28 +41,28 @@ function formatOrigRange(comment: AnchoredComment): string {
   return end > start ? `L${start}\u2013L${end}` : `L${start}`;
 }
 
-function formatTimestamp(iso: string): string {
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms)) return '';
-  return new Date(ms).toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
 export function CommentThread({
   thread,
+  repliesByParentId,
+  hideSideBadge = false,
+  highlightedCommentId = null,
   onReply,
   onResolveToggle,
   onEdit,
   onDelete,
+  onTriage,
 }: CommentThreadProps) {
   const [replyBody, setReplyBody] = useState('');
   const [replyExpanded, setReplyExpanded] = useState(false);
   const [replyBusy, setReplyBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const allResolved = thread.comments.length > 0 && thread.comments.every((c) => c.resolved);
+  const eligible = thread.comments.filter(isRoundEligibleComment);
+  const allResolved =
+    eligible.length > 0 &&
+    !thread.comments.some(isProposedComment) &&
+    eligible.every((c) => c.resolved);
+  const allAgentResolved = allResolved && eligible.every((c) => c.resolvedBy === 'agent');
 
   const submitReply = async () => {
     const trimmed = replyBody.trim();
@@ -87,18 +97,28 @@ export function CommentThread({
     >
       <div className={styles.header}>
         <div className={styles.headerMeta}>
-          <span
-            className={`${styles.sideBadge} ${
-              thread.side === 'additions' ? styles.sideAdditions : styles.sideDeletions
-            }`}
-          >
-            {thread.side === 'additions' ? '+' : '\u2212'}
-          </span>
+          {!hideSideBadge ? (
+            <span
+              className={`${styles.sideBadge} ${
+                thread.side === 'additions' ? styles.sideAdditions : styles.sideDeletions
+              }`}
+            >
+              {thread.side === 'additions' ? '+' : '\u2212'}
+            </span>
+          ) : null}
           <span className={styles.lineBadge}>L{thread.lineNumber}</span>
           <span>
             {thread.comments.length === 1 ? '1 comment' : `${thread.comments.length} comments`}
           </span>
-          {allResolved ? <span className={styles.resolvedBadge}>Resolved</span> : null}
+          {allResolved ? (
+            allAgentResolved ? (
+              <span className={`${commentStyles.badge} ${commentStyles.agentResolvedBadge}`}>
+                Agent resolved
+              </span>
+            ) : (
+              <span className={styles.resolvedBadge}>Resolved</span>
+            )
+          ) : null}
         </div>
       </div>
 
@@ -107,13 +127,16 @@ export function CommentThread({
           const startLine = comment.resolvedLineNumber || comment.lineNumber;
           const endLine = comment.resolvedEndLineNumber || comment.endLineNumber || startLine;
           const isRange = endLine > startLine;
-          const timeLabel = formatTimestamp(comment.createdAt);
+          const timeLabel = formatShortTimestamp(comment.createdAt);
 
           return (
             <CommentItem
               key={comment.id}
               comment={comment}
               variant="thread"
+              isHighlighted={highlightedCommentId === comment.id}
+              replies={repliesByParentId?.get(comment.id)}
+              onTriage={onTriage}
               meta={
                 <>
                   {isRange || thread.comments.length > 1 ? (
@@ -130,7 +153,9 @@ export function CommentThread({
                   {comment.roundId ? (
                     <span className={styles.roundBadge}>{comment.roundId}</span>
                   ) : null}
-                  {comment.resolved ? <span className={styles.resolvedBadge}>Resolved</span> : null}
+                  {comment.resolved && comment.resolvedBy !== 'agent' ? (
+                    <span className={styles.resolvedBadge}>Resolved</span>
+                  ) : null}
                   {timeLabel ? <span>{timeLabel}</span> : null}
                 </>
               }

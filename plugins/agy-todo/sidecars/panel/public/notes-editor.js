@@ -109,26 +109,6 @@
     return null;
   }
 
-  function getUrlConstructor() {
-    if (typeof URL === 'function') {
-      return URL;
-    }
-    if (root && typeof root.URL === 'function') {
-      return root.URL;
-    }
-    if (typeof require === 'function') {
-      try {
-        const urlMod = require('node:url');
-        if (urlMod && typeof urlMod.URL === 'function') {
-          return urlMod.URL;
-        }
-      } catch (_err) {
-        return null;
-      }
-    }
-    return null;
-  }
-
   /**
    * Validates that a raw URL string uses strictly the http: or https: scheme.
    * Rejects javascript:, data:, file:, bare hostnames, and malformed URLs.
@@ -143,30 +123,12 @@
     if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
       return false;
     }
-    const UrlCtor = getUrlConstructor();
-    if (UrlCtor) {
-      try {
-        const parsed = new UrlCtor(trimmed);
-        return (
-          (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host)
-        );
-      } catch (_err) {
-        return false;
-      }
-    }
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejects ASCII control characters in URLs
-    if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host);
+    } catch (_err) {
       return false;
     }
-    const match = trimmed.match(/^https?:\/\/([^/?#]+)(?:[/?#].*)?$/i);
-    if (!match) {
-      return false;
-    }
-    const authority = match[1];
-    const atIdx = authority.lastIndexOf('@');
-    const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
-    const host = hostPort.replace(/:\d+$/, '');
-    return Boolean(host);
   }
 
   /**
@@ -1936,13 +1898,18 @@
             Boolean(update.startState) &&
             isEditorEditable(update.startState, resolvedCm) !==
               isEditorEditable(update.state, resolvedCm);
+          const treeChanged =
+            Boolean(update.startState && update.state) &&
+            typeof resolvedCm.syntaxTree === 'function' &&
+            resolvedCm.syntaxTree(update.startState) !== resolvedCm.syntaxTree(update.state);
           if (
             update.docChanged ||
             update.selectionSet ||
             update.viewportChanged ||
             update.focusChanged ||
             nextFocus !== this.hasFocus ||
-            editableChanged
+            editableChanged ||
+            treeChanged
           ) {
             this.hasFocus = nextFocus;
             this.decorations =

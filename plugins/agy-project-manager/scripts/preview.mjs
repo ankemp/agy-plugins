@@ -6,6 +6,7 @@ import { isDirectExecution, readRequestBody, runPreviewCli } from '@agy/sidecar-
 import { formatSummaryText } from '../src/server/server.mjs';
 import {
   HOST_THEME_VARS,
+  computeCruftCounts,
   createPreviewFixtureState,
   recomputeSummary,
 } from './preview.fixtures.mjs';
@@ -420,15 +421,7 @@ export function createPreviewRpcHandler(initialState = createPreviewFixtureState
       switch (toolName) {
         case 'app_get_state': {
           const snapshot = structuredClone(state);
-          const counts = {
-            unreferencedWorktrees: state.cruft.unreferencedWorktrees.length,
-            backupFiles: state.cruft.backupFiles.length,
-            emptyDirs: state.cruft.emptyDirs.length,
-            total:
-              state.cruft.unreferencedWorktrees.length +
-              state.cruft.backupFiles.length +
-              state.cruft.emptyDirs.length,
-          };
+          const counts = computeCruftCounts(state.cruft);
           snapshot.cruft = {
             unreferencedWorktrees: [],
             backupFiles: [],
@@ -439,15 +432,7 @@ export function createPreviewRpcHandler(initialState = createPreviewFixtureState
           return makeToolResponse(msg.id, formatSummaryText(snapshot.summary), snapshot);
         }
         case 'app_get_cruft_details': {
-          const counts = {
-            unreferencedWorktrees: state.cruft.unreferencedWorktrees.length,
-            backupFiles: state.cruft.backupFiles.length,
-            emptyDirs: state.cruft.emptyDirs.length,
-            total:
-              state.cruft.unreferencedWorktrees.length +
-              state.cruft.backupFiles.length +
-              state.cruft.emptyDirs.length,
-          };
+          const counts = computeCruftCounts(state.cruft);
           const cruft = {
             unreferencedWorktrees: structuredClone(state.cruft.unreferencedWorktrees),
             backupFiles: structuredClone(state.cruft.backupFiles),

@@ -27,7 +27,6 @@ const SOURCE_TOOLTIPS: Record<BaseRefSource, string> = {
   'merge-base': 'Merge-base with default branch',
   override: 'Manual base ref override',
   'empty-tree': 'Comparing from empty tree (no common base)',
-  round: 'Comparing against review round snapshot',
 };
 
 export interface BaseRefComboboxProps {
@@ -121,19 +120,19 @@ export function BaseRefCombobox({
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listboxId = useId();
 
-  const isAutoActive = baseRefInfo.source !== 'override' && baseRefInfo.source !== 'round';
+  const isAutoActive = baseRefInfo.source !== 'override';
 
   const effectiveAutoBase: AutoBaseInfo | null = useMemo(() => {
     if (baseRefInfo.autoBase) return baseRefInfo.autoBase;
-    if (isAutoActive) {
+    if (baseRefInfo.source !== 'override') {
       return {
         baseRef: baseRefInfo.baseRef,
         baseSha: baseRefInfo.baseSha,
-        source: baseRefInfo.source as AutoBaseInfo['source'],
+        source: baseRefInfo.source,
       };
     }
     return null;
-  }, [baseRefInfo, isAutoActive]);
+  }, [baseRefInfo]);
 
   const autoTarget = useMemo(
     () =>
@@ -351,7 +350,7 @@ export function BaseRefCombobox({
     }
   }, [open]);
 
-  // Close on click outside
+  // Close on click outside or Escape (capture phase handles focus lost to document.body)
   useEffect(() => {
     if (!open) return;
     const onMouseDown = (e: MouseEvent) => {
@@ -359,8 +358,24 @@ export function BaseRefCombobox({
         setOpen(false);
       }
     };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const active = document.activeElement;
+      const shouldRestoreFocus =
+        active === document.body || Boolean(rootRef.current?.contains(active));
+      setOpen(false);
+      if (shouldRestoreFocus) {
+        triggerRef.current?.focus();
+      }
+    };
     document.addEventListener('mousedown', onMouseDown);
-    return () => document.removeEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
   }, [open]);
 
   // Scroll active option into view
@@ -395,16 +410,6 @@ export function BaseRefCombobox({
     },
     [onChangeBaseRef, submitting],
   );
-
-  const handleRootKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape' && open) {
-      e.preventDefault();
-      e.stopPropagation();
-      const hadFocus = Boolean(rootRef.current?.contains(document.activeElement));
-      setOpen(false);
-      if (hadFocus) triggerRef.current?.focus();
-    }
-  };
 
   const handleTriggerKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
@@ -459,13 +464,7 @@ export function BaseRefCombobox({
   let runningOptionIndex = 0;
 
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: handles bubbled keyboard navigation from interactive combobox descendants
-    <div
-      ref={rootRef}
-      className={styles.root}
-      data-combobox-open={open ? 'true' : undefined}
-      onKeyDown={handleRootKeyDown}
-    >
+    <div ref={rootRef} className={styles.root} data-combobox-open={open ? 'true' : undefined}>
       <span className={styles.vsLabel}>vs</span>
       <button
         ref={triggerRef}

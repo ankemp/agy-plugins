@@ -27,6 +27,8 @@ function delay(ms) {
   });
 }
 
+const isMac = process.platform === 'darwin';
+
 async function waitFor(predicate, { timeoutMs = 2500, intervalMs = 20, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -34,6 +36,65 @@ async function waitFor(predicate, { timeoutMs = 2500, intervalMs = 20, label = '
     await delay(intervalMs);
   }
   assert.fail(`Timed out waiting for ${label} after ${timeoutMs}ms`);
+}
+
+async function waitForQuiet(
+  getCount,
+  {
+    minWaitMs = isMac ? 300 : 80,
+    quietMs = isMac ? 250 : 80,
+    intervalMs = 20,
+    timeoutMs = 3000,
+  } = {},
+) {
+  const start = Date.now();
+  const deadline = start + timeoutMs;
+  let lastCount = getCount();
+  let lastChange = start;
+  while (Date.now() < deadline) {
+    await delay(intervalMs);
+    const now = Date.now();
+    const count = getCount();
+    if (count !== lastCount) {
+      lastCount = count;
+      lastChange = now;
+    }
+    if (now - start >= minWaitMs && now - lastChange >= quietMs) {
+      return;
+    }
+  }
+}
+
+async function writeAndWait(
+  write,
+  predicate,
+  { timeoutMs = 4000, intervalMs = 20, retryMs = 500, label = 'condition' } = {},
+) {
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+  write(attempt);
+  attempt += 1;
+  let nextRetry = Date.now() + retryMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await delay(intervalMs);
+    if (predicate()) return;
+    if (Date.now() >= nextRetry && Date.now() < deadline) {
+      write(attempt);
+      attempt += 1;
+      nextRetry = Date.now() + retryMs;
+    }
+  }
+  if (predicate()) return;
+  assert.fail(`Timed out waiting for ${label} after ${timeoutMs}ms`);
+}
+
+function distinctSha(baseSha, attempt) {
+  if (attempt === 0) return baseSha;
+  const next = ((Number.parseInt(baseSha.slice(-8), 16) + attempt) >>> 0)
+    .toString(16)
+    .padStart(8, '0');
+  return `${baseSha.slice(0, -8)}${next}`;
 }
 
 describe('watcher.mjs', () => {
@@ -128,7 +189,7 @@ describe('watcher.mjs', () => {
       const invalidations = [];
       const hub = trackHub(
         createChangeHub({
-          debounceMs: 60,
+          debounceMs: 150,
           mutationDebounceMs: 10,
           idleGraceMs: 50,
         }),
@@ -140,14 +201,14 @@ describe('watcher.mjs', () => {
       const sub = hub.subscribe({ repoRoot: repo }, (ev) => events.push(ev));
       assert.equal(hub.hasActiveWatch(repo), true);
 
-      // Give FSEvents a moment to replay initial mkdirSync events, then clear
-      await delay(200);
+      // Wait for replayed macOS FSEvents and armed debounce timers to settle before clearing
+      await waitForQuiet(() => events.length + invalidations.length);
       events.length = 0;
       invalidations.length = 0;
 
       // Write to an ignored path first
       fs.writeFileSync(path.join(repo, 'node_modules', 'x.js'), 'ignored\n');
-      await delay(160);
+      await delay(250);
       assert.equal(events.length, 0);
       assert.equal(invalidations.length, 0);
 
@@ -156,7 +217,7 @@ describe('watcher.mjs', () => {
       fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const a = 2;\n');
 
       await waitFor(() => events.length >= 1, { label: 'coalesced git event' });
-      await delay(120);
+      await delay(250);
 
       assert.equal(events.length, 1);
       assert.deepEqual(events[0].scopes, ['git']);
@@ -180,10 +241,17 @@ describe('watcher.mjs', () => {
       const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
       const sub = hub.subscribe({ dataDir, reviewDir }, (ev) => events.push(ev));
 
-      await delay(100);
-      fs.writeFileSync(path.join(reviewDir, 'round-1-result.json'), JSON.stringify({ ok: true }));
-
-      await waitFor(() => events.length >= 1, { label: 'reviewDir state event' });
+      await waitForQuiet(() => events.length);
+      events.length = 0;
+      await writeAndWait(
+        (attempt) =>
+          fs.writeFileSync(
+            path.join(reviewDir, 'round-1-result.json'),
+            JSON.stringify({ ok: true, attempt }),
+          ),
+        () => events.some((ev) => ev.scopes.includes('state') && !ev.degraded),
+        { label: 'reviewDir state event' },
+      );
       assert.ok(events[0].scopes.includes('state'));
       assert.equal(events[0].degraded, false);
 
@@ -214,11 +282,13 @@ describe('watcher.mjs', () => {
       sub.updateTargets({ repoRoot: repo, reviewDir, brainDir });
       assert.equal(hub.getStats().activeWatchers, watchersAfterPromote);
 
-      await delay(100);
-      fs.writeFileSync(path.join(repo, 'index.js'), 'console.log(1);\n');
-      await waitFor(() => events.some((e) => e.scopes.includes('git')), {
-        label: 'git event after updateTargets',
-      });
+      await waitForQuiet(() => events.length);
+      events.length = 0;
+      await writeAndWait(
+        (attempt) => fs.writeFileSync(path.join(repo, 'index.js'), `console.log(${attempt});\n`),
+        () => events.some((e) => e.scopes.includes('git') && !e.degraded),
+        { label: 'git event after updateTargets' },
+      );
 
       // Now create reviewDir and .system_generated/swarm and promote via updateTargets
       fs.mkdirSync(reviewDir, { recursive: true });
@@ -226,18 +296,25 @@ describe('watcher.mjs', () => {
       fs.mkdirSync(swarmDir, { recursive: true });
       sub.updateTargets({ repoRoot: repo, reviewDir, brainDir });
 
-      await delay(100);
+      await waitForQuiet(() => events.length);
       events.length = 0;
-      fs.writeFileSync(path.join(reviewDir, 'round-2-result.json'), '{}');
-      await waitFor(() => events.some((e) => e.scopes.includes('state')), {
-        label: 'promoted reviewDir state event',
-      });
+      await writeAndWait(
+        (attempt) =>
+          fs.writeFileSync(
+            path.join(reviewDir, 'round-2-result.json'),
+            JSON.stringify({ attempt }),
+          ),
+        () => events.some((e) => e.scopes.includes('state') && !e.degraded),
+        { label: 'promoted reviewDir state event' },
+      );
 
+      await waitForQuiet(() => events.length);
       events.length = 0;
-      fs.writeFileSync(path.join(swarmDir, 'board.jsonl'), '{}\n');
-      await waitFor(() => events.some((e) => e.scopes.includes('swarm')), {
-        label: 'promoted swarm event',
-      });
+      await writeAndWait(
+        (attempt) => fs.writeFileSync(path.join(swarmDir, 'board.jsonl'), `{"n":${attempt}}\n`),
+        () => events.some((e) => e.scopes.includes('swarm') && !e.degraded),
+        { label: 'promoted swarm event' },
+      );
 
       sub.unsubscribe();
     });
@@ -268,7 +345,7 @@ describe('watcher.mjs', () => {
       );
 
       // Allow initial FSEvents registration events from mkdirSync(.git) to settle
-      await delay(200);
+      await waitForQuiet(() => eventsA.length + eventsB.length + invalidations.length);
       eventsA.length = 0;
       eventsB.length = 0;
       invalidations.length = 0;
@@ -320,7 +397,7 @@ describe('watcher.mjs', () => {
       assert.equal(hub.getStats().subscribers, 2);
 
       // Allow initial FSEvents registration events from mkdirSync(.git) to settle
-      await delay(200);
+      await waitForQuiet(() => invalidations.length);
       invalidations.length = 0;
 
       sub1.unsubscribe();
@@ -376,18 +453,18 @@ describe('watcher.mjs', () => {
       );
 
       const sub = hub.subscribe({ repoRoot: wtLink }, (ev) => events.push(ev));
-      await delay(200);
+      await waitForQuiet(() => events.length + invalidations.length);
       events.length = 0;
       invalidations.length = 0;
 
       // Write directly to the ref file under commonDir/refs/heads/feat/build
       const refFile = path.join(commonDir, 'refs', 'heads', 'feat', 'build');
       const curSha = fs.readFileSync(refFile, 'utf8').trim();
-      fs.writeFileSync(refFile, `${curSha}\n`);
-
-      await waitFor(() => events.some((e) => e.scopes.includes('git')), {
-        label: 'git event on feat/build ref update',
-      });
+      await writeAndWait(
+        (attempt) => fs.writeFileSync(refFile, `${distinctSha(curSha, attempt)}\n`),
+        () => events.some((e) => e.scopes.includes('git') && !e.degraded),
+        { label: 'git event on feat/build ref update' },
+      );
       assert.ok(invalidations.some((i) => i.repoRoot === canonicalWt && i.reason === 'change'));
 
       // notifyMutation with symlink path also emits canonical repoRoot
@@ -409,23 +486,30 @@ describe('watcher.mjs', () => {
       const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
       const sub = hub.subscribe({ brainDir }, (ev) => events.push(ev));
 
-      await delay(150);
+      await waitForQuiet(() => events.length);
       events.length = 0;
 
       // Creating swarm/ inside already-existing .system_generated/ must fire swarm event
-      fs.mkdirSync(swarmDir, { recursive: true });
-      await waitFor(() => events.some((e) => e.scopes.includes('swarm')), {
-        label: 'swarm dir creation inside pre-existing .system_generated',
-      });
+      await writeAndWait(
+        (attempt) => {
+          if (attempt > 0) {
+            fs.rmSync(swarmDir, { recursive: true, force: true });
+          }
+          fs.mkdirSync(swarmDir, { recursive: true });
+        },
+        () => events.some((e) => e.scopes.includes('swarm') && !e.degraded),
+        { label: 'swarm dir creation inside pre-existing .system_generated' },
+      );
 
       // Promote via updateTargets and verify board.jsonl edits inside swarmDir fire
       sub.updateTargets({ brainDir });
-      await delay(120);
+      await waitForQuiet(() => events.length);
       events.length = 0;
-      fs.writeFileSync(path.join(swarmDir, 'board.jsonl'), '{}\n');
-      await waitFor(() => events.some((e) => e.scopes.includes('swarm')), {
-        label: 'board.jsonl event after swarm promotion',
-      });
+      await writeAndWait(
+        (attempt) => fs.writeFileSync(path.join(swarmDir, 'board.jsonl'), `{"n":${attempt}}\n`),
+        () => events.some((e) => e.scopes.includes('swarm') && !e.degraded),
+        { label: 'board.jsonl event after swarm promotion' },
+      );
 
       sub.unsubscribe();
     });
@@ -566,36 +650,53 @@ describe('watcher.mjs', () => {
       });
 
       try {
+        await waitForQuiet(() => events.length);
+        events.length = 0;
+
         // (a) Creating a remote ref under <main>/.git/refs/remotes/origin/remote-test fires git invalidation
         const remoteRefDir = path.join(mainRepo, '.git', 'refs', 'remotes', 'origin');
         fs.mkdirSync(remoteRefDir, { recursive: true });
-        fs.writeFileSync(path.join(remoteRefDir, 'remote-test'), `${headSha}\n`, 'utf8');
-
-        await waitFor(
-          () => events.some((ev) => ev.scopes?.includes?.('git') || ev.scope === 'git'),
+        const remoteRefFile = path.join(remoteRefDir, 'remote-test');
+        await writeAndWait(
+          (attempt) =>
+            fs.writeFileSync(remoteRefFile, `${distinctSha(headSha, attempt)}\n`, 'utf8'),
+          () =>
+            events.some(
+              (ev) => !ev.degraded && (ev.scopes?.includes?.('git') || ev.scope === 'git'),
+            ),
           { label: 'git invalidation for remote ref update' },
         );
 
         // (b) Creating a branch ref named logs/feature (<main>/.git/refs/heads/logs/feature) fires git invalidation
         // and creating a top-level ref under <main>/.git/refs/logs/feature is not swallowed by logs/ ignore
+        await waitForQuiet(() => events.length);
         events.length = 0;
         const logsBranchDir = path.join(mainRepo, '.git', 'refs', 'logs');
         fs.mkdirSync(logsBranchDir, { recursive: true });
-        fs.writeFileSync(path.join(logsBranchDir, 'feature'), `${headSha}\n`, 'utf8');
-
-        await waitFor(
-          () => events.some((ev) => ev.scopes?.includes?.('git') || ev.scope === 'git'),
+        const logsBranchRefFile = path.join(logsBranchDir, 'feature');
+        await writeAndWait(
+          (attempt) =>
+            fs.writeFileSync(logsBranchRefFile, `${distinctSha(headSha, attempt)}\n`, 'utf8'),
+          () =>
+            events.some(
+              (ev) => !ev.degraded && (ev.scopes?.includes?.('git') || ev.scope === 'git'),
+            ),
           { label: 'git invalidation for refs/logs/feature update' },
         );
 
         // Also verify heads/logs/feature works
+        await waitForQuiet(() => events.length);
         events.length = 0;
         const headsLogsDir = path.join(mainRepo, '.git', 'refs', 'heads', 'logs');
         fs.mkdirSync(headsLogsDir, { recursive: true });
-        fs.writeFileSync(path.join(headsLogsDir, 'feature'), `${headSha}\n`, 'utf8');
-
-        await waitFor(
-          () => events.some((ev) => ev.scopes?.includes?.('git') || ev.scope === 'git'),
+        const headsLogsRefFile = path.join(headsLogsDir, 'feature');
+        await writeAndWait(
+          (attempt) =>
+            fs.writeFileSync(headsLogsRefFile, `${distinctSha(headSha, attempt)}\n`, 'utf8'),
+          () =>
+            events.some(
+              (ev) => !ev.degraded && (ev.scopes?.includes?.('git') || ev.scope === 'git'),
+            ),
           { label: 'git invalidation for refs/heads/logs/feature update' },
         );
 
@@ -644,22 +745,26 @@ describe('watcher.mjs', () => {
       assert.equal(hub.hasActiveWorktreeWatch(wtDir), true);
 
       try {
-        await delay(200);
+        await waitForQuiet(() => events.length + repoInvalidations.length + wtInvalidations.length);
         events.length = 0;
         repoInvalidations.length = 0;
         wtInvalidations.length = 0;
 
         // Ignored noise path inside worktree must not fire worktree or repo invalidations
         fs.writeFileSync(path.join(realWt, 'node_modules', 'noise.js'), 'ignored\n');
-        await delay(140);
+        await delay(250);
         assert.equal(events.length, 0);
         assert.equal(repoInvalidations.length, 0);
         assert.equal(wtInvalidations.length, 0);
 
         // Tracked file edit inside worktree emits scope 'worktree' and onWorktreeInvalidated only
-        fs.writeFileSync(path.join(realWt, 'worker-file.txt'), 'hello worker\n');
-        await waitFor(() => events.length >= 1, { label: 'worktree scope event' });
-        await delay(80);
+        await writeAndWait(
+          (attempt) =>
+            fs.writeFileSync(path.join(realWt, 'worker-file.txt'), `hello worker ${attempt}\n`),
+          () => events.some((e) => !e.degraded && e.scopes.includes('worktree')),
+          { label: 'worktree scope event' },
+        );
+        await waitForQuiet(() => events.length + repoInvalidations.length + wtInvalidations.length);
 
         assert.deepEqual(events[0].scopes, ['worktree']);
         assert.equal(events[0].degraded, false);
@@ -677,9 +782,20 @@ describe('watcher.mjs', () => {
         events.length = 0;
         repoInvalidations.length = 0;
         wtInvalidations.length = 0;
-        execFileSync('git', ['add', 'worker-file.txt'], { cwd: realWt });
-        await waitFor(() => events.length >= 1, { label: 'worktree gitdir event' });
-        await delay(80);
+        await writeAndWait(
+          (attempt) => {
+            if (attempt > 0) {
+              fs.writeFileSync(
+                path.join(realWt, 'worker-file.txt'),
+                `hello worker git ${attempt}\n`,
+              );
+            }
+            execFileSync('git', ['add', 'worker-file.txt'], { cwd: realWt });
+          },
+          () => events.some((e) => !e.degraded && e.scopes.includes('worktree')),
+          { label: 'worktree gitdir event' },
+        );
+        await waitForQuiet(() => events.length + repoInvalidations.length + wtInvalidations.length);
 
         assert.ok(events.every((e) => e.scopes.every((s) => s === 'worktree')));
         assert.equal(repoInvalidations.length, 0);
@@ -799,7 +915,7 @@ describe('watcher.mjs', () => {
       }
 
       // Verify conversationId updated in place routes context mutations to the new id
-      await delay(100);
+      await waitForQuiet(() => events.length);
       events.length = 0;
       hub.notifyMutation({ scope: 'context', conversationId: 'conv-1' });
       await delay(40);
@@ -852,6 +968,114 @@ describe('watcher.mjs', () => {
         fs.statSync = origStatSync;
         degradedSub?.unsubscribe();
       }
+    });
+
+    it('detects turns.json written in an existing stateDir with state scope', async () => {
+      const dataDir = trackDir(makeTempDir());
+      const stateDir = path.join(dataDir, 'state', 'repo-hash', 'main-abc123');
+      fs.mkdirSync(stateDir, { recursive: true });
+
+      const events = [];
+      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
+      const sub = hub.subscribe({ dataDir, stateDir }, (ev) => events.push(ev));
+      assert.equal(sub.hasPendingPromotion(), false);
+
+      await waitForQuiet(() => events.length);
+      events.length = 0;
+      await writeAndWait(
+        (attempt) =>
+          fs.writeFileSync(
+            path.join(stateDir, 'turns.json'),
+            JSON.stringify({ turns: [], attempt }),
+          ),
+        () => events.some((e) => e.scopes.includes('state') && !e.degraded),
+        { label: 'stateDir turns.json state event' },
+      );
+      assert.ok(events[0].scopes.includes('state'));
+      assert.equal(events[0].degraded, false);
+
+      sub.unsubscribe();
+    });
+
+    it('sets hasPendingPromotion when stateDir is missing, emits state event on create, and promotes on updateTargets', async () => {
+      const dataDir = trackDir(makeTempDir());
+      const stateDir = path.join(dataDir, 'state', 'repo-hash', 'feat-new');
+
+      const events = [];
+      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
+      const sub = hub.subscribe({ dataDir, stateDir }, (ev) => events.push(ev));
+      assert.equal(sub.hasPendingPromotion(), true);
+
+      await waitForQuiet(() => events.length);
+      events.length = 0;
+
+      // Creating stateDir triggers ancestor watcher state event
+      fs.mkdirSync(stateDir, { recursive: true });
+      await writeAndWait(
+        (attempt) =>
+          fs.writeFileSync(
+            path.join(stateDir, 'turns.json'),
+            JSON.stringify({ version: 1, attempt }),
+          ),
+        () => events.some((e) => e.scopes.includes('state') && !e.degraded),
+        { label: 'ancestor state event when stateDir is created' },
+      );
+
+      // Promote watch to exact stateDir
+      sub.updateTargets({ stateDir });
+      assert.equal(sub.hasPendingPromotion(), false);
+
+      await waitForQuiet(() => events.length);
+      events.length = 0;
+      await writeAndWait(
+        (attempt) =>
+          fs.writeFileSync(
+            path.join(stateDir, 'turns.json'),
+            JSON.stringify({ version: 1, n: 2, attempt }),
+          ),
+        () => events.some((e) => e.scopes.includes('state') && !e.degraded),
+        { label: 'promoted stateDir turns.json state event' },
+      );
+
+      sub.unsubscribe();
+    });
+
+    it('updates watched targets when stateDir changes rather than short-circuiting in sameWatchTargets', async () => {
+      const dataDir = trackDir(makeTempDir());
+      const stateDirA = path.join(dataDir, 'state', 'repo-hash', 'main-111111');
+      const stateDirB = path.join(dataDir, 'state', 'repo-hash', 'feat-222222');
+      fs.mkdirSync(stateDirA, { recursive: true });
+      fs.mkdirSync(stateDirB, { recursive: true });
+
+      const events = [];
+      const hub = trackHub(createChangeHub({ debounceMs: 40, idleGraceMs: 50 }));
+      const sub = hub.subscribe({ dataDir, stateDir: stateDirA }, (ev) => events.push(ev));
+      assert.equal(sub.hasPendingPromotion(), false);
+
+      // Switch branch stateDir
+      sub.updateTargets({ stateDir: stateDirB });
+      assert.equal(sub.hasPendingPromotion(), false);
+
+      await waitForQuiet(() => events.length);
+      events.length = 0;
+
+      // Old stateDirA must no longer trigger state events
+      fs.writeFileSync(path.join(stateDirA, 'turns.json'), JSON.stringify({ branch: 'main' }));
+      await delay(250);
+      assert.equal(events.length, 0);
+
+      // New stateDirB must trigger state events
+      await writeAndWait(
+        (attempt) =>
+          fs.writeFileSync(
+            path.join(stateDirB, 'turns.json'),
+            JSON.stringify({ branch: 'feat', attempt }),
+          ),
+        () => events.some((e) => e.scopes.includes('state') && !e.degraded),
+        { label: 'switched stateDirB turns.json state event' },
+      );
+
+      sub.unsubscribe();
     });
   });
 });

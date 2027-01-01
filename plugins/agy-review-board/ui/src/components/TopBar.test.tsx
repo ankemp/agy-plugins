@@ -15,7 +15,7 @@ function makeRound(overrides: Partial<ReviewRound> = {}): ReviewRound {
     preReviewSha: overrides.preReviewSha ?? 'aaaaaaa111111111111111111111111111111111',
     postReviewSha: overrides.postReviewSha ?? 'bbbbbbb222222222222222222222222222222222',
     reportedShas: overrides.reportedShas ?? [],
-    status: overrides.status ?? 'completed',
+    status: overrides.status ?? 'open',
     exportMdPath: overrides.exportMdPath ?? '/tmp/r1.md',
     exportJsonPath: overrides.exportJsonPath ?? '/tmp/r1.json',
   };
@@ -37,16 +37,12 @@ function makeProps(overrides: Partial<TopBarProps> = {}): TopBarProps {
     baseRefInfo: null,
     onChangeBaseRef: vi.fn(),
     pivot: 'all',
+    availablePivots: ['all', 'turns'],
     onChangePivot: vi.fn(),
     viewStyle: 'split',
     onChangeViewStyle: vi.fn(),
     theme: 'light',
     onToggleTheme: vi.fn(),
-    rounds: [],
-    compareRoundId: null,
-    compareRoundPoint: 'post',
-    onSelectCompareRound: vi.fn(),
-    onChangeCompareRoundPoint: vi.fn(),
     openRound: null,
     unresolvedCount: 0,
     planOpen: false,
@@ -58,7 +54,7 @@ function makeProps(overrides: Partial<TopBarProps> = {}): TopBarProps {
   };
 }
 
-describe('TopBar accessibility', () => {
+describe('TopBar smart pivots & accessibility', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -76,87 +72,138 @@ describe('TopBar accessibility', () => {
     vi.restoreAllMocks();
   });
 
-  it('applies roving tabIndex and arrow/Home/End navigation to pivot tablist', async () => {
+  it('renders only All and Turns tabs in direct-chat mode with roving tabIndex and keyboard nav', async () => {
     const onChangePivot = vi.fn();
     await act(async () => {
-      root.render(<TopBar {...makeProps({ pivot: 'all', onChangePivot })} />);
+      root.render(
+        <TopBar
+          {...makeProps({
+            pivot: 'all',
+            availablePivots: ['all', 'turns'],
+            onChangePivot,
+          })}
+        />,
+      );
     });
 
     const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-    expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1, -1, -1, -1]);
+    expect(tabs.map((t) => t.textContent?.trim())).toEqual(['All', 'Turns']);
+    expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1]);
+
+    // Provenance and Round tabs never render.
+    expect(tabs.some((t) => t.textContent?.includes('Provenance'))).toBe(false);
+    expect(tabs.some((t) => t.textContent?.includes('Round'))).toBe(false);
 
     tabs[0].focus();
     await act(async () => {
       tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
     });
     expect(document.activeElement).toBe(tabs[1]);
-    expect(onChangePivot).toHaveBeenLastCalledWith('wave');
+    expect(onChangePivot).toHaveBeenLastCalledWith('turns');
 
     await act(async () => {
-      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
-    });
-    expect(document.activeElement).toBe(tabs[4]);
-    expect(onChangePivot).toHaveBeenLastCalledWith('round');
-
-    await act(async () => {
-      tabs[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
     });
     expect(document.activeElement).toBe(tabs[0]);
     expect(onChangePivot).toHaveBeenLastCalledWith('all');
 
     await act(async () => {
-      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
     });
-    expect(document.activeElement).toBe(tabs[4]);
-    expect(onChangePivot).toHaveBeenLastCalledWith('round');
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(onChangePivot).toHaveBeenLastCalledWith('turns');
   });
 
-  it('exposes aria-pressed on round comparison buttons and aria-expanded on Plan button', async () => {
-    const round = makeRound();
+  it('renders all 4 tabs in Swarm mode without Provenance or Round', async () => {
+    const onChangePivot = vi.fn();
     await act(async () => {
       root.render(
         <TopBar
           {...makeProps({
-            pivot: 'round',
-            rounds: [round],
-            compareRoundId: round.roundId,
-            compareRoundPoint: 'post',
-            planOpen: false,
+            pivot: 'all',
+            availablePivots: ['all', 'turns', 'wave', 'worker'],
+            onChangePivot,
           })}
         />,
       );
     });
 
-    const postBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'post',
-    )!;
-    const preBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'pre',
-    )!;
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs.map((t) => t.textContent?.trim())).toEqual(['All', 'Turns', 'Wave', 'Worker']);
+    expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1, -1, -1]);
+
+    tabs[0].focus();
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(onChangePivot).toHaveBeenLastCalledWith('turns');
+
+    await act(async () => {
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(onChangePivot).toHaveBeenLastCalledWith('worker');
+
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(onChangePivot).toHaveBeenLastCalledWith('worker');
+  });
+
+  it('shows Close Round button only when openRound is set and exposes aria-expanded on Plan', async () => {
+    await act(async () => {
+      root.render(<TopBar {...makeProps({ openRound: null, planOpen: false })} />);
+    });
+
+    const buttonLabels = () =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).map((b) =>
+        b.textContent?.trim(),
+      );
+    expect(buttonLabels()).not.toContain('Close Round');
+    expect(buttonLabels()).not.toContain('Reclassify Round');
+
     const planBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
       (btn) => btn.textContent?.trim() === 'Plan',
     )!;
-
-    expect(postBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(preBtn.getAttribute('aria-pressed')).toBe('false');
     expect(planBtn.getAttribute('aria-expanded')).toBe('false');
 
     await act(async () => {
       root.render(
+        <TopBar {...makeProps({ openRound: makeRound({ status: 'open' }), planOpen: true })} />,
+      );
+    });
+    expect(buttonLabels()).toContain('Close Round');
+    expect(planBtn.getAttribute('aria-expanded')).toBe('true');
+
+    await act(async () => {
+      root.render(
+        <TopBar {...makeProps({ openRound: makeRound({ status: 'awaiting_reply' }) })} />,
+      );
+    });
+    expect(buttonLabels()).toContain('Close Round (Awaiting Reply)');
+  });
+
+  it('renders optional settingsSlot directly adjacent to the theme toggle button', async () => {
+    await act(async () => {
+      root.render(
         <TopBar
           {...makeProps({
-            pivot: 'round',
-            rounds: [round],
-            compareRoundId: round.roundId,
-            compareRoundPoint: 'pre',
-            planOpen: true,
+            settingsSlot: (
+              <button type="button" data-testid="settings-slot">
+                Settings
+              </button>
+            ),
           })}
         />,
       );
     });
 
-    expect(postBtn.getAttribute('aria-pressed')).toBe('false');
-    expect(preBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(planBtn.getAttribute('aria-expanded')).toBe('true');
+    const themeBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Switch to dark theme"]',
+    )!;
+    const settingsBtn = container.querySelector<HTMLButtonElement>('[data-testid="settings-slot"]');
+    expect(settingsBtn).not.toBeNull();
+    expect(themeBtn.nextElementSibling).toBe(settingsBtn);
   });
 });

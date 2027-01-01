@@ -6,8 +6,11 @@ on:
     paths:
       - 'apps/site/**'
       - 'marketplace.json'
+      - 'packages/plugin-build/**'
       - 'plugins/*/plugin.json'
+      - 'plugins/*/CHANGELOG.md'
       - 'plugins/*/assets/**'
+      - 'scripts/lib/changelog.mjs'
       - '.github/workflows/pages.yml'
       - 'package.json'
       - 'pnpm-lock.yaml'

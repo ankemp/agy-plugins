@@ -18,6 +18,7 @@ import * as env from './lib/env.mjs';
 import * as git from './lib/git.mjs';
 import { createSwarmWatcher } from './lib/swarm.mjs';
 import { createStateStore } from './lib/state.mjs';
+import { createPreferencesStore } from './lib/preferences.mjs';
 import { createAgentClient } from './lib/agent.mjs';
 import { createReviewRouter, errorToResponse } from './lib/router.mjs';
 
@@ -73,9 +74,12 @@ async function readJsonRequestBody(req, res, url, onReady) {
     }
     try {
       const parsed = JSON.parse(body);
-      if (parsed && typeof parsed === 'object') {
-        Object.assign(data, parsed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'JSON body must be an object' }));
+        return;
       }
+      Object.assign(data, parsed);
     } catch {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Invalid JSON body' }));
@@ -96,6 +100,7 @@ async function readJsonRequestBody(req, res, url, onReady) {
  * @param {{
  *   router: {
  *     staticRoutes: Map<string, Function>,
+ *     resolveStaticRoute?: (pathname: string) => Function | undefined,
  *     postRoutes: Map<string, Function>,
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
@@ -202,14 +207,17 @@ export function attachRouterHttpHandler(
       }
 
       // 5. Static routes (GET only; authorized non-GET returns 405).
-      if (router.staticRoutes.has(pathname)) {
+      const staticHandler = router.resolveStaticRoute
+        ? router.resolveStaticRoute(pathname)
+        : router.staticRoutes.get(pathname);
+      if (staticHandler) {
         if (method !== 'GET') {
           res.writeHead(405, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Method Not Allowed' }));
           return;
         }
         try {
-          const desc = router.staticRoutes.get(pathname)();
+          const desc = staticHandler();
           sendDescriptor(res, desc, req);
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -237,6 +245,7 @@ export function attachRouterHttpHandler(
  * @param {{
  *   router: {
  *     staticRoutes: Map<string, Function>,
+ *     resolveStaticRoute?: (pathname: string) => Function | undefined,
  *     postRoutes: Map<string, Function>,
  *     streamRoutes?: Map<string, Function>,
  *     close?: () => void,
@@ -322,8 +331,23 @@ async function startMain() {
   const dataDir = env.resolveDataDir(process.env);
   const swarm = createSwarmWatcher({ appDataDir });
   const state = createStateStore(dataDir);
+  const preferences = createPreferencesStore(dataDir);
   const launcherDir = path.join(__dirname, 'launcher');
   const distDir = path.join(__dirname, 'dist');
+  const buildReviewRouter = ({ agent, getPort, uiToken }) =>
+    createReviewRouter({
+      env,
+      git,
+      swarm,
+      state,
+      agent,
+      getPort,
+      uiToken,
+      launcherDir,
+      distDir,
+      dataDir,
+      preferences,
+    });
 
   const hasSidecarEnv = hasHostSidecarEnv(process.env);
 
@@ -339,17 +363,10 @@ async function startMain() {
     const agent = createAgentClient({ fallbackProjectId: app.config.projectId });
     let boundPort = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);
 
-    const router = createReviewRouter({
-      env,
-      git,
-      swarm,
-      state,
+    const router = buildReviewRouter({
       agent,
       getPort: () => boundPort,
       uiToken,
-      launcherDir,
-      distDir,
-      dataDir,
     });
 
     const server = await app.run();
@@ -373,17 +390,10 @@ async function startMain() {
   const agent = createAgentClient({ fallbackProjectId: process.env.ANTIGRAVITY_PROJECT_ID || '' });
   let boundPort = port;
 
-  const router = createReviewRouter({
-    env,
-    git,
-    swarm,
-    state,
+  const router = buildReviewRouter({
     agent,
     getPort: () => boundPort,
     uiToken,
-    launcherDir,
-    distDir,
-    dataDir,
   });
 
   const server = await createStandaloneServer({ router, uiToken, port });

@@ -101,10 +101,152 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
       Array.isArray(snapshot.comments) && snapshot.comments.length >= 3,
       'expected at least 3 comments',
     );
+    const proposedDiffFinding = snapshot.comments.find(
+      (c) => !c.parentId && c.triageStatus === 'proposed' && c.filePath === 'src/theme.ts',
+    );
+    assert.ok(proposedDiffFinding, 'expected a proposed diff finding on src/theme.ts');
+    assert.ok(
+      typeof proposedDiffFinding.quote === 'string' && proposedDiffFinding.quote.length > 0,
+      'expected proposed diff finding to have populated quote',
+    );
+    assert.ok(
+      Array.isArray(proposedDiffFinding.anchor?.before) ||
+        Array.isArray(proposedDiffFinding.anchor?.after),
+      'expected proposed diff finding to have anchor context',
+    );
+
+    const proposedOutsideDiffFinding = snapshot.comments.find(
+      (c) => !c.parentId && c.triageStatus === 'proposed' && c.filePath === 'src/billing-worker.ts',
+    );
+    assert.ok(
+      proposedOutsideDiffFinding,
+      'expected a proposed outside-diff finding on src/billing-worker.ts',
+    );
+    assert.ok(
+      typeof proposedOutsideDiffFinding.quote === 'string' &&
+        proposedOutsideDiffFinding.quote.length > 0,
+      'expected proposed outside-diff finding to have populated quote',
+    );
+    assert.ok(
+      Array.isArray(snapshot.contextFiles) &&
+        snapshot.contextFiles.some(
+          (cf) => cf.path === 'src/billing-worker.ts' && cf.exists === true && !cf.isBinary,
+        ),
+      'expected snapshot.contextFiles to include src/billing-worker.ts',
+    );
+
+    const agentResolvedComment = snapshot.comments.find(
+      (c) => !c.parentId && c.resolved === true && c.resolvedBy === 'agent',
+    );
+    assert.ok(agentResolvedComment, 'expected an Agent resolved top-level comment');
+    const agentReply = snapshot.comments.find(
+      (c) => c.parentId === agentResolvedComment.id && c.author === 'agent',
+    );
+    assert.ok(agentReply, 'expected an agent reply attached to the Agent resolved comment');
+
+    assert.ok(
+      summary.proposedCommentCount >= 2,
+      'expected launcher summary proposedCommentCount >= 2',
+    );
     assert.ok(
       Array.isArray(snapshot.rounds) && snapshot.rounds.length >= 1,
       'expected at least 1 review round',
     );
+    assert.ok(
+      Array.isArray(snapshot.turns) && snapshot.turns.length >= 4,
+      'expected at least 4 seeded turns',
+    );
+    assert.ok(
+      snapshot.turns.some((turn) => turn.hasImages === true),
+      'expected at least 1 turn with hasImages: true',
+    );
+    assert.ok(
+      snapshot.turns.some((turn) => turn.changedFileCount === 0),
+      'expected at least 1 no-edit turn with changedFileCount === 0',
+    );
+    assert.ok(
+      snapshot.turns.some((turn) => turn.roundId !== null),
+      'expected at least 1 turn linked to a review round (roundId !== null)',
+    );
+
+    const turnFilesRes = await fetch(`${baseUrl}/api/review/turn-files`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoRoot: preview.repoDir,
+        turnId: 'turn-2',
+        mode: 'turn',
+      }),
+    });
+    assert.equal(turnFilesRes.status, 200);
+    const turnFilesPayload = await turnFilesRes.json();
+    const emblemFile = turnFilesPayload.files?.find((f) => f.path === 'assets/boss-emblem.png');
+    assert.ok(emblemFile, 'expected turn-2 to include assets/boss-emblem.png');
+    assert.equal(emblemFile.status, 'M', 'expected assets/boss-emblem.png status to be M');
+
+    const oldBlobRes = await fetch(`${baseUrl}/api/review/file-blob`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoRoot: preview.repoDir,
+        filePath: 'assets/boss-emblem.png',
+        side: 'old',
+        turnId: 'turn-2',
+        turnMode: 'turn',
+      }),
+    });
+    assert.equal(oldBlobRes.status, 200);
+    assert.match(oldBlobRes.headers.get('content-type') || '', /image\/png/i);
+    const oldBytes = Buffer.from(await oldBlobRes.arrayBuffer());
+
+    const newBlobRes = await fetch(`${baseUrl}/api/review/file-blob`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoRoot: preview.repoDir,
+        filePath: 'assets/boss-emblem.png',
+        side: 'new',
+        turnId: 'turn-2',
+        turnMode: 'turn',
+      }),
+    });
+    assert.equal(newBlobRes.status, 200);
+    assert.match(newBlobRes.headers.get('content-type') || '', /image\/png/i);
+    const newBytes = Buffer.from(await newBlobRes.arrayBuffer());
+
+    assert.ok(oldBytes.length > 0 && newBytes.length > 0, 'expected non-empty PNG blobs');
+    assert.equal(
+      oldBytes.equals(newBytes),
+      false,
+      'expected distinct PNG bytes for side=old (v1) vs side=new (v2)',
+    );
+
+    const modelsRes = await fetch(`${baseUrl}/api/review/models`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(modelsRes.status, 200);
+    const modelsPayload = await modelsRes.json();
+    assert.equal(modelsPayload.source, 'cli');
+    assert.ok(Array.isArray(modelsPayload.models) && modelsPayload.models.length >= 1);
+    assert.ok(Array.isArray(modelsPayload.tiers) && modelsPayload.tiers.length === 3);
+
+    const newChatSendRes = await fetch(`${baseUrl}/api/review/rounds/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoRoot: preview.repoDir,
+        branch: summary.activeRepo.branch,
+        mode: 'quick-fix',
+        target: 'new',
+        model: 'pro',
+      }),
+    });
+    assert.equal(newChatSendRes.status, 200);
+    const newChatSendPayload = await newChatSendRes.json();
+    assert.equal(newChatSendPayload.dispatched, true);
+    assert.equal(newChatSendPayload.targetConversationId, '11111111-2222-4333-8444-555555555555');
   } finally {
     await preview.close();
   }

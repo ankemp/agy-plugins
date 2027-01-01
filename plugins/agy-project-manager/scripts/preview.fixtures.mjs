@@ -74,6 +74,18 @@ export const HOST_THEME_VARS = Object.freeze({
   }),
 });
 
+export function computeCruftCounts(cruft) {
+  const unreferencedWorktrees = cruft.unreferencedWorktrees.length;
+  const backupFiles = cruft.backupFiles.length;
+  const emptyDirs = cruft.emptyDirs.length;
+  return {
+    unreferencedWorktrees,
+    backupFiles,
+    emptyDirs,
+    total: unreferencedWorktrees + backupFiles + emptyDirs,
+  };
+}
+
 export function recomputeSummary(state) {
   let environmentCount = 0;
   let dirtyCount = 0;
@@ -110,15 +122,7 @@ export function recomputeSummary(state) {
       convs.archivedCount > 0 || project.environments.some((env) => env.state !== 'clean');
   }
 
-  const cruftCounts = {
-    unreferencedWorktrees: state.cruft.unreferencedWorktrees.length,
-    backupFiles: state.cruft.backupFiles.length,
-    emptyDirs: state.cruft.emptyDirs.length,
-    total:
-      state.cruft.unreferencedWorktrees.length +
-      state.cruft.backupFiles.length +
-      state.cruft.emptyDirs.length,
-  };
+  const cruftCounts = computeCruftCounts(state.cruft);
   state.cruft.counts = cruftCounts;
   state.cruft.detailsLoaded = true;
 

@@ -49,19 +49,15 @@ function parseDeclarations(blockBody) {
 }
 
 /**
- * Extract custom property blocks from a CSS stylesheet by selector context.
- * Supports `:root`, `:root[data-theme="dark"]`, and `@media (prefers-color-scheme: dark)`.
+ * Scan top-level braced CSS blocks (`prelude { content }`) in source order,
+ * stripping block comments first and tracking nested brace depth.
  *
  * @param {string} cssText
+ * @returns {Array<{ prelude: string, content: string }>}
  */
-export function parseCssTokenBlocks(cssText) {
+function scanTopLevelCssBlocks(cssText) {
   const css = stripCssComments(cssText);
-  const blocks = {
-    root: {},
-    darkAttr: {},
-    darkMedia: {},
-  };
-
+  const blocks = [];
   let i = 0;
   const len = css.length;
 
@@ -86,7 +82,26 @@ export function parseCssTokenBlocks(cssText) {
     const prelude = css.slice(i, braceIdx).trim();
     const { content, end } = readBracedBlock(braceIdx);
     i = end;
+    blocks.push({ prelude, content });
+  }
 
+  return blocks;
+}
+
+/**
+ * Extract custom property blocks from a CSS stylesheet by selector context.
+ * Supports `:root`, `:root[data-theme="dark"]`, and `@media (prefers-color-scheme: dark)`.
+ *
+ * @param {string} cssText
+ */
+export function parseCssTokenBlocks(cssText) {
+  const blocks = {
+    root: {},
+    darkAttr: {},
+    darkMedia: {},
+  };
+
+  for (const { prelude, content } of scanTopLevelCssBlocks(cssText)) {
     if (/^@media\b/i.test(prelude) && /prefers-color-scheme\s*:\s*dark/i.test(prelude)) {
       const innerBrace = content.indexOf('{');
       if (innerBrace !== -1) {
@@ -131,33 +146,9 @@ function parseStyleDeclarations(blockBody) {
  * @returns {Map<string, Record<string, string>>}
  */
 export function parseCssRules(cssText) {
-  const css = stripCssComments(cssText);
   const rules = new Map();
-  let i = 0;
-  const len = css.length;
 
-  function readBracedBlock(startIndex) {
-    let depth = 0;
-    let j = startIndex;
-    for (; j < len; j++) {
-      if (css[j] === '{') depth++;
-      else if (css[j] === '}') {
-        depth--;
-        if (depth === 0) {
-          return { content: css.slice(startIndex + 1, j), end: j + 1 };
-        }
-      }
-    }
-    return { content: css.slice(startIndex + 1), end: len };
-  }
-
-  while (i < len) {
-    const braceIdx = css.indexOf('{', i);
-    if (braceIdx === -1) break;
-    const prelude = css.slice(i, braceIdx).trim();
-    const { content, end } = readBracedBlock(braceIdx);
-    i = end;
-
+  for (const { prelude, content } of scanTopLevelCssBlocks(cssText)) {
     if (!prelude || prelude.startsWith('@')) continue;
 
     const decls = parseStyleDeclarations(content);
@@ -450,26 +441,46 @@ export function evaluatePairs({ surface, theme, sourceFile, vars, baseBgToken, p
 }
 
 /**
- * Extract multi-layer component contrast pairs from a sidecar plugin stylesheet.
+ * Extract multi-layer component contrast pairs from a plugin stylesheet.
+ * Supports same-file selectors, cross-file `{ file, selector }` parent references,
+ * and `{ token }` references in `bgSelectors`.
  * @param {string} sourceFile
  * @param {Array<{
  *   label: string,
  *   fgSelector: string,
- *   bgSelectors: Array<string | { token: string }>,
+ *   bgSelectors: Array<string | { token: string } | { file: string, selector: string }>,
  *   minRatio: number,
  * }>} specs
  */
 function extractSidecarComponentPairs(sourceFile, specs) {
-  const cssText = fs.readFileSync(path.join(REPO_ROOT, sourceFile), 'utf8');
-  const rules = parseCssRules(cssText);
+  const rulesByFile = new Map();
+  const getRules = (relFile) => {
+    let parsed = rulesByFile.get(relFile);
+    if (!parsed) {
+      const cssText = fs.readFileSync(path.join(REPO_ROOT, relFile), 'utf8');
+      parsed = parseCssRules(cssText);
+      rulesByFile.set(relFile, parsed);
+    }
+    return parsed;
+  };
+  const rules = getRules(sourceFile);
 
   return specs.map(({ label, fgSelector, bgSelectors, minRatio }) => {
     const fg = requireRuleProp(rules, fgSelector, ['color'], sourceFile);
-    const bgStack = bgSelectors.map((entry) =>
-      typeof entry === 'string'
-        ? requireRuleProp(rules, entry, ['background', 'background-color'], sourceFile)
-        : entry.token,
-    );
+    const bgStack = bgSelectors.map((entry) => {
+      if (typeof entry === 'string') {
+        return requireRuleProp(rules, entry, ['background', 'background-color'], sourceFile);
+      }
+      if ('selector' in entry && entry.file) {
+        return requireRuleProp(
+          getRules(entry.file),
+          entry.selector,
+          ['background', 'background-color'],
+          entry.file,
+        );
+      }
+      return entry.token;
+    });
     return {
       fg,
       bgStack,
@@ -565,6 +576,36 @@ async function auditSidecarSurface() {
       label: '.link-anchor:hover (over .link-pill)',
       fgSelector: '.link-anchor:hover',
       bgSelectors: [{ token: '--ui-bg' }, '.link-pill'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.link-remove-btn:hover (over .link-pill:hover)',
+      fgSelector: '.link-remove-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.link-pill:hover', '.link-remove-btn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.todo-delete-btn:hover (over .todo-item:hover)',
+      fgSelector: '.todo-delete-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.todo-item:hover', '.todo-delete-btn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.file-delete-btn:hover (over .file-row:hover)',
+      fgSelector: '.file-delete-btn:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.file-row:hover', '.file-delete-btn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.file-name:hover (over .file-row:hover)',
+      fgSelector: '.file-name:hover',
+      bgSelectors: [{ token: '--ui-bg' }, '.file-row:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.file-name:hover (over --ui-bg)',
+      fgSelector: '.file-name:hover',
+      bgSelectors: [{ token: '--ui-bg' }],
       minRatio: TEXT_AA,
     },
     {
@@ -706,12 +747,70 @@ async function auditSidecarSurface() {
   return results;
 }
 
+/**
+ * Parse a CSS `opacity` value (unitless number or percentage) into [0, 1].
+ * Returns `null` if the value cannot be parsed as a static number.
+ * @param {string} rawOpacity
+ * @returns {number | null}
+ */
+function parseOpacityValue(rawOpacity) {
+  const trimmed = rawOpacity.trim();
+  if (trimmed.endsWith('%')) {
+    const pct = Number(trimmed.slice(0, -1).trim());
+    return Number.isFinite(pct) ? pct / 100 : null;
+  }
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * Verify that state container selectors in a stylesheet do not declare `opacity < 1`,
+ * which dims child text, badges, and interactive controls below WCAG 2.1 AA.
+ * @param {string} sourceFile
+ * @param {string[]} containerClasses
+ */
+function assertNoContainerOpacity(sourceFile, containerClasses) {
+  const cssText = fs.readFileSync(path.join(REPO_ROOT, sourceFile), 'utf8');
+  const rules = parseCssRules(cssText);
+
+  for (const [selector, decls] of rules.entries()) {
+    if (decls.opacity === undefined) continue;
+    const subject = selector.split(/[\s>+~]+/).at(-1) ?? '';
+    const matchedClass = containerClasses.find((cls) => {
+      const escaped = cls.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`${escaped}(?=$|[^a-zA-Z0-9_-])`).test(subject);
+    });
+    if (!matchedClass) continue;
+
+    const parsed = parseOpacityValue(decls.opacity);
+    if (parsed === null || parsed < 1) {
+      throw new Error(
+        `State container "${selector}" in ${sourceFile} must not set opacity below 1 (found "opacity: ${decls.opacity}")`,
+      );
+    }
+  }
+}
+
 function auditReviewBoardSurface() {
   const tokensRel = 'plugins/agy-review-board/ui/src/styles/tokens.css';
+  const topBarStylesRel = 'plugins/agy-review-board/ui/src/components/TopBar.module.css';
+  const imageDiffStylesRel =
+    'plugins/agy-review-board/ui/src/components/ImageDiffViewer.module.css';
+  const commentPrimitivesStylesRel =
+    'plugins/agy-review-board/ui/src/components/commentPrimitives.module.css';
+  const diffWorkspaceStylesRel =
+    'plugins/agy-review-board/ui/src/components/DiffWorkspace.module.css';
+  const scopeSidebarStylesRel =
+    'plugins/agy-review-board/ui/src/components/ScopeSidebar.module.css';
+  const statusBadgeStylesRel = 'plugins/agy-review-board/ui/src/components/statusBadge.module.css';
   const tokensCss = fs.readFileSync(path.join(REPO_ROOT, tokensRel), 'utf8');
   const blocks = parseCssTokenBlocks(tokensCss);
 
+  assertNoContainerOpacity(commentPrimitivesStylesRel, ['.commentResolved', '.commentDismissed']);
+  assertNoContainerOpacity(scopeSidebarStylesRel, ['.fileRowViewed']);
+
   const surfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt', '--ui-surface-elevated'];
+  const softBadgeSurfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt'];
   const textTokens = ['--ui-fg', '--ui-fg-2', '--ui-fg-muted', '--ui-fg-faint'];
   const accentTokens = [
     '--ui-primary',
@@ -734,31 +833,463 @@ function auditReviewBoardSurface() {
   pairs.push({ fg: '--ui-fg', bg: '--ui-hover', minRatio: TEXT_AA });
   pairs.push({ fg: '--ui-fg', bg: '--ui-press', minRatio: TEXT_AA });
   pairs.push({ fg: '--ui-fg', bg: '--ui-fill', minRatio: TEXT_AA });
+  // Focus ring (rgba compositing) over all surfaces
+  for (const bg of surfaces) {
+    pairs.push({ fg: '--ui-ring', bg, minRatio: ACCENT_AA });
+  }
   // Status & semantic accents over primary surfaces and soft tinted badges
   for (const accent of accentTokens) {
     pairs.push({ fg: accent, bg: '--ui-bg', minRatio: ACCENT_AA });
     pairs.push({ fg: accent, bg: '--ui-surface', minRatio: ACCENT_AA });
-    pairs.push({ fg: accent, bg: `${accent}-soft`, minRatio: ACCENT_AA });
+    for (const surface of softBadgeSurfaces) {
+      pairs.push({
+        fg: accent,
+        bgStack: [surface, `${accent}-soft`],
+        minRatio: TEXT_AA,
+      });
+    }
   }
 
-  return [
-    ...evaluatePairs({
-      surface: 'review-board',
-      theme: 'light',
-      sourceFile: tokensRel,
-      vars: { ...blocks.root },
-      baseBgToken: '--ui-bg',
-      pairs,
-    }),
-    ...evaluatePairs({
-      surface: 'review-board',
-      theme: 'dark',
-      sourceFile: tokensRel,
-      vars: { ...blocks.root, ...blocks.darkAttr },
-      baseBgToken: '--ui-bg',
-      pairs,
-    }),
+  const topBarComponentPairs = extractSidecarComponentPairs(topBarStylesRel, [
+    {
+      label: '.countBadge (over --ui-primary)',
+      fgSelector: '.countBadge',
+      bgSelectors: [{ token: '--ui-primary' }, '.countBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.countBadge (over --ui-primary-hover)',
+      fgSelector: '.countBadge',
+      bgSelectors: [{ token: '--ui-primary-hover' }, '.countBadge'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const imageDiffComponentPairs = extractSidecarComponentPairs(imageDiffStylesRel, [
+    {
+      label: '.paneMeta (over .paneHeaderBefore)',
+      fgSelector: '.paneMeta',
+      bgSelectors: ['.pane', '.paneHeaderBefore'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.paneMeta (over .paneHeaderAfter)',
+      fgSelector: '.paneMeta',
+      bgSelectors: ['.pane', '.paneHeaderAfter'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const commentPrimitivesComponentPairs = extractSidecarComponentPairs(commentPrimitivesStylesRel, [
+    {
+      label: '.proposedBadge (over .commentProposed)',
+      fgSelector: '.proposedBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.proposedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.agentResolvedBadge (over .commentProposed)',
+      fgSelector: '.agentResolvedBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.agentResolvedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.categoryBadge (over .commentProposed)',
+      fgSelector: '.categoryBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.categoryBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.severityCritical (over .commentProposed)',
+      fgSelector: '.severityCritical',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.severityCritical'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.severityWarning (over .commentProposed)',
+      fgSelector: '.severityWarning',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.severityWarning'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.severitySuggestion (over .commentProposed)',
+      fgSelector: '.severitySuggestion',
+      bgSelectors: [{ token: '--ui-surface' }, '.commentProposed', '.severitySuggestion'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.actionBtnDanger:hover (over .commentProposed)',
+      fgSelector: '.actionBtnDanger:hover:not(:disabled)',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        '.commentProposed',
+        '.actionBtnDanger:hover:not(:disabled)',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .commentBody (over .commentResolved)',
+      fgSelector: '.commentResolved .commentBody',
+      bgSelectors: ['.commentResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .replyBody (over .replyItem)',
+      fgSelector: '.commentResolved .replyBody',
+      bgSelectors: ['.commentResolved', '.replyItem'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .commentMetaLeft (over .commentResolved)',
+      fgSelector: '.commentMetaLeft',
+      bgSelectors: ['.commentResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .actionBtn (over .commentResolved)',
+      fgSelector: '.actionBtn',
+      bgSelectors: ['.commentResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .actionBtnDanger (over .commentResolved)',
+      fgSelector: '.actionBtnDanger',
+      bgSelectors: ['.commentResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .sourceBadge (over .commentResolved)',
+      fgSelector: '.sourceBadge',
+      bgSelectors: ['.commentResolved', '.sourceBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .categoryBadge (over .commentResolved)',
+      fgSelector: '.categoryBadge',
+      bgSelectors: ['.commentResolved', '.categoryBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .agentResolvedBadge (over .commentResolved)',
+      fgSelector: '.agentResolvedBadge',
+      bgSelectors: ['.commentResolved', '.agentResolvedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .severityCritical (over .commentResolved)',
+      fgSelector: '.severityCritical',
+      bgSelectors: ['.commentResolved', '.severityCritical'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .severityWarning (over .commentResolved)',
+      fgSelector: '.severityWarning',
+      bgSelectors: ['.commentResolved', '.severityWarning'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .severitySuggestion (over .commentResolved)',
+      fgSelector: '.severitySuggestion',
+      bgSelectors: ['.commentResolved', '.severitySuggestion'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentResolved .severityNote (over .commentResolved)',
+      fgSelector: '.severityNote',
+      bgSelectors: ['.commentResolved', '.severityNote'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .commentBody (over .commentDismissed)',
+      fgSelector: '.commentDismissed .commentBody',
+      bgSelectors: ['.commentDismissed'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .dismissedBadge (over .commentDismissed)',
+      fgSelector: '.dismissedBadge',
+      bgSelectors: ['.commentDismissed', '.dismissedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .commentMetaLeft (over .commentDismissed)',
+      fgSelector: '.commentMetaLeft',
+      bgSelectors: ['.commentDismissed'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .actionBtn (over .commentDismissed)',
+      fgSelector: '.actionBtn',
+      bgSelectors: ['.commentDismissed'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentDismissed .actionBtnDanger (over .commentDismissed)',
+      fgSelector: '.actionBtnDanger',
+      bgSelectors: ['.commentDismissed'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const diffWorkspaceComponentPairs = extractSidecarComponentPairs(diffWorkspaceStylesRel, [
+    {
+      label: '.pillWarning (over .orphanedSectionHeader)',
+      fgSelector: '.pillWarning',
+      bgSelectors: ['.orphanedSection', '.orphanedSectionHeader', '.pillWarning'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pillWarning (over .commentProposed)',
+      fgSelector: '.pillWarning',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: commentPrimitivesStylesRel, selector: '.commentProposed' },
+        '.pillWarning',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pillPurple (over .commentProposed)',
+      fgSelector: '.pillPurple',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: commentPrimitivesStylesRel, selector: '.commentProposed' },
+        '.pillPurple',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pillSuccess (over .commentProposed)',
+      fgSelector: '.pillSuccess',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: commentPrimitivesStylesRel, selector: '.commentProposed' },
+        '.pillSuccess',
+      ],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const scopeSidebarComponentPairs = extractSidecarComponentPairs(scopeSidebarStylesRel, [
+    {
+      label: '.pillLive (over .scopeCardActive)',
+      fgSelector: '.pillLive',
+      bgSelectors: [{ token: '--ui-surface' }, '.scopeCardActive', '.pillLive'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.pillPurple (over .scopeCardActive)',
+      fgSelector: '.pillPurple',
+      bgSelectors: [{ token: '--ui-surface' }, '.scopeCardActive', '.pillPurple'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentBadge (over .fileRowSelected)',
+      fgSelector: '.commentBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.fileRowSelected', '.commentBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.commentBadgeResolved (over .fileRowSelected)',
+      fgSelector: '.commentBadgeResolved',
+      bgSelectors: [{ token: '--ui-surface' }, '.fileRowSelected', '.commentBadgeResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.proposedBadge (over .fileRowSelected)',
+      fgSelector: '.proposedBadge',
+      bgSelectors: [{ token: '--ui-surface' }, '.fileRowSelected', '.proposedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.worktreeTag (over .fileRowSelected)',
+      fgSelector: '.worktreeTag',
+      bgSelectors: [{ token: '--ui-surface' }, '.fileRowSelected', '.worktreeTag'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .fileName (over .sidebar)',
+      fgSelector: '.fileRowViewed .fileName',
+      bgSelectors: ['.sidebar'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .fileName (over .sidebar -> .fileRowSelected)',
+      fgSelector: '.fileRowViewed .fileName',
+      bgSelectors: ['.sidebar', '.fileRowSelected'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .addCount (over .sidebar)',
+      fgSelector: '.addCount',
+      bgSelectors: ['.sidebar'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .addCount (over .sidebar -> .fileRowSelected)',
+      fgSelector: '.addCount',
+      bgSelectors: ['.sidebar', '.fileRowSelected'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .delCount (over .sidebar)',
+      fgSelector: '.delCount',
+      bgSelectors: ['.sidebar'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .delCount (over .sidebar -> .fileRowSelected)',
+      fgSelector: '.delCount',
+      bgSelectors: ['.sidebar', '.fileRowSelected'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .commentBadge (over .sidebar)',
+      fgSelector: '.commentBadge',
+      bgSelectors: ['.sidebar', '.commentBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .commentBadgeResolved (over .sidebar)',
+      fgSelector: '.commentBadgeResolved',
+      bgSelectors: ['.sidebar', '.commentBadgeResolved'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .proposedBadge (over .sidebar)',
+      fgSelector: '.proposedBadge',
+      bgSelectors: ['.sidebar', '.proposedBadge'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fileRowViewed .worktreeTag (over .sidebar)',
+      fgSelector: '.worktreeTag',
+      bgSelectors: ['.sidebar', '.worktreeTag'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const statusBadgeComponentPairs = extractSidecarComponentPairs(statusBadgeStylesRel, [
+    {
+      label: '.statusA (over .fileRowSelected)',
+      fgSelector: '.statusA',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusA',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.statusM (over .fileRowSelected)',
+      fgSelector: '.statusM',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusM',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.statusD (over .fileRowSelected)',
+      fgSelector: '.statusD',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusD',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.statusR/.statusC (over .fileRowSelected)',
+      fgSelector: '.statusR',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusR',
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.statusU (over .fileRowSelected)',
+      fgSelector: '.statusU',
+      bgSelectors: [
+        { token: '--ui-surface' },
+        { file: scopeSidebarStylesRel, selector: '.fileRowSelected' },
+        '.statusU',
+      ],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const themeContexts = [
+    { theme: 'light', vars: { ...blocks.root } },
+    { theme: 'dark', vars: { ...blocks.root, ...blocks.darkAttr } },
   ];
+
+  const results = [];
+  for (const { theme, vars } of themeContexts) {
+    results.push(
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: tokensRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: topBarStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: topBarComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: imageDiffStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: imageDiffComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: commentPrimitivesStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: commentPrimitivesComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: diffWorkspaceStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: diffWorkspaceComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: scopeSidebarStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: scopeSidebarComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: statusBadgeStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: statusBadgeComponentPairs,
+      }),
+    );
+  }
+
+  return results;
 }
 
 async function auditProjectManagerSurface() {

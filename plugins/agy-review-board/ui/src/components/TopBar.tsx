@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, type ReactNode } from 'react';
 import type {
   BaseRefInfo,
   DiffTheme,
@@ -6,9 +6,7 @@ import type {
   PivotMode,
   RepoInfo,
   ReviewRound,
-  RoundPoint,
 } from '../api/types';
-import { formatRoundStatus } from '../lib/format';
 import { useRovingTablist } from '../lib/useRovingTablist';
 import { BaseRefCombobox } from './BaseRefCombobox';
 import controls from './controls.module.css';
@@ -22,16 +20,13 @@ export interface TopBarProps {
   baseRefInfo: BaseRefInfo | null;
   onChangeBaseRef: (baseRef: string | null) => void | Promise<void>;
   pivot: PivotMode;
+  availablePivots: PivotMode[];
   onChangePivot: (pivot: PivotMode) => void;
   viewStyle: DiffViewStyle;
   onChangeViewStyle: (viewStyle: DiffViewStyle) => void;
   theme: DiffTheme;
   onToggleTheme: () => void;
-  rounds: ReviewRound[];
-  compareRoundId: string | null;
-  compareRoundPoint: RoundPoint;
-  onSelectCompareRound: (roundId: string | null) => void;
-  onChangeCompareRoundPoint: (point: RoundPoint) => void;
+  settingsSlot?: ReactNode;
   openRound: ReviewRound | null;
   unresolvedCount: number;
   planOpen?: boolean;
@@ -41,14 +36,12 @@ export interface TopBarProps {
   liveStatus: 'live' | 'syncing' | 'stale' | 'error';
 }
 
-const PIVOT_OPTIONS: Array<{ id: PivotMode; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'wave', label: 'Wave' },
-  { id: 'worker', label: 'Worker' },
-  { id: 'provenance', label: 'Provenance' },
-  { id: 'round', label: 'Round' },
-];
-const PIVOT_IDS: readonly PivotMode[] = PIVOT_OPTIONS.map((opt) => opt.id);
+const PIVOT_LABELS: Record<PivotMode, string> = {
+  all: 'All',
+  turns: 'Turns',
+  wave: 'Wave',
+  worker: 'Worker',
+};
 
 const LIVE_LABELS: Record<TopBarProps['liveStatus'], string> = {
   live: 'Live sync active',
@@ -65,16 +58,13 @@ export const TopBar = memo(function TopBar({
   baseRefInfo,
   onChangeBaseRef,
   pivot,
+  availablePivots,
   onChangePivot,
   viewStyle,
   onChangeViewStyle,
   theme,
   onToggleTheme,
-  rounds,
-  compareRoundId,
-  compareRoundPoint,
-  onSelectCompareRound,
-  onChangeCompareRoundPoint,
+  settingsSlot,
   openRound,
   unresolvedCount,
   planOpen = false,
@@ -84,13 +74,11 @@ export const TopBar = memo(function TopBar({
   liveStatus,
 }: TopBarProps) {
   const { getTabProps } = useRovingTablist({
-    ids: PIVOT_IDS,
+    ids: availablePivots,
     activeId: pivot,
     onSelect: onChangePivot,
   });
   const activeRepo = repos.find((r) => r.repoRoot === activeRepoRoot) ?? repos[0] ?? null;
-  const hasCompletedRounds = rounds.some((r) => r.status === 'completed');
-  const showCloseOrReclassify = Boolean(openRound || hasCompletedRounds);
 
   const liveDotClass = [
     styles.liveDot,
@@ -102,8 +90,6 @@ export const TopBar = memo(function TopBar({
           ? styles.liveDotStale
           : styles.liveDotError,
   ].join(' ');
-
-  const selectedRound = rounds.find((r) => r.roundId === compareRoundId) ?? null;
 
   return (
     <header className={styles.topBar}>
@@ -156,68 +142,23 @@ export const TopBar = memo(function TopBar({
 
       <div className={styles.group}>
         <div className={styles.pivotTabs} role="tablist" aria-label="Review scope pivot">
-          {PIVOT_OPTIONS.map((opt) => {
-            const active = pivot === opt.id;
+          {availablePivots.map((id) => {
+            const active = pivot === id;
             return (
               <button
-                key={opt.id}
+                key={id}
                 type="button"
                 role="tab"
                 aria-selected={active}
                 className={`${styles.pivotTab} ${active ? styles.pivotTabActive : ''}`}
-                onClick={() => onChangePivot(opt.id)}
-                {...getTabProps(opt.id)}
+                onClick={() => onChangePivot(id)}
+                {...getTabProps(id)}
               >
-                {opt.label}
+                {PIVOT_LABELS[id]}
               </button>
             );
           })}
         </div>
-
-        {pivot === 'round' && rounds.length > 0 ? (
-          <div className={styles.roundControls}>
-            <select
-              className={styles.select}
-              aria-label="Compare against round"
-              value={compareRoundId ?? ''}
-              onChange={(e) => onSelectCompareRound(e.target.value || null)}
-            >
-              <option value="">Select round…</option>
-              {rounds.map((r) => (
-                <option key={r.roundId} value={r.roundId}>
-                  {r.roundId} ({formatRoundStatus(r.status)})
-                </option>
-              ))}
-            </select>
-            {selectedRound ? (
-              // biome-ignore lint/a11y/useSemanticElements: segmented control group styled with flexbox div
-              <div className={controls.segmented} role="group" aria-label="Round comparison point">
-                <button
-                  type="button"
-                  className={`${controls.segmentBtn} ${
-                    compareRoundPoint === 'post' ? controls.segmentBtnActive : ''
-                  }`}
-                  aria-pressed={compareRoundPoint === 'post'}
-                  disabled={!selectedRound.postReviewSha}
-                  onClick={() => onChangeCompareRoundPoint('post')}
-                >
-                  post
-                </button>
-                <button
-                  type="button"
-                  className={`${controls.segmentBtn} ${
-                    compareRoundPoint === 'pre' ? controls.segmentBtnActive : ''
-                  }`}
-                  aria-pressed={compareRoundPoint === 'pre'}
-                  disabled={!selectedRound.preReviewSha}
-                  onClick={() => onChangeCompareRoundPoint('pre')}
-                >
-                  pre
-                </button>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
       </div>
 
       <div className={styles.group}>
@@ -255,6 +196,8 @@ export const TopBar = memo(function TopBar({
           {theme === 'dark' ? '☀' : '☾'}
         </button>
 
+        {settingsSlot}
+
         <button
           type="button"
           className={`${controls.btn} ${controls.btnMd}`}
@@ -264,19 +207,17 @@ export const TopBar = memo(function TopBar({
           Plan
         </button>
 
-        {showCloseOrReclassify ? (
+        {openRound ? (
           <button
             type="button"
-            className={`${controls.btn} ${controls.btnMd} ${openRound ? controls.btnWarning : ''}`}
+            className={`${controls.btn} ${controls.btnMd} ${controls.btnWarning}`}
             onClick={onOpenCloseRound}
           >
-            {openRound ? <span className={styles.openDot} aria-hidden="true" /> : null}
+            <span className={styles.openDot} aria-hidden="true" />
             <span>
-              {openRound
-                ? openRound.status === 'awaiting_reply'
-                  ? 'Close Round (Awaiting Reply)'
-                  : 'Close Round'
-                : 'Reclassify Round'}
+              {openRound.status === 'awaiting_reply'
+                ? 'Close Round (Awaiting Reply)'
+                : 'Close Round'}
             </span>
           </button>
         ) : null}
