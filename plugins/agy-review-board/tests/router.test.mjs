@@ -1297,6 +1297,82 @@ describe('review router and standalone server', () => {
     }
   });
 
+  test('5d. POST /api/review/base-ref preserves custom Error signal.reason and falls back on non-Error reasons', async () => {
+    const testBranch = 'feat/abort-reason-test';
+    await state.saveBaseRefOverride(realRepoDir, testBranch, 'HEAD~1');
+
+    let ctrlMidCall = null;
+    let midCallReason = null;
+
+    const stubGit = {
+      ...git,
+      async resolveCommitOrNull() {
+        if (ctrlMidCall) {
+          ctrlMidCall.abort(midCallReason);
+        }
+        return null;
+      },
+    };
+
+    const router = createReviewRouter({
+      env,
+      git: stubGit,
+      swarm: createSwarmWatcher({ appDataDir }),
+      state,
+      agent: { sendMessage: async () => ({}) },
+      getPort: () => port,
+      uiToken: UI_TOKEN,
+      dataDir,
+    });
+
+    try {
+      const ctxHandler = router.postRoutes.get('/api/context');
+      assert.ok(ctxHandler, 'expected /api/context handler');
+      const ctxRes = await ctxHandler({
+        conversationId: CONV_ID,
+        workspaceUris: [`file://${realRepoDir}`],
+      });
+      assert.equal(ctxRes.status, 200);
+
+      const handler = router.postRoutes.get('/api/review/base-ref');
+      assert.ok(handler, 'expected /api/review/base-ref handler');
+
+      // Pre-aborted with custom Error reason
+      const preAbortedCustom = new AbortController();
+      preAbortedCustom.abort(new Error('custom pre-abort reason'));
+      const resPreCustom = await handler(
+        { repoRoot: realRepoDir, branch: testBranch, baseRef: 'main' },
+        { signal: preAbortedCustom.signal },
+      );
+      assert.equal(resPreCustom.status, 500);
+      assert.equal(JSON.parse(resPreCustom.body).error, 'custom pre-abort reason');
+
+      // Mid-call abort with custom Error reason
+      ctrlMidCall = new AbortController();
+      midCallReason = new Error('custom mid-call abort reason');
+      const resMidCustom = await handler(
+        { repoRoot: realRepoDir, branch: testBranch, baseRef: 'main' },
+        { signal: ctrlMidCall.signal },
+      );
+      assert.equal(resMidCustom.status, 500);
+      assert.equal(JSON.parse(resMidCustom.body).error, 'custom mid-call abort reason');
+
+      // Non-Error abort reason falls back to default AbortError message
+      const preAbortedNonError = new AbortController();
+      preAbortedNonError.abort('non-error reason');
+      const resNonError = await handler(
+        { repoRoot: realRepoDir, branch: testBranch, baseRef: 'main' },
+        { signal: preAbortedNonError.signal },
+      );
+      assert.equal(resNonError.status, 500);
+      assert.equal(JSON.parse(resNonError.body).error, 'The operation was aborted');
+
+      assert.equal(state.loadBranchState(realRepoDir, testBranch).baseRefOverride, 'HEAD~1');
+    } finally {
+      router.close();
+    }
+  });
+
   test('6. POST /api/review/file-diff forwards oldPath for renames, rejects unsafe oldPath and non-share worktrees', async () => {
     const wtRepo = makeTempDir('agy-router-wt-repo-');
     const wtOutside = makeTempDir('agy-router-wt-outside-');

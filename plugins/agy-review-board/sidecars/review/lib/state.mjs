@@ -12,7 +12,7 @@ import {
 } from '../shared/comment-rules.mjs';
 import { compareStrings, renderRoundMarkdown } from '../shared/round-markdown.mjs';
 import { computeFindingFingerprint } from './anchor-extract.mjs';
-import { normalizeRepoKey } from './env.mjs';
+import { fileStatKey, normalizeRepoKey } from './env.mjs';
 import { lruSet } from './lru.mjs';
 
 export { renderRoundMarkdown };
@@ -23,18 +23,6 @@ const TRIAGE_ACTIONS = new Set(['approve', 'dismiss', 'reopen_proposed']);
 const BULK_TRIAGE_ACTIONS = new Set(['approve', 'dismiss']);
 const MAX_STATE_CACHE = 64;
 const OPEN_ROUND_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
-
-function fileStatKey(filePath) {
-  try {
-    const stat = fs.statSync(filePath, { bigint: true });
-    return stat.isFile() ? `${stat.mtimeNs}:${stat.size}:${stat.ino}` : null;
-  } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      return 'missing';
-    }
-    return null;
-  }
-}
 
 function dirStatKey(dirPath) {
   try {

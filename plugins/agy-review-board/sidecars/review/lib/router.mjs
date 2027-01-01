@@ -11,6 +11,7 @@ import {
   isTopLevelComment,
 } from '../shared/comment-rules.mjs';
 import { MAX_CONTEXT_FILE_BYTES, hasBinaryBytes } from './anchor-extract.mjs';
+import { makeAbortError } from './env.mjs';
 import { lruGet, lruSet } from './lru.mjs';
 import {
   DEFAULT_MODEL_TIERS,
@@ -473,13 +474,6 @@ const MAX_WORKTREE_CACHE_ENTRIES = 32;
 const MAX_WORKTREE_CHANGES_CACHE_ENTRIES = 64;
 const MAX_PROVENANCE_CACHE_ENTRIES = 64;
 
-function createAbortError() {
-  const err = new Error('The operation was aborted');
-  err.name = 'AbortError';
-  err.code = 'ABORT_ERR';
-  return err;
-}
-
 async function mapWithConcurrency(items, limit, fn) {
   if (items.length === 0) return [];
   const results = new Array(items.length);
@@ -499,7 +493,7 @@ async function mapWithConcurrency(items, limit, fn) {
 
 function coalesceInFlight(map, key, fn, callerSignal) {
   if (callerSignal?.aborted) {
-    return Promise.reject(createAbortError());
+    return Promise.reject(makeAbortError(callerSignal));
   }
 
   let entry = map.get(key);
@@ -542,7 +536,7 @@ function coalesceInFlight(map, key, fn, callerSignal) {
         }
         entry.sharedController.abort();
       }
-      reject(createAbortError());
+      reject(makeAbortError(callerSignal));
     };
 
     callerSignal.addEventListener('abort', onAbort, { once: true });
@@ -1265,7 +1259,7 @@ export function createReviewRouter({
 
     return mapWithConcurrency(paths, MAX_CONTEXT_FILE_PROBE_CONCURRENCY, async (filePath) => {
       if (signal?.aborted) {
-        throw createAbortError();
+        throw makeAbortError(signal);
       }
       if (filePath.includes('\0') || path.isAbsolute(filePath)) {
         return { path: filePath, exists: false, isBinary: false, sizeBytes: 0 };
@@ -2536,7 +2530,7 @@ export function createReviewRouter({
   registerPost('/api/review/base-ref', async (data, reqCtx = {}) => {
     const realRepoRoot = assertRegisteredRepo(data.repoRoot);
     const branch = requireNonEmptyString(data.branch, 'branch');
-    if (reqCtx.signal?.aborted) throw createAbortError();
+    if (reqCtx.signal?.aborted) throw makeAbortError(reqCtx.signal);
     let baseRef = null;
     if (data.baseRef !== null && data.baseRef !== undefined && data.baseRef !== '') {
       if (typeof data.baseRef !== 'string') {
@@ -2548,7 +2542,7 @@ export function createReviewRouter({
         const resolved = await git.resolveCommitOrNull(realRepoRoot, baseRef, {
           signal: reqCtx.signal,
         });
-        if (reqCtx.signal?.aborted) throw createAbortError();
+        if (reqCtx.signal?.aborted) throw makeAbortError(reqCtx.signal);
         if (!resolved) {
           throw new HttpError(400, `Unknown git ref or commit: ${baseRef}`);
         }

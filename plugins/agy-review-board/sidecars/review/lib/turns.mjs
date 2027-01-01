@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,9 +7,10 @@ import {
   sha256Prefix,
   tryRealpath,
   withFileLock,
+  writeBufferAtomicAsync,
   writeJsonAtomic,
 } from '@agy/plugin-utils';
-import { normalizeRepoKey } from './env.mjs';
+import { fileStatKey, makeAbortError, normalizeRepoKey } from './env.mjs';
 import { readFileHandleBounded, withNoFollowRegularFile } from './fs-safe.mjs';
 import { lruGet, lruSet } from './lru.mjs';
 
@@ -42,16 +43,6 @@ const GIT_READONLY_ENV = {
   ...process.env,
   GIT_OPTIONAL_LOCKS: '0',
 };
-
-function makeAbortError(signal) {
-  if (signal?.reason instanceof Error) {
-    return signal.reason;
-  }
-  const err = new Error('The operation was aborted');
-  err.name = 'AbortError';
-  err.code = 'ABORT_ERR';
-  return err;
-}
 
 async function mapWithConcurrency(items, limit, fn) {
   if (items.length === 0) return [];
@@ -101,18 +92,6 @@ function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS, signal } = {}) 
   });
 }
 
-function fileStatKey(filePath) {
-  try {
-    const stat = fs.statSync(filePath, { bigint: true });
-    return stat.isFile() ? `${stat.mtimeNs}:${stat.size}:${stat.ino}` : null;
-  } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      return 'missing';
-    }
-    return null;
-  }
-}
-
 async function readFileNoFollowAsync(absPath, maxBytes) {
   const result = await withNoFollowRegularFile(
     absPath,
@@ -133,19 +112,6 @@ async function readFileNoFollowAsync(absPath, maxBytes) {
     return { kind: 'oversized', size: Number(result.byteLength) };
   }
   return result;
-}
-
-async function writeBufferAtomicAsync(filePath, buffer) {
-  const dir = path.dirname(filePath);
-  await fs.promises.mkdir(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    await fs.promises.writeFile(tmpPath, buffer);
-    await fs.promises.rename(tmpPath, filePath);
-  } catch (err) {
-    await fs.promises.unlink(tmpPath).catch(() => {});
-    throw err;
-  }
 }
 
 export function overlayIdentity(entry) {
