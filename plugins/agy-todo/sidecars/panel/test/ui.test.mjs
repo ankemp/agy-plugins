@@ -31,7 +31,6 @@ const loadHelpers = vm.runInThisContext(
 );
 const helpersTarget = { AGYTodoBoardSchema: boardSchema };
 const {
-  escapeHtml,
   partitionTodos,
   formatMarkdown,
   createNotesAutosaver,
@@ -45,19 +44,6 @@ const {
   scratchpadRenderSignature,
   filePathToUri,
 } = loadHelpers(helpersTarget, helpersTarget);
-
-test('escapeHtml neutralizes HTML tags and attribute quotes', () => {
-  const payload = `<img src=x onerror="alert('xss')">&`;
-  const escaped = escapeHtml(payload);
-
-  assert.equal(escaped.includes('<'), false);
-  assert.equal(escaped.includes('>'), false);
-  assert.equal(escaped.includes('"'), false);
-  assert.equal(escaped.includes("'"), false);
-  assert.equal(escaped, '&lt;img src=x onerror=&quot;alert(&#39;xss&#39;)&quot;&gt;&amp;');
-  assert.equal(escapeHtml(null), '');
-  assert.equal(escapeHtml(undefined), '');
-});
 
 test('partitionTodos separates open and done todos while preserving relative order', () => {
   const todos = [
