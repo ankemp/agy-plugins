@@ -26,6 +26,33 @@ const ACTION_CONFIG: ReadonlyArray<{ key: ActionKey; label: string }> = [
   { key: 'plan', label: 'Plan Follow-up (/plan)' },
 ];
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'area[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'iframe',
+  'object',
+  'embed',
+  '[contenteditable]:not([contenteditable="false"])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function getFirstFocusableElement(container: HTMLElement): HTMLElement | null {
+  for (const el of container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)) {
+    if (el.hidden || el.closest('[hidden]')) continue;
+    if (el.getAttribute('aria-hidden') === 'true') continue;
+    if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) continue;
+    if (el.tabIndex < 0) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    return el;
+  }
+  return null;
+}
+
 export interface SettingsPopoverProps {
   preferences: ReviewPreferences;
   modelsState: ModelsResponse | null;
@@ -58,6 +85,7 @@ export function SettingsPopover({
   const mountedRef = useRef(true);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const dialogId = useId();
 
   useEffect(() => {
@@ -92,11 +120,31 @@ export function SettingsPopover({
     }
   }, [open]);
 
-  // Close on click outside or Escape (capture phase handles focus lost to document.body).
+  // Move initial focus into the dialog when opened (fallback to dialog container).
   useEffect(() => {
     if (!open) return;
+    const dialog = dialogRef.current;
+    if (!dialog || dialog.contains(document.activeElement)) return;
+    const firstFocusable = getFirstFocusableElement(dialog);
+    if (firstFocusable) {
+      firstFocusable.focus();
+    } else {
+      dialog.focus();
+    }
+  }, [open]);
+
+  // Close on click outside, focus leaving rootRef, or Escape (capture phase handles focus lost to document.body).
+  useEffect(() => {
+    if (!open) return;
+    const root = rootRef.current;
     const onMouseDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onFocusOut = (e: FocusEvent) => {
+      const nextTarget = e.relatedTarget;
+      if (nextTarget instanceof Node && rootRef.current && !rootRef.current.contains(nextTarget)) {
         setOpen(false);
       }
     };
@@ -113,9 +161,11 @@ export function SettingsPopover({
       }
     };
     document.addEventListener('mousedown', onMouseDown);
+    root?.addEventListener('focusout', onFocusOut);
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', onMouseDown);
+      root?.removeEventListener('focusout', onFocusOut);
       document.removeEventListener('keydown', onKeyDown, true);
     };
   }, [open]);
@@ -186,8 +236,10 @@ export function SettingsPopover({
 
       {open ? (
         <div
+          ref={dialogRef}
           id={dialogId}
           role="dialog"
+          tabIndex={-1}
           aria-label="Dispatch & navigation settings"
           className={`${styles.popover} ${alignStart ? styles.popoverAlignStart : ''}`}
         >
