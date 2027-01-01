@@ -312,10 +312,8 @@ export function usePrioritizedFetchQueue<T>(
         continue;
       }
 
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      if (controller) {
-        abortControllersRef.current.set(batch.id, controller);
-      }
+      const controller = new AbortController();
+      abortControllersRef.current.set(batch.id, controller);
 
       activeCountRef.current += 1;
 
@@ -324,7 +322,7 @@ export function usePrioritizedFetchQueue<T>(
           items: batch.items,
           repoRoot: batch.repoRoot,
           baseSha: batch.baseSha,
-          signal: controller?.signal,
+          signal: controller.signal,
         })
         .then((results) => {
           const { maxCacheEntries, onEvict } = configRef.current;
@@ -410,7 +408,7 @@ export function usePrioritizedFetchQueue<T>(
         })
         .finally(() => {
           activeCountRef.current -= 1;
-          if (controller && abortControllersRef.current.get(batch.id) === controller) {
+          if (abortControllersRef.current.get(batch.id) === controller) {
             abortControllersRef.current.delete(batch.id);
           }
           if (batch.epoch === diffEpochRef.current) {
