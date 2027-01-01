@@ -120,4 +120,47 @@ describe('CommentStepper', () => {
     });
     expect(onChangeNavScope).toHaveBeenCalledWith('all');
   });
+
+  it('keeps visible counter compact while announcing index, file/General, line, and status in a polite live region', async () => {
+    await act(async () => {
+      root.render(
+        <CommentStepper
+          scopedCount={5}
+          totalCount={8}
+          attentionCount={5}
+          currentIndex={1}
+          activeComment={{
+            comment: {
+              id: 'c-2',
+              filePath: 'src/auth.ts',
+              lineNumber: 42,
+              side: 'additions',
+              quote: '',
+              anchor: { before: [], after: [] },
+              body: 'Validate token expiry',
+              author: 'agent',
+              createdAt: '2026-12-31T00:00:00Z',
+              resolved: false,
+              roundId: null,
+              triageStatus: 'proposed',
+            },
+            bucket: 'file-inline',
+            fileKey: 'src/auth.ts',
+            filePath: 'src/auth.ts',
+            resolvedLine: 42,
+            side: 'additions',
+          }}
+          navScope="attention"
+          onChangeNavScope={vi.fn()}
+          onPrev={vi.fn()}
+          onNext={vi.fn()}
+        />,
+      );
+    });
+
+    const liveRegion = container.querySelector<HTMLElement>('[aria-live="polite"]');
+    expect(liveRegion).not.toBeNull();
+    expect(liveRegion?.textContent).toBe('Comment 2 of 5: src/auth.ts, line 42, proposed');
+    expect(container.textContent).toContain('2 / 5');
+  });
 });

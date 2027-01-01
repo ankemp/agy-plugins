@@ -26,6 +26,15 @@
   scroll-margin-top: 56px;
 }
 
+.workspace :global([data-comment-id]:focus:not(:focus-visible)) {
+  outline: none;
+}
+
+.workspace :global([data-comment-id]:focus-visible) {
+  outline: 2px solid var(--ui-ring);
+  outline-offset: 1px;
+}
+
 /* Panels */
 
 .panel {

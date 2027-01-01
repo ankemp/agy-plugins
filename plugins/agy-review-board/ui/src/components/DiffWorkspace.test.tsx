@@ -3752,9 +3752,122 @@ describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
           );
         });
 
-        const el = container.querySelector('[data-comment-id="inl-1"]');
+        const el = container.querySelector<HTMLElement>('[data-comment-id="inl-1"]');
         expect(el).not.toBeNull();
         expect(el?.getAttribute('data-highlighted')).toBe('true');
+        expect(el?.tabIndex).toBe(-1);
+        expect(document.activeElement).toBe(el);
+      } finally {
+        globalThis.requestAnimationFrame = origRaf;
+      }
+    });
+
+    it('focuses jumped comments with preventScroll=true, respects active textarea focus, and announces location in CommentStepper', async () => {
+      const file = makeFile('src/focus.ts', { additions: 5, deletions: 0 });
+      const comment = makeComment('gen-focus', '', {
+        lineNumber: 0,
+        body: 'General review note',
+        triageStatus: 'proposed',
+      });
+      const navItem = {
+        comment,
+        bucket: 'general' as const,
+        fileKey: null,
+        filePath: '',
+        resolvedLine: null,
+        side: 'additions' as const,
+      };
+
+      const origRaf = globalThis.requestAnimationFrame;
+      const pendingRafs: FrameRequestCallback[] = [];
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        pendingRafs.push(cb);
+        return pendingRafs.length;
+      }) as typeof requestAnimationFrame;
+      const flushRafs = async () => {
+        await act(async () => {
+          while (pendingRafs.length > 0) {
+            const cb = pendingRafs.shift()!;
+            cb(0);
+          }
+        });
+      };
+
+      try {
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              baseSha="abc123"
+              files={[file]}
+              patchesByKey={{}}
+              loadingKeys={new Set<string>()}
+              onRequestPatch={vi.fn()}
+              viewStyle="split"
+              theme="light"
+              comments={[comment]}
+              viewedMap={{}}
+              onToggleViewed={vi.fn()}
+              onAddComment={vi.fn()}
+              onUpdateComment={vi.fn()}
+              onDeleteComment={vi.fn()}
+              activeFileKey={null}
+              activeBrief={null}
+              contributingCommits={[]}
+              onJumpToPlan={vi.fn()}
+              allNavItems={[navItem]}
+              scopedNavItems={[navItem]}
+              activeCommentId="gen-focus"
+              highlightedCommentId="gen-focus"
+              commentJumpRequest={{ commentId: 'gen-focus', seq: 1 }}
+            />,
+          );
+        });
+        await flushRafs();
+
+        const commentEl = container.querySelector<HTMLElement>('[data-comment-id="gen-focus"]');
+        expect(commentEl).not.toBeNull();
+        expect(commentEl?.tabIndex).toBe(-1);
+        expect(document.activeElement).toBe(commentEl);
+
+        const liveRegion = container.querySelector<HTMLElement>('[aria-live="polite"]');
+        expect(liveRegion?.textContent).toBe('Comment 1 of 1: General, proposed');
+
+        // Focus an active textarea and trigger another jump: focus must not be stolen.
+        const composerTextarea = document.createElement('textarea');
+        container.appendChild(composerTextarea);
+        composerTextarea.focus();
+        expect(document.activeElement).toBe(composerTextarea);
+
+        await act(async () => {
+          root.render(
+            <DiffWorkspace
+              baseSha="abc123"
+              files={[file]}
+              patchesByKey={{}}
+              loadingKeys={new Set<string>()}
+              onRequestPatch={vi.fn()}
+              viewStyle="split"
+              theme="light"
+              comments={[comment]}
+              viewedMap={{}}
+              onToggleViewed={vi.fn()}
+              onAddComment={vi.fn()}
+              onUpdateComment={vi.fn()}
+              onDeleteComment={vi.fn()}
+              activeFileKey={null}
+              activeBrief={null}
+              contributingCommits={[]}
+              onJumpToPlan={vi.fn()}
+              allNavItems={[navItem]}
+              scopedNavItems={[navItem]}
+              activeCommentId="gen-focus"
+              highlightedCommentId="gen-focus"
+              commentJumpRequest={{ commentId: 'gen-focus', seq: 2 }}
+            />,
+          );
+        });
+        await flushRafs();
+        expect(document.activeElement).toBe(composerTextarea);
       } finally {
         globalThis.requestAnimationFrame = origRaf;
       }

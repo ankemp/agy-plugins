@@ -206,4 +206,30 @@ describe('TopBar smart pivots & accessibility', () => {
     expect(settingsBtn).not.toBeNull();
     expect(themeBtn.nextElementSibling).toBe(settingsBtn);
   });
+
+  it('exposes unique tab ids and shared aria-controls linking to the workspace panel', async () => {
+    await act(async () => {
+      root.render(
+        <TopBar
+          {...makeProps({
+            pivot: 'all',
+            availablePivots: ['all', 'turns', 'wave', 'worker'],
+            pivotTabIdPrefix: 'review-pivot',
+            pivotPanelId: 'review-pivot-panel',
+          })}
+        />,
+      );
+    });
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs.map((t) => t.id)).toEqual([
+      'review-pivot-tab-all',
+      'review-pivot-tab-turns',
+      'review-pivot-tab-wave',
+      'review-pivot-tab-worker',
+    ]);
+    for (const tab of tabs) {
+      expect(tab.getAttribute('aria-controls')).toBe('review-pivot-panel');
+    }
+  });
 });

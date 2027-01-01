@@ -543,4 +543,51 @@ describe('PlanDrawer', () => {
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
   });
+
+  it('links artifact tabs to the drawer body tabpanel via id, aria-controls, and aria-labelledby', async () => {
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: true, walkthrough: false }}
+          activeArtifact="implementation_plan.md"
+          content="# Plan"
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const panel = container.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(tabs).toHaveLength(2);
+    expect(panel).not.toBeNull();
+    expect(panel?.id).toBeTruthy();
+    expect(panel?.getAttribute('aria-labelledby')).toBe(tabs[0].id);
+    for (const tab of tabs) {
+      expect(tab.id).toBeTruthy();
+      expect(tab.getAttribute('aria-controls')).toBe(panel?.id);
+    }
+
+    await act(async () => {
+      root.render(
+        <PlanDrawer
+          open
+          onClose={vi.fn()}
+          artifacts={{ implementationPlan: true, designSpec: true, walkthrough: false }}
+          activeArtifact="design_spec.md"
+          content="# Spec"
+          loading={false}
+          targetAnchor={null}
+          swarm={null}
+          onSelectArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    expect(panel?.getAttribute('aria-labelledby')).toBe(tabs[1].id);
+  });
 });

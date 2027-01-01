@@ -4,6 +4,7 @@ import {
   lazy,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -106,6 +107,7 @@ import {
   useContextFileQueue,
 } from './lib/useContextFileQueue';
 import { usePrioritizedFetchQueue } from './lib/usePrioritizedFetchQueue';
+import { getRovingPanelId, getRovingTabId } from './lib/useRovingTablist';
 
 function createLazyPlanDrawer() {
   return lazy(() => import('./components/PlanDrawer').then((m) => ({ default: m.PlanDrawer })));
@@ -273,6 +275,9 @@ export function App() {
   const [liveStatus, setLiveStatus] = useState<'live' | 'syncing' | 'stale' | 'error'>('syncing');
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  const pivotTabIdPrefix = useId();
+  const pivotPanelId = getRovingPanelId(pivotTabIdPrefix);
 
   const [selectedFileKey, setSelectedFileKey] = useState<string | null>(null);
 
@@ -2089,6 +2094,8 @@ export function App() {
           pivot={pivot}
           availablePivots={availablePivots}
           onChangePivot={handleChangePivot}
+          pivotTabIdPrefix={pivotTabIdPrefix}
+          pivotPanelId={pivotPanelId}
           viewStyle={viewStyle}
           onChangeViewStyle={setViewStyle}
           theme={theme}
@@ -2112,7 +2119,19 @@ export function App() {
           liveStatus={liveStatus}
         />
 
-        <div className="app-body">
+        <div
+          className="app-body"
+          id={pivotPanelId}
+          role="tabpanel"
+          aria-labelledby={
+            availablePivots.length > 0
+              ? getRovingTabId(
+                  pivotTabIdPrefix,
+                  availablePivots.includes(pivot) ? pivot : availablePivots[0],
+                )
+              : undefined
+          }
+        >
           <ScopeSidebar
             pivot={pivot}
             snapshot={snapshot}

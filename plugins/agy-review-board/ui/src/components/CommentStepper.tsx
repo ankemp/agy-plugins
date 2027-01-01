@@ -1,4 +1,5 @@
-import type { NavScope } from '../lib/commentNav';
+import { formatCommentJumpAnnouncement } from '../lib/commentJumpA11y';
+import type { NavigableComment, NavScope } from '../lib/commentNav';
 import styles from './CommentStepper.module.css';
 import controls from './controls.module.css';
 
@@ -7,6 +8,7 @@ export interface CommentStepperProps {
   totalCount: number;
   attentionCount: number;
   currentIndex: number;
+  activeComment?: NavigableComment | null;
   navScope: NavScope;
   onChangeNavScope: (scope: NavScope) => void;
   onPrev: () => void;
@@ -18,6 +20,7 @@ export function CommentStepper({
   totalCount,
   attentionCount,
   currentIndex,
+  activeComment = null,
   navScope,
   onChangeNavScope,
   onPrev,
@@ -30,6 +33,11 @@ export function CommentStepper({
       : currentIndex < 0
         ? `\u2014 / ${scopedCount}`
         : `${currentIndex + 1} / ${scopedCount}`;
+  const liveAnnouncement = formatCommentJumpAnnouncement({
+    item: activeComment,
+    currentIndex,
+    scopedCount,
+  });
 
   return (
     // biome-ignore lint/a11y/useSemanticElements: compact horizontal navigation control group styled with flexbox
@@ -71,8 +79,11 @@ export function CommentStepper({
         >
           &#x25C0;
         </button>
-        <span className={styles.counter} aria-live="polite">
+        <span className={styles.counter} aria-hidden={liveAnnouncement ? 'true' : undefined}>
           {counterLabel}
+        </span>
+        <span className={styles.srOnly} aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
         </span>
         <button
           type="button"
