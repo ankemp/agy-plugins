@@ -1963,63 +1963,66 @@ describe('App integration (SSE & batched diffs)', () => {
         return open ? <div data-testid="plan-drawer-ok">Plan Drawer Ready</div> : null;
       },
     }));
-    const { App: FreshApp } = await import('./App');
+    try {
+      const { App: FreshApp } = await import('./App');
 
-    window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === '/api/review/stream') {
-          const s = createMockSseStream(init?.signal);
-          s.pushEvent('snapshot', makeSnapshot());
-          return s.response;
-        }
-        if (url === '/api/review/plan-artifact') {
-          return jsonResponse({
-            name: 'implementation_plan.md',
-            content: '# Plan',
-          });
-        }
-        if (url === '/api/review/file-diffs') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
-          return makeBatchDiffResponse(body.files);
-        }
-        return jsonResponse({}, 404);
-      }),
-    );
+      window.history.replaceState({}, '', '/review/?token=t&conversationId=c1&repo=%2Frepo');
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url === '/api/review/stream') {
+            const s = createMockSseStream(init?.signal);
+            s.pushEvent('snapshot', makeSnapshot());
+            return s.response;
+          }
+          if (url === '/api/review/plan-artifact') {
+            return jsonResponse({
+              name: 'implementation_plan.md',
+              content: '# Plan',
+            });
+          }
+          if (url === '/api/review/file-diffs') {
+            const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+            return makeBatchDiffResponse(body.files);
+          }
+          return jsonResponse({}, 404);
+        }),
+      );
 
-    await act(async () => {
-      root.render(<FreshApp />);
-    });
-    await flushMicrotasks();
+      await act(async () => {
+        root.render(<FreshApp />);
+      });
+      await flushMicrotasks();
 
-    const planBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Plan'),
-    );
-    expect(planBtn).toBeDefined();
+      const planBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Plan'),
+      );
+      expect(planBtn).toBeDefined();
 
-    // First open fails -> caught by LazyOverlayErrorBoundary, closes overlay, shows banner
-    await act(async () => {
-      planBtn!.click();
-    });
-    await flushMicrotasks();
-    await flushMicrotasks();
+      // First open fails -> caught by LazyOverlayErrorBoundary, closes overlay, shows banner
+      await act(async () => {
+        planBtn!.click();
+      });
+      await flushMicrotasks();
+      await flushMicrotasks();
 
-    expect(container.textContent).toContain('reload');
-    expect(container.querySelector('[data-testid="plan-drawer-ok"]')).toBeNull();
+      expect(container.textContent).toContain('reload');
+      expect(container.querySelector('[data-testid="plan-drawer-ok"]')).toBeNull();
 
-    // Second open retries with fresh lazy() factory and succeeds
-    shouldFail = false;
-    await act(async () => {
-      planBtn!.click();
-    });
-    await flushMicrotasks();
-    await flushMicrotasks();
+      // Second open retries with fresh lazy() factory and succeeds
+      shouldFail = false;
+      await act(async () => {
+        planBtn!.click();
+      });
+      await flushMicrotasks();
+      await flushMicrotasks();
 
-    expect(container.querySelector('[data-testid="plan-drawer-ok"]')).not.toBeNull();
-    vi.doUnmock('./components/PlanDrawer');
-    consoleSpy.mockRestore();
+      expect(container.querySelector('[data-testid="plan-drawer-ok"]')).not.toBeNull();
+    } finally {
+      vi.doUnmock('./components/PlanDrawer');
+      consoleSpy.mockRestore();
+    }
   });
 
   it('clears loadingKeys in the same React commit as patchesByKey on batch arrival', async () => {
@@ -3297,11 +3300,12 @@ describe('App SSE diff memoization & stable callbacks', () => {
     expect(planBtn.getAttribute('aria-expanded')).toBe('false');
 
     // Open PlanDrawer via Plan button.
+    await import('./components/PlanDrawer');
     planBtn.focus();
     await act(async () => {
       planBtn.click();
     });
-    await flushMicrotasks();
+    await flushMicrotasks(25);
 
     expect(planBtn.getAttribute('aria-expanded')).toBe('true');
     expect(container.querySelector('[role="dialog"][aria-label="Plan artifacts"]')).not.toBeNull();
