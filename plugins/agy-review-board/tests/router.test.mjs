@@ -721,58 +721,6 @@ describe('review router and standalone server', () => {
     assert.deepEqual(closeRes.json.round.reportedShas, [fix1Sha, fix2Sha]);
     assert.equal(closeRes.json.round.postReviewSha, fix2Sha);
     assert.equal(state.getOpenRoundForConversation(CONV_ID), null);
-
-    // compareRoundId with 'post' vs 'pre' resolves baseRefInfo.source === 'round'.
-    const snapPost = await postJson(
-      baseUrl,
-      '/api/review/snapshot',
-      {
-        conversationId: CONV_ID,
-        repoRoot: realRepoDir,
-        compareRoundId: 'round-2',
-        compareRoundPoint: 'post',
-      },
-      UI_TOKEN,
-    );
-    assert.equal(snapPost.status, 200);
-    assert.equal(snapPost.json.baseRefInfo.source, 'round');
-    assert.equal(snapPost.json.baseRefInfo.baseSha, fix2Sha);
-
-    const snapPre = await postJson(
-      baseUrl,
-      '/api/review/snapshot',
-      {
-        conversationId: CONV_ID,
-        repoRoot: realRepoDir,
-        compareRoundId: 'round-2',
-        compareRoundPoint: 'pre',
-      },
-      UI_TOKEN,
-    );
-    assert.equal(snapPre.status, 200);
-    assert.equal(snapPre.json.baseRefInfo.source, 'round');
-    assert.equal(snapPre.json.baseRefInfo.baseSha, okSend.json.round.preReviewSha);
-
-    // Reclassify fix1Sha out as 'one-off', keeping fix2Sha.
-    const reclassRes = await postJson(
-      baseUrl,
-      '/api/review/rounds/update',
-      {
-        repoRoot: realRepoDir,
-        branch: 'feat/review',
-        roundId: 'round-2',
-        action: 'reclassify',
-        keepShas: [fix2Sha],
-        reclassifyKind: 'one-off',
-      },
-      UI_TOKEN,
-    );
-    assert.equal(reclassRes.status, 200);
-    assert.deepEqual(reclassRes.json.round.reportedShas, [fix2Sha]);
-    assert.equal(reclassRes.json.round.postReviewSha, fix2Sha);
-    const afterReclass = state.loadBranchState(realRepoDir, 'feat/review');
-    assert.equal(afterReclass.provenance[fix1Sha], undefined);
-    assert.equal(afterReclass.provenance[fix2Sha].kind, 'review-followup');
   });
 
   test('1. symlinked main.mjs startup executes startMain() and fails on invalid PORT', () => {
@@ -1633,7 +1581,7 @@ describe('review router and standalone server', () => {
     assert.equal(sumA.openRound.status, 'awaiting_reply');
   });
 
-  test('9. rounds/send guards open/awaiting_reply with 409 after ingesting pending results; rounds/update requires reclassifyKind', async () => {
+  test('9. rounds/send guards open/awaiting_reply with 409 after ingesting pending results; rounds/update rejects unsupported action', async () => {
     const rsRepoA = makeTempDir('agy-router-rsA-');
     const rsRepoB = makeTempDir('agy-router-rsB-');
     const rsAppData = makeTempDir('agy-router-rs-appdata-');
@@ -1732,15 +1680,20 @@ describe('review router and standalone server', () => {
     });
     assert.equal(sendB.status, 200);
 
-    // rounds/update with action: 'reclassify' missing reclassifyKind returns 400
-    const missingKind = await router.postRoutes.get('/api/review/rounds/update')({
+    // rounds/update with removed action: 'reclassify' returns 400 without mutating branch state
+    const beforeReclassify = rsState.loadBranchState(realRsA, 'feat/review');
+    const unsupportedAction = await router.postRoutes.get('/api/review/rounds/update')({
       repoRoot: realRsA,
       branch: 'feat/review',
       roundId: round1.roundId,
       action: 'reclassify',
       keepShas: [],
     });
-    assert.equal(missingKind.status, 400);
+    assert.equal(unsupportedAction.status, 400);
+    assert.deepEqual(
+      rsState.loadBranchState(realRsA, 'feat/review').rounds,
+      beforeReclassify.rounds,
+    );
   });
 
   test('10. static file registration skips unsupported extensions and files over 10 MB', () => {
@@ -1766,13 +1719,13 @@ describe('review router and standalone server', () => {
     assert.equal(router.staticRoutes.has('/review/huge.js'), false);
   });
 
-  test('11. concurrent summary calls coalesce and snapshot calls with distinct compareRoundId do not collide', async () => {
+  test('11. concurrent summary and snapshot calls coalesce', async () => {
     const tmpRepo = makeTempDir('agy-router-coal-repo-');
     const tmpAppData = makeTempDir('agy-router-coal-appdata-');
     const tmpData = makeTempDir('agy-router-coal-data-');
     tmpRoots.push(tmpRepo, tmpAppData, tmpData);
     const realTmpRepo = fs.realpathSync(tmpRepo);
-    const repoShas = initFixtureRepo(realTmpRepo);
+    initFixtureRepo(realTmpRepo);
     const coalConvId = '66666666-7777-8888-9999-aaaaaaaaaaaa';
 
     let diffSummaryCalls = 0;
@@ -1792,34 +1745,6 @@ describe('review router and standalone server', () => {
     };
 
     const localState = createStateStore(tmpData);
-    const round1 = (
-      await localState.createReviewRound(realTmpRepo, 'feat/review', {
-        conversationId: null,
-        mode: 'copy',
-        preReviewSha: repoShas.baseSha,
-        generalNote: 'r1',
-        registerOpen: false,
-      })
-    ).round;
-    await localState.closeOrReclassifyRound(realTmpRepo, 'feat/review', round1.roundId, {
-      action: 'close',
-      keepShas: [repoShas.planSha],
-      postReviewSha: repoShas.planSha,
-    });
-    const round2 = (
-      await localState.createReviewRound(realTmpRepo, 'feat/review', {
-        conversationId: null,
-        mode: 'copy',
-        preReviewSha: repoShas.planSha,
-        generalNote: 'r2',
-        registerOpen: false,
-      })
-    ).round;
-    await localState.closeOrReclassifyRound(realTmpRepo, 'feat/review', round2.roundId, {
-      action: 'close',
-      keepShas: [repoShas.oneOffSha],
-      postReviewSha: repoShas.oneOffSha,
-    });
 
     const router = createReviewRouter({
       env,
@@ -1856,24 +1781,16 @@ describe('review router and standalone server', () => {
       snapHandler({
         conversationId: coalConvId,
         repoRoot: realTmpRepo,
-        compareRoundId: round1.roundId,
-        compareRoundPoint: 'pre',
       }),
       snapHandler({
         conversationId: coalConvId,
         repoRoot: realTmpRepo,
-        compareRoundId: round2.roundId,
-        compareRoundPoint: 'pre',
       }),
     ]);
     assert.equal(snap1Resp.status, 200);
     assert.equal(snap2Resp.status, 200);
-    const snap1 = JSON.parse(snap1Resp.body);
-    const snap2 = JSON.parse(snap2Resp.body);
-    assert.equal(snap1.baseRefInfo.baseSha, repoShas.baseSha);
-    assert.equal(snap2.baseRefInfo.baseSha, repoShas.planSha);
-    assert.equal(diffSummaryCalls, 2);
-    assert.equal(listCommitsCalls, 2);
+    assert.equal(diffSummaryCalls, 1);
+    assert.equal(listCommitsCalls, 1);
   });
 
   test('12. /api/launcher/summary uses lean git options and still invalidates ETag on dirty edits and branch switches', async () => {
@@ -2509,24 +2426,10 @@ describe('review router and standalone server', () => {
     const sseOutside = makeTempDir('agy-router-sse-out-');
     tmpRoots.push(sseRepo, sseAppData, sseData, sseOutside);
     const realSseRepo = fs.realpathSync(sseRepo);
-    const sseShas = initFixtureRepo(realSseRepo);
+    initFixtureRepo(realSseRepo);
     const sseConvId = 'dddddddd-1111-2222-3333-444444444444';
 
     const localState = createStateStore(sseData);
-    const round1 = (
-      await localState.createReviewRound(realSseRepo, 'feat/review', {
-        conversationId: null,
-        mode: 'copy',
-        preReviewSha: sseShas.baseSha,
-        generalNote: 'r1',
-        registerOpen: false,
-      })
-    ).round;
-    await localState.closeOrReclassifyRound(realSseRepo, 'feat/review', round1.roundId, {
-      action: 'close',
-      keepShas: [sseShas.planSha],
-      postReviewSha: sseShas.planSha,
-    });
 
     const invalidationEvents = [];
     const hub = createChangeHub({ debounceMs: 40, mutationDebounceMs: 10, idleGraceMs: 20 });
@@ -2591,38 +2494,6 @@ describe('review router and standalone server', () => {
       );
       assert.equal(unregRes.status, 403);
       assert.match(unregRes.headers.get('content-type') || '', /application\/json/);
-
-      // Pre-stream JSON 404 for unknown compareRoundId
-      const missingRoundRes = await postJson(
-        sseUrl,
-        '/api/review/stream',
-        { conversationId: sseConvId, repoRoot: realSseRepo, compareRoundId: 'round-999' },
-        UI_TOKEN,
-      );
-      assert.equal(missingRoundRes.status, 404);
-      assert.match(missingRoundRes.headers.get('content-type') || '', /application\/json/);
-
-      // Stream honors compareRoundPoint: 'pre' and 'post'
-      const preCtrl = new AbortController();
-      const preResp = await fetch(`${sseUrl}/api/review/stream`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
-        body: JSON.stringify({
-          conversationId: sseConvId,
-          repoRoot: realSseRepo,
-          compareRoundId: round1.roundId,
-          compareRoundPoint: 'pre',
-        }),
-        signal: preCtrl.signal,
-      });
-      assert.equal(preResp.status, 200);
-      assert.match(preResp.headers.get('content-type') || '', /text\/event-stream/);
-      const preReader = readSseEvents(preResp);
-      const preEvt = await preReader.next();
-      assert.equal(preEvt.event, 'snapshot');
-      assert.equal(preEvt.data.baseRefInfo.baseSha, sseShas.baseSha);
-      preCtrl.abort();
-      await preReader.close();
 
       // Open live review stream
       const reviewCtrl = new AbortController();
@@ -3072,7 +2943,7 @@ describe('review router and standalone server', () => {
       }
     }
 
-    // Verify normal pre-stream 404 and 403 are NOT hijacked by 503
+    // Verify normal pre-stream 403 is NOT hijacked by 503
     const hub2 = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
     const router2 = createReviewRouter({
       env,
@@ -3098,13 +2969,6 @@ describe('review router and standalone server', () => {
         { conversationId: sConvId, workspaceUris: [`file://${realTmpRepo}`] },
         UI_TOKEN,
       );
-      const r404 = await postJson(
-        srv2Url,
-        '/api/review/stream',
-        { conversationId: sConvId, repoRoot: realTmpRepo, compareRoundId: 'round-999' },
-        UI_TOKEN,
-      );
-      assert.equal(r404.status, 404);
       const r403 = await postJson(
         srv2Url,
         '/api/review/stream',
@@ -3917,7 +3781,7 @@ describe('review router and standalone server', () => {
     }
   });
 
-  test('28. SSE state-only fast path falls back on degraded, unwatched, aborted git scope, and compared round SHA change', {
+  test('28. SSE state-only fast path falls back on degraded, unwatched, and aborted git scope', {
     timeout: 15_000,
   }, async () => {
     const tmpRepo = makeTempDir('agy-router-state-fb-repo-');
@@ -3925,7 +3789,7 @@ describe('review router and standalone server', () => {
     const tmpAppData = makeTempDir('agy-router-state-fb-appdata-');
     tmpRoots.push(tmpRepo, tmpData, tmpAppData);
     const realTmpRepo = fs.realpathSync(tmpRepo);
-    const { planSha, oneOffSha } = initFixtureRepo(realTmpRepo);
+    initFixtureRepo(realTmpRepo);
     const fbConvId = '88888888-aaaa-bbbb-cccc-999999999999';
 
     // Part A: degraded: true, hasActiveWatch: false, and aborted in-flight 'git' scope followed by 'state' scope.
@@ -4071,97 +3935,6 @@ describe('review router and standalone server', () => {
     } finally {
       await new Promise((resolve) => srv.close(() => resolve()));
       router.close();
-    }
-
-    // Part B: Compared round postReviewSha change falls back to full recompute even on state-only scope.
-    const hub2 = createChangeHub({ debounceMs: 30, mutationDebounceMs: 10, idleGraceMs: 20 });
-    let detectCalls2 = 0;
-    const countedGit2 = {
-      ...git,
-      async detectGitRoots(...args) {
-        detectCalls2 += 1;
-        return git.detectGitRoots(...args);
-      },
-    };
-    const stateStore2 = createStateStore(tmpData);
-    const { round } = await stateStore2.createReviewRound(realTmpRepo, 'feat/review', {
-      conversationId: fbConvId,
-      mode: 'quick-fix',
-      preReviewSha: planSha,
-      registerOpen: true,
-    });
-
-    const router2 = createReviewRouter({
-      env: { ...env, resolveAppDataDir: () => tmpAppData },
-      git: countedGit2,
-      swarm: createSwarmWatcher({ appDataDir: tmpAppData }),
-      state: stateStore2,
-      agent: {
-        async sendReviewMessage() {
-          return { ok: true };
-        },
-      },
-      getPort: () => 4173,
-      uiToken: UI_TOKEN,
-      dataDir: tmpData,
-      changeHub: hub2,
-    });
-    const srv2 = await createStandaloneServer({ router: router2, uiToken: UI_TOKEN, port: 0 });
-    const srv2Url = `http://127.0.0.1:${srv2.address().port}`;
-    try {
-      await postJson(
-        srv2Url,
-        '/api/context',
-        { conversationId: fbConvId, workspaceUris: [`file://${realTmpRepo}`] },
-        UI_TOKEN,
-      );
-      const ctrl2 = new AbortController();
-      const resp2 = await fetch(`${srv2Url}/api/review/stream`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': UI_TOKEN },
-        body: JSON.stringify({
-          conversationId: fbConvId,
-          repoRoot: realTmpRepo,
-          compareRoundId: round.roundId,
-        }),
-        signal: ctrl2.signal,
-      });
-      const reader2 = readSseEvents(resp2);
-      const init2 = await reader2.next();
-      assert.equal(init2.event, 'snapshot');
-      assert.equal(init2.data.baseRefInfo.baseSha, planSha);
-
-      // Closing the round updates postReviewSha (which emits scope: 'state').
-      // Because compareRoundId's postReviewSha changed, the stream must fall back to full git recompute.
-      detectCalls2 = 0;
-      const closeRes = await postJson(
-        srv2Url,
-        '/api/review/rounds/update',
-        {
-          repoRoot: realTmpRepo,
-          branch: 'feat/review',
-          roundId: round.roundId,
-          action: 'close',
-          keepShas: [oneOffSha],
-          postReviewSha: oneOffSha,
-        },
-        UI_TOKEN,
-      );
-      assert.equal(closeRes.status, 200);
-
-      const evtClosed = await reader2.next();
-      assert.equal(evtClosed.event, 'snapshot');
-      assert.equal(evtClosed.data.baseRefInfo.baseSha, oneOffSha);
-      assert.ok(
-        detectCalls2 >= 1,
-        'compared round postReviewSha change must fall back to full git recompute',
-      );
-
-      ctrl2.abort();
-      await reader2.close();
-    } finally {
-      hub2.close();
-      await new Promise((resolve) => srv2.close(() => resolve()));
     }
   });
 
