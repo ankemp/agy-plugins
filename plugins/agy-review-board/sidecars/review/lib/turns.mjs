@@ -10,6 +10,7 @@ import {
   writeJsonAtomic,
 } from '@agy/plugin-utils';
 import { normalizeRepoKey } from './env.mjs';
+import { readFileHandleBounded, withNoFollowRegularFile } from './fs-safe.mjs';
 import { lruGet, lruSet } from './lru.mjs';
 
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -113,40 +114,25 @@ function fileStatKey(filePath) {
 }
 
 async function readFileNoFollowAsync(absPath, maxBytes) {
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-  const fh = await fs.promises.open(absPath, flags);
-  try {
-    const stat = await fh.stat();
-    if (!stat.isFile()) {
-      return { kind: 'non_file' };
-    }
-    if (stat.size > maxBytes) {
-      return { kind: 'oversized', size: Number(stat.size) };
-    }
-    const cap = maxBytes + 1;
-    let totalRead = 0;
-    const chunks = [];
-    let buf = Buffer.allocUnsafe(Math.min(cap, Math.max(stat.size + 1, 1)));
-    while (totalRead < cap) {
-      const remaining = cap - totalRead;
-      if (buf.length < remaining && totalRead >= buf.length) {
-        buf = Buffer.allocUnsafe(Math.min(64 * 1024, remaining));
+  const result = await withNoFollowRegularFile(
+    absPath,
+    { maxBytes, lstat: false, propagateOpenErrors: true },
+    async (fh, stat) => {
+      const readRes = await readFileHandleBounded(fh, stat.size, maxBytes);
+      if (readRes.status === 'too_large') {
+        return { kind: 'oversized', size: readRes.byteLength };
       }
-      const space = Math.min(buf.length, remaining);
-      const { bytesRead } = await fh.read(buf, 0, space, null);
-      if (bytesRead === 0) break;
-      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
-      totalRead += bytesRead;
-    }
-    if (totalRead > maxBytes) {
-      return { kind: 'oversized', size: totalRead };
-    }
-    const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
-    const mode = (stat.mode & 0o111) !== 0 ? '100755' : '100644';
-    return { kind: 'file', buffer, mode, size: buffer.byteLength };
-  } finally {
-    await fh.close();
+      const mode = (stat.mode & 0o111) !== 0 ? '100755' : '100644';
+      return { kind: 'file', buffer: readRes.buffer, mode, size: readRes.byteLength };
+    },
+  );
+  if (result.status === 'non_regular') {
+    return { kind: 'non_file' };
   }
+  if (result.status === 'too_large') {
+    return { kind: 'oversized', size: Number(result.byteLength) };
+  }
+  return result;
 }
 
 async function writeBufferAtomicAsync(filePath, buffer) {

@@ -1336,4 +1336,22 @@ describe('createTurnStore', () => {
       (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
     );
   });
+
+  it('captureRepoState records 100755 for executable files and 100644 for non-executable files', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-mode-blob-');
+
+    const execFilePath = path.join(repoDir, 'run.sh');
+    const plainFilePath = path.join(repoDir, 'plain.txt');
+    fs.writeFileSync(execFilePath, '#!/bin/sh\necho hi\n', { mode: 0o755 });
+    fs.chmodSync(execFilePath, 0o755);
+    fs.writeFileSync(plainFilePath, 'plain\n', { mode: 0o644 });
+    fs.chmodSync(plainFilePath, 0o644);
+
+    const cap = await captureRepoState(repoDir, dataDir);
+    assert.equal(cap.state.overlays['run.sh']?.kind, 'blob');
+    assert.equal(cap.state.overlays['run.sh']?.mode, '100755');
+    assert.equal(cap.state.overlays['plain.txt']?.kind, 'blob');
+    assert.equal(cap.state.overlays['plain.txt']?.mode, '100644');
+  });
 });
