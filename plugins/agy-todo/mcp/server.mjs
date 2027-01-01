@@ -1,5 +1,10 @@
 import { extname } from 'node:path';
-import { isDirectExecution } from '@agy/sidecar-server';
+import {
+  createJsonRpcMcpHandler,
+  isDirectExecution,
+  parseDataDirArg,
+  runStdioMcpServer,
+} from '@agy/sidecar-server';
 
 import manifest from '../plugin.json' with { type: 'json' };
 import {
@@ -10,7 +15,6 @@ import {
 } from '../sidecars/panel/files-store.mjs';
 import { ValidationError, createStore } from '../sidecars/panel/store.mjs';
 
-const PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = {
   name: 'agy-todo',
   version: manifest.version,
@@ -401,29 +405,6 @@ function normalizeSaveFilename(filename) {
   return trimmed;
 }
 
-function makeToolResult(payload, isError = false) {
-  const result = {
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify(payload, null, 2),
-      },
-    ],
-  };
-  if (isError) {
-    result.isError = true;
-  }
-  return result;
-}
-
-function makeJsonRpcError(id, code, message) {
-  return {
-    jsonrpc: '2.0',
-    id,
-    error: { code, message },
-  };
-}
-
 /**
  * Create an AGY Todo MCP server instance handling JSON-RPC 2.0 messages.
  */
@@ -585,93 +566,11 @@ export function createMcpServer({ dataDir, store, fileStore } = {}) {
     },
   };
 
-  async function handleToolCall(params) {
-    if (!params || typeof params !== 'object' || Array.isArray(params)) {
-      return makeToolResult({ error: 'tools/call params must be an object' }, true);
-    }
-    const toolName = params.name;
-    if (typeof toolName !== 'string' || !Object.hasOwn(toolHandlers, toolName)) {
-      return makeToolResult({ error: `Unknown tool: ${String(toolName)}` }, true);
-    }
-    if (
-      params.arguments !== undefined &&
-      (!params.arguments || typeof params.arguments !== 'object' || Array.isArray(params.arguments))
-    ) {
-      return makeToolResult({ error: 'Tool arguments must be an object' }, true);
-    }
-
-    const args = params.arguments || {};
-    try {
-      const output = await toolHandlers[toolName](args);
-      return makeToolResult(output, false);
-    } catch (error) {
-      return makeToolResult(
-        {
-          error: error?.message || 'Tool execution failed',
-          code: error?.code || 'INTERNAL_ERROR',
-        },
-        true,
-      );
-    }
-  }
-
-  async function handleJsonRpcMessage(msg) {
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0') {
-      const errId = msg && typeof msg === 'object' && msg.id !== undefined ? msg.id : null;
-      return makeJsonRpcError(errId, -32600, 'Invalid Request');
-    }
-
-    if (typeof msg.method !== 'string' || msg.method.length === 0) {
-      const errId = msg.id !== undefined ? msg.id : null;
-      return makeJsonRpcError(errId, -32600, 'Invalid Request');
-    }
-
-    // Notifications carry no id and must not receive a JSON-RPC response.
-    if (msg.id === undefined) {
-      return null;
-    }
-
-    switch (msg.method) {
-      case 'initialize':
-        return {
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {
-            protocolVersion: PROTOCOL_VERSION,
-            capabilities: {
-              tools: {},
-            },
-            serverInfo: SERVER_INFO,
-          },
-        };
-
-      case 'ping':
-        return {
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {},
-        };
-
-      case 'tools/list':
-        return {
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {
-            tools: TOOLS,
-          },
-        };
-
-      case 'tools/call':
-        return {
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: await handleToolCall(msg.params),
-        };
-
-      default:
-        return makeJsonRpcError(msg.id, -32601, `Method not found: ${msg.method}`);
-    }
-  }
+  const handleJsonRpcMessage = createJsonRpcMcpHandler({
+    serverInfo: SERVER_INFO,
+    tools: TOOLS,
+    toolHandlers,
+  });
 
   return {
     tools: TOOLS,
@@ -679,97 +578,12 @@ export function createMcpServer({ dataDir, store, fileStore } = {}) {
   };
 }
 
-function parseCliArgs(argv) {
-  let dataDir;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--data-dir' && i + 1 < argv.length) {
-      dataDir = argv[i + 1];
-      i += 1;
-    } else if (arg.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
-    }
-  }
-  return { dataDir };
-}
-
 function runStdioServer() {
-  const { dataDir } = parseCliArgs(process.argv.slice(2));
+  const { dataDir } = parseDataDirArg(process.argv.slice(2));
   const server = createMcpServer({ dataDir });
-  const inFlight = new Set();
-  let stdinBuffer = '';
-  let stdinEnded = false;
-
-  function writeResponse(payload) {
-    process.stdout.write(`${JSON.stringify(payload)}\n`);
-  }
-
-  function processLine(rawLine) {
-    const line = rawLine.replace(/\r$/, '').trim();
-    if (!line) {
-      return;
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      writeResponse(makeJsonRpcError(null, -32700, 'Parse error'));
-      return;
-    }
-
-    const task = Promise.resolve()
-      .then(() => server.handleJsonRpcMessage(parsed))
-      .then((response) => {
-        if (response !== null) {
-          writeResponse(response);
-        }
-      })
-      .catch((error) => {
-        process.stderr.write(`agy-todo MCP request error: ${error?.stack || error}\n`);
-        const errId =
-          parsed && typeof parsed === 'object' && parsed.id !== undefined ? parsed.id : null;
-        if (errId !== null) {
-          writeResponse(makeJsonRpcError(errId, -32603, 'Internal error'));
-        }
-      })
-      .finally(() => {
-        inFlight.delete(task);
-        if (stdinEnded && inFlight.size === 0) {
-          process.exit(0);
-        }
-      });
-
-    inFlight.add(task);
-  }
-
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (chunk) => {
-    stdinBuffer += chunk;
-    let newlineIdx = stdinBuffer.indexOf('\n');
-    while (newlineIdx !== -1) {
-      const line = stdinBuffer.slice(0, newlineIdx);
-      stdinBuffer = stdinBuffer.slice(newlineIdx + 1);
-      processLine(line);
-      newlineIdx = stdinBuffer.indexOf('\n');
-    }
-  });
-
-  process.stdin.on('end', () => {
-    stdinEnded = true;
-    if (stdinBuffer.trim().length > 0) {
-      const trailing = stdinBuffer;
-      stdinBuffer = '';
-      processLine(trailing);
-    }
-    if (inFlight.size === 0) {
-      process.exit(0);
-    }
-  });
-
-  process.stdin.on('error', (error) => {
-    process.stderr.write(`agy-todo MCP stdin error: ${error?.stack || error}\n`);
-    process.exit(1);
+  runStdioMcpServer({
+    serverName: SERVER_INFO.name,
+    handleJsonRpcMessage: server.handleJsonRpcMessage,
   });
 }
 

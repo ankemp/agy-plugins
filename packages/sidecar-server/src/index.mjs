@@ -711,3 +711,12 @@ export async function runPreviewCli({
     proc.exit(1);
   }
 }
+
+export {
+  MCP_PROTOCOL_VERSION,
+  createJsonRpcMcpHandler,
+  makeJsonRpcError,
+  makeToolResult,
+  parseDataDirArg,
+  runStdioMcpServer,
+} from './mcp-stdio.mjs';
