@@ -4323,5 +4323,351 @@ describe('DiffWorkspace turn mode, read-only gating, and scoped keys', () => {
         ),
       ).toBe(true);
     });
+
+    describe('highlightedCommentId per-card scoping', () => {
+      function makeUnifiedPatch(path: string): string {
+        return [
+          `diff --git a/${path} b/${path}`,
+          `--- a/${path}`,
+          `+++ b/${path}`,
+          '@@ -1,2 +1,3 @@',
+          ' const a = 1;',
+          '+const b = 2;',
+          ' const c = 3;',
+          '',
+        ].join('\n');
+      }
+
+      function buildMultiCardFixture(extraComments: ReviewComment[] = []) {
+        const diffFiles = [
+          makeFile('src/file-a.ts', { additions: 1, deletions: 0 }),
+          makeFile('src/file-b.ts', { additions: 1, deletions: 0 }),
+          makeFile('src/file-c.ts', { additions: 1, deletions: 0 }),
+        ];
+        const patchesByKey = Object.fromEntries(
+          diffFiles.map((f) => [
+            getFilePatchKey('abc123', f),
+            {
+              path: f.path,
+              patch: makeUnifiedPatch(f.path),
+              truncated: false,
+              isBinary: false,
+              worktreePath: null,
+            },
+          ]),
+        );
+        const contextFiles = [
+          { path: 'src/ctx-a.ts', exists: true, isBinary: false, sizeBytes: 20 },
+          { path: 'src/ctx-b.ts', exists: true, isBinary: false, sizeBytes: 20 },
+        ];
+        const contextFilesByPath = {
+          'src/ctx-a.ts': {
+            status: 'loaded' as const,
+            data: {
+              path: 'src/ctx-a.ts',
+              contents: 'export const ctxA = 1;\n',
+              sizeBytes: 23,
+              isBinary: false,
+              truncated: false,
+              missing: false,
+            },
+          },
+          'src/ctx-b.ts': {
+            status: 'loaded' as const,
+            data: {
+              path: 'src/ctx-b.ts',
+              contents: 'export const ctxB = 2;\n',
+              sizeBytes: 23,
+              isBinary: false,
+              truncated: false,
+              missing: false,
+            },
+          },
+        };
+        const comments: ReviewComment[] = [
+          makeComment('diff-a-1', 'src/file-a.ts', {
+            side: 'additions',
+            lineNumber: 2,
+            quote: 'const b = 2;',
+            body: 'Comment on file A',
+          }),
+          makeComment('diff-b-1', 'src/file-b.ts', {
+            side: 'additions',
+            lineNumber: 2,
+            quote: 'const b = 2;',
+            body: 'Comment on file B',
+          }),
+          makeComment('ctx-a-1', 'src/ctx-a.ts', {
+            side: 'additions',
+            lineNumber: 1,
+            quote: 'export const ctxA = 1;',
+            body: 'Comment on ctx A',
+          }),
+          makeComment('ctx-b-1', 'src/ctx-b.ts', {
+            side: 'additions',
+            lineNumber: 1,
+            quote: 'export const ctxB = 2;',
+            body: 'Comment on ctx B',
+          }),
+          ...extraComments,
+        ];
+
+        const baseProps = {
+          baseSha: 'abc123',
+          files: diffFiles,
+          patchesByKey,
+          loadingKeys: new Set<string>(),
+          onRequestPatch: vi.fn(),
+          viewStyle: 'split' as const,
+          theme: 'light' as const,
+          comments,
+          contextFiles,
+          contextFilesByPath,
+          onRequestContextFile: vi.fn(),
+          onRequestContextFiles: vi.fn(),
+          showContextFiles: true,
+          showMissingFileOrphans: true,
+          viewedMap: {},
+          onToggleViewed: vi.fn(),
+          onAddComment: vi.fn(),
+          onUpdateComment: vi.fn(),
+          onDeleteComment: vi.fn(),
+          activeFileKey: null,
+          activeBrief: null,
+          contributingCommits: [],
+          onJumpToPlan: vi.fn(),
+          canComment: true,
+        };
+
+        return { baseProps };
+      }
+
+      function renderedFileDiffNames(): string[] {
+        return fileDiffRenderSpy.mock.calls.map(
+          (call) => (call[0] as { fileDiff?: { name?: string } })?.fileDiff?.name ?? '',
+        );
+      }
+
+      it('re-renders only the targeted FileDiffCard on highlight set and clear', async () => {
+        const { baseProps } = buildMultiCardFixture();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+
+        fileDiffRenderSpy.mockClear();
+        contextFileRenderSpy.mockClear();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="diff-a-1" />);
+        });
+        expect(renderedFileDiffNames()).toEqual(['src/file-a.ts']);
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+        expect(
+          container.querySelector('[data-comment-id="diff-a-1"]')?.getAttribute('data-highlighted'),
+        ).toBe('true');
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+        expect(renderedFileDiffNames()).toEqual(['src/file-a.ts', 'src/file-a.ts']);
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+        expect(
+          container.querySelector('[data-comment-id="diff-a-1"]')?.getAttribute('data-highlighted'),
+        ).toBeNull();
+      });
+
+      it('re-renders only the targeted ContextFileCard on highlight set and clear', async () => {
+        const { baseProps } = buildMultiCardFixture();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+
+        fileDiffRenderSpy.mockClear();
+        contextFileRenderSpy.mockClear();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="ctx-a-1" />);
+        });
+        expect(fileDiffRenderSpy).not.toHaveBeenCalled();
+        expect(contextFileRenderSpy.mock.calls.map((c) => c[0])).toEqual(['src/ctx-a.ts']);
+        expect(
+          container.querySelector('[data-comment-id="ctx-a-1"]')?.getAttribute('data-highlighted'),
+        ).toBe('true');
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+        expect(fileDiffRenderSpy).not.toHaveBeenCalled();
+        expect(contextFileRenderSpy.mock.calls.map((c) => c[0])).toEqual([
+          'src/ctx-a.ts',
+          'src/ctx-a.ts',
+        ]);
+        expect(
+          container.querySelector('[data-comment-id="ctx-a-1"]')?.getAttribute('data-highlighted'),
+        ).toBeNull();
+      });
+
+      it('re-renders only the previous and next target cards on rapid jumps between two files', async () => {
+        const { baseProps } = buildMultiCardFixture();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+
+        fileDiffRenderSpy.mockClear();
+        contextFileRenderSpy.mockClear();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="diff-a-1" />);
+        });
+        expect(renderedFileDiffNames()).toEqual(['src/file-a.ts']);
+
+        fileDiffRenderSpy.mockClear();
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="diff-b-1" />);
+        });
+        expect(renderedFileDiffNames()).toEqual(['src/file-a.ts', 'src/file-b.ts']);
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+        expect(
+          container.querySelector('[data-comment-id="diff-a-1"]')?.getAttribute('data-highlighted'),
+        ).toBeNull();
+        expect(
+          container.querySelector('[data-comment-id="diff-b-1"]')?.getAttribute('data-highlighted'),
+        ).toBe('true');
+
+        fileDiffRenderSpy.mockClear();
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+        expect(renderedFileDiffNames()).toEqual(['src/file-b.ts']);
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+      });
+
+      it('causes zero card re-renders for general, missing-file orphan, and unknown comment IDs', async () => {
+        const generalComment = makeComment('gen-1', '', {
+          lineNumber: 0,
+          quote: '',
+          body: 'General review comment',
+        });
+        const missingFileOrphan = makeComment('orphan-missing-1', 'src/deleted-file.ts', {
+          lineNumber: 10,
+          body: 'Comment on deleted file',
+        });
+        const { baseProps } = buildMultiCardFixture([generalComment, missingFileOrphan]);
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+
+        // Expand general comments and missing-file orphans panels if collapsed so highlight state is observable.
+        const toggleButtons = Array.from(container.querySelectorAll('button')).filter(
+          (btn) =>
+            btn.getAttribute('aria-expanded') === 'false' &&
+            (btn.textContent?.includes('General Review Comments') ||
+              btn.textContent?.includes('Orphaned Comments')),
+        );
+        for (const btn of toggleButtons) {
+          await act(async () => {
+            btn.click();
+          });
+        }
+
+        fileDiffRenderSpy.mockClear();
+        contextFileRenderSpy.mockClear();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="gen-1" />);
+        });
+        expect(fileDiffRenderSpy).not.toHaveBeenCalled();
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+        expect(
+          container.querySelector('[data-comment-id="gen-1"]')?.getAttribute('data-highlighted'),
+        ).toBe('true');
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="orphan-missing-1" />);
+        });
+        expect(fileDiffRenderSpy).not.toHaveBeenCalled();
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+        expect(
+          container
+            .querySelector('[data-comment-id="orphan-missing-1"]')
+            ?.getAttribute('data-highlighted'),
+        ).toBe('true');
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="nonexistent-id" />);
+        });
+        expect(fileDiffRenderSpy).not.toHaveBeenCalled();
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+      });
+
+      it('causes zero card re-renders when targeting a comment hidden by triage filters', async () => {
+        const hiddenOnPopulatedFile = makeComment('dismissed-a', 'src/file-a.ts', {
+          side: 'additions',
+          lineNumber: 2,
+          body: 'Dismissed comment on file A',
+          triageStatus: 'dismissed',
+          source: 'agent',
+          severity: 'suggestion',
+        });
+        const hiddenOnOtherwiseEmptyFile = makeComment('dismissed-c', 'src/file-c.ts', {
+          side: 'additions',
+          lineNumber: 2,
+          body: 'Dismissed comment on file C',
+          triageStatus: 'dismissed',
+          source: 'agent',
+          severity: 'suggestion',
+        });
+        const { baseProps } = buildMultiCardFixture([
+          hiddenOnPopulatedFile,
+          hiddenOnOtherwiseEmptyFile,
+        ]);
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+
+        fileDiffRenderSpy.mockClear();
+        contextFileRenderSpy.mockClear();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="dismissed-a" />);
+        });
+        expect(fileDiffRenderSpy).not.toHaveBeenCalled();
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="dismissed-c" />);
+        });
+        expect(fileDiffRenderSpy).not.toHaveBeenCalled();
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+      });
+
+      it('scopes highlight to the owning file card when targeting a reply comment ID', async () => {
+        const replyOnA = makeComment('reply-a-1', 'src/file-a.ts', {
+          parentId: 'diff-a-1',
+          side: 'additions',
+          lineNumber: 2,
+          body: 'Reply on file A',
+        });
+        const { baseProps } = buildMultiCardFixture([replyOnA]);
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId={null} />);
+        });
+
+        fileDiffRenderSpy.mockClear();
+        contextFileRenderSpy.mockClear();
+
+        await act(async () => {
+          root.render(<DiffWorkspace {...baseProps} highlightedCommentId="reply-a-1" />);
+        });
+        expect(renderedFileDiffNames()).toEqual(['src/file-a.ts']);
+        expect(contextFileRenderSpy).not.toHaveBeenCalled();
+      });
+    });
   });
 });

@@ -2226,6 +2226,30 @@ export function DiffWorkspace({
     return nextMap;
   }, [repliesByParentId]);
 
+  const commentFilePathById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const comment of visibleTopLevelComments) {
+      if (comment.filePath) {
+        map.set(comment.id, comment.filePath);
+      }
+      const replies = repliesByParentId.get(comment.id);
+      if (replies) {
+        for (const reply of replies) {
+          const replyFilePath = reply.filePath || comment.filePath;
+          if (replyFilePath) {
+            map.set(reply.id, replyFilePath);
+          }
+        }
+      }
+    }
+    return map;
+  }, [repliesByParentId, visibleTopLevelComments]);
+
+  const highlightedCommentFilePath =
+    canComment && highlightedCommentId
+      ? (commentFilePathById.get(highlightedCommentId) ?? null)
+      : null;
+
   const currentDiffFilePathSet = useMemo(() => new Set(files.map((f) => f.path)), [files]);
 
   const visibleContextFiles = useMemo(() => {
@@ -2749,6 +2773,10 @@ export function DiffWorkspace({
             const fileReplies = canComment
               ? (repliesByFile.get(file.path) ?? EMPTY_COMMENTS)
               : EMPTY_COMMENTS;
+            const cardHighlightedCommentId =
+              highlightedCommentFilePath === file.path && fileComments.length > 0
+                ? highlightedCommentId
+                : null;
 
             return (
               <FileDiffCard
@@ -2766,7 +2794,7 @@ export function DiffWorkspace({
                 isExpanded={isExpanded}
                 isActive={activeFileKey === selectionKey}
                 isViewed={isViewed}
-                highlightedCommentId={highlightedCommentId}
+                highlightedCommentId={cardHighlightedCommentId}
                 forceCodeModeSeq={forceCodeModeSeqByKey[selectionKey] ?? 0}
                 forceExpandOrphansSeq={forceExpandOrphansSeqByKey[selectionKey] ?? 0}
                 lazyMode={lazyMode}
@@ -2797,6 +2825,8 @@ export function DiffWorkspace({
             </div>
             {visibleContextFiles.map((cf) => {
               const ctxKey = `context:${cf.path}`;
+              const cardHighlightedCommentId =
+                highlightedCommentFilePath === cf.path ? highlightedCommentId : null;
               return (
                 <ContextFileCard
                   key={ctxKey}
@@ -2810,7 +2840,7 @@ export function DiffWorkspace({
                   fileReplies={repliesByFile.get(cf.path) ?? EMPTY_COMMENTS}
                   canComment={canComment}
                   isActive={activeFileKey === ctxKey}
-                  highlightedCommentId={highlightedCommentId}
+                  highlightedCommentId={cardHighlightedCommentId}
                   forceExpandSeq={forceExpandContextSeqByKey[ctxKey] ?? 0}
                   forceExpandOrphansSeq={forceExpandContextOrphansSeqByKey[ctxKey] ?? 0}
                   onAddComment={onAddComment}
