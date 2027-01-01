@@ -741,6 +741,19 @@ export function createStore(options = {}) {
     return run;
   }
 
+  async function statProjectScratchpadVersion(project) {
+    const filePath = projectFilePath(project.projectKey);
+    try {
+      const st = await fsp.stat(filePath);
+      return `s:${project.projectKey}:${st.mtimeMs}:${st.size}:${st.ino ?? 0}`;
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        return `s:${project.projectKey}:absent`;
+      }
+      return null;
+    }
+  }
+
   async function loadProjectScratchpad(project) {
     const filePath = projectFilePath(project.projectKey);
     let rawText;
@@ -786,6 +799,29 @@ export function createStore(options = {}) {
   return {
     dataDir,
     resolveProjectAsync,
+
+    async getScratchpadVersion(workspaceUri) {
+      const project = await resolveProjectAsync(workspaceUri);
+      return enqueueProject(project.projectKey, () => statProjectScratchpadVersion(project));
+    },
+
+    async getScratchpadConditional(workspaceUri, knownVersion = null) {
+      const project = await resolveProjectAsync(workspaceUri);
+      return enqueueProject(project.projectKey, async () => {
+        const version = await statProjectScratchpadVersion(project);
+        const isMatch =
+          version &&
+          (typeof knownVersion === 'function'
+            ? knownVersion(version)
+            : Boolean(knownVersion && version === knownVersion));
+        if (isMatch) {
+          return { unchanged: true, version };
+        }
+        const data = await loadProjectScratchpad(project);
+        const finalVersion = version ?? (await statProjectScratchpadVersion(project));
+        return { unchanged: false, version: finalVersion, data };
+      });
+    },
 
     async getScratchpad(workspaceUri) {
       const project = await resolveProjectAsync(workspaceUri);

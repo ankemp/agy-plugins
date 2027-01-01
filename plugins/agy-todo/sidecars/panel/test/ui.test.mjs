@@ -3369,6 +3369,241 @@ test('app.js handleUploadFiles uploads with concurrency <= 4, includeListing: fa
   assert.match(statusEl.textContent, /fail-server\.txt.*disk full/);
 });
 
+test('createNotesAutosaver defers getter evaluation until flush and captures notes synchronously before reset', async () => {
+  const saved = [];
+  let editorText = 'initial';
+  let getterCalls = 0;
+  const readEditor = () => {
+    getterCalls += 1;
+    return editorText;
+  };
+
+  const autosaver = createNotesAutosaver({
+    delayMs: 30,
+    saveFn: async (workspaceUri, notes) => {
+      saved.push({ workspaceUri, notes });
+    },
+  });
+
+  // 200 rapid keystrokes invoke getter 0 times until the debounce timer flushes once
+  for (let i = 0; i < 200; i += 1) {
+    editorText = `draft-${i}`;
+    autosaver.schedule('file:///proj-a', readEditor);
+  }
+  assert.equal(getterCalls, 0);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(getterCalls, 1);
+  assert.deepEqual(saved, [{ workspaceUri: 'file:///proj-a', notes: 'draft-199' }]);
+
+  // Explicit flush captures editor text synchronously before caller clears editor
+  editorText = 'unsaved before switch';
+  autosaver.schedule('file:///proj-a', readEditor);
+  const flushPromise = autosaver.flush();
+  editorText = '';
+  await flushPromise;
+  assert.equal(getterCalls, 2);
+  assert.deepEqual(saved[1], { workspaceUri: 'file:///proj-a', notes: 'unsaved before switch' });
+});
+
+test('app.js pauses hidden runPollTick requests, sends conditional tokens, and skips work on 304 and compact unchanged responses', async (t) => {
+  const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let nowMs = 10000;
+  const requests = [];
+  let scratchpadVersion = 's:ws:1';
+  const filesVersion = 'f:project:ws:1';
+  let returnCompactMode = false;
+  let scratchpadPayload = {
+    displayName: 'ws-cond',
+    canonicalPath: '/ws-cond',
+    links: [],
+    todos: [{ id: 't1', text: 'Task 1', done: false }],
+    notes: 'Hello notes',
+    version: scratchpadVersion,
+  };
+  const filesPayload = {
+    scope: 'project',
+    files: [{ name: 'a.md', size: 10, updatedAt: '2026-01-01T00:00:00.000Z', path: '/ws/a.md' }],
+    settings: { defaultEditor: 'code', customEditorCommand: '' },
+    version: filesVersion,
+  };
+
+  let setDisabledCalls = 0;
+  let getValueCalls = 0;
+  let lastSetValue = '';
+
+  const dom = createMockDomSandbox({
+    dateNow: () => nowMs,
+    wrapNotesEditor: (api) => {
+      const origCreate = api.createNotesEditor;
+      api.createNotesEditor = (opts) => {
+        const ctrl = origCreate(opts);
+        const origGetValue = ctrl.getValue;
+        const origSetValue = ctrl.setValue;
+        const origSetDisabled = ctrl.setDisabled;
+        return {
+          ...ctrl,
+          getValue() {
+            getValueCalls += 1;
+            return origGetValue();
+          },
+          setValue(v, setOpts) {
+            lastSetValue = String(v ?? '');
+            return origSetValue(v, setOpts);
+          },
+          setDisabled(d) {
+            setDisabledCalls += 1;
+            return origSetDisabled(d);
+          },
+        };
+      };
+    },
+    sidecar: {
+      getWorkspaceUris: async () => ['file:///ws-cond'],
+      fetch: async (url, options = {}) => {
+        const headers = options?.headers || {};
+        const ifNoneMatch =
+          typeof headers.get === 'function'
+            ? headers.get('if-none-match')
+            : headers['If-None-Match'] || headers['if-none-match'] || null;
+        requests.push({ url, ifNoneMatch });
+
+        if (url.startsWith('/api/scratchpad?')) {
+          const params = new URLSearchParams(url.split('?')[1] || '');
+          const matched =
+            params.get('version') === scratchpadVersion || ifNoneMatch === `"${scratchpadVersion}"`;
+          if (matched) {
+            if (returnCompactMode) {
+              return {
+                ok: true,
+                status: 200,
+                headers: {
+                  get: (k) => (k.toLowerCase() === 'etag' ? `"${scratchpadVersion}"` : null),
+                },
+                text: async () => JSON.stringify({ unchanged: true, version: scratchpadVersion }),
+              };
+            }
+            return {
+              ok: true,
+              status: 304,
+              headers: {
+                get: (k) => (k.toLowerCase() === 'etag' ? `"${scratchpadVersion}"` : null),
+              },
+              text: async () => {
+                throw new Error('Should not read body on 304');
+              },
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === 'etag' ? `"${scratchpadVersion}"` : null) },
+            text: async () => JSON.stringify({ ...scratchpadPayload, version: scratchpadVersion }),
+          };
+        }
+
+        if (url.startsWith('/api/files?')) {
+          const params = new URLSearchParams(url.split('?')[1] || '');
+          const matched =
+            params.get('version') === filesVersion || ifNoneMatch === `"${filesVersion}"`;
+          if (matched) {
+            if (returnCompactMode) {
+              return {
+                ok: true,
+                status: 200,
+                headers: { get: (k) => (k.toLowerCase() === 'etag' ? `"${filesVersion}"` : null) },
+                text: async () => JSON.stringify({ unchanged: true, version: filesVersion }),
+              };
+            }
+            return {
+              ok: true,
+              status: 304,
+              headers: { get: (k) => (k.toLowerCase() === 'etag' ? `"${filesVersion}"` : null) },
+              text: async () => {
+                throw new Error('Should not read body on 304');
+              },
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === 'etag' ? `"${filesVersion}"` : null) },
+            text: async () => JSON.stringify({ ...filesPayload, version: filesVersion }),
+          };
+        }
+
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+    },
+  });
+  t.after(() => dom.cleanup());
+
+  await flush();
+
+  // Initial load passes includeSettings=1 for /api/files
+  const initialFilesReq = requests.find((r) => r.url.startsWith('/api/files?'));
+  assert.ok(initialFilesReq.url.includes('includeSettings=1'));
+
+  const getPollTimer = () => {
+    const active = dom.scheduledTimeouts.filter(
+      (item) => !item.cancelled && (item.ms === 1500 || item.ms === 3000 || item.ms === 60000),
+    );
+    return active[active.length - 1];
+  };
+
+  // Visible idle poll tick receives 304 -> sends version + If-None-Match + includeSettings=0,
+  // skips setDisabled and getValue (renderNotes), and keeps live status healthy
+  requests.length = 0;
+  setDisabledCalls = 0;
+  getValueCalls = 0;
+  nowMs += 2000;
+  getPollTimer().fn();
+  await flush();
+
+  assert.equal(requests.length, 2);
+  const pollFiles = requests.find((r) => r.url.startsWith('/api/files?'));
+  const pollScratch = requests.find((r) => r.url.startsWith('/api/scratchpad?'));
+  assert.ok(pollFiles.url.includes('includeSettings=0'));
+  assert.ok(pollFiles.url.includes(`version=${encodeURIComponent(filesVersion)}`));
+  assert.equal(pollFiles.ifNoneMatch, `"${filesVersion}"`);
+  assert.ok(pollScratch.url.includes(`version=${encodeURIComponent(scratchpadVersion)}`));
+  assert.equal(pollScratch.ifNoneMatch, `"${scratchpadVersion}"`);
+  assert.equal(setDisabledCalls, 0);
+  assert.equal(getValueCalls, 0);
+  assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
+
+  // SidecarApp compact { unchanged: true } also skips setDisabled and renderNotes
+  returnCompactMode = true;
+  requests.length = 0;
+  nowMs += 2000;
+  getPollTimer().fn();
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.equal(setDisabledCalls, 0);
+  assert.equal(getValueCalls, 0);
+  assert.equal(dom.document.getElementById('live-status').classList.contains('stale'), false);
+
+  // Hidden panel sends ZERO requests when poll timer fires
+  dom.document.hidden = true;
+  dom.document.visibilityState = 'hidden';
+  dom.document.dispatchEvent({ type: 'visibilitychange' });
+  requests.length = 0;
+  const hiddenTimer = getPollTimer();
+  assert.equal(hiddenTimer.ms, 60000);
+  hiddenTimer.fn();
+  await flush();
+  assert.equal(requests.length, 0, 'Hidden runPollTick must send zero HTTP requests');
+
+  // External change while hidden -> returning to visibility refreshes immediately with 200
+  scratchpadVersion = 's:ws:2';
+  scratchpadPayload = { ...scratchpadPayload, notes: 'External MCP update' };
+  dom.document.hidden = false;
+  dom.document.visibilityState = 'visible';
+  dom.document.dispatchEvent({ type: 'visibilitychange' });
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.equal(lastSetValue, 'External MCP update');
+});
+
 test('public/index.html declares role="tabpanel" and aria-labelledby on todo and file panels', () => {
   const html = readFileSync(join(publicDir, 'index.html'), 'utf8');
   assert.match(

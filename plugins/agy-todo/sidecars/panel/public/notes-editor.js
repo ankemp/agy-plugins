@@ -2082,10 +2082,13 @@
     });
   }
 
-  function buildExternalSyncUpdateListener(resolvedCm, onChange) {
+  function buildExternalSyncUpdateListener(resolvedCm, onChange, options) {
     if (!resolvedCm.EditorView?.updateListener) {
       return [];
     }
+    const deferValue = Boolean(
+      options?.deferChangeValue || (typeof onChange === 'function' && onChange.length === 0),
+    );
     return resolvedCm.EditorView.updateListener.of((viewUpdate) => {
       if (!viewUpdate?.docChanged || typeof onChange !== 'function') {
         return;
@@ -2101,7 +2104,11 @@
       if (isExternal) {
         return;
       }
-      onChange(viewUpdate.state.doc.toString(), viewUpdate);
+      if (deferValue) {
+        onChange(undefined, viewUpdate);
+      } else {
+        onChange(viewUpdate.state.doc.toString(), viewUpdate);
+      }
     });
   }
 
@@ -2206,7 +2213,11 @@
       extensions.push(resolvedCm.EditorView.domEventHandlers(domHandlers));
     }
 
-    extensions.push(buildExternalSyncUpdateListener(resolvedCm, opts.onChange));
+    extensions.push(
+      buildExternalSyncUpdateListener(resolvedCm, opts.onChange, {
+        deferChangeValue: Boolean(opts.deferChangeValue),
+      }),
+    );
     return extensions;
   }
 
@@ -2423,6 +2434,10 @@
       blurFlushed = false;
     }
 
+    const deferChangeValue = Boolean(
+      opts.deferChangeValue || (typeof opts.onChange === 'function' && opts.onChange.length === 0),
+    );
+
     function buildCurrentState(docText) {
       const extensions = buildEditorExtensions({
         cm: resolvedCm,
@@ -2432,6 +2447,7 @@
         ariaLabel: ariaLabel,
         modeCompartment: modeCompartment,
         editableCompartment: editableCompartment,
+        deferChangeValue: deferChangeValue,
         onChange: (value, viewUpdate) => {
           markFocusActive();
           if (typeof opts.onChange === 'function') {
@@ -2458,6 +2474,9 @@
       fallbackEl.hidden = true;
     }
     toggleElementClass(mountEl, 'is-disabled', isDisabled);
+    if (typeof mountEl.setAttribute === 'function') {
+      mountEl.setAttribute('aria-disabled', isDisabled ? 'true' : 'false');
+    }
     syncModeToggleUi(currentMode, mountEl, modeToggleEl);
 
     const win = resolveWindowTarget(opts);
@@ -2573,7 +2592,11 @@
         if (destroyed) {
           return;
         }
-        isDisabled = Boolean(disabled);
+        const nextDisabled = Boolean(disabled);
+        if (nextDisabled === isDisabled) {
+          return;
+        }
+        isDisabled = nextDisabled;
         toggleElementClass(mountEl, 'is-disabled', isDisabled);
         if (typeof mountEl.setAttribute === 'function') {
           mountEl.setAttribute('aria-disabled', isDisabled ? 'true' : 'false');

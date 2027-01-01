@@ -842,3 +842,99 @@ test('saveFile includeListing defaults to true, omits files and skips directory 
   assert.equal(listing.files.length, 71);
   assert.equal(lstatCalls, 71);
 });
+
+test('listFilesConditional returns absent marker, skips settings.json and readFilesList when unchanged, and detects changes', async (t) => {
+  const root = makeTempDir('agy-todo-cond-files-');
+  const dataDir = join(root, 'data');
+  const wsDir = join(root, 'ws');
+  mkdirSync(wsDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const store = createFileStore({ dataDir });
+  const wsUri = pathToFileURL(wsDir).href;
+
+  // Missing directory returns absent marker
+  const first = await store.listFilesConditional('project', wsUri);
+  assert.equal(first.unchanged, false);
+  assert.match(first.version, /:absent$/);
+  assert.deepEqual(first.data.files, []);
+
+  // Spy on fsp.readFile and fsp.realpath (realpath is only called by readFilesList)
+  const origReadFile = fsp.readFile;
+  const origRealpath = fsp.realpath;
+  let readFileCalls = 0;
+  let realpathCalls = 0;
+  fsp.readFile = async (...args) => {
+    readFileCalls += 1;
+    return origReadFile.apply(fsp, args);
+  };
+  fsp.realpath = async (...args) => {
+    if (String(args[0]).startsWith(dataDir)) {
+      realpathCalls += 1;
+    }
+    return origRealpath.apply(fsp, args);
+  };
+  t.after(() => {
+    fsp.readFile = origReadFile;
+    fsp.realpath = origRealpath;
+  });
+
+  const absentHit = await store.listFilesConditional('project', wsUri, first.version);
+  assert.equal(absentHit.unchanged, true);
+  assert.equal(absentHit.version, first.version);
+  assert.equal(readFileCalls, 0);
+  assert.equal(realpathCalls, 0);
+
+  // Add a file -> token changes and returns updated listing
+  fsp.readFile = origReadFile;
+  fsp.realpath = origRealpath;
+  await store.saveFile({
+    scope: 'project',
+    workspaceUri: wsUri,
+    filename: 'notes.md',
+    content: '# v1',
+    includeListing: false,
+  });
+
+  const afterAdd = await store.listFilesConditional('project', wsUri, first.version);
+  assert.equal(afterAdd.unchanged, false);
+  assert.notEqual(afterAdd.version, first.version);
+  assert.equal(afterAdd.data.files.length, 1);
+
+  // Unchanged poll skips fsp.readFile (settings.json) and readFilesList (realpath)
+  readFileCalls = 0;
+  realpathCalls = 0;
+  fsp.readFile = async (...args) => {
+    readFileCalls += 1;
+    return origReadFile.apply(fsp, args);
+  };
+  fsp.realpath = async (...args) => {
+    if (String(args[0]).startsWith(dataDir)) {
+      realpathCalls += 1;
+    }
+    return origRealpath.apply(fsp, args);
+  };
+
+  const hit = await store.listFilesConditional('project', wsUri, afterAdd.version);
+  assert.equal(hit.unchanged, true);
+  assert.equal(hit.version, afterAdd.version);
+  assert.equal(readFileCalls, 0);
+  assert.equal(realpathCalls, 0);
+
+  // Overwriting file with new content changes token
+  fsp.readFile = origReadFile;
+  fsp.realpath = origRealpath;
+  await store.saveFile({
+    scope: 'project',
+    workspaceUri: wsUri,
+    filename: 'notes.md',
+    content: '# v2 longer content',
+    overwrite: true,
+    includeListing: false,
+  });
+
+  const afterEdit = await store.listFilesConditional('project', wsUri, afterAdd.version);
+  assert.equal(afterEdit.unchanged, false);
+  assert.notEqual(afterEdit.version, afterAdd.version);
+  assert.equal(afterEdit.data.files.length, 1);
+});

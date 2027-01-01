@@ -116,6 +116,8 @@
   let activeWorkspaceUri = null;
   let scratchpad = null;
   let lastRenderedScratchpadSig = '';
+  let lastScratchpadVersion = null;
+  let lastFilesVersion = null;
   let editingTodoId = null;
   let inlineTodoEditor = null;
   let todosRenderDeferred = false;
@@ -195,6 +197,8 @@
   async function runPollTick() {
     if (isHidden()) {
       wasHidden = true;
+      scheduleNextPoll();
+      return;
     }
     await refreshActiveWorkspace();
     scheduleNextPoll();
@@ -310,6 +314,58 @@
     return parts[parts.length - 1] || uri;
   }
 
+  function parseEtagToken(rawEtag) {
+    if (typeof rawEtag !== 'string') return null;
+    let trimmed = rawEtag.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('W/') || trimmed.startsWith('w/')) {
+      trimmed = trimmed.slice(2).trim();
+    }
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      trimmed = trimmed.slice(1, -1);
+    }
+    return trimmed || null;
+  }
+
+  async function sidecarConditionalRequest(url, { version = null } = {}) {
+    const fetchOpts = version ? { headers: { 'If-None-Match': `"${version}"` } } : {};
+    const res = sidecarClient
+      ? await sidecarClient.fetch(url, fetchOpts)
+      : await (window.sidecar?.fetch || window.fetch.bind(window))(url, fetchOpts);
+    const etagVersion = parseEtagToken(
+      typeof res?.headers?.get === 'function' ? res.headers.get('etag') : null,
+    );
+    if (res.status === 304) {
+      return { unchanged: true, version: etagVersion || version || null, data: null };
+    }
+    const text = await res.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    if (!res.ok) {
+      const msg = data?.error || `Request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    if (data && data.unchanged === true) {
+      return {
+        unchanged: true,
+        version:
+          (typeof data.version === 'string' && data.version) || etagVersion || version || null,
+        data: null,
+      };
+    }
+    return {
+      unchanged: false,
+      version: (typeof data?.version === 'string' && data.version) || etagVersion || null,
+      data,
+    };
+  }
+
   async function sidecarRequest(url, options = {}) {
     const res = sidecarClient
       ? await sidecarClient.fetch(url, options)
@@ -409,7 +465,7 @@
           scratchpad = {
             ...scratchpad,
             ...updated,
-            notes: notesEditor.getValue(),
+            notes: autosaver.hasPending() ? notesEditor.getValue() : notes,
           };
           setStatus('saved', 'Saved');
         }
@@ -436,15 +492,18 @@
     return window.AGYNotesEditor?.createNotesEditor || createFallbackNotesAdapter;
   }
 
+  const readNotesValue = () => notesEditor.getValue();
+
   const notesEditor = getNotesEditorFactory()({
     mountEl: notesEditorEl,
     fallbackEl: notesInputEl,
     modeToggleEl: notesModeBtnEl,
     placeholderText: notesInputEl?.placeholder || '',
-    onChange: (value) => {
+    deferChangeValue: true,
+    onChange: () => {
       if (!activeWorkspaceUri) return;
       setStatus('saving', 'Saving…');
-      autosaver.schedule(activeWorkspaceUri, value);
+      autosaver.schedule(activeWorkspaceUri, readNotesValue);
     },
     onBlur: () => {
       void autosaver.flush().catch((err) => {
@@ -1177,6 +1236,7 @@
       return;
     }
     activeFilesScope = nextScope;
+    lastFilesVersion = null;
     editingFileName = null;
     openMenuForFile = null;
     filesList = [];
@@ -1623,16 +1683,18 @@
     }
 
     const seq = ++filesLoadSeq;
-    const params = new URLSearchParams({ scope });
+    const params = new URLSearchParams({ scope, includeSettings: '1' });
     if (scope === 'project' && workspaceUri) {
       params.set('workspaceUri', workspaceUri);
     }
 
     try {
-      const data = await sidecarRequest(`/api/files?${params.toString()}`);
+      const filesRes = await sidecarConditionalRequest(`/api/files?${params.toString()}`);
       if (seq !== filesLoadSeq || scope !== activeFilesScope) return;
       if (scope === 'project' && workspaceUri !== activeWorkspaceUri) return;
 
+      lastFilesVersion = filesRes.version;
+      const data = filesRes.data;
       filesList = Array.isArray(data?.files) ? data.files : [];
       if (data?.settings && typeof data.settings === 'object') {
         editorSettings = {
@@ -1894,6 +1956,8 @@
   function resetWorkspaceState() {
     scratchpad = null;
     lastRenderedScratchpadSig = '';
+    lastScratchpadVersion = null;
+    lastFilesVersion = null;
     editingTodoId = null;
     todosRenderDeferred = false;
     if (deferredFlushTimer !== null) {
@@ -1936,11 +2000,12 @@
     const filesPromise = loadFiles(activeFilesScope, nextUri);
 
     try {
-      const data = await sidecarRequest(
+      const scratchpadRes = await sidecarConditionalRequest(
         `/api/scratchpad?workspaceUri=${encodeURIComponent(nextUri)}`,
       );
       if (seq !== loadSeq || nextUri !== activeWorkspaceUri) return;
-      scratchpad = data;
+      lastScratchpadVersion = scratchpadRes.version;
+      scratchpad = scratchpadRes.data;
       notesEditor.setDisabled(false);
       renderAll({ resetHistory: true });
       lastRenderedScratchpadSig = scratchpadRenderSignature(scratchpad);
@@ -1971,32 +2036,44 @@
     const targetScope = activeFilesScope;
     const startLoadSeq = loadSeq;
     const startFilesLoadSeq = filesLoadSeq;
+    const reqFilesVersion = lastFilesVersion;
+    const reqScratchpadVersion = lastScratchpadVersion;
     let anySucceeded = false;
     let anyFailed = false;
 
     try {
-      const params = new URLSearchParams({ scope: targetScope });
+      const params = new URLSearchParams({ scope: targetScope, includeSettings: '0' });
       if (targetScope === 'project' && targetUri) {
         params.set('workspaceUri', targetUri);
+      }
+      if (reqFilesVersion) {
+        params.set('version', reqFilesVersion);
       }
 
       const filesRefresh = (async () => {
         try {
-          const filesData = await sidecarRequest(`/api/files?${params.toString()}`);
+          const filesRes = await sidecarConditionalRequest(`/api/files?${params.toString()}`, {
+            version: reqFilesVersion,
+          });
           anySucceeded = true;
           if (
             targetScope === activeFilesScope &&
             startFilesLoadSeq === filesLoadSeq &&
             (targetScope !== 'project' || targetUri === activeWorkspaceUri)
           ) {
-            const nextFiles = Array.isArray(filesData?.files) ? filesData.files : [];
-            if (
-              !editingFileName &&
-              !openMenuForFile &&
-              haveFilesListChanged(filesList, nextFiles)
-            ) {
-              filesList = nextFiles;
-              renderFiles();
+            if (filesRes.version) {
+              lastFilesVersion = filesRes.version;
+            }
+            if (!filesRes.unchanged) {
+              const nextFiles = Array.isArray(filesRes.data?.files) ? filesRes.data.files : [];
+              if (
+                !editingFileName &&
+                !openMenuForFile &&
+                haveFilesListChanged(filesList, nextFiles)
+              ) {
+                filesList = nextFiles;
+                renderFiles();
+              }
             }
           }
         } catch (err) {
@@ -2005,40 +2082,48 @@
         }
       })();
 
+      const scratchpadParams = targetUri ? new URLSearchParams({ workspaceUri: targetUri }) : null;
+      if (scratchpadParams && reqScratchpadVersion) {
+        scratchpadParams.set('version', reqScratchpadVersion);
+      }
+
       const scratchpadRefresh =
         targetUri && targetUri === activeWorkspaceUri && startLoadSeq === loadSeq
           ? (async () => {
               try {
-                const nextScratchpad = await sidecarRequest(
-                  `/api/scratchpad?workspaceUri=${encodeURIComponent(targetUri)}`,
+                const scratchpadRes = await sidecarConditionalRequest(
+                  `/api/scratchpad?${scratchpadParams.toString()}`,
+                  { version: reqScratchpadVersion },
                 );
                 anySucceeded = true;
-                if (
-                  targetUri === activeWorkspaceUri &&
-                  startLoadSeq === loadSeq &&
-                  nextScratchpad
-                ) {
-                  const nextSig = scratchpadRenderSignature(nextScratchpad);
-                  scratchpad = nextScratchpad;
-                  notesEditor.setDisabled(false);
-                  if (nextSig !== lastRenderedScratchpadSig) {
-                    renderHeader();
-                    renderLinks();
-                    if (!editingTodoId && !kanbanBoard?.isInteractionActive()) {
-                      todosRenderDeferred = false;
-                      renderTodos();
-                    } else {
-                      todosRenderDeferred = true;
-                    }
-                    lastRenderedScratchpadSig = nextSig;
+                if (targetUri === activeWorkspaceUri && startLoadSeq === loadSeq) {
+                  if (scratchpadRes.version) {
+                    lastScratchpadVersion = scratchpadRes.version;
                   }
-                  if (
-                    shouldApplyNotesRefresh({
-                      isFocused: notesEditor.isFocused(),
-                      hasPending: autosaver.hasPending(),
-                    })
-                  ) {
-                    renderNotes();
+                  if (!scratchpadRes.unchanged && scratchpadRes.data) {
+                    const nextScratchpad = scratchpadRes.data;
+                    const nextSig = scratchpadRenderSignature(nextScratchpad);
+                    scratchpad = nextScratchpad;
+                    notesEditor.setDisabled(false);
+                    if (nextSig !== lastRenderedScratchpadSig) {
+                      renderHeader();
+                      renderLinks();
+                      if (!editingTodoId && !kanbanBoard?.isInteractionActive()) {
+                        todosRenderDeferred = false;
+                        renderTodos();
+                      } else {
+                        todosRenderDeferred = true;
+                      }
+                      lastRenderedScratchpadSig = nextSig;
+                    }
+                    if (
+                      shouldApplyNotesRefresh({
+                        isFocused: notesEditor.isFocused(),
+                        hasPending: autosaver.hasPending(),
+                      })
+                    ) {
+                      renderNotes();
+                    }
                   }
                 }
               } catch (err) {

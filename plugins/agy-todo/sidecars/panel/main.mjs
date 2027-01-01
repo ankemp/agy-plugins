@@ -108,22 +108,107 @@ async function loadStaticAssets() {
   return staticAssetsPromise;
 }
 
-function buildResponse(ResponseCtor, status, contentType, body) {
-  if (typeof ResponseCtor === 'function') {
-    return new ResponseCtor(body, { status, contentType });
-  }
-  return { status, contentType, body };
+const API_RESPONSE_ENVELOPE = Symbol('apiResponseEnvelope');
+
+function formatEtag(version) {
+  return `"${version}"`;
 }
 
-function jsonResponse(ResponseCtor, status, payload) {
-  return buildResponse(ResponseCtor, status, 'application/json', JSON.stringify(payload));
+function normalizeEtagValue(raw) {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  let trimmed = raw.trim();
+  if (trimmed.startsWith('W/') || trimmed.startsWith('w/')) {
+    trimmed = trimmed.slice(2).trim();
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    trimmed = trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseIfNoneMatchTokens(headerValue) {
+  if (typeof headerValue !== 'string' || headerValue.trim() === '') {
+    return [];
+  }
+  return headerValue
+    .split(',')
+    .map((part) => normalizeEtagValue(part))
+    .filter(Boolean);
+}
+
+function extractClientVersion(data, ctx) {
+  const ifNoneMatchTokens = parseIfNoneMatchTokens(ctx?.ifNoneMatch);
+  const queryVersion =
+    typeof data?.version === 'string' && data.version.trim() !== ''
+      ? normalizeEtagValue(data.version)
+      : typeof data?.ifVersion === 'string' && data.ifVersion.trim() !== ''
+        ? normalizeEtagValue(data.ifVersion)
+        : '';
+  return {
+    ifNoneMatchTokens,
+    queryVersion,
+    candidateVersion:
+      ifNoneMatchTokens[0] && ifNoneMatchTokens[0] !== '*' ? ifNoneMatchTokens[0] : queryVersion,
+    hasConditional: ifNoneMatchTokens.length > 0 || queryVersion !== '',
+  };
+}
+
+function versionMatchesClient(version, { ifNoneMatchTokens, queryVersion }) {
+  if (!version) {
+    return { matched: false, matchedHeader: false };
+  }
+  if (ifNoneMatchTokens.some((tok) => tok === '*' || tok === version)) {
+    return { matched: true, matchedHeader: true };
+  }
+  if (queryVersion && queryVersion === version) {
+    return { matched: true, matchedHeader: false };
+  }
+  return { matched: false, matchedHeader: false };
+}
+
+function shouldIncludeFileSettings(data, hasConditional) {
+  if (data?.includeSettings !== undefined) {
+    return (
+      data.includeSettings === '1' ||
+      data.includeSettings === 'true' ||
+      data.includeSettings === true
+    );
+  }
+  return !hasConditional;
+}
+
+function apiEnvelope({ status = 200, contentType = 'application/json', body = '', headers } = {}) {
+  return { [API_RESPONSE_ENVELOPE]: true, status, contentType, body, headers };
+}
+
+function buildResponse(ResponseCtor, status, contentType, body, headers) {
+  if (typeof ResponseCtor === 'function') {
+    const opts = headers ? { status, contentType, headers } : { status, contentType };
+    return new ResponseCtor(body, opts);
+  }
+  return headers ? { status, contentType, body, headers } : { status, contentType, body };
+}
+
+function jsonResponse(ResponseCtor, status, payload, headers) {
+  return buildResponse(ResponseCtor, status, 'application/json', JSON.stringify(payload), headers);
 }
 
 function wrapApiHandler(ResponseCtor, handler) {
-  return async (data) => {
+  return async (data, ctx = {}) => {
     try {
       const payload = data && typeof data === 'object' ? data : {};
-      const result = await handler(payload);
+      const result = await handler(payload, ctx);
+      if (result && typeof result === 'object' && result[API_RESPONSE_ENVELOPE]) {
+        return buildResponse(
+          ResponseCtor,
+          result.status,
+          result.contentType,
+          result.body,
+          result.headers,
+        );
+      }
       return jsonResponse(ResponseCtor, 200, result);
     } catch (err) {
       if (err instanceof ValidationError) {
@@ -149,7 +234,39 @@ export function createApiRoutes(
     {
       method: 'GET',
       path: '/api/scratchpad',
-      handler: (d) => store.getScratchpad(d.workspaceUri),
+      handler: async (d, ctx) => {
+        if (typeof store.getScratchpadConditional !== 'function') {
+          return store.getScratchpad(d.workspaceUri);
+        }
+        const client = extractClientVersion(d, ctx);
+        const result = await store.getScratchpadConditional(
+          d.workspaceUri,
+          client.hasConditional ? (v) => versionMatchesClient(v, client).matched : null,
+        );
+        const version = result.version || null;
+        const headers = version
+          ? { ETag: formatEtag(version), 'Cache-Control': 'no-cache' }
+          : undefined;
+        const match = versionMatchesClient(version, client);
+        if (result.unchanged || match.matched) {
+          if (ctx?.isStandalone && match.matchedHeader) {
+            return apiEnvelope({ status: 304, contentType: '', body: '', headers });
+          }
+          return apiEnvelope({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ unchanged: true, version }),
+            headers,
+          });
+        }
+        const bodyPayload = version ? { ...result.data, version } : result.data;
+        return apiEnvelope({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(bodyPayload),
+          headers,
+        });
+      },
     },
     {
       method: 'POST',
@@ -225,12 +342,78 @@ export function createApiRoutes(
     {
       method: 'GET',
       path: '/api/files',
-      handler: async (d) => {
-        const [listing, settings] = await Promise.all([
-          fileStore.listFiles(d.scope, d.workspaceUri),
-          fileStore.getSettings(),
-        ]);
-        return { ...listing, settings };
+      handler: async (d, ctx) => {
+        const client = extractClientVersion(d, ctx);
+        const includeSettings = shouldIncludeFileSettings(d, client.hasConditional);
+
+        if (typeof fileStore.listFilesConditional !== 'function') {
+          if (includeSettings) {
+            const [listing, settings] = await Promise.all([
+              fileStore.listFiles(d.scope, d.workspaceUri),
+              fileStore.getSettings(),
+            ]);
+            return { ...listing, settings };
+          }
+          return fileStore.listFiles(d.scope, d.workspaceUri);
+        }
+
+        if (client.hasConditional) {
+          const result = await fileStore.listFilesConditional(
+            d.scope,
+            d.workspaceUri,
+            (v) => versionMatchesClient(v, client).matched,
+          );
+          const version = result.version || null;
+          const headers = version
+            ? { ETag: formatEtag(version), 'Cache-Control': 'no-cache' }
+            : undefined;
+          const match = versionMatchesClient(version, client);
+          if (result.unchanged || match.matched) {
+            if (ctx?.isStandalone && match.matchedHeader) {
+              return apiEnvelope({ status: 304, contentType: '', body: '', headers });
+            }
+            return apiEnvelope({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ unchanged: true, version }),
+              headers,
+            });
+          }
+          const settings = includeSettings ? await fileStore.getSettings() : undefined;
+          const bodyPayload = {
+            ...result.data,
+            ...(settings !== undefined ? { settings } : {}),
+            ...(version ? { version } : {}),
+          };
+          return apiEnvelope({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify(bodyPayload),
+            headers,
+          });
+        }
+
+        const [result, settings] = includeSettings
+          ? await Promise.all([
+              fileStore.listFilesConditional(d.scope, d.workspaceUri, null),
+              fileStore.getSettings(),
+            ])
+          : [await fileStore.listFilesConditional(d.scope, d.workspaceUri, null), undefined];
+        const version = result.version || null;
+        const headers = version
+          ? { ETag: formatEtag(version), 'Cache-Control': 'no-cache' }
+          : undefined;
+        const bodyPayload = {
+          ...result.data,
+          ...(settings !== undefined ? { settings } : {}),
+          ...(version ? { version } : {}),
+        };
+        return apiEnvelope({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(bodyPayload),
+          headers,
+        });
       },
     },
     {
@@ -477,10 +660,25 @@ function startStandaloneServer(store, port, fileStore, editorRunner, staticAsset
             Object.assign(data, parsed);
           }
 
-          const result = await methodMap.get(method)(data);
+          const rawIfNoneMatch = req.headers['if-none-match'];
+          const ifNoneMatch = Array.isArray(rawIfNoneMatch)
+            ? rawIfNoneMatch.join(', ')
+            : rawIfNoneMatch;
+          const result = await methodMap.get(method)(data, {
+            ifNoneMatch,
+            isStandalone: true,
+          });
+          if (result.status === 304) {
+            res.writeHead(304, result.headers || {});
+            res.end();
+            return;
+          }
           sendGzippableResponse(req, res, {
             statusCode: result.status,
-            headers: { 'Content-Type': result.contentType },
+            headers: {
+              'Content-Type': result.contentType,
+              ...(result.headers || {}),
+            },
             body: result.body,
           });
           return;

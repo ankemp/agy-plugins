@@ -332,9 +332,10 @@
       }
 
       const uriToSave = pendingUri;
-      const notesToSave = pendingNotes;
+      const notesSource = pendingNotes;
       pendingUri = null;
       pendingNotes = null;
+      const notesToSave = typeof notesSource === 'function' ? notesSource() : notesSource;
 
       const run = inFlight.catch(() => {}).then(() => saveFn(uriToSave, notesToSave));
 
@@ -342,13 +343,13 @@
       return run;
     }
 
-    function schedule(workspaceUri, notes) {
+    function schedule(workspaceUri, notesOrGetter) {
       if (pendingUri !== null && pendingUri !== workspaceUri) {
         void flush();
       }
 
       pendingUri = workspaceUri;
-      pendingNotes = notes;
+      pendingNotes = notesOrGetter;
 
       if (timer !== null) {
         clearTimeout(timer);

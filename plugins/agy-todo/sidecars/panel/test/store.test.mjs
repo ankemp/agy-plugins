@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  promises as fsp,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -1236,4 +1237,75 @@ test('appendNotes preserves separator semantics, validates input, and serializes
   assert.equal(parts[1], 'Second line');
   assert.equal(parts.includes('Concurrent A'), true);
   assert.equal(parts.includes('Concurrent B'), true);
+});
+
+test('getScratchpadConditional uses stat-based version tokens and skips fsp.readFile and JSON.parse when unchanged', async (t) => {
+  const root = makeTempDir('agy-todo-cond-store-');
+  const dataDir = join(root, 'data');
+  const wsDir = join(root, 'ws');
+  mkdirSync(wsDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const store = createStore({ dataDir });
+  const uri = pathToFileURL(wsDir).href;
+
+  // Missing project file returns absent marker and empty scratchpad
+  const first = await store.getScratchpadConditional(uri);
+  assert.equal(first.unchanged, false);
+  assert.match(first.version, /:absent$/);
+  assert.equal(first.data.notes, '');
+
+  // Matching absent marker returns unchanged without reading disk
+  const origReadFile = fsp.readFile;
+  const origJsonParse = JSON.parse;
+  let readCalls = 0;
+  let parseCalls = 0;
+  fsp.readFile = async (...args) => {
+    readCalls += 1;
+    return origReadFile.apply(fsp, args);
+  };
+  JSON.parse = (...args) => {
+    parseCalls += 1;
+    return origJsonParse.apply(JSON, args);
+  };
+  t.after(() => {
+    fsp.readFile = origReadFile;
+    JSON.parse = origJsonParse;
+  });
+
+  const absentUnchanged = await store.getScratchpadConditional(uri, first.version);
+  assert.equal(absentUnchanged.unchanged, true);
+  assert.equal(absentUnchanged.version, first.version);
+  assert.equal(readCalls, 0);
+  assert.equal(parseCalls, 0);
+
+  // External write changes stat token -> returns full updated scratchpad
+  fsp.readFile = origReadFile;
+  JSON.parse = origJsonParse;
+  await store.saveNotes(uri, 'Updated by MCP');
+  await store.addTodo(uri, 'Check conditional polling');
+
+  const updated = await store.getScratchpadConditional(uri, first.version);
+  assert.equal(updated.unchanged, false);
+  assert.notEqual(updated.version, first.version);
+  assert.equal(updated.data.notes, 'Updated by MCP');
+  assert.equal(updated.data.todos.length, 1);
+
+  // Subsequent conditional call with latest version skips fsp.readFile and JSON.parse
+  readCalls = 0;
+  parseCalls = 0;
+  fsp.readFile = async (...args) => {
+    readCalls += 1;
+    return origReadFile.apply(fsp, args);
+  };
+  JSON.parse = (...args) => {
+    parseCalls += 1;
+    return origJsonParse.apply(JSON, args);
+  };
+
+  const hit = await store.getScratchpadConditional(uri, updated.version);
+  assert.equal(hit.unchanged, true);
+  assert.equal(hit.version, updated.version);
+  assert.equal(readCalls, 0);
+  assert.equal(parseCalls, 0);
 });
