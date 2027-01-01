@@ -1216,3 +1216,56 @@ test('MCP append_notes in append mode calls store.appendNotes once and preserves
   assert.equal(segments.includes('Alpha note'), true);
   assert.equal(segments.includes('Beta note'), true);
 });
+
+test('MCP server flushes >128 KiB stdout response cleanly when piped stdin ends immediately', async (t) => {
+  const root = makeTempDir('agy-todo-mcp-large-flush-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const projectDir = join(root, 'project');
+  mkdirSync(projectDir, { recursive: true });
+  const workspaceUri = pathToFileURL(projectDir).href;
+
+  const largeNotes = `START-${'x'.repeat(160 * 1024)}-END`;
+  const seedServer = createMcpServer({ dataDir });
+  const seedResp = parseToolResult(
+    await seedServer.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'append_notes',
+        arguments: { workspaceUri, text: largeNotes, mode: 'replace' },
+      },
+    }),
+  );
+  assert.equal(seedResp.isError, false);
+
+  const proc = spawn(process.execPath, [SERVER_PATH, '--data-dir', dataDir], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const stdoutChunks = [];
+  const stderrChunks = [];
+  proc.stdout.on('data', (chunk) => stdoutChunks.push(chunk));
+  proc.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+
+  const requestLine = `${JSON.stringify({
+    jsonrpc: '2.0',
+    id: 42,
+    method: 'tools/call',
+    params: { name: 'get_scratchpad', arguments: { workspaceUri } },
+  })}\n`;
+  proc.stdin.end(requestLine);
+
+  const exitCode = await new Promise((resolve, reject) => {
+    proc.once('error', reject);
+    proc.once('close', resolve);
+  });
+
+  assert.equal(exitCode, 0, Buffer.concat(stderrChunks).toString('utf8'));
+  const rawStdout = Buffer.concat(stdoutChunks).toString('utf8');
+  assert.ok(Buffer.byteLength(rawStdout, 'utf8') > 128 * 1024);
+  const parsed = JSON.parse(rawStdout.trim());
+  assert.equal(parsed.id, 42);
+  const payload = JSON.parse(parsed.result.content[0].text);
+  assert.equal(payload.notes, largeNotes);
+});
