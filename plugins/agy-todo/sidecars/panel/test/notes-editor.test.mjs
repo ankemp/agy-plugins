@@ -132,7 +132,7 @@ test('notes-editor.js parses as classic UMD script without unsafe HTML sinks', (
 function ensureFullSyntaxTree(cm, state) {
   if (state.doc.length > 0 && typeof cm.ensureSyntaxTree === 'function') {
     assert.ok(
-      cm.ensureSyntaxTree(state, state.doc.length, 5000),
+      cm.ensureSyntaxTree(state, state.doc.length, Infinity),
       `Expected full syntax tree for ${state.doc.length}-char document`,
     );
     return state.update().state;
@@ -2740,4 +2740,78 @@ test('computeLivePreviewSpecs and buildDecorationSet scale linearly on 3000-line
     visibleRanges: viewportRange,
   });
   assert.equal(vpDecoSet.size, 150);
+});
+
+test('Live Preview ViewPlugin rebuilds decorations when background syntax tree finishes parsing', () => {
+  const cmCode = readFileSync(vendorBundlePath, 'utf8');
+  const edCode = readFileSync(join(publicDir, 'notes-editor.js'), 'utf8');
+  const ctx = { window: {}, globalThis: null, self: null, console, URL };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(cmCode, ctx, { filename: 'public/vendor/cm6-bundle.js' });
+  vm.runInContext(edCode, ctx, { filename: 'public/notes-editor.js' });
+  const cm = ctx.AGYCodeMirror || ctx.window.AGYCodeMirror;
+  const editor = ctx.AGYNotesEditor || ctx.window.AGYNotesEditor;
+
+  const collectLineClasses = (decoSet) => {
+    const classes = [];
+    const iter = decoSet.iter();
+    while (iter.value) {
+      if (iter.value.spec?.class && iter.from === iter.to) {
+        classes.push(iter.value.spec.class);
+      }
+      iter.next();
+    }
+    return classes;
+  };
+
+  const doc = '# One\n## Two\n###### Six\nplain';
+  // Step sandbox Date.now by +25 ms per call so EditorState.create exceeds its 20 ms
+  // initial parse budget and deterministically returns a partial syntax tree.
+  vm.runInContext(
+    'var __now = 0; var __origDateNow = Date.now; Date.now = () => (__now += 25);',
+    ctx,
+  );
+  let partialState;
+  try {
+    partialState = cm.EditorState.create({
+      doc,
+      selection: { anchor: doc.indexOf('plain') },
+      extensions: [cm.markdown({ extensions: [cm.Strikethrough, cm.TaskList, cm.Autolink] })],
+    });
+  } finally {
+    vm.runInContext('Date.now = __origDateNow;', ctx);
+  }
+
+  assert.ok(
+    cm.syntaxTree(partialState).length < partialState.doc.length,
+    'Expected partial syntax tree from EditorState.create under exhausted parse budget',
+  );
+
+  const modeExt = editor.buildModeExtension('live', cm);
+  const plugin = modeExt.create({ state: partialState, hasFocus: true });
+  const partialClasses = collectLineClasses(plugin.decorations);
+  assert.ok(partialClasses.includes('cm-md-h1'));
+  assert.equal(partialClasses.includes('cm-md-h2'), false);
+  assert.equal(partialClasses.includes('cm-md-h6'), false);
+
+  const fullState = ensureFullSyntaxTree(cm, partialState);
+  assert.equal(cm.syntaxTree(fullState).length, fullState.doc.length);
+  assert.notEqual(cm.syntaxTree(partialState), cm.syntaxTree(fullState));
+
+  plugin.update({
+    view: { state: fullState, hasFocus: true },
+    state: fullState,
+    startState: partialState,
+    docChanged: false,
+    selectionSet: false,
+    viewportChanged: false,
+    focusChanged: false,
+  });
+
+  const fullClasses = collectLineClasses(plugin.decorations);
+  assert.ok(fullClasses.includes('cm-md-h1'));
+  assert.ok(fullClasses.includes('cm-md-h2'));
+  assert.ok(fullClasses.includes('cm-md-h6'));
 });

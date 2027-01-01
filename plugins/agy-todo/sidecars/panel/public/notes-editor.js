@@ -1898,13 +1898,18 @@
             Boolean(update.startState) &&
             isEditorEditable(update.startState, resolvedCm) !==
               isEditorEditable(update.state, resolvedCm);
+          const treeChanged =
+            Boolean(update.startState && update.state) &&
+            typeof resolvedCm.syntaxTree === 'function' &&
+            resolvedCm.syntaxTree(update.startState) !== resolvedCm.syntaxTree(update.state);
           if (
             update.docChanged ||
             update.selectionSet ||
             update.viewportChanged ||
             update.focusChanged ||
             nextFocus !== this.hasFocus ||
-            editableChanged
+            editableChanged ||
+            treeChanged
           ) {
             this.hasFocus = nextFocus;
             this.decorations =
