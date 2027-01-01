@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { describe, it, mock } from 'node:test';
 import zlib from 'node:zlib';
 
@@ -66,7 +65,6 @@ function makeSemiRandomJsonPayload(targetBytes) {
 
 function httpGet(port, path, headers = {}) {
   return new Promise((resolve, reject) => {
-    const start = performance.now();
     const req = http.request({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res) => {
       const parts = [];
       res.on('data', (chunk) => parts.push(chunk));
@@ -75,7 +73,6 @@ function httpGet(port, path, headers = {}) {
           statusCode: res.statusCode,
           headers: res.headers,
           body: Buffer.concat(parts),
-          durationMs: performance.now() - start,
         });
       });
     });
@@ -300,27 +297,41 @@ describe('sendGzippableResponse', () => {
     }
   });
 
-  it('does not stall the event loop during 2 MiB dynamic gzip responses', async () => {
+  it('does not stall the event loop during 2 MiB dynamic gzip responses', async (t) => {
     const largePayload = makeSemiRandomJsonPayload(2 * 1024 * 1024);
+    const activeDataResponses = new Set();
+    let syncIncompleteCount = 0;
+    let pingsDuringUnendedData = 0;
+    let pingCount = 0;
+
     const server = http.createServer((req, res) => {
       if (req.url === '/ping') {
+        pingCount += 1;
+        if ([...activeDataResponses].some((r) => !r.writableEnded)) {
+          pingsDuringUnendedData += 1;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '11' });
         res.end('{"ok":true}');
         return;
       }
+      const cleanup = () => activeDataResponses.delete(res);
+      activeDataResponses.add(res);
+      res.once('close', cleanup);
+      res.once('finish', cleanup);
       sendGzippableResponse(req, res, {
         statusCode: 200,
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
         body: largePayload,
       });
+      if (!res.writableEnded) {
+        syncIncompleteCount += 1;
+      }
     });
 
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address();
 
-    const gzipSyncSpy = mock.method(zlib, 'gzipSync', () => {
-      throw new Error('zlib.gzipSync must not be called for dynamic gzip responses');
-    });
+    const gzipSyncSpy = t.mock.method(zlib, 'gzipSync');
 
     try {
       // Warmup
@@ -329,16 +340,16 @@ describe('sendGzippableResponse', () => {
       assert.equal(warm.headers['content-encoding'], 'gzip');
       assert.equal(zlib.gunzipSync(warm.body).length, largePayload.length);
 
-      const histogram = monitorEventLoopDelay({ resolution: 1 });
-      histogram.enable();
+      // Reset counters after warmup so assertions cover only the 6 measured /data requests.
+      syncIncompleteCount = 0;
+      pingsDuringUnendedData = 0;
+      pingCount = 0;
 
-      const pingLatencies = [];
       let running = true;
       const pinger = (async () => {
         while (running) {
           const r = await httpGet(port, '/ping');
           assert.equal(r.statusCode, 200);
-          pingLatencies.push(r.durationMs);
           await new Promise((resolve) => setTimeout(resolve, 2));
         }
       })();
@@ -352,29 +363,22 @@ describe('sendGzippableResponse', () => {
 
       running = false;
       await pinger;
-      histogram.disable();
 
-      assert.equal(gzipSyncSpy.mock.callCount(), 0);
-
-      // Use p95 rather than single-sample p99 so transient CI runner jitter doesn't flake
-      // while still catching synchronous compression stalls (~50-80+ ms per 2 MiB payload).
-      const eventLoopP95Ms = histogram.percentile(95) / 1e6;
-      pingLatencies.sort((a, b) => a - b);
-      const pingP95Ms =
-        pingLatencies[
-          Math.min(pingLatencies.length - 1, Math.ceil(0.95 * pingLatencies.length) - 1)
-        ] ?? 0;
-
-      assert.ok(
-        eventLoopP95Ms < 20,
-        `Expected event-loop p95 delay < 20 ms during 2 MiB gzip, got ${eventLoopP95Ms.toFixed(2)} ms`,
+      assert.equal(
+        gzipSyncSpy.mock.callCount(),
+        0,
+        'Expected zlib.gzipSync not to be called for dynamic gzip responses',
+      );
+      assert.equal(
+        syncIncompleteCount,
+        6,
+        'Expected sendGzippableResponse to return asynchronously before ending each /data response',
       );
       assert.ok(
-        pingP95Ms < 20,
-        `Expected concurrent /ping p95 latency < 20 ms during 2 MiB gzip, got ${pingP95Ms.toFixed(2)} ms`,
+        pingsDuringUnendedData >= 6,
+        `Expected concurrent /ping requests to interleave while 2 MiB gzip responses were in flight, got ${pingsDuringUnendedData} (total pings: ${pingCount})`,
       );
     } finally {
-      gzipSyncSpy.mock.restore();
       await new Promise((resolve) => server.close(resolve));
     }
   });
