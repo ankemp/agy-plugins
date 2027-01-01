@@ -123,6 +123,13 @@
   color: var(--ui-fg);
 }
 
+.segmentBtn:focus-visible {
+  position: relative;
+  z-index: 1;
+  outline: 2px solid var(--ui-ring);
+  outline-offset: -2px;
+}
+
 .segmentBtnActive {
   background: var(--ui-primary-soft);
   color: var(--ui-primary);
