@@ -64,6 +64,11 @@ export {
   buildRoundMarkdownPreview,
 } from '../../../sidecars/review/shared/round-markdown';
 
+export function formatLineSpan(start: number, end?: number): string {
+  const hi = end ?? start;
+  return hi > start ? `L${start}\u2013L${hi}` : `L${start}`;
+}
+
 export function formatCommentLocation(
   comment: Pick<ReviewComment, 'filePath' | 'side' | 'lineNumber' | 'endLineNumber'>,
   options: { isOutsideDiff?: boolean } = {},

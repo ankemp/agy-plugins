@@ -58,7 +58,6 @@ import {
   isActiveUnresolvedComment,
   isDismissedComment,
   isProposedComment,
-  isRoundEligibleComment,
   statusBadgeKey,
 } from '../lib/format';
 import { isPreviewableRasterFile, isToggleableSvgFile } from '../lib/imageFiles';
@@ -67,11 +66,18 @@ import { CommentComposer } from './CommentComposer';
 import { CommentItem } from './CommentItem';
 import commentStyles from './commentPrimitives.module.css';
 import { CommentStepper } from './CommentStepper';
-import { CommentThread } from './CommentThread';
 import { ContextFileCard } from './ContextFileCard';
 import controls from './controls.module.css';
 import { DiffErrorBoundary } from './DiffErrorBoundary';
 import styles from './DiffWorkspace.module.css';
+import {
+  FileCommentsStrip,
+  FileCommentStatusBadges,
+  OrphanedCommentsBanner,
+  renderCommentMeta,
+  useFileAnnotationRenderer,
+  useRepliesByParentId,
+} from './FileCardComments';
 import { ImageDiffViewer } from './ImageDiffViewer';
 import statusBadges from './statusBadge.module.css';
 
@@ -226,32 +232,8 @@ interface MergedAnnotationPayload {
   draft?: DraftLineComment;
 }
 
-function formatLineSpan(start: number, end?: number): string {
-  const hi = end ?? start;
-  return hi > start ? `L${start}\u2013L${hi}` : `L${start}`;
-}
-
 function fileCardDomId(selectionKey: string): string {
   return `diff-file-${encodeURIComponent(selectionKey)}`;
-}
-
-function renderStandardCommentMeta(comment: ReviewComment, showOrphanInfo = false) {
-  return (
-    <>
-      {showOrphanInfo ? (
-        <span className={`${styles.pill} ${styles.pillWarning}`}>
-          Was {comment.side === 'additions' ? '+' : '\u2212'}
-          {formatLineSpan(comment.lineNumber, comment.endLineNumber)}
-        </span>
-      ) : null}
-      {comment.roundId ? (
-        <span className={`${styles.pill} ${styles.pillPurple}`}>{comment.roundId}</span>
-      ) : null}
-      {comment.resolved && comment.resolvedBy !== 'agent' ? (
-        <span className={`${styles.pill} ${styles.pillSuccess}`}>Resolved</span>
-      ) : null}
-    </>
-  );
 }
 
 const ALL_SEVERITIES: readonly CommentSeverity[] = ['critical', 'warning', 'suggestion', 'note'];
@@ -1040,125 +1022,20 @@ const FileDiffCard = memo(function FileDiffCard({
     return Array.from(merged.values());
   }, [draft, threadGroups]);
 
-  const commentHandlersRef = useRef({
+  const localRepliesByParentId = useRepliesByParentId(fileReplies);
+
+  const renderAnnotation = useFileAnnotationRenderer<DraftLineComment>({
+    filePath: file.path,
+    repliesByParentId: localRepliesByParentId,
+    highlightedCommentId,
+    hideSideBadge: false,
+    showSideInComposerLabel: true,
+    onClearDraft: () => setDraft(null),
     onAddComment,
     onUpdateComment,
     onDeleteComment,
     onTriageComment,
   });
-  commentHandlersRef.current = {
-    onAddComment,
-    onUpdateComment,
-    onDeleteComment,
-    onTriageComment,
-  };
-
-  const localRepliesByParentId = useMemo(() => {
-    const map = new Map<string, ReviewComment[]>();
-    for (const reply of fileReplies) {
-      if (!reply.parentId) continue;
-      let list = map.get(reply.parentId);
-      if (!list) {
-        list = [];
-        map.set(reply.parentId, list);
-      }
-      list.push(reply);
-    }
-    return map;
-  }, [fileReplies]);
-
-  const renderAnnotation = useCallback(
-    (annotation: DiffLineAnnotation<MergedAnnotationPayload>) => {
-      const { thread, draft: annotationDraft } = annotation.metadata;
-      const anchorComment = thread?.comments[thread.comments.length - 1];
-
-      return (
-        <div>
-          {thread ? (
-            <CommentThread
-              key={`${thread.side}:${thread.lineNumber}`}
-              thread={thread}
-              repliesByParentId={localRepliesByParentId}
-              highlightedCommentId={highlightedCommentId}
-              onTriage={
-                commentHandlersRef.current.onTriageComment
-                  ? (id, action, body) =>
-                      body !== undefined
-                        ? commentHandlersRef.current.onTriageComment?.(id, action, body)
-                        : commentHandlersRef.current.onTriageComment?.(id, action)
-                  : undefined
-              }
-              onReply={async (body) => {
-                if (!anchorComment) return;
-                await commentHandlersRef.current.onAddComment({
-                  filePath: file.path,
-                  side: thread.side,
-                  lineNumber: anchorComment.resolvedLineNumber || anchorComment.lineNumber,
-                  endLineNumber: anchorComment.resolvedEndLineNumber || anchorComment.endLineNumber,
-                  quote: anchorComment.quote,
-                  anchor: anchorComment.anchor,
-                  body,
-                });
-              }}
-              onResolveToggle={(id, resolved) =>
-                commentHandlersRef.current.onUpdateComment(id, { resolved })
-              }
-              onEdit={(id, body) => commentHandlersRef.current.onUpdateComment(id, { body })}
-              onDelete={(id) => commentHandlersRef.current.onDeleteComment(id)}
-            />
-          ) : null}
-
-          {annotationDraft ? (
-            <CommentComposer
-              key={`${annotationDraft.side}:${annotationDraft.startLine}:${annotationDraft.endLine}`}
-              className={styles.inlineComposerSlot}
-              label={`Comment on ${
-                annotationDraft.side === 'additions' ? '+' : '\u2212'
-              }${formatLineSpan(annotationDraft.startLine, annotationDraft.endLine)}`}
-              placeholder="Leave a review comment on the selected lines\u2026"
-              submitLabel="Add comment"
-              onCancel={() => setDraft(null)}
-              onSubmit={async (body) => {
-                await commentHandlersRef.current.onAddComment({
-                  filePath: file.path,
-                  side: annotationDraft.side,
-                  lineNumber: annotationDraft.startLine,
-                  endLineNumber:
-                    annotationDraft.endLine > annotationDraft.startLine
-                      ? annotationDraft.endLine
-                      : undefined,
-                  quote: annotationDraft.quote,
-                  anchor: annotationDraft.anchor,
-                  body,
-                });
-                setDraft(null);
-              }}
-            />
-          ) : null}
-        </div>
-      );
-    },
-    [file.path, highlightedCommentId, localRepliesByParentId],
-  );
-
-  const proposedFileCount = useMemo(
-    () => fileComments.filter(isProposedComment).length,
-    [fileComments],
-  );
-  const unresolvedFileCount = useMemo(
-    () => fileComments.filter(isActiveUnresolvedComment).length,
-    [fileComments],
-  );
-  const eligibleFileComments = useMemo(
-    () => fileComments.filter(isRoundEligibleComment),
-    [fileComments],
-  );
-  const allEligibleResolved =
-    eligibleFileComments.length > 0 &&
-    proposedFileCount === 0 &&
-    eligibleFileComments.every((c) => c.resolved);
-  const allAgentResolved =
-    allEligibleResolved && eligibleFileComments.every((c) => c.resolvedBy === 'agent');
 
   const displayPath = file.oldPath ? `${file.oldPath} \u2192 ${file.path}` : file.path;
 
@@ -1225,33 +1102,7 @@ const FileDiffCard = memo(function FileDiffCard({
             <span className={styles.pill}>{formatAutoCollapseLabel(collapseReason)}</span>
           ) : null}
 
-          {proposedFileCount > 0 ? (
-            <span className={`${commentStyles.badge} ${commentStyles.proposedBadge}`}>
-              {proposedFileCount} proposed
-            </span>
-          ) : null}
-
-          {unresolvedFileCount > 0 ? (
-            <span
-              className={`${styles.pill} ${styles.pillWarning}`}
-              title={`${unresolvedFileCount} unresolved / ${fileComments.length} total comments`}
-            >
-              {unresolvedFileCount} open
-            </span>
-          ) : allEligibleResolved ? (
-            allAgentResolved ? (
-              <span className={`${commentStyles.badge} ${commentStyles.agentResolvedBadge}`}>
-                Agent resolved
-              </span>
-            ) : (
-              <span
-                className={`${styles.pill} ${styles.pillSuccess}`}
-                title={`${eligibleFileComments.length} resolved comments`}
-              >
-                {eligibleFileComments.length} resolved
-              </span>
-            )
-          ) : null}
+          <FileCommentStatusBadges comments={fileComments} showTooltips />
         </div>
 
         <div className={styles.fileHeaderRight}>
@@ -1332,88 +1183,33 @@ const FileDiffCard = memo(function FileDiffCard({
         </div>
       </div>
 
-      {hasFileStrip ? (
-        <div className={styles.fileCommentsStrip}>
-          {reanchored.fileLevel.length > 0 ? (
-            <div className={styles.simpleCommentList}>
-              {reanchored.fileLevel.map((comment) => (
-                <CommentItem
-                  key={comment.id}
-                  comment={comment}
-                  variant="card"
-                  isHighlighted={highlightedCommentId === comment.id}
-                  replies={localRepliesByParentId.get(comment.id)}
-                  onTriage={onTriageComment}
-                  meta={renderStandardCommentMeta(comment)}
-                  onUpdate={onUpdateComment}
-                  onDelete={onDeleteComment}
-                />
-              ))}
-            </div>
-          ) : null}
+      <FileCommentsStrip
+        filePath={file.path}
+        comments={reanchored.fileLevel}
+        repliesByParentId={localRepliesByParentId}
+        highlightedCommentId={highlightedCommentId}
+        showComposer={showFileComposer}
+        onCloseComposer={() => setFileComposerOpen(false)}
+        onAddComment={onAddComment}
+        onUpdateComment={onUpdateComment}
+        onDeleteComment={onDeleteComment}
+        onTriageComment={onTriageComment}
+      />
 
-          {showFileComposer ? (
-            <CommentComposer
-              label={`File comment on ${file.path}`}
-              placeholder="Leave a comment about this file as a whole\u2026"
-              submitLabel="Add file comment"
-              onCancel={() => setFileComposerOpen(false)}
-              onSubmit={async (body) => {
-                await onAddComment({
-                  filePath: file.path,
-                  side: 'additions',
-                  lineNumber: 0,
-                  quote: '',
-                  anchor: { before: [], after: [] },
-                  body,
-                });
-                setFileComposerOpen(false);
-              }}
-            />
-          ) : null}
-        </div>
-      ) : null}
-
-      {hasOrphaned ? (
-        <div className={styles.orphanedBanner}>
-          <div className={styles.orphanedHeader}>
-            <button
-              type="button"
-              className={styles.orphanedTitleBtn}
-              aria-expanded={orphanedExpanded}
-              onClick={() => setOrphanedExpanded((prev) => !prev)}
-            >
-              <span className={styles.chevron} aria-hidden="true">
-                {orphanedExpanded ? '\u25be' : '\u25b8'}
-              </span>
-              <span>
-                {orphanedComments.length} orphaned / modified{' '}
-                {orphanedComments.length === 1 ? 'comment' : 'comments'}
-              </span>
-            </button>
-          </div>
-          {orphanedExpanded ? (
-            <div className={styles.orphanedList}>
-              {orphanedComments.map((comment) => (
-                <CommentItem
-                  key={comment.id}
-                  comment={comment}
-                  variant="orphan"
-                  isHighlighted={highlightedCommentId === comment.id}
-                  replies={localRepliesByParentId.get(comment.id)}
-                  onTriage={onTriageComment}
-                  meta={renderStandardCommentMeta(comment, true)}
-                  beforeBody={
-                    comment.quote ? <pre className={styles.quotePre}>{comment.quote}</pre> : null
-                  }
-                  onUpdate={onUpdateComment}
-                  onDelete={onDeleteComment}
-                />
-              ))}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      <OrphanedCommentsBanner
+        comments={orphanedComments}
+        heading={`${orphanedComments.length} orphaned / modified ${
+          orphanedComments.length === 1 ? 'comment' : 'comments'
+        }`}
+        expanded={orphanedExpanded}
+        onToggleExpanded={() => setOrphanedExpanded((prev) => !prev)}
+        repliesByParentId={localRepliesByParentId}
+        highlightedCommentId={highlightedCommentId}
+        onUpdateComment={onUpdateComment}
+        onDeleteComment={onDeleteComment}
+        onTriageComment={onTriageComment}
+        renderMeta={(comment) => renderCommentMeta(comment, 'orphan')}
+      />
 
       {isToggleableSvg && svgMode === 'preview' && svgHiddenLineCommentCount > 0 ? (
         <div className={styles.diffNotice}>
@@ -2591,7 +2387,7 @@ export function DiffWorkspace({
                         isHighlighted={highlightedCommentId === comment.id}
                         replies={repliesByParentId.get(comment.id)}
                         onTriage={onTriageComment}
-                        meta={renderStandardCommentMeta(comment)}
+                        meta={renderCommentMeta(comment)}
                         onUpdate={onUpdateComment}
                         onDelete={onDeleteComment}
                       />
@@ -2713,7 +2509,7 @@ export function DiffWorkspace({
                         isHighlighted={highlightedCommentId === comment.id}
                         replies={repliesByParentId.get(comment.id)}
                         onTriage={onTriageComment}
-                        meta={renderStandardCommentMeta(comment, true)}
+                        meta={renderCommentMeta(comment, 'orphan')}
                         beforeBody={
                           comment.quote ? (
                             <pre className={styles.quotePre}>{comment.quote}</pre>
