@@ -442,12 +442,12 @@ export function evaluatePairs({ surface, theme, sourceFile, vars, baseBgToken, p
 
 /**
  * Extract multi-layer component contrast pairs from a plugin stylesheet.
- * Supports same-file selectors, cross-file `{ file, selector }` parent references,
- * and `{ token }` references in `bgSelectors`.
+ * Supports same-file selectors, cross-file `{ file, selector }` references for
+ * both `fgSelector` and `bgSelectors`, and `{ token }` references in `bgSelectors`.
  * @param {string} sourceFile
  * @param {Array<{
  *   label: string,
- *   fgSelector: string,
+ *   fgSelector: string | { file: string, selector: string },
  *   bgSelectors: Array<string | { token: string } | { file: string, selector: string }>,
  *   minRatio: number,
  * }>} specs
@@ -466,7 +466,15 @@ function extractSidecarComponentPairs(sourceFile, specs) {
   const rules = getRules(sourceFile);
 
   return specs.map(({ label, fgSelector, bgSelectors, minRatio }) => {
-    const fg = requireRuleProp(rules, fgSelector, ['color'], sourceFile);
+    const fg =
+      typeof fgSelector === 'string'
+        ? requireRuleProp(rules, fgSelector, ['color'], sourceFile)
+        : requireRuleProp(
+            getRules(fgSelector.file),
+            fgSelector.selector,
+            ['color'],
+            fgSelector.file,
+          );
     const bgStack = bgSelectors.map((entry) => {
       if (typeof entry === 'string') {
         return requireRuleProp(rules, entry, ['background', 'background-color'], sourceFile);
@@ -803,11 +811,19 @@ function auditReviewBoardSurface() {
   const scopeSidebarStylesRel =
     'plugins/agy-review-board/ui/src/components/ScopeSidebar.module.css';
   const statusBadgeStylesRel = 'plugins/agy-review-board/ui/src/components/statusBadge.module.css';
+  const commentStepperStylesRel =
+    'plugins/agy-review-board/ui/src/components/CommentStepper.module.css';
+  const controlsStylesRel = 'plugins/agy-review-board/ui/src/components/controls.module.css';
+  const settingsPopoverStylesRel =
+    'plugins/agy-review-board/ui/src/components/SettingsPopover.module.css';
+  const sendReviewModalStylesRel =
+    'plugins/agy-review-board/ui/src/components/SendReviewModal.module.css';
   const tokensCss = fs.readFileSync(path.join(REPO_ROOT, tokensRel), 'utf8');
   const blocks = parseCssTokenBlocks(tokensCss);
 
   assertNoContainerOpacity(commentPrimitivesStylesRel, ['.commentResolved', '.commentDismissed']);
   assertNoContainerOpacity(scopeSidebarStylesRel, ['.fileRowViewed']);
+  assertNoContainerOpacity(commentStepperStylesRel, ['.scopeCount']);
 
   const surfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt', '--ui-surface-elevated'];
   const softBadgeSurfaces = ['--ui-bg', '--ui-surface', '--ui-surface-alt'];
@@ -1072,6 +1088,45 @@ function auditReviewBoardSurface() {
 
   const scopeSidebarComponentPairs = extractSidecarComponentPairs(scopeSidebarStylesRel, [
     {
+      label: '.scopeSub (over .sidebar -> .scopeCardActive)',
+      fgSelector: '.scopeSub',
+      bgSelectors: ['.sidebar', '.scopeCardActive'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.scopeMeta (over .sidebar -> .scopeCardActive)',
+      fgSelector: '.scopeMeta',
+      bgSelectors: ['.sidebar', '.scopeCardActive'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.turnTime (over .sidebar -> .scopeCardActive)',
+      fgSelector: '.turnTime',
+      bgSelectors: ['.sidebar', '.scopeCardActive'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label:
+        '.scopeCardActive .scopeBtn:hover .scopeSub (over .sidebar -> .scopeCardActive -> .scopeBtn:hover)',
+      fgSelector: '.scopeCardActive .scopeBtn:hover .scopeSub',
+      bgSelectors: ['.sidebar', '.scopeCardActive', '.scopeBtn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label:
+        '.scopeCardActive .scopeBtn:hover .scopeMeta (over .sidebar -> .scopeCardActive -> .scopeBtn:hover)',
+      fgSelector: '.scopeCardActive .scopeBtn:hover .scopeMeta',
+      bgSelectors: ['.sidebar', '.scopeCardActive', '.scopeBtn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label:
+        '.scopeCardActive .scopeBtn:hover .turnTime (over .sidebar -> .scopeCardActive -> .scopeBtn:hover)',
+      fgSelector: '.scopeCardActive .scopeBtn:hover .turnTime',
+      bgSelectors: ['.sidebar', '.scopeCardActive', '.scopeBtn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
       label: '.pillLive (over .scopeCardActive)',
       fgSelector: '.pillLive',
       bgSelectors: [{ token: '--ui-surface' }, '.scopeCardActive', '.pillLive'],
@@ -1222,6 +1277,222 @@ function auditReviewBoardSurface() {
     },
   ]);
 
+  const controlsComponentPairs = extractSidecarComponentPairs(controlsStylesRel, [
+    {
+      label: '.btn (over .btn)',
+      fgSelector: '.btn',
+      bgSelectors: ['.btn'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.btn:hover:not(:disabled) (over .btn -> .btn:hover:not(:disabled))',
+      fgSelector: '.btn',
+      bgSelectors: ['.btn', '.btn:hover:not(:disabled)'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.btnPrimary (over .btnPrimary)',
+      fgSelector: '.btnPrimary',
+      bgSelectors: ['.btnPrimary'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.btnPrimary:hover:not(:disabled) (over .btnPrimary:hover:not(:disabled))',
+      fgSelector: '.btnPrimary',
+      bgSelectors: ['.btnPrimary:hover:not(:disabled)'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.btnWarning (over --ui-surface -> .btnWarning)',
+      fgSelector: '.btnWarning',
+      bgSelectors: [{ token: '--ui-surface' }, '.btnWarning'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.closeBtn (over .closeBtn)',
+      fgSelector: '.closeBtn',
+      bgSelectors: ['.closeBtn'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.closeBtn:hover:not(:disabled) (over .closeBtn -> .closeBtn:hover:not(:disabled))',
+      fgSelector: '.closeBtn:hover:not(:disabled)',
+      bgSelectors: ['.closeBtn', '.closeBtn:hover:not(:disabled)'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.segmentBtn (over .segmented)',
+      fgSelector: '.segmentBtn',
+      bgSelectors: ['.segmented'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.segmentBtn:hover (over .segmented -> .segmentBtn:hover)',
+      fgSelector: '.segmentBtn:hover',
+      bgSelectors: ['.segmented', '.segmentBtn:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.segmentBtnActive (over .segmented -> .segmentBtnActive)',
+      fgSelector: '.segmentBtnActive',
+      bgSelectors: ['.segmented', '.segmentBtnActive'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.select (over .select)',
+      fgSelector: '.select',
+      bgSelectors: ['.select'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.customInput (over .customInput)',
+      fgSelector: '.customInput',
+      bgSelectors: ['.customInput'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.validationError (over --ui-surface-elevated)',
+      fgSelector: '.validationError',
+      bgSelectors: [{ token: '--ui-surface-elevated' }],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.validationError (over --ui-surface-alt)',
+      fgSelector: '.validationError',
+      bgSelectors: [{ token: '--ui-surface-alt' }],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const commentStepperComponentPairs = extractSidecarComponentPairs(commentStepperStylesRel, [
+    {
+      label: '.scopeCount (inactive, over controls .segmented)',
+      fgSelector: { file: controlsStylesRel, selector: '.segmentBtn' },
+      bgSelectors: [{ file: controlsStylesRel, selector: '.segmented' }],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.scopeCount (hover, over controls .segmented -> .segmentBtn:hover)',
+      fgSelector: { file: controlsStylesRel, selector: '.segmentBtn:hover' },
+      bgSelectors: [
+        { file: controlsStylesRel, selector: '.segmented' },
+        { file: controlsStylesRel, selector: '.segmentBtn:hover' },
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.scopeCount (active, over controls .segmented -> .segmentBtnActive)',
+      fgSelector: { file: controlsStylesRel, selector: '.segmentBtnActive' },
+      bgSelectors: [
+        { file: controlsStylesRel, selector: '.segmented' },
+        { file: controlsStylesRel, selector: '.segmentBtnActive' },
+      ],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.stepBtn (over .navControls)',
+      fgSelector: '.stepBtn',
+      bgSelectors: ['.navControls'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.stepBtn:hover:not(:disabled) (over .navControls -> .stepBtn:hover:not(:disabled))',
+      fgSelector: '.stepBtn:hover:not(:disabled)',
+      bgSelectors: ['.navControls', '.stepBtn:hover:not(:disabled)'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.counter (over .navControls)',
+      fgSelector: '.counter',
+      bgSelectors: ['.navControls'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const settingsPopoverComponentPairs = extractSidecarComponentPairs(settingsPopoverStylesRel, [
+    {
+      label: '.trigger (over .trigger)',
+      fgSelector: '.trigger',
+      bgSelectors: ['.trigger'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.trigger:hover (over .trigger -> .trigger:hover)',
+      fgSelector: '.trigger:hover',
+      bgSelectors: ['.trigger', '.trigger:hover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.title (over .popover)',
+      fgSelector: '.title',
+      bgSelectors: ['.popover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.errorBanner (over .popover -> .errorBanner)',
+      fgSelector: '.errorBanner',
+      bgSelectors: ['.popover', '.errorBanner'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.noticeBanner (over .popover -> .noticeBanner)',
+      fgSelector: '.noticeBanner',
+      bgSelectors: ['.popover', '.noticeBanner'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.sectionTitle (over .popover)',
+      fgSelector: '.sectionTitle',
+      bgSelectors: ['.popover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.fieldLabel (over .popover)',
+      fgSelector: '.fieldLabel',
+      bgSelectors: ['.popover'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.checkboxLabel (over .popover)',
+      fgSelector: '.checkboxLabel',
+      bgSelectors: ['.popover'],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
+  const sendReviewModalComponentPairs = extractSidecarComponentPairs(sendReviewModalStylesRel, [
+    {
+      label: '.textarea (over .textarea)',
+      fgSelector: '.textarea',
+      bgSelectors: ['.textarea'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.preview (over .preview)',
+      fgSelector: '.preview',
+      bgSelectors: ['.preview'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.toastBox (over --ui-surface -> .toastBox)',
+      fgSelector: '.toastBox',
+      bgSelectors: [{ token: '--ui-surface' }, '.toastBox'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.noticeBox (over --ui-surface -> .noticeBox)',
+      fgSelector: '.noticeBox',
+      bgSelectors: [{ token: '--ui-surface' }, '.noticeBox'],
+      minRatio: TEXT_AA,
+    },
+    {
+      label: '.linkBtn (over --ui-surface)',
+      fgSelector: '.linkBtn',
+      bgSelectors: [{ token: '--ui-surface' }],
+      minRatio: TEXT_AA,
+    },
+  ]);
+
   const themeContexts = [
     { theme: 'light', vars: { ...blocks.root } },
     { theme: 'dark', vars: { ...blocks.root, ...blocks.darkAttr } },
@@ -1285,6 +1556,38 @@ function auditReviewBoardSurface() {
         vars,
         baseBgToken: '--ui-bg',
         pairs: statusBadgeComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: controlsStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: controlsComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: commentStepperStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: commentStepperComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: settingsPopoverStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: settingsPopoverComponentPairs,
+      }),
+      ...evaluatePairs({
+        surface: 'review-board',
+        theme,
+        sourceFile: sendReviewModalStylesRel,
+        vars,
+        baseBgToken: '--ui-bg',
+        pairs: sendReviewModalComponentPairs,
       }),
     );
   }
