@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 import {
   BINARY_PROBE_BYTES,
   BLOB_GC_GRACE_MS,
@@ -15,12 +15,16 @@ import {
   EMPTY_TREE_SHA,
   getBranchStateDir,
   isImageFilePath,
+  MAX_PENDING_AGE_MS,
   MAX_TURN_AGE_MS,
   MAX_TURN_BLOB_BYTES,
+  MAX_TURNS_CACHE,
   MAX_TURNS_PER_BRANCH,
   overlayIdentity,
   parseStatusPorcelainZ,
+  readLatestUserInputStepKey,
   reconcileSnapshotDiff,
+  shouldPreservePendingTurn,
 } from '../sidecars/review/lib/turns.mjs';
 
 const tempDirs = [];
@@ -100,6 +104,7 @@ describe('turns.mjs constants & pure helpers', () => {
     assert.equal(EMPTY_TREE_SHA, '4b825dc642cb6eb9a060e54bf8d69288fbee4904');
     assert.equal(MAX_TURN_BLOB_BYTES, 10 * 1024 * 1024);
     assert.equal(MAX_TURNS_PER_BRANCH, 100);
+    assert.equal(MAX_TURNS_CACHE, 64);
     assert.equal(MAX_TURN_AGE_MS, 30 * 24 * 60 * 60 * 1000);
     assert.equal(BLOB_GC_GRACE_MS, 10 * 60 * 1000);
     assert.equal(BINARY_PROBE_BYTES, 8192);
@@ -737,5 +742,616 @@ describe('createTurnStore', () => {
 
     assert.equal(result.turn.turnId, 'turn-1');
     assert.equal(result.prunedCount, 1);
+  });
+
+  it('readLatestUserInputStepKey scans backwards across 64 KiB chunks without corrupting UTF-8 boundaries', () => {
+    const dir = makeTempDir('agy-transcript-');
+    assert.equal(readLatestUserInputStepKey(null), null);
+    assert.equal(readLatestUserInputStepKey(path.join(dir, 'missing.jsonl')), null);
+
+    // No explicit USER_INPUT entry
+    const noUserPath = path.join(dir, 'no-user.jsonl');
+    fs.writeFileSync(
+      noUserPath,
+      `${JSON.stringify({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM', step_index: 1, created_at: '2026-12-30T00:00:00Z' })}\n`,
+      'utf8',
+    );
+    assert.equal(readLatestUserInputStepKey(noUserPath), null);
+
+    // Normal transcript with multiple USER_INPUT and SYSTEM_MESSAGE lines
+    const normalPath = path.join(dir, 'normal.jsonl');
+    fs.writeFileSync(
+      normalPath,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          step_index: 0,
+          created_at: '2026-12-30T10:00:00Z',
+          content: 'first',
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          step_index: 7,
+          created_at: '2026-12-30T10:05:00Z',
+          content: 'second',
+        }),
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          source: 'SYSTEM',
+          step_index: 8,
+          created_at: '2026-12-30T10:06:00Z',
+          content: 'wakeup',
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'SYSTEM',
+          step_index: 9,
+          created_at: '2026-12-30T10:07:00Z',
+          content: 'not explicit',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(readLatestUserInputStepKey(normalPath), '7:2026-12-30T10:05:00Z');
+
+    // >64 KiB transcript with multi-byte UTF-8 characters straddling the 64 KiB boundary from EOF
+    const multiChunkPath = path.join(dir, 'multichunk.jsonl');
+    const userLine = `${JSON.stringify({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      step_index: 42,
+      created_at: '2026-12-30T11:00:00Z',
+      content: 'café 🚀 日本語',
+    })}\n`;
+    const fillerLine = `${JSON.stringify({
+      type: 'MODEL_RESPONSE',
+      source: 'MODEL',
+      step_index: 43,
+      content: '🚀'.repeat(250),
+    })}\n`;
+    const padCount = Math.ceil((64 * 1024 + 500) / Buffer.byteLength(fillerLine, 'utf8'));
+    fs.writeFileSync(multiChunkPath, userLine + fillerLine.repeat(padCount), 'utf8');
+    assert.equal(readLatestUserInputStepKey(multiChunkPath), '42:2026-12-30T11:00:00Z');
+  });
+
+  it('shouldPreservePendingTurn validates prompt, repos, age, clock skew, and transcript step key', () => {
+    const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+    const base = {
+      version: 1,
+      pendingId: 'p-1',
+      conversationId: 'conv-1',
+      prompt: 'Fix bug',
+      lastUserStepKey: '5:2026-12-30T11:55:00Z',
+      startedAt: '2026-12-30T11:55:00.000Z',
+      repos: [{ repoRoot: '/repo', branch: 'main', beforeState: { headSha: null, overlays: {} } }],
+    };
+
+    assert.equal(
+      shouldPreservePendingTurn(base, {
+        prompt: 'Fix bug',
+        lastUserStepKey: '5:2026-12-30T11:55:00Z',
+        nowMs,
+      }),
+      true,
+    );
+    // Backward compatibility when existing has no lastUserStepKey
+    assert.equal(
+      shouldPreservePendingTurn(
+        { ...base, lastUserStepKey: undefined },
+        { prompt: 'Fix bug', lastUserStepKey: '5:2026-12-30T11:55:00Z', nowMs },
+      ),
+      true,
+    );
+    // Rejects different prompt
+    assert.equal(
+      shouldPreservePendingTurn(base, {
+        prompt: 'New prompt',
+        lastUserStepKey: '5:2026-12-30T11:55:00Z',
+        nowMs,
+      }),
+      false,
+    );
+    // Rejects differing transcript step key even for identical prompt
+    assert.equal(
+      shouldPreservePendingTurn(base, {
+        prompt: 'Fix bug',
+        lastUserStepKey: '9:2026-12-30T11:59:00Z',
+        nowMs,
+      }),
+      false,
+    );
+    // Rejects empty repos
+    assert.equal(
+      shouldPreservePendingTurn({ ...base, repos: [] }, { prompt: 'Fix bug', nowMs }),
+      false,
+    );
+    // Rejects stale pending (>= MAX_PENDING_AGE_MS)
+    assert.equal(
+      shouldPreservePendingTurn(
+        { ...base, startedAt: new Date(nowMs - MAX_PENDING_AGE_MS).toISOString() },
+        { prompt: 'Fix bug', nowMs },
+      ),
+      false,
+    );
+    // Rejects future clock-skew (> 60s ahead)
+    assert.equal(
+      shouldPreservePendingTurn(
+        { ...base, startedAt: new Date(nowMs + 120_000).toISOString() },
+        { prompt: 'Fix bug', nowMs },
+      ),
+      false,
+    );
+  });
+
+  it('clearPendingTurn only unlinks when expectedPendingId matches or is omitted', () => {
+    const dataDir = makeTempDir('agy-clear-pending-');
+    const store = createTurnStore(dataDir);
+    const pendingPath = store.getPendingPath('conv-race');
+
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'new-id',
+      conversationId: 'conv-race',
+      prompt: 'turn 2',
+      startedAt: new Date().toISOString(),
+      repos: [],
+    });
+
+    // Stale Stop with old pendingId must NOT delete newer pending file
+    store.clearPendingTurn('conv-race', 'old-id');
+    assert.equal(fs.existsSync(pendingPath), true);
+
+    // Matching pendingId deletes it
+    store.clearPendingTurn('conv-race', 'new-id');
+    assert.equal(fs.existsSync(pendingPath), false);
+
+    // Omitting expectedPendingId deletes unconditionally
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'any-id',
+      conversationId: 'conv-race',
+      prompt: 'turn 3',
+      startedAt: new Date().toISOString(),
+      repos: [],
+    });
+    store.clearPendingTurn('conv-race');
+    assert.equal(fs.existsSync(pendingPath), false);
+  });
+
+  it('pruneUnreferencedBlobs expires abandoned pending files older than MAX_PENDING_AGE_MS', async () => {
+    const staleRepo = initRepo();
+    const freshRepo = initRepo();
+    const dataDir = makeTempDir('agy-pending-gc-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+
+    const staleContent = 'stale pending blob\n';
+    const freshContent = 'fresh pending blob\n';
+    fs.writeFileSync(path.join(staleRepo, 'stale.txt'), staleContent);
+    fs.writeFileSync(path.join(freshRepo, 'fresh.txt'), freshContent);
+    const staleSha = createHash('sha256').update(staleContent).digest('hex');
+    const freshSha = createHash('sha256').update(freshContent).digest('hex');
+
+    const staleCap = await captureRepoState(staleRepo, dataDir);
+    const freshCap = await captureRepoState(freshRepo, dataDir);
+
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'stale-pending',
+      conversationId: 'conv-stale',
+      prompt: 'abandoned',
+      startedAt: new Date(nowMs - MAX_PENDING_AGE_MS - 10_000).toISOString(),
+      repos: [
+        { repoRoot: staleCap.repoRoot, branch: staleCap.branch, beforeState: staleCap.state },
+      ],
+    });
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'fresh-pending',
+      conversationId: 'conv-fresh',
+      prompt: 'active',
+      startedAt: new Date(nowMs - 1_000).toISOString(),
+      repos: [
+        { repoRoot: freshCap.repoRoot, branch: freshCap.branch, beforeState: freshCap.state },
+      ],
+    });
+
+    const oldDate = new Date(nowMs - BLOB_GC_GRACE_MS - 120_000);
+    fs.utimesSync(store.getBlobPath(staleSha), oldDate, oldDate);
+    fs.utimesSync(store.getBlobPath(freshSha), oldDate, oldDate);
+
+    const gc = await store.pruneUnreferencedBlobs({ nowMs });
+    assert.equal(gc.removed, 1);
+    assert.equal(fs.existsSync(store.getPendingPath('conv-stale')), false);
+    assert.equal(fs.existsSync(store.getBlobPath(staleSha)), false);
+    assert.equal(fs.existsSync(store.getPendingPath('conv-fresh')), true);
+    assert.equal(fs.existsSync(store.getBlobPath(freshSha)), true);
+  });
+
+  it('pruneUnreferencedBlobs expires future-skewed startedAt pending files by mtimeMs and reaps their blobs', async () => {
+    const repo = initRepo();
+    const dataDir = makeTempDir('agy-pending-skew-gc-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+
+    const content = 'future skew pending blob\n';
+    fs.writeFileSync(path.join(repo, 'skew.txt'), content);
+    const blobSha = createHash('sha256').update(content).digest('hex');
+
+    const cap = await captureRepoState(repo, dataDir);
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'skew-pending',
+      conversationId: 'conv-skew',
+      prompt: 'clock skew',
+      startedAt: '2099-01-01T00:00:00.000Z',
+      repos: [{ repoRoot: cap.repoRoot, branch: cap.branch, beforeState: cap.state }],
+    });
+
+    const pendingPath = store.getPendingPath('conv-skew');
+    const oldPendingDate = new Date(nowMs - MAX_PENDING_AGE_MS - 10_000);
+    fs.utimesSync(pendingPath, oldPendingDate, oldPendingDate);
+
+    const oldBlobDate = new Date(nowMs - BLOB_GC_GRACE_MS - 120_000);
+    fs.utimesSync(store.getBlobPath(blobSha), oldBlobDate, oldBlobDate);
+
+    const gc = await store.pruneUnreferencedBlobs({ nowMs });
+    assert.equal(gc.removed, 1);
+    assert.equal(fs.existsSync(pendingPath), false);
+    assert.equal(fs.existsSync(store.getBlobPath(blobSha)), false);
+  });
+
+  it('pruneUnreferencedBlobs expires abandoned pending files even when blobs root does not exist', async () => {
+    const dataDir = makeTempDir('agy-pending-no-blobs-gc-');
+    const store = createTurnStore(dataDir);
+    const nowMs = Date.now();
+
+    store.writePendingTurn({
+      version: 1,
+      pendingId: 'abandoned-no-blobs',
+      conversationId: 'conv-no-blobs',
+      prompt: 'abandoned without blobs',
+      startedAt: new Date(nowMs - MAX_PENDING_AGE_MS - 10_000).toISOString(),
+      repos: [],
+    });
+
+    const pendingPath = store.getPendingPath('conv-no-blobs');
+    assert.equal(fs.existsSync(path.join(dataDir, 'blobs')), false);
+    assert.equal(fs.existsSync(pendingPath), true);
+
+    const gc = await store.pruneUnreferencedBlobs({ nowMs });
+    assert.equal(gc.removed, 0);
+    assert.equal(fs.existsSync(pendingPath), false);
+  });
+
+  it('reconcileSnapshotDiff ignores global/repo color.ui=always when diffing commits', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-color-ui-');
+    git(repoDir, ['config', 'color.ui', 'always']);
+
+    const before = await captureRepoState(repoDir, dataDir);
+    fs.writeFileSync(path.join(repoDir, 'colored.txt'), 'ansi test\n');
+    git(repoDir, ['add', 'colored.txt']);
+    git(repoDir, ['commit', '-m', 'add colored file']);
+    const after = await captureRepoState(repoDir, dataDir);
+
+    const { files, expiredHead } = await reconcileSnapshotDiff(repoDir, before.state, after.state);
+    assert.equal(expiredHead, false);
+    assert.deepEqual(
+      files.map((f) => ({ path: f.path, status: f.status })),
+      [{ path: 'colored.txt', status: 'A' }],
+    );
+  });
+
+  it('loadTurnSummaries projects exact 10 fields with legacy fallbacks and shallow-copy isolation', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-summaries-');
+    const store = createTurnStore(dataDir);
+
+    // Missing turns.json returns []
+    assert.deepEqual(store.loadTurnSummaries(repoDir, 'main'), []);
+
+    const turnsPath = store.getTurnsPath(repoDir, 'main');
+    fs.mkdirSync(path.dirname(turnsPath), { recursive: true });
+    fs.writeFileSync(
+      turnsPath,
+      JSON.stringify({
+        version: 1,
+        repoRoot: repoDir,
+        branch: 'main',
+        nextIndex: 3,
+        turns: [
+          {
+            turnId: 'turn-1',
+            index: 1,
+            conversationId: 'conv-1',
+            prompt: 'Add feature',
+            startedAt: '2026-12-30T10:00:00.000Z',
+            endedAt: '2026-12-30T10:01:00.000Z',
+            terminationReason: 'NO_TOOL_CALL',
+            roundId: 'round-1',
+            changedFileCount: 2,
+            hasImages: true,
+            beforeState: { headSha: 'a'.repeat(40), overlays: { 'a.txt': { kind: 'deleted' } } },
+            afterState: { headSha: 'a'.repeat(40), overlays: { 'b.png': { kind: 'live' } } },
+            files: [
+              { path: 'a.txt', status: 'D', isBinary: false, isImage: false },
+              { path: 'b.png', status: 'A', isBinary: true, isImage: true },
+            ],
+          },
+          {
+            // Legacy record omitting changedFileCount, hasImages, terminationReason, roundId, and non-string prompt
+            turnId: 'turn-2',
+            index: 2,
+            conversationId: 'conv-2',
+            prompt: null,
+            startedAt: '2026-12-30T10:02:00.000Z',
+            endedAt: '2026-12-30T10:03:00.000Z',
+            beforeState: { headSha: null, overlays: {} },
+            afterState: { headSha: null, overlays: {} },
+            files: [
+              { path: 'c.txt', status: 'M', isBinary: false, isImage: false },
+              { path: 'd.svg', status: 'A', isBinary: false, isImage: true },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const summaries = store.loadTurnSummaries(repoDir, 'main');
+    assert.deepEqual(summaries, [
+      {
+        turnId: 'turn-1',
+        index: 1,
+        conversationId: 'conv-1',
+        prompt: 'Add feature',
+        startedAt: '2026-12-30T10:00:00.000Z',
+        endedAt: '2026-12-30T10:01:00.000Z',
+        terminationReason: 'NO_TOOL_CALL',
+        roundId: 'round-1',
+        changedFileCount: 2,
+        hasImages: true,
+      },
+      {
+        turnId: 'turn-2',
+        index: 2,
+        conversationId: 'conv-2',
+        prompt: '',
+        startedAt: '2026-12-30T10:02:00.000Z',
+        endedAt: '2026-12-30T10:03:00.000Z',
+        terminationReason: null,
+        roundId: null,
+        changedFileCount: 2,
+        hasImages: true,
+      },
+    ]);
+
+    // Verify exact key set (no overlays or files leaked)
+    assert.deepEqual(Object.keys(summaries[0]).sort(), [
+      'changedFileCount',
+      'conversationId',
+      'endedAt',
+      'hasImages',
+      'index',
+      'prompt',
+      'roundId',
+      'startedAt',
+      'terminationReason',
+      'turnId',
+    ]);
+
+    // Shallow-copy isolation: mutating returned summaries/array must not pollute cache
+    summaries[0].prompt = 'MUTATED';
+    summaries[0].changedFileCount = 999;
+    summaries.push({ turnId: 'turn-fake' });
+
+    const second = store.loadTurnSummaries(repoDir, 'main');
+    assert.equal(second.length, 2);
+    assert.equal(second[0].prompt, 'Add feature');
+    assert.equal(second[0].changedFileCount, 2);
+  });
+
+  it('invalidates turnsCache on appendTurn, disk modification, empty file, and deletion', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-invalidation-');
+    const store = createTurnStore(dataDir);
+    const now = Date.now();
+
+    const makeInput = (label) => ({
+      conversationId: 'conv-inv',
+      prompt: label,
+      startedAt: new Date(now).toISOString(),
+      endedAt: new Date(now + 100).toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: { headSha: null, overlays: {} },
+      afterState: { headSha: null, overlays: {} },
+      files: [],
+    });
+
+    await store.appendTurn(repoDir, 'main', makeInput('first'));
+    assert.deepEqual(
+      store.loadTurnSummaries(repoDir, 'main').map((t) => t.prompt),
+      ['first'],
+    );
+
+    // appendTurn invalidates cached summaries
+    await store.appendTurn(repoDir, 'main', makeInput('second'));
+    assert.deepEqual(
+      store.loadTurnSummaries(repoDir, 'main').map((t) => t.prompt),
+      ['first', 'second'],
+    );
+
+    // External disk overwrite invalidates via fileStatKey
+    const turnsPath = store.getTurnsPath(repoDir, 'main');
+    const diskPayload = JSON.parse(fs.readFileSync(turnsPath, 'utf8'));
+    diskPayload.turns[0].prompt = 'edited-on-disk';
+    fs.writeFileSync(turnsPath, JSON.stringify(diskPayload, null, 2));
+    assert.deepEqual(
+      store.loadTurnSummaries(repoDir, 'main').map((t) => t.prompt),
+      ['edited-on-disk', 'second'],
+    );
+
+    // Empty turns.json returns []
+    fs.writeFileSync(turnsPath, '');
+    assert.deepEqual(store.loadTurnSummaries(repoDir, 'main'), []);
+    assert.deepEqual(store.loadTurns(repoDir, 'main'), []);
+
+    // Deleted turns.json clears cache and returns []
+    fs.unlinkSync(turnsPath);
+    assert.deepEqual(store.loadTurnSummaries(repoDir, 'main'), []);
+    assert.equal(store.loadTurnById(repoDir, 'main', 'turn-1'), null);
+  });
+
+  it('loadTurnById isolates cloned turn from cache and handles missing/invalid IDs', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-by-id-');
+    const store = createTurnStore(dataDir);
+    const now = Date.now();
+
+    await store.appendTurn(repoDir, 'main', {
+      conversationId: 'conv-1',
+      prompt: 'turn one',
+      startedAt: new Date(now).toISOString(),
+      endedAt: new Date(now + 100).toISOString(),
+      terminationReason: 'NO_TOOL_CALL',
+      roundId: null,
+      beforeState: { headSha: null, overlays: { 'a.txt': { kind: 'deleted' } } },
+      afterState: {
+        headSha: null,
+        overlays: { 'a.txt': { kind: 'live', gitBlobSha: 'a'.repeat(40) } },
+      },
+      files: [{ path: 'a.txt', status: 'M', isBinary: false, isImage: false }],
+    });
+
+    assert.equal(store.loadTurnById(repoDir, 'main', ''), null);
+    assert.equal(store.loadTurnById(repoDir, 'main', null), null);
+    assert.equal(store.loadTurnById(repoDir, 'main', 'turn-999'), null);
+
+    const turn = store.loadTurnById(repoDir, 'main', 'turn-1');
+    assert.ok(turn);
+    turn.prompt = 'MUTATED';
+    turn.beforeState.overlays['a.txt'].kind = 'corrupted';
+    turn.files.push({ path: 'extra.txt', status: 'A' });
+
+    const again = store.loadTurnById(repoDir, 'main', 'turn-1');
+    assert.equal(again?.prompt, 'turn one');
+    assert.equal(again?.beforeState.overlays['a.txt'].kind, 'deleted');
+    assert.equal(again?.files.length, 1);
+
+    const allTurns = store.loadTurns(repoDir, 'main');
+    assert.equal(allTurns[0]?.prompt, 'turn one');
+    assert.equal(allTurns[0]?.beforeState.overlays['a.txt'].kind, 'deleted');
+  });
+
+  it('bounds turnsCache with LRU eviction past MAX_TURNS_CACHE', () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-turns-lru-');
+    const store = createTurnStore(dataDir);
+    const totalBranches = MAX_TURNS_CACHE + 1;
+
+    for (let i = 0; i < totalBranches; i += 1) {
+      const branch = `branch-${i}`;
+      const turnsPath = store.getTurnsPath(repoDir, branch);
+      fs.mkdirSync(path.dirname(turnsPath), { recursive: true });
+      fs.writeFileSync(
+        turnsPath,
+        JSON.stringify({
+          version: 1,
+          repoRoot: repoDir,
+          branch,
+          nextIndex: 2,
+          turns: [
+            {
+              turnId: 'turn-1',
+              index: 1,
+              conversationId: `conv-${i}`,
+              prompt: `prompt-${i}`,
+              startedAt: '2026-12-30T10:00:00.000Z',
+              endedAt: '2026-12-30T10:00:01.000Z',
+              terminationReason: 'NO_TOOL_CALL',
+              roundId: null,
+              changedFileCount: 0,
+              hasImages: false,
+              beforeState: { headSha: null, overlays: {} },
+              afterState: { headSha: null, overlays: {} },
+              files: [],
+            },
+          ],
+        }),
+      );
+    }
+
+    // Fill cache to exact MAX_TURNS_CACHE capacity with branch-0 .. branch-(MAX-1)
+    for (let i = 0; i < MAX_TURNS_CACHE; i += 1) {
+      assert.equal(store.loadTurnSummaries(repoDir, `branch-${i}`)[0]?.prompt, `prompt-${i}`);
+    }
+
+    // Promote branch-0 to MRU so branch-1 becomes the LRU entry
+    assert.equal(store.loadTurnSummaries(repoDir, 'branch-0')[0]?.prompt, 'prompt-0');
+
+    // Insert one more branch to exceed MAX_TURNS_CACHE -> must evict branch-1, not branch-0
+    assert.equal(
+      store.loadTurnSummaries(repoDir, `branch-${MAX_TURNS_CACHE}`)[0]?.prompt,
+      `prompt-${MAX_TURNS_CACHE}`,
+    );
+
+    const readSpy = mock.method(fs, 'readFileSync');
+    try {
+      // branch-0 should still be a warm cache hit (no disk read)
+      assert.equal(store.loadTurnSummaries(repoDir, 'branch-0')[0]?.prompt, 'prompt-0');
+      assert.equal(readSpy.mock.callCount(), 0);
+
+      // branch-1 should have been evicted (requires disk read)
+      assert.equal(store.loadTurnSummaries(repoDir, 'branch-1')[0]?.prompt, 'prompt-1');
+      assert.equal(readSpy.mock.callCount(), 1);
+    } finally {
+      readSpy.mock.restore();
+    }
+  });
+
+  it('readBlobBufferAsync reads stored blobs asynchronously and rejects invalid or missing hashes', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-async-blob-');
+    const store = createTurnStore(dataDir);
+
+    const payload = Buffer.from('async blob content\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'tracked.txt'), payload);
+    const cap = await captureRepoState(repoDir, dataDir);
+    const sha = cap.state.overlays['tracked.txt'].sha256;
+
+    const read = await store.readBlobBufferAsync(sha);
+    assert.ok(Buffer.isBuffer(read));
+    assert.ok(read.equals(payload));
+
+    assert.equal(await store.readBlobBufferAsync('not-a-sha'), null);
+    assert.equal(await store.readBlobBufferAsync('f'.repeat(64)), null);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      () => captureRepoState(repoDir, dataDir, { signal: aborted.signal }),
+      (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+    );
+  });
+
+  it('captureRepoState records 100755 for executable files and 100644 for non-executable files', async () => {
+    const repoDir = initRepo();
+    const dataDir = makeTempDir('agy-mode-blob-');
+
+    const execFilePath = path.join(repoDir, 'run.sh');
+    const plainFilePath = path.join(repoDir, 'plain.txt');
+    fs.writeFileSync(execFilePath, '#!/bin/sh\necho hi\n', { mode: 0o755 });
+    fs.chmodSync(execFilePath, 0o755);
+    fs.writeFileSync(plainFilePath, 'plain\n', { mode: 0o644 });
+    fs.chmodSync(plainFilePath, 0o644);
+
+    const cap = await captureRepoState(repoDir, dataDir);
+    assert.equal(cap.state.overlays['run.sh']?.kind, 'blob');
+    assert.equal(cap.state.overlays['run.sh']?.mode, '100755');
+    assert.equal(cap.state.overlays['plain.txt']?.kind, 'blob');
+    assert.equal(cap.state.overlays['plain.txt']?.mode, '100644');
   });
 });

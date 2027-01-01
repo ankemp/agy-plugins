@@ -1,5 +1,11 @@
 import path from 'node:path';
-import { buildInlineHtml, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
+import {
+  buildInlineHtml,
+  bundleNodeEntry,
+  cleanDir,
+  copyFiltered,
+  runPluginBuildCli,
+} from '@agy/plugin-build';
 
 const pluginRoot = path.resolve(import.meta.dirname, '..');
 const repoRoot = path.resolve(pluginRoot, '../..');
@@ -30,20 +36,9 @@ export async function build() {
   );
 }
 
-if (process.argv.includes('--watch')) {
-  const fs = await import('node:fs');
-  await build();
-  let timer = null;
-  const trigger = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      build().catch((err) => console.error(err));
-    }, 120);
-  };
-  for (const rel of ['src', 'assets', 'plugin.json', 'mcp_config.json']) {
-    fs.watch(path.join(pluginRoot, rel), { recursive: true }, trigger);
-  }
-  console.log('Watching agy-project-manager for changes...');
-} else {
-  await build();
-}
+await runPluginBuildCli({
+  name: 'agy-project-manager',
+  build,
+  pluginRoot,
+  watchPaths: ['src', 'assets', 'plugin.json', 'mcp_config.json'],
+});

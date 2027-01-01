@@ -14,6 +14,9 @@ export interface RoundMarkdownComment {
   endLineNumber?: number;
   quote?: string;
   body?: string;
+  source?: string;
+  severity?: string;
+  category?: string;
 }
 
 export interface RenderRoundMarkdownParams {
@@ -22,11 +25,13 @@ export interface RenderRoundMarkdownParams {
   branch: string;
   comments?: readonly RoundMarkdownComment[];
   generalNote?: string;
+  diffFilePaths?: ReadonlySet<string> | Iterable<string> | null;
 }
 
 export interface BuildRoundMarkdownPreviewOptions {
   comments: readonly RoundMarkdownComment[];
   generalNote: string;
+  diffFilePaths?: ReadonlySet<string> | Iterable<string> | null;
 }
 
 export function compareStrings(a: string, b: string): number;

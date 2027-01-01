@@ -1,3 +1,29 @@
+import type {
+  CommentAuthor,
+  CommentSeverity,
+  CommentTriageStatus,
+} from '../../../sidecars/review/shared/comment-rules';
+import type {
+  DispatchActionPreference,
+  DispatchTarget,
+  ModelOption,
+  ReviewPreferences,
+  UpdatePreferencesRequest,
+} from '../../../sidecars/review/shared/preferences-schema';
+
+export type {
+  CommentAuthor,
+  CommentSeverity,
+  CommentTriageStatus,
+  DispatchActionPreference,
+  DispatchTarget,
+  ModelOption,
+  ReviewPreferences,
+  UpdatePreferencesRequest,
+};
+
+export type TriageAction = 'approve' | 'dismiss' | 'reopen_proposed';
+
 export type PivotMode = 'all' | 'turns' | 'wave' | 'worker';
 export type TurnCompareMode = 'turn' | 'since';
 export type DiffViewStyle = 'split' | 'unified';
@@ -5,7 +31,6 @@ export type DiffTheme = 'light' | 'dark';
 export type CommentSide = 'additions' | 'deletions';
 export type PlanArtifactName = 'implementation_plan.md' | 'design_spec.md' | 'walkthrough.md';
 export type RoundMode = 'quick-fix' | 'plan' | 'copy';
-export type RoundPoint = 'post' | 'pre';
 
 export interface RepoInfo {
   repoRoot: string;
@@ -14,8 +39,7 @@ export interface RepoInfo {
   headSha: string | null;
 }
 
-export type BaseRefSource =
-  'override' | 'recorded' | 'fork-point' | 'merge-base' | 'empty-tree' | 'round';
+export type BaseRefSource = 'override' | 'recorded' | 'fork-point' | 'merge-base' | 'empty-tree';
 
 export interface AutoBaseInfo {
   baseRef: string;
@@ -120,6 +144,50 @@ export interface ReviewComment {
   createdAt: string;
   resolved: boolean;
   roundId: string | null;
+  author?: CommentAuthor;
+  triageStatus?: CommentTriageStatus;
+  source?: string;
+  severity?: CommentSeverity;
+  category?: string;
+  fingerprint?: string;
+  parentId?: string | null;
+  resolvedBy?: CommentAuthor | null;
+}
+
+export interface ContextFileSummary {
+  path: string;
+  exists: boolean;
+  isBinary: boolean;
+  sizeBytes: number;
+}
+
+export interface ContextFileRequest {
+  repoRoot: string;
+  branch: string;
+  filePath: string;
+}
+
+export interface ContextFileResponse {
+  path: string;
+  contents: string | null;
+  sizeBytes: number;
+  isBinary: boolean;
+  truncated: boolean;
+  missing: boolean;
+}
+
+export interface ContextFileLoadState {
+  status: 'idle' | 'loading' | 'loaded' | 'error';
+  data?: ContextFileResponse;
+  error?: string;
+}
+
+export interface ModelsResponse {
+  models: ModelOption[];
+  tiers: ModelOption[];
+  source: 'cli' | 'fallback';
+  cachedAt: string | null;
+  error: string | null;
 }
 
 export interface AnchoredComment extends ReviewComment {
@@ -140,6 +208,9 @@ export interface ReviewRound {
   exportMdPath: string;
   exportJsonPath: string;
   turnId?: string | null;
+  model?: string | null;
+  target?: DispatchTarget;
+  dispatchConversationId?: string | null;
 }
 
 export interface TurnSummary {
@@ -200,6 +271,7 @@ export interface ReviewSnapshotUnchangedResponse {
 export interface ReviewSnapshotDataResponse {
   unchanged: false;
   etag: string;
+  diffEtag?: string | null;
   conversationId: string | null;
   repos: RepoInfo[];
   activeRepo: RepoInfo | null;
@@ -212,10 +284,12 @@ export interface ReviewSnapshotDataResponse {
   swarm: SwarmSnapshot | null;
   turns: TurnSummary[];
   comments: ReviewComment[];
+  contextFiles?: ContextFileSummary[];
   rounds: ReviewRound[];
   openRound: ReviewRound | null;
   viewed: Record<string, ViewedEntry>;
   artifacts: PlanArtifactFlags;
+  uiBuildId?: string | null;
 }
 
 export type ReviewSnapshotResponse = ReviewSnapshotUnchangedResponse | ReviewSnapshotDataResponse;
@@ -223,16 +297,12 @@ export type ReviewSnapshotResponse = ReviewSnapshotUnchangedResponse | ReviewSna
 export interface ReviewSnapshotRequest {
   conversationId?: string | null;
   repoRoot?: string | null;
-  compareRoundId?: string | null;
-  compareRoundPoint?: RoundPoint;
   etag?: string;
 }
 
 export interface ReviewStreamRequest {
   conversationId?: string | null;
   repoRoot?: string | null;
-  compareRoundId?: string | null;
-  compareRoundPoint?: RoundPoint;
   lastEtag?: string;
 }
 
@@ -383,6 +453,31 @@ export interface DeleteCommentResponse {
   ok: true;
 }
 
+export interface TriageCommentRequest {
+  repoRoot: string;
+  branch: string;
+  id: string;
+  action: TriageAction;
+  body?: string;
+}
+
+export interface TriageCommentResponse {
+  comment: ReviewComment;
+}
+
+export interface BulkTriageRequest {
+  repoRoot: string;
+  branch: string;
+  action: 'approve' | 'dismiss';
+  source?: string;
+  severity?: CommentSeverity;
+}
+
+export interface BulkTriageResponse {
+  updatedCount: number;
+  comments: ReviewComment[];
+}
+
 export interface SendReviewRoundRequest {
   conversationId: string | null;
   repoRoot: string;
@@ -390,21 +485,23 @@ export interface SendReviewRoundRequest {
   mode: RoundMode;
   commentIds?: string[];
   generalNote?: string;
+  model?: string | null;
+  target?: DispatchTarget;
 }
 
 export interface SendReviewRoundResponse {
   round: ReviewRound;
   markdown: string;
   dispatched: boolean;
+  targetConversationId?: string | null;
 }
 
 export interface UpdateReviewRoundRequest {
   repoRoot: string;
   branch: string;
   roundId: string;
-  action: 'close' | 'reclassify';
+  action: 'close';
   keepShas?: string[];
-  reclassifyKind?: 'one-off' | 'plan';
   postReviewSha?: string | null;
 }
 

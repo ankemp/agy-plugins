@@ -7,24 +7,35 @@ import {
   sha256Prefix,
   tryRealpath,
   withFileLock,
-  writeBufferAtomic,
+  writeBufferAtomicAsync,
   writeJsonAtomic,
 } from '@agy/plugin-utils';
-import { normalizeRepoKey } from './env.mjs';
+import { fileStatKey, makeAbortError, normalizeRepoKey } from './env.mjs';
+import { readFileHandleBounded, withNoFollowRegularFile } from './fs-safe.mjs';
+import { lruGet, lruSet } from './lru.mjs';
 
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 export const MAX_TURN_BLOB_BYTES = 10 * 1024 * 1024;
 export const MAX_TURNS_PER_BRANCH = 100;
+export const MAX_TURNS_CACHE = 64;
 export const MAX_TURN_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+export const MAX_PENDING_AGE_MS = 24 * 60 * 60 * 1000;
 export const BLOB_GC_GRACE_MS = 10 * 60 * 1000;
 export const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
 export const BINARY_PROBE_BYTES = 8192;
 
+const MAX_PENDING_CLOCK_SKEW_MS = 60 * 1000;
+const TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
+const MAX_TRANSCRIPT_SCAN_BYTES = 4 * 1024 * 1024;
+
 const DEFAULT_GIT_TIMEOUT_MS = 4_000;
 const DEFAULT_GIT_MAX_BUFFER = 10 * 1024 * 1024;
 const LS_TREE_PATH_CHUNK = 200;
+const CAPTURE_IO_CONCURRENCY = 8;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const RAW_DIFF_META_RE = /^:(\d{6}) (\d{6}) ([0-9a-fA-F]{40}) ([0-9a-fA-F]{40}) (\S+)$/;
+const LS_TREE_LONG_META_RE = /^(\d{6}) (\S+) ([0-9a-fA-F]{40})[ ]+(\S+)$/;
 const COMMON_BINARY_EXT_RE =
   /\.(png|jpe?g|webp|gif|avif|bmp|ico|pdf|zip|tar|gz|bz2|xz|7z|wasm|ttf|otf|woff2?|mp3|mp4|wav|ogg|webm|mov|avi|exe|dll|so|dylib|a|o|class|pyc|db|sqlite3?)$/i;
 
@@ -33,18 +44,43 @@ const GIT_READONLY_ENV = {
   GIT_OPTIONAL_LOCKS: '0',
 };
 
-function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
-  return new Promise((resolvePromise) => {
+async function mapWithConcurrency(items, limit, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        results[idx] = await fn(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
+
+function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS, signal } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal));
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       'git',
-      ['-C', cwd, ...args],
+      ['-C', cwd, '-c', 'color.ui=false', '-c', 'color.diff=false', ...args],
       {
         encoding: 'utf8',
         env: GIT_READONLY_ENV,
         timeout: timeoutMs,
         maxBuffer: DEFAULT_GIT_MAX_BUFFER,
+        signal,
       },
       (err, stdout = '', stderr = '') => {
+        if (err && (signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR')) {
+          rejectPromise(makeAbortError(signal));
+          return;
+        }
         resolvePromise({
           ok: !err,
           err: err ?? null,
@@ -56,38 +92,26 @@ function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
   });
 }
 
-function fileStatKey(filePath) {
-  try {
-    const stat = fs.statSync(filePath, { bigint: true });
-    return stat.isFile() ? `${stat.mtimeNs}:${stat.size}:${stat.ino}` : null;
-  } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      return 'missing';
-    }
-    return null;
+async function readFileNoFollowAsync(absPath, maxBytes) {
+  const result = await withNoFollowRegularFile(
+    absPath,
+    { maxBytes, lstat: false, propagateOpenErrors: true },
+    async (fh, stat) => {
+      const readRes = await readFileHandleBounded(fh, stat.size, maxBytes);
+      if (readRes.status === 'too_large') {
+        return { kind: 'oversized', size: readRes.byteLength };
+      }
+      const mode = (stat.mode & 0o111) !== 0 ? '100755' : '100644';
+      return { kind: 'file', buffer: readRes.buffer, mode, size: readRes.byteLength };
+    },
+  );
+  if (result.status === 'non_regular') {
+    return { kind: 'non_file' };
   }
-}
-
-function readFileNoFollow(absPath, maxBytes) {
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-  const fd = fs.openSync(absPath, flags);
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) {
-      return { kind: 'non_file' };
-    }
-    if (stat.size > maxBytes) {
-      return { kind: 'oversized', size: Number(stat.size) };
-    }
-    const buf = fs.readFileSync(fd);
-    if (buf.byteLength > maxBytes) {
-      return { kind: 'oversized', size: buf.byteLength };
-    }
-    const mode = (stat.mode & 0o111) !== 0 ? '100755' : '100644';
-    return { kind: 'file', buffer: buf, mode, size: buf.byteLength };
-  } finally {
-    fs.closeSync(fd);
+  if (result.status === 'too_large') {
+    return { kind: 'oversized', size: Number(result.byteLength) };
   }
+  return result;
 }
 
 export function overlayIdentity(entry) {
@@ -221,6 +245,133 @@ export function isImageFilePath(relPath) {
   return typeof relPath === 'string' && IMAGE_EXT_RE.test(relPath);
 }
 
+function parseUserInputStepKeyLine(lineBuf) {
+  if (!lineBuf || lineBuf.length === 0) return null;
+  const line = lineBuf.toString('utf8').trim();
+  if (!line?.includes('USER_INPUT') || !line.includes('USER_EXPLICIT')) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.type !== 'USER_INPUT' ||
+    parsed.source !== 'USER_EXPLICIT'
+  ) {
+    return null;
+  }
+  const stepIdx = parsed.step_index ?? parsed.stepIndex ?? '';
+  const createdAt = parsed.created_at ?? parsed.createdAt ?? '';
+  if (stepIdx === '' && createdAt === '') return null;
+  // Opaque exact-equality key; never parsed back into stepIdx/createdAt.
+  return `${stepIdx}:${createdAt}`;
+}
+
+/**
+ * Scans a JSONL transcript backwards (bounded to `MAX_TRANSCRIPT_SCAN_BYTES`) to extract
+ * a stable identity key for the latest explicit user input step.
+ *
+ * @param {string | null | undefined} transcriptPath
+ * @returns {string | null}
+ */
+export function readLatestUserInputStepKey(transcriptPath) {
+  if (typeof transcriptPath !== 'string' || transcriptPath.length === 0) return null;
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    const size = fs.fstatSync(fd).size;
+    if (size <= 0) return null;
+
+    let pos = size;
+    let scanned = 0;
+    let trailing = Buffer.alloc(0);
+
+    while (pos > 0 && scanned < MAX_TRANSCRIPT_SCAN_BYTES) {
+      const toRead = Math.min(TRANSCRIPT_CHUNK_BYTES, pos, MAX_TRANSCRIPT_SCAN_BYTES - scanned);
+      pos -= toRead;
+      const chunk = Buffer.allocUnsafe(toRead);
+      let offset = 0;
+      while (offset < toRead) {
+        const bytesRead = fs.readSync(fd, chunk, offset, toRead - offset, pos + offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      scanned += offset;
+      const slice = offset === toRead ? chunk : chunk.subarray(0, offset);
+      const combined = trailing.length > 0 ? Buffer.concat([slice, trailing]) : slice;
+
+      let lineEnd = combined.length;
+      let completeStart = 0;
+      if (pos > 0) {
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl === -1) {
+          trailing = combined;
+          continue;
+        }
+        trailing = combined.subarray(0, firstNl);
+        completeStart = firstNl + 1;
+      } else {
+        trailing = Buffer.alloc(0);
+      }
+      while (lineEnd > completeStart) {
+        const nlIdx = combined.lastIndexOf(0x0a, lineEnd - 1);
+        const lineStart = nlIdx >= completeStart ? nlIdx + 1 : completeStart;
+        const stepKey = parseUserInputStepKeyLine(combined.subarray(lineStart, lineEnd));
+        if (stepKey !== null) return stepKey;
+        lineEnd = Math.max(nlIdx, completeStart);
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+/**
+ * Returns true when an existing pending turn represents the same in-flight user turn
+ * and its original `beforeState` / `startedAt` should be preserved across reactive wakeups.
+ *
+ * @param {unknown} existing
+ * @param {{ prompt?: string, lastUserStepKey?: string | null, nowMs?: number }} [opts]
+ * @returns {boolean}
+ */
+export function shouldPreservePendingTurn(
+  existing,
+  { prompt = '', lastUserStepKey = null, nowMs = Date.now() } = {},
+) {
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) return false;
+  if (!Array.isArray(existing.repos) || existing.repos.length === 0) return false;
+  if (typeof existing.prompt !== 'string' || existing.prompt !== prompt) return false;
+
+  const startedMs = typeof existing.startedAt === 'string' ? Date.parse(existing.startedAt) : NaN;
+  if (!Number.isFinite(startedMs)) return false;
+  if (nowMs - startedMs >= MAX_PENDING_AGE_MS) return false;
+  if (startedMs > nowMs + MAX_PENDING_CLOCK_SKEW_MS) return false;
+
+  const existingStepKey =
+    typeof existing.lastUserStepKey === 'string' && existing.lastUserStepKey.length > 0
+      ? existing.lastUserStepKey
+      : null;
+  const incomingStepKey =
+    typeof lastUserStepKey === 'string' && lastUserStepKey.length > 0 ? lastUserStepKey : null;
+  if (existingStepKey && incomingStepKey && existingStepKey !== incomingStepKey) {
+    return false;
+  }
+
+  return true;
+}
+
 async function readBranchName(repoRoot, opts) {
   const res = await runGit(repoRoot, ['symbolic-ref', '--short', 'HEAD'], opts);
   const trimmed = res.ok ? res.stdout.trim() : '';
@@ -291,13 +442,19 @@ export async function discoverHookGitRoots(workspacePaths = [], cwd = null, opts
  */
 export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+  const signal = opts.signal;
+  const includeBranch = opts.includeBranch !== false;
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
   const writeBlobs = opts.writeBlobs !== false && typeof dataDir === 'string' && dataDir.length > 0;
-  const realRoot = tryRealpath(repoRoot) ?? path.resolve(repoRoot);
+  const realRoot = await fs.promises.realpath(repoRoot).catch(() => path.resolve(repoRoot));
 
+  const gitOpts = { timeoutMs, signal };
   const [branch, headSha, statusRes] = await Promise.all([
-    readBranchName(realRoot, { timeoutMs }),
-    readHeadSha(realRoot, { timeoutMs }),
-    runGit(realRoot, ['status', '--porcelain=v1', '-z', '-uall'], { timeoutMs }),
+    includeBranch ? readBranchName(realRoot, gitOpts) : Promise.resolve('HEAD'),
+    readHeadSha(realRoot, gitOpts),
+    runGit(realRoot, ['status', '--porcelain=v1', '-z', '-uall'], gitOpts),
   ]);
 
   if (!statusRes.ok) {
@@ -305,40 +462,43 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
   }
 
   const { dirtyPaths, untrackedPaths } = parseStatusPorcelainZ(statusRes.stdout);
-  const candidatePaths = new Set([...dirtyPaths, ...untrackedPaths]);
+  const candidatePaths = [...new Set([...dirtyPaths, ...untrackedPaths])];
   const overlays = {};
 
-  for (const relPath of candidatePaths) {
+  await mapWithConcurrency(candidatePaths, CAPTURE_IO_CONCURRENCY, async (relPath) => {
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
     const absPath = path.resolve(realRoot, relPath);
-    if (!isWithinRoot(absPath, realRoot)) continue;
+    if (!isWithinRoot(absPath, realRoot)) return;
 
     let lstat;
     try {
-      lstat = fs.lstatSync(absPath);
+      lstat = await fs.promises.lstat(absPath);
     } catch (err) {
       if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
         overlays[relPath] = { kind: 'deleted' };
-        continue;
+        return;
       }
-      continue;
+      return;
     }
 
     if (lstat.isSymbolicLink()) {
       try {
-        const target = fs.readlinkSync(absPath);
+        const target = await fs.promises.readlink(absPath);
         const gitBlobSha = computeGitBlobSha(Buffer.from(target, 'utf8'));
         overlays[relPath] = { kind: 'symlink', target, gitBlobSha };
       } catch {
         overlays[relPath] = { kind: 'deleted' };
       }
-      continue;
+      return;
     }
 
     if (!lstat.isFile()) {
       if (lstat.isDirectory() && dirtyPaths.has(relPath) && !relPath.endsWith('/')) {
         overlays[relPath] = { kind: 'deleted' };
       }
-      continue;
+      return;
     }
 
     if (lstat.size > MAX_TURN_BLOB_BYTES) {
@@ -347,18 +507,18 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
         size: Number(lstat.size),
         isBinary: COMMON_BINARY_EXT_RE.test(relPath),
       };
-      continue;
+      return;
     }
 
     let readResult;
     try {
-      readResult = readFileNoFollow(absPath, MAX_TURN_BLOB_BYTES);
+      readResult = await readFileNoFollowAsync(absPath, MAX_TURN_BLOB_BYTES);
     } catch (err) {
       if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
         overlays[relPath] = { kind: 'deleted' };
-        continue;
+        return;
       }
-      continue;
+      return;
     }
 
     if (readResult.kind === 'oversized') {
@@ -367,11 +527,11 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
         size: readResult.size,
         isBinary: COMMON_BINARY_EXT_RE.test(relPath),
       };
-      continue;
+      return;
     }
 
     if (readResult.kind !== 'file') {
-      continue;
+      return;
     }
 
     const { buffer, mode, size } = readResult;
@@ -381,23 +541,19 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
 
     if (writeBlobs) {
       const blobPath = path.join(dataDir, 'blobs', sha256.slice(0, 2), sha256);
-      if (!fs.existsSync(blobPath)) {
-        writeBufferAtomic(blobPath, buffer);
-      } else {
-        try {
-          const now = new Date();
-          fs.utimesSync(blobPath, now, now);
-        } catch (err) {
-          if (err?.code === 'ENOENT') {
-            writeBufferAtomic(blobPath, buffer);
-          }
+      const now = new Date();
+      try {
+        await fs.promises.utimes(blobPath, now, now);
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          await writeBufferAtomicAsync(blobPath, buffer);
         }
       }
       overlays[relPath] = { kind: 'blob', sha256, gitBlobSha, size, mode, isBinary };
     } else {
       overlays[relPath] = { kind: 'live', sha256, gitBlobSha, size, mode, isBinary };
     }
-  }
+  });
 
   return {
     repoRoot: realRoot,
@@ -413,23 +569,51 @@ async function commitExists(repoRoot, sha, opts) {
   return res.ok;
 }
 
-async function gitDiffRawPaths(repoRoot, beforeTree, afterTree, opts) {
+function makeRawDiffTreeEntry(mode, oid) {
+  if (mode === '120000') {
+    return {
+      kind: 'symlink',
+      gitBlobSha: oid.toLowerCase(),
+      mode,
+      isBinary: false,
+    };
+  }
+  if (mode === '100644' || mode === '100755') {
+    return {
+      kind: 'git',
+      gitBlobSha: oid.toLowerCase(),
+      mode,
+      size: null,
+      isBinary: null,
+    };
+  }
+  return { kind: 'missing' };
+}
+
+async function gitDiffRawEntries(repoRoot, beforeTree, afterTree, opts) {
   const res = await runGit(
     repoRoot,
-    ['diff', '--raw', '-z', '--no-renames', beforeTree, afterTree],
+    ['diff', '--raw', '--no-abbrev', '-z', '--no-renames', beforeTree, afterTree],
     opts,
   );
-  if (!res.ok || !res.stdout) return [];
-  const tokens = res.stdout.split('\0');
   const paths = [];
+  const beforeMap = new Map();
+  const afterMap = new Map();
+  if (!res.ok || !res.stdout) return { paths, beforeMap, afterMap };
+  const tokens = res.stdout.split('\0');
   for (let i = 0; i < tokens.length; i += 2) {
     const meta = tokens[i];
     const relPath = tokens[i + 1];
-    if (meta?.startsWith(':') && relPath) {
-      paths.push(relPath);
+    if (!meta?.startsWith(':') || !relPath) continue;
+    paths.push(relPath);
+    const match = RAW_DIFF_META_RE.exec(meta);
+    if (match) {
+      const [, oldMode, newMode, oldOid, newOid] = match;
+      beforeMap.set(relPath, makeRawDiffTreeEntry(oldMode, oldOid));
+      afterMap.set(relPath, makeRawDiffTreeEntry(newMode, newOid));
     }
   }
-  return paths;
+  return { paths, beforeMap, afterMap };
 }
 
 async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
@@ -440,7 +624,7 @@ async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
     const chunk = relPaths.slice(i, i + LS_TREE_PATH_CHUNK);
     const res = await runGit(
       repoRoot,
-      ['--literal-pathspecs', 'ls-tree', '-r', '-z', headSha, '--', ...chunk],
+      ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', headSha, '--', ...chunk],
       opts,
     );
     if (!res.ok || !res.stdout) continue;
@@ -451,19 +635,28 @@ async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
       if (tabIdx === -1) continue;
       const meta = record.slice(0, tabIdx);
       const relPath = record.slice(tabIdx + 1);
-      const parts = meta.split(' ');
-      if (parts.length !== 3) continue;
-      const [mode, type, oid] = parts;
+      const match = LS_TREE_LONG_META_RE.exec(meta);
+      if (!match) continue;
+      const [, mode, type, oid, sizeStr] = match;
       if (type !== 'blob') continue;
+      const parsedSize = Number(sizeStr);
+      const size = Number.isFinite(parsedSize) && parsedSize >= 0 ? parsedSize : null;
       if (mode === '120000') {
         map.set(relPath, {
           kind: 'symlink',
           gitBlobSha: oid.toLowerCase(),
           mode,
+          size,
           isBinary: false,
         });
       } else {
-        map.set(relPath, { kind: 'git', gitBlobSha: oid.toLowerCase(), mode, isBinary: null });
+        map.set(relPath, {
+          kind: 'git',
+          gitBlobSha: oid.toLowerCase(),
+          mode,
+          size,
+          isBinary: null,
+        });
       }
     }
   }
@@ -478,63 +671,95 @@ async function lsTreeMap(repoRoot, headSha, relPaths, opts) {
  * @param {string} repoRoot
  * @param {{ headSha: string | null, overlays?: Record<string, any> }} beforeState
  * @param {{ headSha: string | null, overlays?: Record<string, any> }} afterState
- * @param {{ timeoutMs?: number }} [opts]
- * @returns {Promise<{ files: Array<{ path: string, status: 'A' | 'M' | 'D', isBinary: boolean, isImage: boolean, oversized?: boolean, contentHash: string }>, expiredHead: boolean }>}
+ * @param {{ timeoutMs?: number, signal?: AbortSignal, includeSideMeta?: boolean, knownValidCommits?: Set<string> }} [opts]
+ * @returns {Promise<{ files: Array<{ path: string, status: 'A' | 'M' | 'D', isBinary: boolean, isImage: boolean, oversized?: boolean, contentHash: string }>, expiredHead: boolean, sideMeta?: Map<string, any> }>}
  */
 export async function reconcileSnapshotDiff(repoRoot, beforeState, afterState, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-  const gitOpts = { timeoutMs };
+  const signal = opts.signal;
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  const gitOpts = { timeoutMs, signal };
+  const knownValid = opts.knownValidCommits instanceof Set ? opts.knownValidCommits : null;
   const beforeHead = beforeState?.headSha ?? null;
   const afterHead = afterState?.headSha ?? null;
   const beforeOverlays = beforeState?.overlays ?? {};
   const afterOverlays = afterState?.overlays ?? {};
 
-  const [beforeValid, afterValid] = await Promise.all([
-    commitExists(repoRoot, beforeHead, gitOpts),
-    commitExists(repoRoot, afterHead, gitOpts),
-  ]);
+  const checkCommit = (sha) => {
+    if (sha === null) return Promise.resolve(true);
+    if (knownValid?.has(sha)) return Promise.resolve(true);
+    return commitExists(repoRoot, sha, gitOpts);
+  };
+
+  let beforeValid;
+  let afterValid;
+  if (beforeHead === afterHead) {
+    beforeValid = await checkCommit(beforeHead);
+    afterValid = beforeValid;
+  } else {
+    [beforeValid, afterValid] = await Promise.all([
+      checkCommit(beforeHead),
+      checkCommit(afterHead),
+    ]);
+  }
   const expiredHead = !beforeValid || !afterValid;
 
   const beforeTree = beforeHead ?? EMPTY_TREE_SHA;
   const afterTree = afterHead ?? EMPTY_TREE_SHA;
 
   const candidateSet = new Set([...Object.keys(beforeOverlays), ...Object.keys(afterOverlays)]);
+  let beforeTreeMap = new Map();
+  let afterTreeMap = new Map();
 
   if (!expiredHead && beforeTree !== afterTree) {
-    const diffPaths = await gitDiffRawPaths(repoRoot, beforeTree, afterTree, gitOpts);
-    for (const p of diffPaths) candidateSet.add(p);
+    const rawDiff = await gitDiffRawEntries(repoRoot, beforeTree, afterTree, gitOpts);
+    for (const p of rawDiff.paths) candidateSet.add(p);
+    beforeTreeMap = rawDiff.beforeMap;
+    afterTreeMap = rawDiff.afterMap;
   }
 
   const candidates = [...candidateSet].sort();
   if (candidates.length === 0) {
-    return { files: [], expiredHead };
+    return opts.includeSideMeta
+      ? { files: [], expiredHead, sideMeta: new Map() }
+      : { files: [], expiredHead };
   }
 
   const needBeforeTree = beforeValid && beforeHead !== null;
   const needAfterTree = afterValid && afterHead !== null;
   const beforeLookupPaths = needBeforeTree
-    ? candidates.filter((p) => !Object.hasOwn(beforeOverlays, p))
+    ? candidates.filter((p) => !Object.hasOwn(beforeOverlays, p) && !beforeTreeMap.has(p))
     : [];
   const afterLookupPaths = needAfterTree
-    ? candidates.filter((p) => !Object.hasOwn(afterOverlays, p))
+    ? candidates.filter((p) => !Object.hasOwn(afterOverlays, p) && !afterTreeMap.has(p))
     : [];
-
-  let beforeTreeMap = new Map();
-  let afterTreeMap = new Map();
 
   if (needBeforeTree && needAfterTree && beforeHead === afterHead) {
     const union = [...new Set([...beforeLookupPaths, ...afterLookupPaths])];
-    const sharedMap = await lsTreeMap(repoRoot, beforeHead, union, gitOpts);
-    beforeTreeMap = sharedMap;
-    afterTreeMap = sharedMap;
+    if (union.length > 0) {
+      const sharedMap = await lsTreeMap(repoRoot, beforeHead, union, gitOpts);
+      for (const [k, v] of sharedMap) {
+        beforeTreeMap.set(k, v);
+        afterTreeMap.set(k, v);
+      }
+    }
   } else {
-    [beforeTreeMap, afterTreeMap] = await Promise.all([
-      needBeforeTree ? lsTreeMap(repoRoot, beforeHead, beforeLookupPaths, gitOpts) : new Map(),
-      needAfterTree ? lsTreeMap(repoRoot, afterHead, afterLookupPaths, gitOpts) : new Map(),
+    const [extraBefore, extraAfter] = await Promise.all([
+      beforeLookupPaths.length > 0
+        ? lsTreeMap(repoRoot, beforeHead, beforeLookupPaths, gitOpts)
+        : new Map(),
+      afterLookupPaths.length > 0
+        ? lsTreeMap(repoRoot, afterHead, afterLookupPaths, gitOpts)
+        : new Map(),
     ]);
+    for (const [k, v] of extraBefore) beforeTreeMap.set(k, v);
+    for (const [k, v] of extraAfter) afterTreeMap.set(k, v);
   }
 
   const files = [];
+  const sideMeta = opts.includeSideMeta ? new Map() : null;
   for (const relPath of candidates) {
     const beforeEntry = Object.hasOwn(beforeOverlays, relPath)
       ? beforeOverlays[relPath]
@@ -573,9 +798,37 @@ export async function reconcileSnapshotDiff(repoRoot, beforeState, afterState, o
       ...(oversized ? { oversized: true } : {}),
       contentHash,
     });
+    if (sideMeta) {
+      sideMeta.set(relPath, { beforeId, afterId, beforeEntry, afterEntry });
+    }
   }
 
-  return { files, expiredHead };
+  return sideMeta ? { files, expiredHead, sideMeta } : { files, expiredHead };
+}
+
+function projectTurnSummary(t) {
+  return {
+    turnId: t.turnId,
+    index: t.index,
+    conversationId: t.conversationId,
+    prompt: typeof t.prompt === 'string' ? t.prompt : '',
+    startedAt: t.startedAt,
+    endedAt: t.endedAt,
+    terminationReason: t.terminationReason ?? null,
+    roundId: t.roundId ?? null,
+    changedFileCount:
+      typeof t.changedFileCount === 'number'
+        ? t.changedFileCount
+        : Array.isArray(t.files)
+          ? t.files.length
+          : 0,
+    hasImages:
+      typeof t.hasImages === 'boolean'
+        ? t.hasImages
+        : Array.isArray(t.files)
+          ? t.files.some((f) => Boolean(f?.isImage))
+          : false,
+  };
 }
 
 /**
@@ -621,25 +874,67 @@ export function createTurnStore(dataDir) {
     }
   }
 
-  function loadTurns(repoRoot, branch) {
+  async function readBlobBufferAsync(sha256) {
+    if (typeof sha256 !== 'string' || !SHA256_HEX_RE.test(sha256)) {
+      return null;
+    }
+    const candidate = getBlobPath(sha256);
+    if (!isWithinRoot(candidate, blobsRoot)) {
+      return null;
+    }
+    try {
+      const [realBlobsRoot, realCandidate] = await Promise.all([
+        fs.promises.realpath(blobsRoot),
+        fs.promises.realpath(candidate),
+      ]);
+      if (!isWithinRoot(realCandidate, realBlobsRoot)) {
+        return null;
+      }
+      return await fs.promises.readFile(realCandidate);
+    } catch {
+      return null;
+    }
+  }
+
+  function readTurnsCacheEntry(repoRoot, branch) {
     const turnsPath = getTurnsPath(repoRoot, branch);
     const statKey = fileStatKey(turnsPath);
     if (!statKey || statKey === 'missing') {
       turnsCache.delete(turnsPath);
-      return [];
+      return null;
     }
-    const cached = turnsCache.get(turnsPath);
+    const cached = lruGet(turnsCache, turnsPath);
     if (cached && cached.statKey === statKey) {
-      return structuredClone(cached.turns);
+      return cached;
     }
     const parsed = normalizeTurnsFile(readJsonFileSafe(turnsPath), repoRoot, branch);
-    turnsCache.set(turnsPath, { statKey, turns: parsed.turns });
-    return structuredClone(parsed.turns);
+    const summaries = parsed.turns.map(projectTurnSummary);
+    const byId = new Map();
+    for (const turn of parsed.turns) {
+      if (typeof turn?.turnId === 'string' && turn.turnId.length > 0 && !byId.has(turn.turnId)) {
+        byId.set(turn.turnId, turn);
+      }
+    }
+    const entry = { statKey, turns: parsed.turns, summaries, byId };
+    lruSet(turnsCache, turnsPath, entry, MAX_TURNS_CACHE);
+    return entry;
+  }
+
+  function loadTurns(repoRoot, branch) {
+    const entry = readTurnsCacheEntry(repoRoot, branch);
+    return entry ? structuredClone(entry.turns) : [];
+  }
+
+  function loadTurnSummaries(repoRoot, branch) {
+    const entry = readTurnsCacheEntry(repoRoot, branch);
+    return entry ? entry.summaries.map((s) => ({ ...s })) : [];
   }
 
   function loadTurnById(repoRoot, branch, turnId) {
     if (typeof turnId !== 'string' || turnId.length === 0) return null;
-    return loadTurns(repoRoot, branch).find((t) => t.turnId === turnId) ?? null;
+    const entry = readTurnsCacheEntry(repoRoot, branch);
+    const turn = entry?.byId.get(turnId);
+    return turn ? structuredClone(turn) : null;
   }
 
   function writePendingTurn(pending) {
@@ -650,9 +945,22 @@ export function createTurnStore(dataDir) {
     return readJsonFileSafe(getPendingPath(conversationId));
   }
 
-  function clearPendingTurn(conversationId) {
+  function clearPendingTurn(conversationId, expectedPendingId = null) {
+    const pendingPath = getPendingPath(conversationId);
+    if (typeof expectedPendingId === 'string' && expectedPendingId.length > 0) {
+      const current = readJsonFileSafe(pendingPath);
+      if (
+        current &&
+        typeof current === 'object' &&
+        typeof current.pendingId === 'string' &&
+        current.pendingId.length > 0 &&
+        current.pendingId !== expectedPendingId
+      ) {
+        return;
+      }
+    }
     try {
-      fs.unlinkSync(getPendingPath(conversationId));
+      fs.unlinkSync(pendingPath);
     } catch (err) {
       if (err?.code !== 'ENOENT') {
         throw err;
@@ -666,13 +974,50 @@ export function createTurnStore(dataDir) {
     const lockPath = path.join(dataDir, '.blobs-gc.lock');
 
     return withFileLock(lockPath, async () => {
+      const referenced = new Set();
+
+      // 1. Scan all pending/*.json (and expire abandoned pending files older than MAX_PENDING_AGE_MS)
+      //    even when blobsRoot does not yet exist.
+      if (fs.existsSync(pendingRoot)) {
+        const pendingCutoffMs = nowMs - MAX_PENDING_AGE_MS;
+        for (const entry of fs.readdirSync(pendingRoot, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+          const pendingPath = path.join(pendingRoot, entry.name);
+          const pending = readJsonFileSafe(pendingPath);
+          const startedMs =
+            pending && typeof pending.startedAt === 'string' ? Date.parse(pending.startedAt) : NaN;
+          let isStale = false;
+          if (Number.isFinite(startedMs) && startedMs <= nowMs + MAX_PENDING_CLOCK_SKEW_MS) {
+            isStale = nowMs - startedMs >= MAX_PENDING_AGE_MS;
+          } else {
+            try {
+              isStale = fs.statSync(pendingPath).mtimeMs < pendingCutoffMs;
+            } catch {
+              continue;
+            }
+          }
+          if (isStale) {
+            try {
+              fs.unlinkSync(pendingPath);
+            } catch (err) {
+              if (err?.code !== 'ENOENT') {
+                throw err;
+              }
+            }
+            continue;
+          }
+          if (!pending || !Array.isArray(pending.repos)) continue;
+          for (const repo of pending.repos) {
+            collectBlobRefsFromOverlays(repo?.beforeState?.overlays, referenced);
+          }
+        }
+      }
+
       if (!fs.existsSync(blobsRoot)) {
         return { removed: 0 };
       }
 
-      const referenced = new Set();
-
-      // 1. Scan all state/*/*/turns.json
+      // 2. Scan all state/*/*/turns.json
       if (fs.existsSync(stateRoot)) {
         for (const repoEntry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
           if (!repoEntry.isDirectory()) continue;
@@ -686,18 +1031,6 @@ export function createTurnStore(dataDir) {
               collectBlobRefsFromOverlays(turn?.beforeState?.overlays, referenced);
               collectBlobRefsFromOverlays(turn?.afterState?.overlays, referenced);
             }
-          }
-        }
-      }
-
-      // 2. Scan all pending/*.json
-      if (fs.existsSync(pendingRoot)) {
-        for (const entry of fs.readdirSync(pendingRoot, { withFileTypes: true })) {
-          if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-          const pending = readJsonFileSafe(path.join(pendingRoot, entry.name));
-          if (!pending || !Array.isArray(pending.repos)) continue;
-          for (const repo of pending.repos) {
-            collectBlobRefsFromOverlays(repo?.beforeState?.overlays, referenced);
           }
         }
       }
@@ -799,7 +1132,9 @@ export function createTurnStore(dataDir) {
     getPendingPath,
     getBlobPath,
     readBlobBuffer,
+    readBlobBufferAsync,
     loadTurns,
+    loadTurnSummaries,
     loadTurnById,
     writePendingTurn,
     readPendingTurn,

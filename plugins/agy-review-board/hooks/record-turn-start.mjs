@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import {
   captureRepoState,
   createTurnStore,
   discoverHookGitRoots,
+  readLatestUserInputStepKey,
+  shouldPreservePendingTurn,
 } from '../sidecars/review/lib/turns.mjs';
 import { readStdinUtf8, resolveDataDir } from './lib/hook-env.mjs';
 
@@ -19,6 +22,14 @@ async function main() {
       callerDir: import.meta.dirname,
     });
     if (!dataDir) return;
+
+    const prompt = typeof input.lastUserInput === 'string' ? input.lastUserInput : '';
+    const lastUserStepKey = readLatestUserInputStepKey(input.transcriptPath);
+    const store = createTurnStore(dataDir);
+    const existing = store.readPendingTurn(input.conversationId);
+    if (shouldPreservePendingTurn(existing, { prompt, lastUserStepKey })) {
+      return;
+    }
 
     const roots = await discoverHookGitRoots(
       Array.isArray(input.workspacePaths) ? input.workspacePaths : [],
@@ -41,11 +52,12 @@ async function main() {
     }
     if (repos.length === 0) return;
 
-    const store = createTurnStore(dataDir);
     store.writePendingTurn({
       version: 1,
+      pendingId: randomUUID(),
       conversationId: input.conversationId,
-      prompt: typeof input.lastUserInput === 'string' ? input.lastUserInput : '',
+      prompt,
+      lastUserStepKey,
       startedAt: new Date().toISOString(),
       repos,
     });

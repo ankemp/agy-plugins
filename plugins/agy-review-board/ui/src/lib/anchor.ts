@@ -1,9 +1,12 @@
+import { isTopLevelComment } from '../../../sidecars/review/shared/comment-rules';
+import {
+  parsePatchLines,
+  type ParsedPatchLines,
+} from '../../../sidecars/review/shared/patch-lines';
+import { compareStrings } from '../../../sidecars/review/shared/round-markdown';
 import type { AnchoredComment, CommentAnchor, CommentSide, ReviewComment } from '../api/types';
 
-export interface ParsedPatchLines {
-  additions: Map<number, string>;
-  deletions: Map<number, string>;
-}
+export { parsePatchLines, type ParsedPatchLines };
 
 export interface ReanchorResult {
   anchored: AnchoredComment[];
@@ -17,92 +20,85 @@ export interface AnnotationLineGroup {
   comments: AnchoredComment[];
 }
 
-const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const MAX_PATCH_PARSE_CACHE_ENTRIES = 64;
+const MAX_RAW_FILE_PARSE_CACHE_ENTRIES = 32;
 
-export function parsePatchLines(patch: string): ParsedPatchLines {
-  const additions = new Map<number, string>();
-  const deletions = new Map<number, string>();
-
-  if (!patch) {
-    return { additions, deletions };
-  }
-
-  const lines = patch.split(/\r?\n/);
-  let inHunk = false;
-  let oldLine = 0;
-  let newLine = 0;
-  let oldRemaining = 0;
-  let newRemaining = 0;
-
-  for (const line of lines) {
-    const hunkMatch = HUNK_HEADER_RE.exec(line);
-    if (hunkMatch) {
-      oldLine = Number(hunkMatch[1]);
-      oldRemaining = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
-      newLine = Number(hunkMatch[3]);
-      newRemaining = hunkMatch[4] === undefined ? 1 : Number(hunkMatch[4]);
-      inHunk = true;
-      continue;
-    }
-
-    if (!inHunk) {
-      continue;
-    }
-
-    if (
-      oldRemaining <= 0 &&
-      newRemaining <= 0 &&
-      (line.startsWith('diff --git ') ||
-        line.startsWith('index ') ||
-        line.startsWith('--- ') ||
-        line.startsWith('+++ '))
-    ) {
-      inHunk = false;
-      continue;
-    }
-
-    if (line.startsWith('\\')) {
-      continue;
-    }
-
-    if (line.startsWith('+')) {
-      additions.set(newLine, line.slice(1));
-      newLine += 1;
-      if (newRemaining > 0) newRemaining -= 1;
-    } else if (line.startsWith('-')) {
-      deletions.set(oldLine, line.slice(1));
-      oldLine += 1;
-      if (oldRemaining > 0) oldRemaining -= 1;
-    } else if (line.startsWith(' ')) {
-      const content = line.slice(1);
-      additions.set(newLine, content);
-      deletions.set(oldLine, content);
-      newLine += 1;
-      oldLine += 1;
-      if (newRemaining > 0) newRemaining -= 1;
-      if (oldRemaining > 0) oldRemaining -= 1;
-    } else if (line === '' && (oldRemaining > 0 || newRemaining > 0)) {
-      additions.set(newLine, '');
-      deletions.set(oldLine, '');
-      newLine += 1;
-      oldLine += 1;
-      if (newRemaining > 0) newRemaining -= 1;
-      if (oldRemaining > 0) oldRemaining -= 1;
-    }
-  }
-
-  return { additions, deletions };
+interface PatchParseCacheEntry {
+  parsed: ParsedPatchLines;
+  sortedKeys: Partial<Record<CommentSide, number[]>>;
+  reanchorCache: WeakMap<ReviewComment, AnchoredComment | null>;
 }
 
-export function extractQuoteAndAnchor(
-  patch: string,
-  side: CommentSide,
+interface RawFileParseCacheEntry {
+  lineMap: Map<number, string>;
+  keys: number[] | null;
+  reanchorCache: WeakMap<ReviewComment, AnchoredComment | null>;
+}
+
+const patchParseCache = new Map<string, PatchParseCacheEntry>();
+const rawFileParseCache = new Map<string, RawFileParseCacheEntry>();
+
+function getOrCreateLruEntry<T>(
+  cache: Map<string, T>,
+  key: string,
+  maxEntries: number,
+  create: () => T,
+): T {
+  const existing = cache.get(key);
+  if (existing !== undefined) {
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing;
+  }
+
+  const created = create();
+  cache.set(key, created);
+  if (cache.size > maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  return created;
+}
+
+function parseRawFileLines(contents: string): Map<number, string> {
+  const lineMap = new Map<number, string>();
+  if (!contents) {
+    return lineMap;
+  }
+
+  const lines = contents.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+  for (let i = 0; i < lines.length; i += 1) {
+    lineMap.set(i + 1, lines[i]);
+  }
+  return lineMap;
+}
+
+function getPatchParseCacheEntry(patch: string): PatchParseCacheEntry {
+  return getOrCreateLruEntry(patchParseCache, patch, MAX_PATCH_PARSE_CACHE_ENTRIES, () => ({
+    parsed: parsePatchLines(patch),
+    sortedKeys: {},
+    reanchorCache: new WeakMap(),
+  }));
+}
+
+function getRawFileParseCacheEntry(contents: string): RawFileParseCacheEntry {
+  return getOrCreateLruEntry(rawFileParseCache, contents, MAX_RAW_FILE_PARSE_CACHE_ENTRIES, () => ({
+    lineMap: parseRawFileLines(contents),
+    keys: null,
+    reanchorCache: new WeakMap(),
+  }));
+}
+
+function extractQuoteAndAnchorFromLineMap(
+  sideMap: Map<number, string>,
   startLine: number,
   endLine: number,
 ): { quote: string; anchor: CommentAnchor } {
-  const parsed = parsePatchLines(patch);
-  const sideMap = side === 'additions' ? parsed.additions : parsed.deletions;
-
   const lo = Math.min(startLine, endLine);
   const hi = Math.max(startLine, endLine);
 
@@ -138,6 +134,32 @@ export function extractQuoteAndAnchor(
     quote: quoteLines.join('\n'),
     anchor: { before, after },
   };
+}
+
+export function extractQuoteAndAnchor(
+  patch: string,
+  side: CommentSide,
+  startLine: number,
+  endLine: number,
+): { quote: string; anchor: CommentAnchor } {
+  if (!patch) {
+    return { quote: '', anchor: { before: [], after: [] } };
+  }
+  const { parsed } = getPatchParseCacheEntry(patch);
+  const sideMap = side === 'additions' ? parsed.additions : parsed.deletions;
+  return extractQuoteAndAnchorFromLineMap(sideMap, startLine, endLine);
+}
+
+export function extractRawQuoteAndAnchor(
+  contents: string,
+  startLine: number,
+  endLine: number,
+): { quote: string; anchor: CommentAnchor } {
+  if (!contents) {
+    return { quote: '', anchor: { before: [], after: [] } };
+  }
+  const { lineMap } = getRawFileParseCacheEntry(contents);
+  return extractQuoteAndAnchorFromLineMap(lineMap, startLine, endLine);
 }
 
 function matchesAt(sideMap: Map<number, string>, startLine: number, quoteLines: string[]): boolean {
@@ -179,7 +201,96 @@ function scoreContext(
   return score;
 }
 
-export function reanchorComments(comments: ReviewComment[], patch: string | null): ReanchorResult {
+function resolveCommentAnchor(
+  comment: ReviewComment,
+  side: CommentSide,
+  sideMap: Map<number, string>,
+  getKeys: () => number[],
+): AnchoredComment | null {
+  const quoteLines = comment.quote.split('\n');
+  const origStart = comment.lineNumber;
+  const origEnd = comment.endLineNumber ?? comment.lineNumber;
+
+  if (origEnd - origStart + 1 === quoteLines.length && matchesAt(sideMap, origStart, quoteLines)) {
+    return {
+      ...comment,
+      side,
+      resolvedLineNumber: origStart,
+      resolvedEndLineNumber: origEnd,
+      shifted: false,
+    };
+  }
+
+  const keys = getKeys();
+  const candidates: Array<{ startLine: number; score: number; distance: number }> = [];
+
+  for (const startLine of keys) {
+    if (!matchesAt(sideMap, startLine, quoteLines)) {
+      continue;
+    }
+    const endLine = startLine + quoteLines.length - 1;
+    candidates.push({
+      startLine,
+      score: scoreContext(sideMap, startLine, endLine, comment.anchor),
+      distance: Math.abs(startLine - origStart),
+    });
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  let bestScore = -1;
+  for (const candidate of candidates) {
+    if (candidate.score > bestScore) {
+      bestScore = candidate.score;
+    }
+  }
+
+  const topScored = candidates.filter((c) => c.score === bestScore);
+  if (topScored.length === 1) {
+    const winner = topScored[0];
+    return {
+      ...comment,
+      side,
+      resolvedLineNumber: winner.startLine,
+      resolvedEndLineNumber: winner.startLine + quoteLines.length - 1,
+      shifted: winner.startLine !== origStart,
+    };
+  }
+
+  // Tiebreak strictly by unique closest distance to original line number.
+  let minDistance = Infinity;
+  for (const candidate of topScored) {
+    if (candidate.distance < minDistance) {
+      minDistance = candidate.distance;
+    }
+  }
+
+  const closest = topScored.filter((c) => c.distance === minDistance);
+  if (closest.length === 1) {
+    const winner = closest[0];
+    return {
+      ...comment,
+      side,
+      resolvedLineNumber: winner.startLine,
+      resolvedEndLineNumber: winner.startLine + quoteLines.length - 1,
+      shifted: winner.startLine !== origStart,
+    };
+  }
+
+  return null;
+}
+
+function reanchorAgainstLineMaps(
+  comments: ReviewComment[],
+  reanchorCache: WeakMap<ReviewComment, AnchoredComment | null> | null,
+  resolveSideMap: (comment: ReviewComment) => {
+    side: CommentSide;
+    sideMap: Map<number, string>;
+    getKeys: () => number[];
+  } | null,
+): ReanchorResult {
   if (comments.length === 0) {
     return { anchored: [], fileLevel: [], orphaned: [] };
   }
@@ -188,20 +299,12 @@ export function reanchorComments(comments: ReviewComment[], patch: string | null
   const fileLevel: ReviewComment[] = [];
   const orphaned: ReviewComment[] = [];
 
-  const needsPatchParse =
-    Boolean(patch) && comments.some((comment) => comment.filePath !== '' && comment.lineNumber > 0);
-  const parsed = needsPatchParse && patch ? parsePatchLines(patch) : null;
-  const sortedKeysCache: Partial<Record<CommentSide, number[]>> = {};
-
-  const getSortedKeys = (side: CommentSide, sideMap: Map<number, string>): number[] => {
-    const existing = sortedKeysCache[side];
-    if (existing) return existing;
-    const sorted = Array.from(sideMap.keys()).sort((a, b) => a - b);
-    sortedKeysCache[side] = sorted;
-    return sorted;
-  };
-
   for (const comment of comments) {
+    // Child replies nest under their parent comment and are never independently anchored.
+    if (!isTopLevelComment(comment)) {
+      continue;
+    }
+
     // General comments belong to the overall review, not a specific file patch.
     if (comment.filePath === '') {
       continue;
@@ -212,91 +315,121 @@ export function reanchorComments(comments: ReviewComment[], patch: string | null
       continue;
     }
 
-    if (!parsed) {
+    if (reanchorCache?.has(comment)) {
+      const cached = reanchorCache.get(comment) ?? null;
+      if (cached) {
+        anchored.push(cached);
+      } else {
+        orphaned.push(comment);
+      }
+      continue;
+    }
+
+    const target = resolveSideMap(comment);
+    if (!target) {
       orphaned.push(comment);
       continue;
     }
 
-    const sideMap = comment.side === 'additions' ? parsed.additions : parsed.deletions;
-    const quoteLines = comment.quote.split('\n');
-    const origStart = comment.lineNumber;
-    const origEnd = comment.endLineNumber ?? comment.lineNumber;
-
-    if (
-      origEnd - origStart + 1 === quoteLines.length &&
-      matchesAt(sideMap, origStart, quoteLines)
-    ) {
-      anchored.push({
-        ...comment,
-        resolvedLineNumber: origStart,
-        resolvedEndLineNumber: origEnd,
-        shifted: false,
-      });
-      continue;
-    }
-
-    const keys = getSortedKeys(comment.side, sideMap);
-    const candidates: Array<{ startLine: number; score: number; distance: number }> = [];
-
-    for (const startLine of keys) {
-      if (!matchesAt(sideMap, startLine, quoteLines)) {
-        continue;
-      }
-      const endLine = startLine + quoteLines.length - 1;
-      candidates.push({
-        startLine,
-        score: scoreContext(sideMap, startLine, endLine, comment.anchor),
-        distance: Math.abs(startLine - origStart),
-      });
-    }
-
-    if (candidates.length === 0) {
-      orphaned.push(comment);
-      continue;
-    }
-
-    let bestScore = -1;
-    for (const candidate of candidates) {
-      if (candidate.score > bestScore) {
-        bestScore = candidate.score;
-      }
-    }
-
-    const topScored = candidates.filter((c) => c.score === bestScore);
-    if (topScored.length === 1) {
-      const winner = topScored[0];
-      anchored.push({
-        ...comment,
-        resolvedLineNumber: winner.startLine,
-        resolvedEndLineNumber: winner.startLine + quoteLines.length - 1,
-        shifted: winner.startLine !== origStart,
-      });
-      continue;
-    }
-
-    // Tiebreak strictly by unique closest distance to original line number.
-    let minDistance = Infinity;
-    for (const candidate of topScored) {
-      if (candidate.distance < minDistance) {
-        minDistance = candidate.distance;
-      }
-    }
-
-    const closest = topScored.filter((c) => c.distance === minDistance);
-    if (closest.length === 1) {
-      const winner = closest[0];
-      anchored.push({
-        ...comment,
-        resolvedLineNumber: winner.startLine,
-        resolvedEndLineNumber: winner.startLine + quoteLines.length - 1,
-        shifted: winner.startLine !== origStart,
-      });
+    const resolved = resolveCommentAnchor(comment, target.side, target.sideMap, target.getKeys);
+    reanchorCache?.set(comment, resolved);
+    if (resolved) {
+      anchored.push(resolved);
     } else {
       orphaned.push(comment);
     }
   }
 
   return { anchored, fileLevel, orphaned };
+}
+
+export function reanchorComments(comments: ReviewComment[], patch: string | null): ReanchorResult {
+  const needsPatchParse =
+    Boolean(patch) &&
+    comments.some(
+      (comment) => isTopLevelComment(comment) && comment.filePath !== '' && comment.lineNumber > 0,
+    );
+  const entry = needsPatchParse && patch ? getPatchParseCacheEntry(patch) : null;
+
+  return reanchorAgainstLineMaps(comments, entry?.reanchorCache ?? null, (comment) => {
+    if (!entry) return null;
+    const side = comment.side;
+    const sideMap = side === 'additions' ? entry.parsed.additions : entry.parsed.deletions;
+    return {
+      side,
+      sideMap,
+      getKeys: () => {
+        let keys = entry.sortedKeys[side];
+        if (!keys) {
+          keys = Array.from(sideMap.keys()).sort((a, b) => a - b);
+          entry.sortedKeys[side] = keys;
+        }
+        return keys;
+      },
+    };
+  });
+}
+
+export function reanchorRawFileComments(
+  comments: ReviewComment[],
+  contents: string | null,
+): ReanchorResult {
+  const needsRawParse =
+    Boolean(contents) &&
+    comments.some(
+      (comment) => isTopLevelComment(comment) && comment.filePath !== '' && comment.lineNumber > 0,
+    );
+  const entry = needsRawParse && contents ? getRawFileParseCacheEntry(contents) : null;
+
+  return reanchorAgainstLineMaps(comments, entry?.reanchorCache ?? null, () => {
+    if (!entry) return null;
+    return {
+      side: 'additions',
+      sideMap: entry.lineMap,
+      getKeys: () => {
+        if (!entry.keys) {
+          entry.keys = Array.from(entry.lineMap.keys());
+        }
+        return entry.keys;
+      },
+    };
+  });
+}
+
+export function splitTopLevelAndReplies(comments: readonly ReviewComment[]): {
+  topLevel: ReviewComment[];
+  repliesByParentId: Map<string, ReviewComment[]>;
+} {
+  const topLevel: ReviewComment[] = [];
+  const repliesByParentId = new Map<string, ReviewComment[]>();
+
+  for (const comment of comments) {
+    if (isTopLevelComment(comment)) {
+      topLevel.push(comment);
+      continue;
+    }
+    const parentId = comment.parentId;
+    if (!parentId) {
+      topLevel.push(comment);
+      continue;
+    }
+    let replies = repliesByParentId.get(parentId);
+    if (!replies) {
+      replies = [];
+      repliesByParentId.set(parentId, replies);
+    }
+    replies.push(comment);
+  }
+
+  for (const replies of repliesByParentId.values()) {
+    replies.sort(
+      (a, b) =>
+        compareStrings(a.createdAt ?? '', b.createdAt ?? '') ||
+        compareStrings(a.id ?? '', b.id ?? ''),
+    );
+  }
+
+  return { topLevel, repliesByParentId };
 }
 
 export function groupAnnotationsByLine(anchored: AnchoredComment[]): AnnotationLineGroup[] {

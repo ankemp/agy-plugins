@@ -188,7 +188,7 @@ export function createSseReconnectLoop({
   const beginAttempt = () => {
     abort();
     if (disposed) return null;
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const controller = new AbortController();
     activeController = controller;
     return controller;
   };

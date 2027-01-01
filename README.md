@@ -7,8 +7,8 @@ Monorepo for personal Antigravity plugins built with `pnpm` workspaces.
 | Plugin | Version | Primitives |
 | :--- | :--- | :--- |
 | `agy-project-manager` | `0.4.0` | MCP server + single-file MCP App UI |
-| `agy-todo` | `1.2.1` | AUX_PANE sidecar + stdio MCP server + `/todo` skill |
-| `agy-review-board` | `0.6.0` | AUX_PANE launcher + React/Vite diff SPA + `Stop` hook |
+| `agy-todo` | `1.2.2` | AUX_PANE sidecar + stdio MCP server + `/todo` skill |
+| `agy-review-board` | `0.7.0` | AUX_PANE launcher + React/Vite diff SPA + `Stop` hook |
 
 Excluded by design: `agy-atlassian` (internal/proprietary), `agy-plan-exec` (pure Markdown, zero-build), `agy-context-monitor` (Python/`uv`-heavy), and `agy-kanban` (inactive).
 

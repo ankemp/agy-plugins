@@ -1,6 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { bundleBrowserEntry, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
+import {
+  bundleBrowserEntry,
+  bundleNodeEntry,
+  cleanDir,
+  copyFiltered,
+  runPluginBuildCli,
+} from '@agy/plugin-build';
 import { BASE_CSS_PATH, CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(import.meta.dirname, '..');
@@ -81,26 +87,9 @@ export async function build() {
   console.log(`Built agy-todo -> ${path.relative(repoRoot, outDir)} (cm6-bundle.js: ${cm6Kb} KiB)`);
 }
 
-if (process.argv.includes('--watch')) {
-  await build();
-  let timer = null;
-  const trigger = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      build().catch((err) => console.error(err));
-    }, 150);
-  };
-  for (const rel of [
-    'sidecars/panel',
-    'mcp',
-    'skills',
-    'assets',
-    'plugin.json',
-    'mcp_config.json',
-  ]) {
-    fs.watch(path.join(pluginRoot, rel), { recursive: true }, trigger);
-  }
-  console.log('Watching agy-todo for changes...');
-} else {
-  await build();
-}
+await runPluginBuildCli({
+  name: 'agy-todo',
+  build,
+  pluginRoot,
+  watchPaths: ['sidecars/panel', 'mcp', 'skills', 'assets', 'plugin.json', 'mcp_config.json'],
+});

@@ -667,53 +667,45 @@ describe('usePrioritizedFetchQueue', () => {
     harness.unmount();
   });
 
-  it('maintains loadingKeys referential stability when no keys change and works without global AbortController', async () => {
+  it('maintains loadingKeys referential stability when no keys change and forwards AbortSignal to fetchBatch', async () => {
     const f1 = makeFile({ path: 'ok.ts' });
     const fBin = makeFile({ path: 'bin.dat', isBinary: true });
     const snapshot = makeSnapshot([f1, fBin]);
 
-    const originalAbortController = globalThis.AbortController;
-    // @ts-expect-error testing non-browser/stubbed environment without AbortController
-    globalThis.AbortController = undefined;
-
-    try {
-      const harness = mountQueueHarness<string>(container, {
-        initialSnapshot: snapshot,
-        options: {
-          maxConcurrent: 2,
-          maxCacheEntries: 10,
-          batchSize: 5,
-          isEligible: (file) => !file.isBinary,
-          fetchBatch: async ({ items, signal }) => {
-            expect(signal).toBeUndefined();
-            return { [items[0].patchKey]: 'diff-ok' };
-          },
-          formatError: () => 'err',
-          onError: vi.fn(),
-          onUnauthorized: vi.fn(),
+    const harness = mountQueueHarness<string>(container, {
+      initialSnapshot: snapshot,
+      options: {
+        maxConcurrent: 2,
+        maxCacheEntries: 10,
+        batchSize: 5,
+        isEligible: (file) => !file.isBinary,
+        fetchBatch: async ({ items, signal }) => {
+          expect(signal).toBeInstanceOf(AbortSignal);
+          return { [items[0].patchKey]: 'diff-ok' };
         },
-      });
+        formatError: () => 'err',
+        onError: vi.fn(),
+        onUnauthorized: vi.fn(),
+      },
+    });
 
-      const initialLoadingRef = harness.getResult().loadingKeys;
+    const initialLoadingRef = harness.getResult().loadingKeys;
 
-      // Requesting ineligible file or canceling while empty should not change loadingKeys reference.
-      act(() => {
-        harness.getResult().request([fBin]);
-        harness.getResult().cancel(false);
-      });
-      expect(harness.getResult().loadingKeys).toBe(initialLoadingRef);
+    // Requesting ineligible file or canceling while empty should not change loadingKeys reference.
+    act(() => {
+      harness.getResult().request([fBin]);
+      harness.getResult().cancel(false);
+    });
+    expect(harness.getResult().loadingKeys).toBe(initialLoadingRef);
 
-      await act(async () => {
-        harness.getResult().request([f1, f1, fBin]);
-        await Promise.resolve();
-      });
+    await act(async () => {
+      harness.getResult().request([f1, f1, fBin]);
+      await Promise.resolve();
+    });
 
-      expect(harness.getResult().cacheByKey[getFilePatchKey('base-sha-1', f1)]).toBe('diff-ok');
-      expect(harness.getResult().loadingKeys.size).toBe(0);
-      harness.unmount();
-    } finally {
-      globalThis.AbortController = originalAbortController;
-    }
+    expect(harness.getResult().cacheByKey[getFilePatchKey('base-sha-1', f1)]).toBe('diff-ok');
+    expect(harness.getResult().loadingKeys.size).toBe(0);
+    harness.unmount();
   });
 });
 

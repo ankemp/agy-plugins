@@ -3,6 +3,10 @@ import {
   EMPTY_TREE_SHA,
   type AddCommentRequest,
   type AddCommentResponse,
+  type BulkTriageRequest,
+  type BulkTriageResponse,
+  type ContextFileRequest,
+  type ContextFileResponse,
   type DeleteCommentRequest,
   type DeleteCommentResponse,
   type DiffFileSummary,
@@ -13,8 +17,10 @@ import {
   type FileDiffsBatchResponse,
   type FileImageDiffState,
   type ImageSideState,
+  type ModelsResponse,
   type PlanArtifactRequest,
   type PlanArtifactResponse,
+  type ReviewPreferences,
   type ReviewSnapshotDataResponse,
   type ReviewSnapshotRequest,
   type ReviewSnapshotResponse,
@@ -25,11 +31,14 @@ import {
   type SetBaseRefResponse,
   type SetFileViewedRequest,
   type SetFileViewedResponse,
+  type TriageCommentRequest,
+  type TriageCommentResponse,
   type TurnCompareMode,
   type TurnFilesRequest,
   type TurnFilesResponse,
   type UpdateCommentRequest,
   type UpdateCommentResponse,
+  type UpdatePreferencesRequest,
   type UpdateReviewRoundRequest,
   type UpdateReviewRoundResponse,
 } from './types';
@@ -475,6 +484,43 @@ export function updateComment(req: UpdateCommentRequest): Promise<UpdateCommentR
 
 export function deleteComment(req: DeleteCommentRequest): Promise<DeleteCommentResponse> {
   return apiPost<DeleteCommentRequest, DeleteCommentResponse>('/api/review/comments/delete', req);
+}
+
+export function triageComment(req: TriageCommentRequest): Promise<TriageCommentResponse> {
+  return apiPost<TriageCommentRequest, TriageCommentResponse>('/api/review/comments/triage', req);
+}
+
+export function bulkTriageComments(req: BulkTriageRequest): Promise<BulkTriageResponse> {
+  return apiPost<BulkTriageRequest, BulkTriageResponse>('/api/review/comments/triage-bulk', req);
+}
+
+export function fetchContextFile(
+  req: ContextFileRequest,
+  opts?: ApiRequestOptions,
+): Promise<ContextFileResponse> {
+  return apiPost<ContextFileRequest, ContextFileResponse>('/api/review/context-file', req, opts);
+}
+
+export function fetchModels(
+  req: { refresh?: boolean } = {},
+  opts?: ApiRequestOptions,
+): Promise<ModelsResponse> {
+  return apiPost<{ refresh?: boolean }, ModelsResponse>('/api/review/models', req, opts);
+}
+
+export function fetchPreferences(opts?: ApiRequestOptions): Promise<ReviewPreferences> {
+  return apiPost<Record<string, never>, ReviewPreferences>('/api/review/preferences', {}, opts);
+}
+
+export function updatePreferences(
+  req: UpdatePreferencesRequest,
+  opts?: ApiRequestOptions,
+): Promise<ReviewPreferences> {
+  return apiPost<UpdatePreferencesRequest, ReviewPreferences>(
+    '/api/review/preferences/update',
+    req,
+    opts,
+  );
 }
 
 export function sendReviewRound(req: SendReviewRoundRequest): Promise<SendReviewRoundResponse> {

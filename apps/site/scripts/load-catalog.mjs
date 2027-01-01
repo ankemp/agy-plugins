@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { validateLogoFile } from '../../../packages/plugin-build/src/logo.mjs';
+import { validateLogoFile } from '@agy/plugin-build';
 
 const PLUGIN_NAME_RE = /^[a-z0-9-]+$/;
 const SHA256_RE = /^[a-f0-9]{64}$/i;

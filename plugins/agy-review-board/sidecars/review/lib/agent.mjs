@@ -1,9 +1,19 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import {
+  DEFAULT_MODEL_TIERS,
+  isValidModelId,
+  normalizeModelId,
+} from '../shared/preferences-schema.mjs';
+
+export { DEFAULT_MODEL_TIERS };
 
 const execFilePromisified = promisify(execFile);
 const METADATA_TIMEOUT_MS = 5_000;
+const MODELS_TIMEOUT_MS = 5_000;
+const DEFAULT_MODELS_CACHE_TTL_MS = 300_000;
 const SEND_TIMEOUT_MS = 15_000;
+const MAX_TITLE_LENGTH = 80;
 
 /**
  * Builds the executable and argument vector for invoking Antigravity's `agentapi`.
@@ -44,6 +54,7 @@ function buildReviewPrompt({ mode, roundId, roundMdPath, commentCount, repoRoot,
   return [
     `Read the review feedback${roundLabel} at ${roundMdPath}.`,
     `Apply minimal, targeted fixes for the ${count} ${itemLabel}${location}, run relevant verification, and commit cleanly.`,
+    'After applying and verifying each fix, call Review Board MCP reply_to_comment with a brief fix note and resolve_comment for each addressed [id: ...] from the feedback file.',
   ].join(' ');
 }
 
@@ -52,23 +63,186 @@ function normalizeProjectId(value) {
   return value.trim();
 }
 
+function buildConversationTitle(roundId, branch) {
+  const rawRound =
+    typeof roundId === 'string' && roundId.trim().length > 0 ? roundId.trim() : 'round';
+  const rawBranch =
+    typeof branch === 'string' && branch.trim().length > 0 ? branch.trim() : 'branch';
+  return `Review ${rawRound}: ${rawBranch}`
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, MAX_TITLE_LENGTH);
+}
+
+function parseJsonObject(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractAgentApiError(err, prompt, fallbackMessage) {
+  const parsed = parseJsonObject(err?.stdout);
+  if (parsed?.error) {
+    return new Error(String(parsed.error));
+  }
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const sanitized = prompt.length > 0 ? rawMessage.replaceAll(prompt, '<prompt>') : rawMessage;
+  return new Error(sanitized || fallbackMessage);
+}
+
+function extractConversationId(parsed) {
+  const candidates = [
+    parsed?.response?.conversationId,
+    parsed?.response?.conversation_id,
+    parsed?.conversationId,
+    parsed?.conversation_id,
+    parsed?.conversation?.id,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
 /**
- * Creates an async `agentapi` client with per-conversation `projectId` caching.
+ * Parses stdout from `agy models` into deduplicated `{ id, label }` options.
+ * Accepts tab-delimited or multi-space padded rows, ignores blank/status lines,
+ * and drops IDs rejected by `isValidModelId`.
+ *
+ * @param {string} stdout
+ * @returns {Array<{ id: string, label: string }>}
+ */
+export function parseAgyModelsOutput(stdout) {
+  if (typeof stdout !== 'string' || stdout.length === 0) return [];
+  const seen = new Set();
+  const models = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const match = /^(\S+)(?:\t+|\s{2,})(.+)$/.exec(line);
+    if (!match) continue;
+    const id = match[1].trim();
+    const label = match[2].trim();
+    if (!isValidModelId(id) || label.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id, label });
+  }
+  return models;
+}
+
+/**
+ * Creates an async `agentapi` client with per-conversation `projectId` caching
+ * and cached `agy models` discovery.
  *
  * @param {{
  *   fallbackProjectId?: string | null,
  *   env?: NodeJS.ProcessEnv,
  *   execFileImpl?: (file: string, args: string[], options?: object) => Promise<{ stdout: string, stderr: string }>,
+ *   modelsCacheTtlMs?: number,
  * }} [options]
  */
 export function createAgentClient({
   fallbackProjectId = '',
   env = process.env,
   execFileImpl = execFilePromisified,
+  modelsCacheTtlMs = DEFAULT_MODELS_CACHE_TTL_MS,
 } = {}) {
   const baseEnv = env ?? process.env;
   const normalizedFallback = normalizeProjectId(fallbackProjectId) || null;
+  const cacheTtlMs =
+    Number.isFinite(modelsCacheTtlMs) && modelsCacheTtlMs >= 0
+      ? modelsCacheTtlMs
+      : DEFAULT_MODELS_CACHE_TTL_MS;
   const projectIdCache = new Map();
+  let modelsCache = null;
+  let modelsInFlight = null;
+  let modelsRefreshInFlight = null;
+  let modelsGeneration = 0;
+
+  async function listModels({ refresh = false } = {}) {
+    if (!refresh && modelsCache && Date.now() < modelsCache.expiresAt) {
+      return modelsCache.value;
+    }
+    if (refresh) {
+      if (modelsRefreshInFlight) {
+        return modelsRefreshInFlight;
+      }
+    } else if (modelsInFlight) {
+      return modelsInFlight;
+    }
+
+    const flightGen = ++modelsGeneration;
+    const agyExe =
+      typeof baseEnv?.ANTIGRAVITY_AGY_EXE === 'string' &&
+      baseEnv.ANTIGRAVITY_AGY_EXE.trim().length > 0
+        ? baseEnv.ANTIGRAVITY_AGY_EXE.trim()
+        : 'agy';
+
+    const flight = (async () => {
+      try {
+        const result = await execFileImpl(agyExe, ['models'], {
+          env: { ...baseEnv },
+          timeout: MODELS_TIMEOUT_MS,
+          encoding: 'utf8',
+        });
+        const models = parseAgyModelsOutput(
+          typeof result?.stdout === 'string' ? result.stdout : '',
+        );
+        if (models.length === 0) {
+          return {
+            models: [],
+            tiers: DEFAULT_MODEL_TIERS.map((tier) => ({ ...tier })),
+            source: 'fallback',
+            cachedAt: null,
+            error: 'agy models returned no models',
+          };
+        }
+        const payload = {
+          models,
+          tiers: DEFAULT_MODEL_TIERS.map((tier) => ({ ...tier })),
+          source: 'cli',
+          cachedAt: new Date().toISOString(),
+          error: null,
+        };
+        if (flightGen === modelsGeneration) {
+          modelsCache = { value: payload, expiresAt: Date.now() + cacheTtlMs };
+        }
+        return payload;
+      } catch (err) {
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        return {
+          models: [],
+          tiers: DEFAULT_MODEL_TIERS.map((tier) => ({ ...tier })),
+          source: 'fallback',
+          cachedAt: null,
+          error: rawMessage || 'agy models failed',
+        };
+      }
+    })();
+
+    modelsInFlight = flight;
+    if (refresh) {
+      modelsRefreshInFlight = flight;
+    }
+    flight.finally(() => {
+      if (modelsInFlight === flight) {
+        modelsInFlight = null;
+      }
+      if (modelsRefreshInFlight === flight) {
+        modelsRefreshInFlight = null;
+      }
+    });
+
+    return flight;
+  }
 
   async function getProjectId(conversationId) {
     if (typeof conversationId !== 'string' || conversationId.trim().length === 0) {
@@ -115,7 +289,7 @@ export function createAgentClient({
 
   async function sendReviewMessage(
     conversationId,
-    { mode, roundId, roundMdPath, commentCount, repoRoot, branch },
+    { mode, roundId, roundMdPath, commentCount, repoRoot, branch, model = null },
   ) {
     if (typeof conversationId !== 'string' || conversationId.trim().length === 0) {
       throw new Error('conversationId is required to send review message');
@@ -124,6 +298,7 @@ export function createAgentClient({
       throw new Error(`Unsupported review message mode: ${String(mode)}`);
     }
 
+    const normalizedModel = normalizeModelId(model);
     const projectId = await getProjectId(conversationId);
     const prompt = buildReviewPrompt({
       mode,
@@ -133,10 +308,10 @@ export function createAgentClient({
       repoRoot,
       branch,
     });
-    const { file, args } = buildAgentApiInvocation(
-      ['send-message', conversationId, prompt],
-      baseEnv,
-    );
+    const subArgs = normalizedModel
+      ? ['send-message', '--as-user', `--model=${normalizedModel}`, conversationId, prompt]
+      : ['send-message', conversationId, prompt];
+    const { file, args } = buildAgentApiInvocation(subArgs, baseEnv);
     const childEnv = {
       ...baseEnv,
       ...(projectId ? { ANTIGRAVITY_PROJECT_ID: projectId } : {}),
@@ -150,44 +325,83 @@ export function createAgentClient({
         encoding: 'utf8',
       });
     } catch (err) {
-      const rawErrOut = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
-      if (rawErrOut.length > 0) {
-        try {
-          const parsed = JSON.parse(rawErrOut);
-          if (parsed && typeof parsed === 'object' && parsed.error) {
-            throw new Error(String(parsed.error));
-          }
-        } catch (parseErr) {
-          if (parseErr instanceof SyntaxError) {
-            // Non-JSON stdout; fall through to sanitized error below.
-          } else {
-            throw parseErr;
-          }
-        }
-      }
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const sanitized = prompt.length > 0 ? rawMessage.replaceAll(prompt, '<prompt>') : rawMessage;
-      throw new Error(sanitized || 'send-message failed');
+      throw extractAgentApiError(err, prompt, 'send-message failed');
     }
 
-    const rawOut = typeof result?.stdout === 'string' ? result.stdout.trim() : '';
-    if (rawOut.length > 0) {
-      let parsed;
-      try {
-        parsed = JSON.parse(rawOut);
-      } catch {
-        parsed = null;
-      }
-      if (parsed && typeof parsed === 'object' && parsed.error) {
-        throw new Error(String(parsed.error));
-      }
+    const parsed = parseJsonObject(result?.stdout);
+    if (parsed?.error) {
+      throw new Error(String(parsed.error));
     }
 
     return { ok: true, projectId };
   }
 
+  async function startReviewConversation({
+    mode,
+    roundId,
+    roundMdPath,
+    commentCount,
+    repoRoot,
+    branch,
+    model = null,
+    sourceConversationId = null,
+  }) {
+    if (mode !== 'quick-fix' && mode !== 'plan') {
+      throw new Error(`Unsupported review message mode: ${String(mode)}`);
+    }
+
+    const normalizedModel = normalizeModelId(model);
+    const projectId = sourceConversationId
+      ? await getProjectId(sourceConversationId)
+      : normalizedFallback;
+    const prompt = buildReviewPrompt({
+      mode,
+      roundId,
+      roundMdPath,
+      commentCount,
+      repoRoot,
+      branch,
+    });
+    const title = buildConversationTitle(roundId, branch);
+    const subArgs = ['new-conversation'];
+    if (normalizedModel) {
+      subArgs.push(`--model=${normalizedModel}`);
+    }
+    subArgs.push(`--title=${title}`, prompt);
+
+    const { file, args } = buildAgentApiInvocation(subArgs, baseEnv);
+    const childEnv = {
+      ...baseEnv,
+      ...(projectId ? { ANTIGRAVITY_PROJECT_ID: projectId } : {}),
+    };
+
+    let result;
+    try {
+      result = await execFileImpl(file, args, {
+        env: childEnv,
+        timeout: SEND_TIMEOUT_MS,
+        encoding: 'utf8',
+      });
+    } catch (err) {
+      throw extractAgentApiError(err, prompt, 'new-conversation failed');
+    }
+
+    const parsed = parseJsonObject(result?.stdout);
+    if (parsed?.error) {
+      throw new Error(String(parsed.error));
+    }
+
+    return {
+      ok: true,
+      projectId,
+      conversationId: extractConversationId(parsed),
+    };
+  }
+
   return {
     getProjectId,
+    listModels,
     sendReviewMessage,
+    startReviewConversation,
   };
 }

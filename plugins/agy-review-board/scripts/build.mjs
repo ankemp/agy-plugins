@@ -1,7 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { bundleBrowserEntry, bundleNodeEntry, cleanDir, copyFiltered } from '@agy/plugin-build';
+import {
+  bundleBrowserEntry,
+  bundleNodeEntry,
+  cleanDir,
+  copyFiltered,
+  runPluginBuildCli,
+} from '@agy/plugin-build';
 import { BASE_CSS_PATH, CLIENT_ENTRY_PATH, TOKENS_CSS_PATH } from '@agy/sidecar-ui';
 
 const pluginRoot = path.resolve(import.meta.dirname, '..');
@@ -32,6 +38,10 @@ export async function build() {
       entryPoint: path.join(pluginRoot, 'sidecars/review/main.mjs'),
       outfile: path.join(outDir, 'sidecars/review/main.mjs'),
       external: ['sidecar_sdk'],
+    }),
+    bundleNodeEntry({
+      entryPoint: path.join(pluginRoot, 'mcp/server.mjs'),
+      outfile: path.join(outDir, 'mcp/server.mjs'),
     }),
     bundleNodeEntry({
       entryPoint: path.join(pluginRoot, 'hooks/record-turn-start.mjs'),
@@ -86,25 +96,27 @@ export async function build() {
     path.join(outDir, 'sidecars/review/sidecar.json'),
   );
   copyFiltered(path.join(pluginRoot, 'plugin.json'), path.join(outDir, 'plugin.json'));
+  copyFiltered(path.join(pluginRoot, 'mcp_config.json'), path.join(outDir, 'mcp_config.json'));
   copyFiltered(path.join(pluginRoot, 'hooks.json'), path.join(outDir, 'hooks.json'));
   copyFiltered(path.join(pluginRoot, 'assets'), path.join(outDir, 'assets'));
+  copyFiltered(path.join(pluginRoot, 'skills'), path.join(outDir, 'skills'));
 
   console.log(`Built agy-review-board -> ${path.relative(repoRoot, outDir)}`);
 }
 
-if (process.argv.includes('--watch')) {
-  await build();
-  let timer = null;
-  const trigger = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      build().catch((err) => console.error(err));
-    }, 200);
-  };
-  for (const rel of ['sidecars/review', 'hooks', 'ui/src', 'assets', 'plugin.json', 'hooks.json']) {
-    fs.watch(path.join(pluginRoot, rel), { recursive: true }, trigger);
-  }
-  console.log('Watching agy-review-board for changes...');
-} else {
-  await build();
-}
+await runPluginBuildCli({
+  name: 'agy-review-board',
+  build,
+  pluginRoot,
+  watchPaths: [
+    'sidecars/review',
+    'hooks',
+    'mcp',
+    'skills',
+    'ui/src',
+    'assets',
+    'plugin.json',
+    'mcp_config.json',
+    'hooks.json',
+  ],
+});

@@ -1,0 +1,31 @@
+.contextBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-sm);
+  background: var(--ui-fill);
+  border: 1px solid var(--ui-border);
+  color: var(--ui-fg-2);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sizeLabel {
+  font-family: var(--ui-mono);
+  font-size: var(--text-2xs);
+  color: var(--ui-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.errorNotice {
+  color: var(--ui-danger);
+  background: var(--ui-danger-soft);
+}
+
+.warningNotice {
+  color: var(--ui-warning);
+  background: var(--ui-warning-soft);
+}

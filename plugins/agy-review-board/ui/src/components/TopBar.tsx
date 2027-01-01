@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, type ReactNode } from 'react';
 import type {
   BaseRefInfo,
   DiffTheme,
@@ -26,6 +26,7 @@ export interface TopBarProps {
   onChangeViewStyle: (viewStyle: DiffViewStyle) => void;
   theme: DiffTheme;
   onToggleTheme: () => void;
+  settingsSlot?: ReactNode;
   openRound: ReviewRound | null;
   unresolvedCount: number;
   planOpen?: boolean;
@@ -63,6 +64,7 @@ export const TopBar = memo(function TopBar({
   onChangeViewStyle,
   theme,
   onToggleTheme,
+  settingsSlot,
   openRound,
   unresolvedCount,
   planOpen = false,
@@ -193,6 +195,8 @@ export const TopBar = memo(function TopBar({
         >
           {theme === 'dark' ? '☀' : '☾'}
         </button>
+
+        {settingsSlot}
 
         <button
           type="button"

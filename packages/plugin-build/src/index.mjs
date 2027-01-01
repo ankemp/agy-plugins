@@ -2,9 +2,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import esbuild from 'esbuild';
+import { discoverPlugins } from './discover.mjs';
 import { ALLOWED_LOGO_EXTENSIONS, validateLogoFile } from './logo.mjs';
 
-export { ALLOWED_LOGO_EXTENSIONS, validateLogoFile };
+export { ALLOWED_LOGO_EXTENSIONS, discoverPlugins, validateLogoFile };
 
 const DEFAULT_MAX_HTML_BYTES = 10 * 1024 * 1024;
 const CREATE_REQUIRE_BANNER =
@@ -423,4 +424,74 @@ export function assertValidPluginBundle(pluginDir, options = {}) {
     return;
   }
   runAgyValidate(pluginDir, { strict: options.strict ?? true });
+}
+
+/**
+ * Run a plugin build script in one-shot or debounced `--watch` mode.
+ * @param {object} opts
+ * @param {string} opts.name
+ * @param {() => Promise<unknown>} opts.build
+ * @param {string} opts.pluginRoot
+ * @param {string[]} opts.watchPaths
+ * @param {number} [opts.debounceMs]
+ * @param {string[]} [opts.argv]
+ * @returns {Promise<{ close: () => void, watchers: fs.FSWatcher[] } | undefined>}
+ */
+export async function runPluginBuildCli({
+  name,
+  build,
+  pluginRoot,
+  watchPaths,
+  debounceMs = 150,
+  argv = process.argv,
+}) {
+  if (!argv.includes('--watch')) {
+    await build();
+    return undefined;
+  }
+
+  await build();
+  let timer = null;
+  let closed = false;
+  const trigger = () => {
+    if (closed) return;
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      timer = null;
+      if (closed) return;
+      try {
+        await build();
+      } catch (err) {
+        console.error(err);
+      }
+    }, debounceMs);
+  };
+
+  /** @type {fs.FSWatcher[]} */
+  const watchers = [];
+  try {
+    for (const rel of watchPaths) {
+      watchers.push(fs.watch(path.join(pluginRoot, rel), { recursive: true }, trigger));
+    }
+  } catch (err) {
+    closed = true;
+    clearTimeout(timer);
+    for (const watcher of watchers) {
+      watcher.close();
+    }
+    throw err;
+  }
+
+  console.log(`Watching ${name} for changes...`);
+  return {
+    watchers,
+    close() {
+      closed = true;
+      clearTimeout(timer);
+      timer = null;
+      for (const watcher of watchers) {
+        watcher.close();
+      }
+    },
+  };
 }

@@ -2,15 +2,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   apiPost,
+  bulkTriageComments,
+  fetchContextFile,
   fetchFileBlob,
   fetchFileDiffs,
   fetchFileImageDiff,
+  fetchModels,
+  fetchPreferences,
   fetchSnapshot,
   fetchTurnFiles,
   initAuthFromUrl,
   openReviewStream,
   resetAuthTokenForTests,
   revokeImageDiffUrls,
+  sendReviewRound,
+  triageComment,
+  updatePreferences,
 } from './client';
 import { EMPTY_TREE_SHA, type DiffFileSummary, type ReviewSnapshotDataResponse } from './types';
 
@@ -295,7 +302,6 @@ describe('api client auth & transport', () => {
       {
         conversationId: 'conv-1',
         repoRoot: '/repo',
-        compareRoundPoint: 'pre',
         lastEtag: 'e-0',
       },
       { onOpen, onSnapshot, onUnchanged },
@@ -1132,5 +1138,315 @@ describe('file blob & image diff client', () => {
       message: 'Image snapshot blob has expired',
     });
     revokeImageDiffUrls(diffNewExpired);
+  });
+});
+
+describe('triage and context-file client helpers', () => {
+  beforeEach(() => {
+    resetAuthTokenForTests();
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, 'triage-tok');
+    initAuthFromUrl();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('triageComment posts to /api/review/comments/triage with X-Sidecar-Token and propagates ApiError', async () => {
+    const comment = {
+      id: 'c-1',
+      filePath: 'src/a.ts',
+      side: 'additions' as const,
+      lineNumber: 4,
+      quote: 'const x = 1;',
+      anchor: { before: [], after: [] },
+      body: 'Edited finding',
+      createdAt: '2026-12-30T12:00:00Z',
+      resolved: false,
+      roundId: null,
+      author: 'agent' as const,
+      triageStatus: 'approved' as const,
+      source: 'blast-radius',
+      severity: 'critical' as const,
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ comment }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await triageComment({
+      repoRoot: '/repo',
+      branch: 'main',
+      id: 'c-1',
+      action: 'approve',
+      body: 'Edited finding',
+    });
+
+    expect(res).toEqual({ comment });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/comments/triage');
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('triage-tok');
+    expect(JSON.parse(String(init.body))).toEqual({
+      repoRoot: '/repo',
+      branch: 'main',
+      id: 'c-1',
+      action: 'approve',
+      body: 'Edited finding',
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ error: 'Invalid triage action', code: 'INVALID_TRIAGE_ACTION' }),
+        {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    );
+    await expect(
+      triageComment({
+        repoRoot: '/repo',
+        branch: 'main',
+        id: 'c-1',
+        action: 'dismiss',
+      }),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+      code: 'INVALID_TRIAGE_ACTION',
+      message: 'Invalid triage action',
+    });
+  });
+
+  it('bulkTriageComments posts source and severity filters to /api/review/comments/triage-bulk', async () => {
+    const payload = { updatedCount: 2, comments: [] };
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await bulkTriageComments({
+      repoRoot: '/repo',
+      branch: 'feat/triage',
+      action: 'dismiss',
+      source: 'code-review',
+      severity: 'suggestion',
+    });
+
+    expect(res).toEqual(payload);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/comments/triage-bulk');
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('triage-tok');
+    expect(JSON.parse(String(init.body))).toEqual({
+      repoRoot: '/repo',
+      branch: 'feat/triage',
+      action: 'dismiss',
+      source: 'code-review',
+      severity: 'suggestion',
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Forbidden' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(
+      bulkTriageComments({
+        repoRoot: '/repo',
+        branch: 'feat/triage',
+        action: 'approve',
+      }),
+    ).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it('fetchContextFile posts to /api/review/context-file with X-Sidecar-Token, AbortSignal, and ApiError handling', async () => {
+    const controller = new AbortController();
+    const expected = {
+      path: 'src/billing-worker.ts',
+      contents: 'export const run = () => {};\n',
+      sizeBytes: 29,
+      isBinary: false,
+      truncated: false,
+      missing: false,
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify(expected), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await fetchContextFile(
+      {
+        repoRoot: '/repo',
+        branch: 'main',
+        filePath: 'src/billing-worker.ts',
+      },
+      { signal: controller.signal },
+    );
+
+    expect(res).toEqual(expected);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/review/context-file');
+    expect(init.method).toBe('POST');
+    expect(init.signal).toBe(controller.signal);
+    expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('triage-tok');
+    expect(JSON.parse(String(init.body))).toEqual({
+      repoRoot: '/repo',
+      branch: 'main',
+      filePath: 'src/billing-worker.ts',
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Path escapes repo', code: 'EACCES_PATH' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(
+      fetchContextFile({
+        repoRoot: '/repo',
+        branch: 'main',
+        filePath: '../secret.txt',
+      }),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 403,
+      code: 'EACCES_PATH',
+      message: 'Path escapes repo',
+    });
+  });
+
+  it('fetchModels, fetchPreferences, updatePreferences, and sendReviewRound POST with X-Sidecar-Token', async () => {
+    const modelsPayload = {
+      models: [{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }],
+      tiers: [{ id: 'pro', label: 'Pro (tier)' }],
+      source: 'cli',
+      cachedAt: '2026-01-01T00:00:00.000Z',
+      error: null,
+    };
+    const prefsPayload = {
+      version: 1,
+      dispatch: {
+        plan: { model: 'gemini-4-neon-high', target: 'new' },
+        quickFix: { model: null, target: 'current' },
+      },
+      navigation: {
+        autoAdvanceTriage: true,
+      },
+    };
+    const sendRoundPayload = {
+      round: {
+        roundId: 'round-1',
+        index: 1,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        mode: 'plan',
+        preReviewSha: 'abc123',
+        postReviewSha: null,
+        reportedShas: [],
+        status: 'open',
+        exportMdPath: '/tmp/round-1.md',
+        exportJsonPath: '/tmp/round-1.json',
+        model: 'gemini-4-neon-high',
+        target: 'new',
+        dispatchConversationId: '11111111-2222-4333-8444-555555555555',
+      },
+      markdown: '# Review',
+      dispatched: true,
+      targetConversationId: '11111111-2222-4333-8444-555555555555',
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(modelsPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(prefsPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(prefsPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sendRoundPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const models = await fetchModels({ refresh: true });
+    expect(models).toEqual(modelsPayload);
+
+    const prefs = await fetchPreferences();
+    expect(prefs).toEqual(prefsPayload);
+
+    const updated = await updatePreferences({
+      dispatch: { plan: { model: 'gemini-4-neon-high', target: 'new' } },
+    });
+    expect(updated).toEqual(prefsPayload);
+
+    const sent = await sendReviewRound({
+      conversationId: 'conv-1',
+      repoRoot: '/repo',
+      branch: 'main',
+      mode: 'plan',
+      commentIds: ['c1'],
+      generalNote: 'Focus on edge cases',
+      model: 'gemini-4-neon-high',
+      target: 'new',
+    });
+    expect(sent).toEqual(sendRoundPayload);
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    const expectedCalls: Array<[string, Record<string, unknown>]> = [
+      ['/api/review/models', { refresh: true }],
+      ['/api/review/preferences', {}],
+      [
+        '/api/review/preferences/update',
+        { dispatch: { plan: { model: 'gemini-4-neon-high', target: 'new' } } },
+      ],
+      [
+        '/api/review/rounds/send',
+        {
+          conversationId: 'conv-1',
+          repoRoot: '/repo',
+          branch: 'main',
+          mode: 'plan',
+          commentIds: ['c1'],
+          generalNote: 'Focus on edge cases',
+          model: 'gemini-4-neon-high',
+          target: 'new',
+        },
+      ],
+    ];
+    for (let i = 0; i < expectedCalls.length; i += 1) {
+      const [url, init] = fetchMock.mock.calls[i] as [string, RequestInit];
+      expect(url).toBe(expectedCalls[i][0]);
+      expect(init.method).toBe('POST');
+      expect(new Headers(init.headers).get('X-Sidecar-Token')).toBe('triage-tok');
+      expect(JSON.parse(String(init.body))).toEqual(expectedCalls[i][1]);
+    }
   });
 });

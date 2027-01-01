@@ -10,6 +10,9 @@ import {
 
 import {
   tryRealpath,
+  fileStatKey,
+  makeAbortError,
+  makePathAccessError,
   isValidConversationId,
   resolveAppDataDir,
   resolveDataDir,
@@ -205,15 +208,49 @@ describe('env.mjs', () => {
   });
 
   describe('resolveDataDir', () => {
-    it('returns ANTIGRAVITY_EXECUTABLE_DATA_DIR when set, or falls back to a temp dir', () => {
-      const custom = path.join(tmpRoot, 'exec-data');
+    it('follows precedence: options.dataDir > AGY_REVIEW_BOARD_DATA_DIR > ANTIGRAVITY_EXECUTABLE_DATA_DIR > default sidecar_data path', () => {
+      const optDir = path.join(tmpRoot, 'opt-data');
+      const overrideDir = path.join(tmpRoot, 'override-data');
+      const execDir = path.join(tmpRoot, 'exec-data');
+
       assert.equal(
-        resolveDataDir({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: custom }),
-        path.resolve(custom),
+        resolveDataDir(
+          {
+            AGY_REVIEW_BOARD_DATA_DIR: overrideDir,
+            ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDir,
+          },
+          { dataDir: optDir },
+        ),
+        path.resolve(optDir),
       );
-      const fallback = resolveDataDir({});
-      assert.equal(typeof fallback, 'string');
-      assert.equal(path.isAbsolute(fallback), true);
+      assert.equal(
+        resolveDataDir({
+          AGY_REVIEW_BOARD_DATA_DIR: overrideDir,
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDir,
+        }),
+        path.resolve(overrideDir),
+      );
+      assert.equal(
+        resolveDataDir({
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDir,
+        }),
+        path.resolve(execDir),
+      );
+      assert.equal(
+        resolveDataDir({
+          AGY_REVIEW_BOARD_DATA_DIR: '',
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: `${execDir}\0bad`,
+        }),
+        path.join(
+          os.homedir(),
+          '.gemini',
+          'antigravity',
+          'sidecar_data',
+          'agy-review-board',
+          'review',
+          'data',
+        ),
+      );
     });
   });
 
@@ -374,6 +411,44 @@ describe('env.mjs', () => {
       } finally {
         fs.rmSync(regularFile, { force: true });
       }
+    });
+  });
+
+  describe('shared filesystem and abort helpers', () => {
+    it('makePathAccessError creates an Error with EACCES_PATH code', () => {
+      const err = makePathAccessError('access denied');
+      assert.ok(err instanceof Error);
+      assert.equal(err.message, 'access denied');
+      assert.equal(err.code, 'EACCES_PATH');
+    });
+
+    it('fileStatKey returns a stat signature for files, missing for ENOENT, and null for directories', () => {
+      const target = path.join(workspaceDir, 'src', 'index.js');
+      const key = fileStatKey(target);
+      assert.match(key, /^\d+:\d+:\d+$/);
+      assert.equal(fileStatKey(path.join(workspaceDir, 'does-not-exist.js')), 'missing');
+      assert.equal(fileStatKey(workspaceDir), null);
+    });
+
+    it('makeAbortError preserves Error signal.reason and falls back to default AbortError', () => {
+      const customErr = new Error('custom reason');
+      const ctrlWithErr = new AbortController();
+      ctrlWithErr.abort(customErr);
+      assert.equal(makeAbortError(ctrlWithErr.signal), customErr);
+
+      const ctrlWithString = new AbortController();
+      ctrlWithString.abort('plain string reason');
+      const fallbackFromString = makeAbortError(ctrlWithString.signal);
+      assert.ok(fallbackFromString instanceof Error);
+      assert.equal(fallbackFromString.name, 'AbortError');
+      assert.equal(fallbackFromString.code, 'ABORT_ERR');
+      assert.equal(fallbackFromString.message, 'The operation was aborted');
+
+      const fallbackFromMissing = makeAbortError(undefined);
+      assert.ok(fallbackFromMissing instanceof Error);
+      assert.equal(fallbackFromMissing.name, 'AbortError');
+      assert.equal(fallbackFromMissing.code, 'ABORT_ERR');
+      assert.equal(fallbackFromMissing.message, 'The operation was aborted');
     });
   });
 });

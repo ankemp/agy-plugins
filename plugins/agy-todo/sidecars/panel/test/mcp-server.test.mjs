@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { createMcpServer } from '../../../mcp/server.mjs';
 
-const SERVER_PATH = fileURLToPath(new URL('../../../mcp/server.mjs', import.meta.url));
+const SERVER_PATH = resolve(import.meta.dirname, '../../../mcp/server.mjs');
 
 function makeTempDir(prefix = 'agy-todo-mcp-') {
   return mkdtempSync(join(tmpdir(), prefix));

@@ -515,7 +515,7 @@
 }
 
 .link-remove-btn:hover {
-  color: var(--ui-error);
+  color: color-mix(in srgb, var(--ui-error) 85%, var(--ui-fg));
   background: var(--ui-hover);
 }
 
@@ -931,7 +931,7 @@
 
 .todo-delete-btn:hover,
 .file-delete-btn:hover {
-  color: var(--ui-error);
+  color: color-mix(in srgb, var(--ui-error) 85%, var(--ui-fg));
   background: var(--ui-hover);
 }
 
@@ -1657,7 +1657,7 @@
 }
 
 .file-name:hover {
-  color: var(--ui-primary);
+  color: color-mix(in srgb, var(--ui-primary) 80%, var(--ui-fg));
   text-decoration: underline;
   text-underline-offset: 2px;
 }

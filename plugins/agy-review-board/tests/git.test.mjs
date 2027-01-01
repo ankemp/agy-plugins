@@ -9,6 +9,7 @@ import {
   EMPTY_TREE_SHA,
   MAX_IMAGE_BLOB_BYTES,
   isVanishedError,
+  probeWorkingTreeFile,
   readFileBlob,
   assertSafeRef,
   runGit,
@@ -2036,6 +2037,118 @@ describe('git.mjs', () => {
     });
   });
 
+  describe('probeWorkingTreeFile', () => {
+    let probeRoot;
+
+    before(() => {
+      probeRoot = path.join(tmpRoot, 'probe-wt-files');
+      fs.mkdirSync(path.join(probeRoot, 'subdir'), { recursive: true });
+
+      fs.writeFileSync(path.join(probeRoot, 'small.txt'), 'hello world\n', 'utf8');
+      fs.writeFileSync(path.join(probeRoot, 'large-text.txt'), 'a'.repeat(32 * 1024), 'utf8');
+
+      const binEarly = Buffer.alloc(16 * 1024, 0x41);
+      binEarly[100] = 0x00;
+      fs.writeFileSync(path.join(probeRoot, 'binary-early.bin'), binEarly);
+
+      const nulPastProbe = Buffer.alloc(16 * 1024, 0x42);
+      nulPastProbe[8192] = 0x00;
+      fs.writeFileSync(path.join(probeRoot, 'nul-past-8k.txt'), nulPastProbe);
+
+      fs.writeFileSync(path.join(probeRoot, 'over-1mib.txt'), Buffer.alloc(1024 * 1024 + 17, 0x61));
+      fs.writeFileSync(path.join(probeRoot, 'empty.txt'), Buffer.alloc(0));
+      fs.symlinkSync('small.txt', path.join(probeRoot, 'link.txt'));
+    });
+
+    it('probes small and >8 KiB text files capped at 8,192 bytes while preserving full byteLength', async () => {
+      const smallRes = await probeWorkingTreeFile(probeRoot, 'small.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(smallRes.status, 'ok');
+      assert.equal(smallRes.byteLength, 12);
+      assert.equal(smallRes.probeBuffer.toString('utf8'), 'hello world\n');
+
+      const largeRes = await probeWorkingTreeFile(probeRoot, 'large-text.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(largeRes.status, 'ok');
+      assert.equal(largeRes.byteLength, 32 * 1024);
+      assert.equal(largeRes.probeBuffer.length, 8192);
+      assert.equal(largeRes.probeBuffer.includes(0), false);
+    });
+
+    it('detects NUL bytes within first 8 KiB and ignores NUL bytes past 8 KiB', async () => {
+      const binRes = await probeWorkingTreeFile(probeRoot, 'binary-early.bin', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(binRes.status, 'ok');
+      assert.equal(binRes.byteLength, 16 * 1024);
+      assert.equal(binRes.probeBuffer.length, 8192);
+      assert.equal(binRes.probeBuffer.includes(0), true);
+
+      const pastRes = await probeWorkingTreeFile(probeRoot, 'nul-past-8k.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(pastRes.status, 'ok');
+      assert.equal(pastRes.byteLength, 16 * 1024);
+      assert.equal(pastRes.probeBuffer.length, 8192);
+      assert.equal(pastRes.probeBuffer.includes(0), false);
+    });
+
+    it('returns too_large for files exceeding maxBytes without reading content', async () => {
+      const res = await probeWorkingTreeFile(probeRoot, 'over-1mib.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(res, {
+        status: 'too_large',
+        byteLength: 1024 * 1024 + 17,
+        maxBytes: 1024 * 1024,
+      });
+    });
+
+    it('returns non_regular for symlinks and directories, missing for absent paths, and ok for empty files', async () => {
+      const linkRes = await probeWorkingTreeFile(probeRoot, 'link.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(linkRes, { status: 'non_regular' });
+
+      const dirRes = await probeWorkingTreeFile(probeRoot, 'subdir', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(dirRes, { status: 'non_regular' });
+
+      const missingRes = await probeWorkingTreeFile(probeRoot, 'does-not-exist.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(missingRes, { status: 'missing' });
+
+      const notDirRes = await probeWorkingTreeFile(probeRoot, 'small.txt/child', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.deepEqual(notDirRes, { status: 'missing' });
+
+      const emptyRes = await probeWorkingTreeFile(probeRoot, 'empty.txt', {
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(emptyRes.status, 'ok');
+      assert.equal(emptyRes.byteLength, 0);
+      assert.equal(emptyRes.probeBuffer.length, 0);
+    });
+
+    it('rejects with AbortError when signal is already aborted', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        () =>
+          probeWorkingTreeFile(probeRoot, 'small.txt', {
+            maxBytes: 1024 * 1024,
+            signal: controller.signal,
+          }),
+        (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'),
+      );
+    });
+  });
+
   describe('snapshot diffing, numstats & image blob serving', () => {
     let snapRepo;
     let snapDataDir;
@@ -2530,6 +2643,429 @@ describe('git.mjs', () => {
       assert.equal(entry.isBinary, false);
       assert.equal(entry.isImage, true);
       assert.equal(entry.deletions, 3);
+    });
+
+    it('batches 30-file commit, overlay, and live snapshot diffs in O(1) git spawns with live cache reuse and invalidation', async () => {
+      const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-spawn-wrap-'));
+      const countFile = path.join(binDir, 'spawns.log');
+      const benchTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-spawn-repo-'));
+      try {
+        const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+        const wrapperPath = path.join(binDir, 'git');
+        fs.writeFileSync(
+          wrapperPath,
+          `#!/bin/sh\necho "$*" >> "${countFile}"\nexec "${realGit}" "$@"\n`,
+          { mode: 0o755 },
+        );
+
+        const gitLibUrl = new URL('../sidecars/review/lib/git.mjs', import.meta.url).href;
+        const turnsLibUrl = new URL('../sidecars/review/lib/turns.mjs', import.meta.url).href;
+
+        const script = `
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { getSnapshotDiffSummary, getSnapshotFilePatch, getSnapshotFilePatchesBatch } from ${JSON.stringify(gitLibUrl)};
+          import { captureRepoState } from ${JSON.stringify(turnsLibUrl)};
+
+          const realGit = ${JSON.stringify(realGit)};
+          const countFile = ${JSON.stringify(countFile)};
+          const root = ${JSON.stringify(benchTmp)};
+          const repo = path.join(root, 'repo');
+          const dataDir = path.join(root, 'data');
+          fs.mkdirSync(repo, { recursive: true });
+          const git = (args) => execFileSync(realGit, args, { cwd: repo, encoding: 'utf8' });
+          const resetCount = () => fs.writeFileSync(countFile, '', 'utf8');
+          const countSpawns = () => {
+            const raw = fs.readFileSync(countFile, 'utf8').trim();
+            return raw ? raw.split('\\n').length : 0;
+          };
+
+          git(['init', '-b', 'main']);
+          git(['config', 'user.name', 'Test']);
+          git(['config', 'user.email', 'test@example.invalid']);
+
+          const N = 30;
+          for (let i = 0; i < N; i += 1) {
+            fs.writeFileSync(path.join(repo, 'f-' + i + '.txt'), 'line1\\nline2\\n');
+          }
+          git(['add', '.']);
+          git(['commit', '-m', 'base']);
+          const baseSnap = (await captureRepoState(repo, dataDir)).state;
+
+          for (let i = 0; i < N; i += 1) {
+            fs.writeFileSync(path.join(repo, 'f-' + i + '.txt'), 'line1\\nline2-c\\nline3\\n');
+          }
+          git(['add', '.']);
+          git(['commit', '-m', 'commit-30']);
+          const commitSnap = (await captureRepoState(repo, dataDir)).state;
+
+          const items = Array.from({ length: N }, (_, i) => ({
+            key: 'f-' + i + '.txt',
+            filePath: 'f-' + i + '.txt',
+          }));
+
+          // 1. Commit-to-commit summary <= 4 spawns
+          resetCount();
+          const cSum = await getSnapshotDiffSummary(repo, dataDir, baseSnap, commitSnap);
+          const cSumSpawns = countSpawns();
+          assert.equal(cSum.files.length, N);
+          assert.equal(cSum.totalAdditions, N * 2);
+          assert.equal(cSum.totalDeletions, N);
+          assert.ok(cSumSpawns <= 4, 'expected <= 4 spawns for commit summary, got ' + cSumSpawns);
+
+          // 2. Commit-to-commit batch patches <= 4 spawns
+          resetCount();
+          const cPatches = await getSnapshotFilePatchesBatch(repo, dataDir, baseSnap, commitSnap, items);
+          const cPatchSpawns = countSpawns();
+          assert.equal(Object.keys(cPatches).length, N);
+          assert.ok(cPatches['f-0.txt'].patch.includes('+line2-c'));
+          assert.ok(cPatchSpawns <= 4, 'expected <= 4 spawns for commit batch patches, got ' + cPatchSpawns);
+
+          // 3. Overlay summary & batch patches <= 6 spawns each
+          for (let i = 0; i < N; i += 1) {
+            fs.writeFileSync(path.join(repo, 'f-' + i + '.txt'), 'line1\\nline2-c\\nline3\\noverlay\\n');
+          }
+          const overlaySnap = (await captureRepoState(repo, dataDir)).state;
+
+          resetCount();
+          const oSum = await getSnapshotDiffSummary(repo, dataDir, commitSnap, overlaySnap);
+          const oSumSpawns = countSpawns();
+          assert.equal(oSum.files.length, N);
+          assert.equal(oSum.totalAdditions, N);
+          assert.ok(oSumSpawns <= 6, 'expected <= 6 spawns for overlay summary, got ' + oSumSpawns);
+
+          resetCount();
+          const oPatches = await getSnapshotFilePatchesBatch(repo, dataDir, commitSnap, overlaySnap, items);
+          const oPatchSpawns = countSpawns();
+          assert.equal(Object.keys(oPatches).length, N);
+          assert.ok(oPatches['f-0.txt'].patch.startsWith('diff --git a/f-0.txt b/f-0.txt'));
+          assert.ok(oPatches['f-0.txt'].patch.includes('+overlay'));
+          assert.ok(oPatchSpawns <= 6, 'expected <= 6 spawns for overlay batch patches, got ' + oPatchSpawns);
+
+          // 4. Live since-mode summary cold (<= 6 spawns) & repeat (hits cache, <= 3 spawns)
+          for (let i = 0; i < N; i += 1) {
+            fs.writeFileSync(path.join(repo, 'f-' + i + '.txt'), 'line1\\nline2-c\\nline3\\nlive1\\n');
+          }
+          resetCount();
+          const lSumCold = await getSnapshotDiffSummary(repo, dataDir, commitSnap, null);
+          const lSumColdSpawns = countSpawns();
+          assert.equal(lSumCold.files.length, N);
+          assert.equal(lSumCold.totalAdditions, N);
+          assert.ok(lSumColdSpawns <= 6, 'expected <= 6 spawns for live summary cold, got ' + lSumColdSpawns);
+
+          resetCount();
+          const lSumRepeat = await getSnapshotDiffSummary(repo, dataDir, commitSnap, null);
+          const lSumRepeatSpawns = countSpawns();
+          assert.equal(lSumRepeat.totalAdditions, N);
+          assert.ok(lSumRepeatSpawns <= 3, 'expected <= 3 spawns on cached live summary repeat, got ' + lSumRepeatSpawns);
+
+          // 5. Live since-mode batch patches cold (<= 6 spawns) & repeat (all cached, <= 1 spawn)
+          resetCount();
+          const lPatchCold = await getSnapshotFilePatchesBatch(repo, dataDir, commitSnap, null, items);
+          const lPatchColdSpawns = countSpawns();
+          assert.ok(lPatchCold['f-0.txt'].patch.includes('+live1'));
+          assert.ok(lPatchColdSpawns <= 6, 'expected <= 6 spawns for live batch patches cold, got ' + lPatchColdSpawns);
+
+          resetCount();
+          const lPatchRepeat = await getSnapshotFilePatchesBatch(repo, dataDir, commitSnap, null, items);
+          const lPatchRepeatSpawns = countSpawns();
+          assert.ok(lPatchRepeat['f-0.txt'].patch.includes('+live1'));
+          assert.ok(lPatchRepeatSpawns <= 1, 'expected <= 1 spawn on cached live batch patches repeat, got ' + lPatchRepeatSpawns);
+
+          // 6. In-place live edit invalidates cache for edited file immediately
+          fs.writeFileSync(path.join(repo, 'f-0.txt'), 'line1\\nline2-c\\nline3\\nlive1\\nlive2\\nlive3\\n');
+          const lSumEdited = await getSnapshotDiffSummary(repo, dataDir, commitSnap, null);
+          assert.equal(lSumEdited.files.find((f) => f.path === 'f-0.txt').additions, 3);
+          assert.equal(lSumEdited.totalAdditions, N + 2);
+
+          const lPatchEdited = await getSnapshotFilePatchesBatch(repo, dataDir, commitSnap, null, items);
+          assert.ok(lPatchEdited['f-0.txt'].patch.includes('+live3'));
+
+          const lSingleEdited = await getSnapshotFilePatch(repo, dataDir, commitSnap, null, 'f-0.txt');
+          assert.ok(lSingleEdited.patch.includes('+live3'));
+        `;
+
+        execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+          env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}` },
+          encoding: 'utf8',
+        });
+      } finally {
+        fs.rmSync(binDir, { recursive: true, force: true });
+        fs.rmSync(benchTmp, { recursive: true, force: true });
+      }
+    });
+
+    it('getSnapshotFilePatchesBatch handles mixed commit, overlay, added, deleted, binary, and aborted batches cleanly', async () => {
+      const tmpBefore = listSnapTmpDirs();
+      const gitBefore = listGitFiles(snapRepo);
+
+      fs.writeFileSync(path.join(snapRepo, 'mix-commit.txt'), 'c1\n', 'utf8');
+      fs.writeFileSync(path.join(snapRepo, 'mix-del.txt'), 'd1\nd2\n', 'utf8');
+      gitSync(snapRepo, ['add', 'mix-commit.txt', 'mix-del.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'mix base']);
+      const mixBefore = (await captureRepoState(snapRepo, snapDataDir)).state;
+
+      fs.writeFileSync(path.join(snapRepo, 'mix-commit.txt'), 'c1\nc2\n', 'utf8');
+      gitSync(snapRepo, ['add', 'mix-commit.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'mix commit edit']);
+
+      fs.rmSync(path.join(snapRepo, 'mix-del.txt'));
+      fs.writeFileSync(path.join(snapRepo, 'mix-add.txt'), 'added-line\n', 'utf8');
+      fs.writeFileSync(path.join(snapRepo, 'mix-bin.png'), pngV1);
+      const mixAfter = (await captureRepoState(snapRepo, snapDataDir)).state;
+
+      const abortedCtrl = new AbortController();
+      abortedCtrl.abort();
+      await assert.rejects(
+        () =>
+          getSnapshotFilePatchesBatch(
+            snapRepo,
+            snapDataDir,
+            mixBefore,
+            mixAfter,
+            [{ key: 'c', filePath: 'mix-commit.txt' }],
+            { signal: abortedCtrl.signal },
+          ),
+        (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+      );
+
+      const batch = await getSnapshotFilePatchesBatch(snapRepo, snapDataDir, mixBefore, mixAfter, [
+        { key: 'commit', filePath: 'mix-commit.txt' },
+        { key: 'del', filePath: 'mix-del.txt' },
+        { key: 'add', filePath: 'mix-add.txt' },
+        { key: 'bin', filePath: 'mix-bin.png' },
+      ]);
+
+      assert.ok(batch.commit.patch.includes('+c2'));
+      assert.ok(batch.del.patch.includes('-d1'));
+      assert.ok(batch.del.patch.includes('+++ /dev/null'));
+      assert.ok(batch.add.patch.includes('+added-line'));
+      assert.ok(batch.add.patch.includes('--- /dev/null'));
+      assert.equal(batch.bin.isBinary, true);
+      assert.equal(batch.add.patch.includes(os.tmpdir()), false);
+      assert.deepEqual(listSnapTmpDirs(), tmpBefore);
+
+      // Clean up working tree
+      gitSync(snapRepo, ['checkout', '--', 'mix-del.txt']);
+      fs.rmSync(path.join(snapRepo, 'mix-add.txt'), { force: true });
+      fs.rmSync(path.join(snapRepo, 'mix-bin.png'), { force: true });
+      assert.ok(gitBefore.length > 0);
+    });
+  });
+
+  describe('color.ui / color.diff suppression', () => {
+    it('strips ANSI color escapes when color.ui=always and color.diff=always', async () => {
+      const colorRepo = path.join(tmpRoot, 'color-always-repo');
+      const colorDataDir = path.join(tmpRoot, 'color-always-data');
+      initRepo(colorRepo, 'main');
+      gitSync(colorRepo, ['config', 'color.ui', 'always']);
+      gitSync(colorRepo, ['config', 'color.diff', 'always']);
+
+      const baseSha = commitFile(colorRepo, 'tracked.txt', 'line1\nline2\n', 'base');
+      const beforeCap = await captureRepoState(colorRepo, colorDataDir);
+
+      // Modify tracked.txt (committed)
+      fs.writeFileSync(path.join(colorRepo, 'tracked.txt'), 'line1\nline2-committed\n', 'utf8');
+      gitSync(colorRepo, ['add', 'tracked.txt']);
+      execFileSync('git', ['commit', '-m', 'modify tracked'], { cwd: colorRepo, encoding: 'utf8' });
+
+      // Modify tracked.txt (uncommitted) and add untracked.txt
+      fs.writeFileSync(path.join(colorRepo, 'tracked.txt'), 'line1\nline2-uncommitted\n', 'utf8');
+      fs.writeFileSync(path.join(colorRepo, 'untracked.txt'), 'hello untracked\n', 'utf8');
+      const afterCap = await captureRepoState(colorRepo, colorDataDir);
+
+      const ansiRe = new RegExp(`${String.fromCharCode(0x1b)}\\[`);
+
+      // 1. getFilePatch with includeUncommitted: true
+      const single = await getFilePatch(colorRepo, baseSha, 'HEAD', 'tracked.txt', {
+        includeUncommitted: true,
+      });
+      assert.equal(
+        ansiRe.test(single.patch),
+        false,
+        `expected no ANSI escapes in:\n${single.patch}`,
+      );
+      assert.ok(
+        single.patch.startsWith('diff --git a/tracked.txt b/tracked.txt'),
+        `unexpected header in:\n${single.patch}`,
+      );
+
+      // 2. getFilePatchesBatch with diff.noprefix=true (proves runGitDiffBatch matched directly)
+      gitSync(colorRepo, ['config', 'diff.noprefix', 'true']);
+      try {
+        const batch = await getFilePatchesBatch(
+          colorRepo,
+          baseSha,
+          'HEAD',
+          [{ key: 'tracked.txt', filePath: 'tracked.txt', status: 'M' }],
+          { includeUncommitted: true },
+        );
+        assert.equal(
+          ansiRe.test(batch['tracked.txt'].patch),
+          false,
+          `expected no ANSI escapes in batch patch:\n${batch['tracked.txt'].patch}`,
+        );
+        assert.ok(
+          batch['tracked.txt'].patch.startsWith('diff --git a/tracked.txt b/tracked.txt'),
+          `unexpected header in batch patch:\n${batch['tracked.txt'].patch}`,
+        );
+      } finally {
+        gitSync(colorRepo, ['config', '--unset', 'diff.noprefix']);
+      }
+
+      // 3. getSnapshotFilePatch on untracked.txt
+      const snapPatch = await getSnapshotFilePatch(
+        colorRepo,
+        colorDataDir,
+        beforeCap.state,
+        afterCap.state,
+        'untracked.txt',
+      );
+      assert.equal(
+        ansiRe.test(snapPatch.patch),
+        false,
+        `expected no ANSI escapes in snapshot patch:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.startsWith('diff --git a/untracked.txt b/untracked.txt'),
+        `unexpected snapshot header in:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.includes('\n--- /dev/null\n'),
+        `missing --- /dev/null in:\n${snapPatch.patch}`,
+      );
+      assert.ok(
+        snapPatch.patch.includes('\n+++ b/untracked.txt\n'),
+        `missing +++ b/untracked.txt in:\n${snapPatch.patch}`,
+      );
+      assert.equal(
+        snapPatch.patch.includes('/tmp/'),
+        false,
+        `leaked /tmp/ in:\n${snapPatch.patch}`,
+      );
+      assert.equal(
+        snapPatch.patch.includes(os.tmpdir()),
+        false,
+        `leaked os.tmpdir() in:\n${snapPatch.patch}`,
+      );
+    });
+  });
+
+  describe('spawnGitProcess & snapshot patch finalization', () => {
+    it('runGitBuffer enforces ETIMEDOUT, AbortSignal SIGKILL cleanup, BLOB_TOO_LARGE, and 64 KiB stderr cap', async () => {
+      // 1. ETIMEDOUT
+      await assert.rejects(
+        () =>
+          runGitBuffer(
+            mainRepo,
+            ['-c', 'alias.hang=!node -e "setTimeout(() => {}, 1500)"', 'hang'],
+            { timeoutMs: 80 },
+          ),
+        (err) =>
+          err?.code === 'ETIMEDOUT' &&
+          Array.isArray(err.args) &&
+          err.message.includes('timed out after 80ms'),
+      );
+
+      // 2. AbortSignal SIGKILL cleanup mid-flight
+      const ac = new AbortController();
+      const started = Date.now();
+      const abortPromise = runGitBuffer(
+        mainRepo,
+        ['-c', 'alias.hang=!node -e "setTimeout(() => {}, 1500)"', 'hang'],
+        { timeoutMs: 5_000, signal: ac.signal },
+      );
+      setTimeout(() => ac.abort(), 50);
+      await assert.rejects(
+        () => abortPromise,
+        (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+      );
+      assert.ok(Date.now() - started < 3000, 'aborted git subprocess should terminate promptly');
+
+      // 3. BLOB_TOO_LARGE
+      await assert.rejects(
+        () =>
+          runGitBuffer(
+            mainRepo,
+            ['-c', 'alias.big=!node -e "process.stdout.write(\'a\'.repeat(1024))"', 'big'],
+            { maxBytes: 128 },
+          ),
+        (err) => err?.code === 'BLOB_TOO_LARGE' && Array.isArray(err.args),
+      );
+
+      // 4. Stderr truncation at 64 KiB
+      await assert.rejects(
+        () =>
+          runGitBuffer(
+            mainRepo,
+            [
+              '-c',
+              'alias.noisy=!node -e "process.stderr.write(\'e\'.repeat(80000)); process.exit(2)"',
+              'noisy',
+            ],
+            { timeoutMs: 5000 },
+          ),
+        (err) =>
+          err?.code === 2 &&
+          err?.signal === null &&
+          typeof err?.stderr === 'string' &&
+          Buffer.byteLength(err.stderr, 'utf8') === 64 * 1024 &&
+          Array.isArray(err.args),
+      );
+    });
+
+    it('getSnapshotFilePatch caches finalized patches across both commit and overlay branches', async () => {
+      const cacheRepo = path.join(tmpRoot, 'snap-cache-repo');
+      const cacheDataDir = path.join(tmpRoot, 'snap-cache-data');
+      initRepo(cacheRepo, 'main');
+      commitFile(cacheRepo, 'alpha.txt', 'v1\n', 'c1');
+      const beforeCap = await captureRepoState(cacheRepo, cacheDataDir);
+
+      // Commit branch (tree-diff fast path)
+      commitFile(cacheRepo, 'alpha.txt', 'v2-committed\n', 'c2');
+      const commitCap = await captureRepoState(cacheRepo, cacheDataDir);
+
+      const firstCommitPatch = await getSnapshotFilePatch(
+        cacheRepo,
+        cacheDataDir,
+        beforeCap.state,
+        commitCap.state,
+        'alpha.txt',
+      );
+      assert.ok(firstCommitPatch.patch.includes('+v2-committed'));
+      // Mutate returned object to verify cache stores a copy and serves cached hit
+      firstCommitPatch.patch = 'mutated';
+      const secondCommitPatch = await getSnapshotFilePatch(
+        cacheRepo,
+        cacheDataDir,
+        beforeCap.state,
+        commitCap.state,
+        'alpha.txt',
+      );
+      assert.ok(secondCommitPatch.patch.includes('+v2-committed'));
+
+      // Overlay branch (--no-index path)
+      fs.writeFileSync(path.join(cacheRepo, 'alpha.txt'), 'v3-overlay\n', 'utf8');
+      const overlayCap = await captureRepoState(cacheRepo, cacheDataDir);
+      const firstOverlayPatch = await getSnapshotFilePatch(
+        cacheRepo,
+        cacheDataDir,
+        commitCap.state,
+        overlayCap.state,
+        'alpha.txt',
+      );
+      assert.ok(firstOverlayPatch.patch.includes('+v3-overlay'));
+      firstOverlayPatch.patch = 'mutated';
+      const secondOverlayPatch = await getSnapshotFilePatch(
+        cacheRepo,
+        cacheDataDir,
+        commitCap.state,
+        overlayCap.state,
+        'alpha.txt',
+      );
+      assert.ok(secondOverlayPatch.patch.includes('+v3-overlay'));
     });
   });
 });
