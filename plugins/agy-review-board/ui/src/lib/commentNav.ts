@@ -9,7 +9,7 @@ import {
   type PatchKeyScope,
   type ReviewComment,
 } from '../api/types';
-import { reanchorComments, reanchorRawFileComments } from './anchor';
+import { reanchorComments, reanchorRawFileComments, type ReanchorResult } from './anchor';
 import {
   isActiveUnresolvedComment,
   isDismissedComment,
@@ -66,9 +66,118 @@ const SEVERITY_RANK: Record<CommentSeverity, number> = {
   note: 3,
 };
 
+interface FileCommentBuckets {
+  level: NavigableComment['bucket'];
+  orphan: NavigableComment['bucket'];
+  inline: NavigableComment['bucket'];
+}
+
+const DIFF_FILE_BUCKETS: FileCommentBuckets = {
+  level: 'file-level',
+  orphan: 'file-orphan',
+  inline: 'file-inline',
+};
+
+const CONTEXT_FILE_BUCKETS: FileCommentBuckets = {
+  level: 'context-level',
+  orphan: 'context-orphan',
+  inline: 'context-inline',
+};
+
 function compareSide(a: 'additions' | 'deletions', b: 'additions' | 'deletions'): number {
   if (a === b) return 0;
   return a === 'deletions' ? -1 : 1;
+}
+
+function emitUnloadedFileComments(params: {
+  fileComments: readonly ReviewComment[];
+  fileKey: string;
+  filePath: string;
+  buckets: Pick<FileCommentBuckets, 'level' | 'inline'>;
+  tieBreakBySide: boolean;
+  pushNavItem: (item: NavigableComment) => void;
+}): void {
+  const { fileComments, fileKey, filePath, buckets, tieBreakBySide, pushNavItem } = params;
+  const fileLevel: ReviewComment[] = [];
+  const inline: ReviewComment[] = [];
+  for (const comment of fileComments) {
+    if (comment.lineNumber <= 0) {
+      fileLevel.push(comment);
+    } else {
+      inline.push(comment);
+    }
+  }
+  inline.sort(
+    (a, b) => a.lineNumber - b.lineNumber || (tieBreakBySide ? compareSide(a.side, b.side) : 0),
+  );
+
+  for (const comment of fileLevel) {
+    pushNavItem({
+      comment,
+      bucket: buckets.level,
+      fileKey,
+      filePath,
+      resolvedLine: null,
+      side: comment.side,
+    });
+  }
+  for (const comment of inline) {
+    pushNavItem({
+      comment,
+      bucket: buckets.inline,
+      fileKey,
+      filePath,
+      resolvedLine: comment.lineNumber,
+      side: comment.side,
+    });
+  }
+}
+
+function emitReanchoredFileComments(params: {
+  reanchored: ReanchorResult;
+  byId: ReadonlyMap<string, ReviewComment>;
+  fileKey: string;
+  filePath: string;
+  buckets: FileCommentBuckets;
+  tieBreakBySide: boolean;
+  pushNavItem: (item: NavigableComment) => void;
+}): void {
+  const { reanchored, byId, fileKey, filePath, buckets, tieBreakBySide, pushNavItem } = params;
+  for (const comment of reanchored.fileLevel) {
+    pushNavItem({
+      comment,
+      bucket: buckets.level,
+      fileKey,
+      filePath,
+      resolvedLine: null,
+      side: comment.side,
+    });
+  }
+  for (const comment of reanchored.orphaned) {
+    pushNavItem({
+      comment,
+      bucket: buckets.orphan,
+      fileKey,
+      filePath,
+      resolvedLine: comment.lineNumber > 0 ? comment.lineNumber : null,
+      side: comment.side,
+    });
+  }
+  const sortedAnchored = [...reanchored.anchored].sort(
+    (a, b) =>
+      a.resolvedEndLineNumber - b.resolvedEndLineNumber ||
+      (tieBreakBySide ? compareSide(a.side, b.side) : 0),
+  );
+  for (const item of sortedAnchored) {
+    pushNavItem({
+      comment: byId.get(item.id) ?? item,
+      bucket: buckets.inline,
+      fileKey,
+      filePath,
+      resolvedLine: item.resolvedEndLineNumber,
+      side: item.side,
+    });
+  }
 }
 
 export function hasTriageableComments(topLevelComments: readonly ReviewComment[]): boolean {
@@ -193,74 +302,27 @@ export function buildCommentNavList(params: BuildCommentNavListParams): Navigabl
     const patchResponse = patchesByKey[patchKey];
 
     if (patchResponse === undefined && !file.isBinary && !isPreviewableRasterFile(file)) {
-      const fileLevel: ReviewComment[] = [];
-      const inline: ReviewComment[] = [];
-      for (const comment of fileComments) {
-        if (comment.lineNumber <= 0) {
-          fileLevel.push(comment);
-        } else {
-          inline.push(comment);
-        }
-      }
-      inline.sort((a, b) => a.lineNumber - b.lineNumber || compareSide(a.side, b.side));
-
-      for (const comment of fileLevel) {
-        pushNavItem({
-          comment,
-          bucket: 'file-level',
-          fileKey,
-          filePath: file.path,
-          resolvedLine: null,
-          side: comment.side,
-        });
-      }
-      for (const comment of inline) {
-        pushNavItem({
-          comment,
-          bucket: 'file-inline',
-          fileKey,
-          filePath: file.path,
-          resolvedLine: comment.lineNumber,
-          side: comment.side,
-        });
-      }
+      emitUnloadedFileComments({
+        fileComments,
+        fileKey,
+        filePath: file.path,
+        buckets: DIFF_FILE_BUCKETS,
+        tieBreakBySide: true,
+        pushNavItem,
+      });
       continue;
     }
 
     const reanchored = reanchorComments(fileComments, patchResponse?.patch || null);
-    for (const comment of reanchored.fileLevel) {
-      pushNavItem({
-        comment,
-        bucket: 'file-level',
-        fileKey,
-        filePath: file.path,
-        resolvedLine: null,
-        side: comment.side,
-      });
-    }
-    for (const comment of reanchored.orphaned) {
-      pushNavItem({
-        comment,
-        bucket: 'file-orphan',
-        fileKey,
-        filePath: file.path,
-        resolvedLine: comment.lineNumber > 0 ? comment.lineNumber : null,
-        side: comment.side,
-      });
-    }
-    const sortedAnchored = [...reanchored.anchored].sort(
-      (a, b) => a.resolvedEndLineNumber - b.resolvedEndLineNumber || compareSide(a.side, b.side),
-    );
-    for (const item of sortedAnchored) {
-      pushNavItem({
-        comment: byId.get(item.id) ?? item,
-        bucket: 'file-inline',
-        fileKey,
-        filePath: file.path,
-        resolvedLine: item.resolvedEndLineNumber,
-        side: item.side,
-      });
-    }
+    emitReanchoredFileComments({
+      reanchored,
+      byId,
+      fileKey,
+      filePath: file.path,
+      buckets: DIFF_FILE_BUCKETS,
+      tieBreakBySide: true,
+      pushNavItem,
+    });
   }
 
   if (showContextFiles) {
@@ -273,37 +335,14 @@ export function buildCommentNavList(params: BuildCommentNavListParams): Navigabl
       const loadState = contextFilesByPath[cf.path];
 
       if (loadState?.status !== 'loaded') {
-        const fileLevel: ReviewComment[] = [];
-        const inline: ReviewComment[] = [];
-        for (const comment of fileComments) {
-          if (comment.lineNumber <= 0) {
-            fileLevel.push(comment);
-          } else {
-            inline.push(comment);
-          }
-        }
-        inline.sort((a, b) => a.lineNumber - b.lineNumber);
-
-        for (const comment of fileLevel) {
-          pushNavItem({
-            comment,
-            bucket: 'context-level',
-            fileKey,
-            filePath: cf.path,
-            resolvedLine: null,
-            side: comment.side,
-          });
-        }
-        for (const comment of inline) {
-          pushNavItem({
-            comment,
-            bucket: 'context-inline',
-            fileKey,
-            filePath: cf.path,
-            resolvedLine: comment.lineNumber,
-            side: comment.side,
-          });
-        }
+        emitUnloadedFileComments({
+          fileComments,
+          fileKey,
+          filePath: cf.path,
+          buckets: CONTEXT_FILE_BUCKETS,
+          tieBreakBySide: false,
+          pushNavItem,
+        });
         continue;
       }
 
@@ -311,39 +350,15 @@ export function buildCommentNavList(params: BuildCommentNavListParams): Navigabl
       const contents =
         data && !data.isBinary && !data.truncated && !data.missing ? data.contents : null;
       const reanchored = reanchorRawFileComments(fileComments, contents);
-      for (const comment of reanchored.fileLevel) {
-        pushNavItem({
-          comment,
-          bucket: 'context-level',
-          fileKey,
-          filePath: cf.path,
-          resolvedLine: null,
-          side: comment.side,
-        });
-      }
-      for (const comment of reanchored.orphaned) {
-        pushNavItem({
-          comment,
-          bucket: 'context-orphan',
-          fileKey,
-          filePath: cf.path,
-          resolvedLine: comment.lineNumber > 0 ? comment.lineNumber : null,
-          side: comment.side,
-        });
-      }
-      const sortedAnchored = [...reanchored.anchored].sort(
-        (a, b) => a.resolvedEndLineNumber - b.resolvedEndLineNumber,
-      );
-      for (const item of sortedAnchored) {
-        pushNavItem({
-          comment: byId.get(item.id) ?? item,
-          bucket: 'context-inline',
-          fileKey,
-          filePath: cf.path,
-          resolvedLine: item.resolvedEndLineNumber,
-          side: item.side,
-        });
-      }
+      emitReanchoredFileComments({
+        reanchored,
+        byId,
+        fileKey,
+        filePath: cf.path,
+        buckets: CONTEXT_FILE_BUCKETS,
+        tieBreakBySide: false,
+        pushNavItem,
+      });
     }
   }
 

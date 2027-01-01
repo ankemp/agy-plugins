@@ -390,6 +390,55 @@ describe('commentNav', () => {
       ]);
     });
 
+    it('preserves insertion order for unloaded context comments on the same line with different side values', () => {
+      const ctxFile: ContextFileSummary = {
+        path: 'src/ctx-unloaded.ts',
+        exists: true,
+        isBinary: false,
+        sizeBytes: 50,
+      };
+
+      const nav = buildCommentNavList({
+        canComment: true,
+        visibleComments: [
+          makeComment({
+            id: 'ctx-add-5',
+            filePath: 'src/ctx-unloaded.ts',
+            side: 'additions',
+            lineNumber: 5,
+          }),
+          makeComment({
+            id: 'ctx-del-5',
+            filePath: 'src/ctx-unloaded.ts',
+            side: 'deletions',
+            lineNumber: 5,
+          }),
+          makeComment({
+            id: 'ctx-level',
+            filePath: 'src/ctx-unloaded.ts',
+            side: 'additions',
+            lineNumber: 0,
+          }),
+        ],
+        files: [],
+        allBranchFilePaths: new Set(),
+        contextFiles: [ctxFile],
+        showMissingFileOrphans: true,
+        showContextFiles: true,
+        patchesByKey: {},
+        contextFilesByPath: { 'src/ctx-unloaded.ts': { status: 'loading' } },
+        baseSha: 'base',
+      });
+
+      expect(
+        nav.map((item) => [item.comment.id, item.bucket, item.resolvedLine, item.side]),
+      ).toEqual([
+        ['ctx-level', 'context-level', null, 'additions'],
+        ['ctx-add-5', 'context-inline', 5, 'additions'],
+        ['ctx-del-5', 'context-inline', 5, 'deletions'],
+      ]);
+    });
+
     it('omits missing orphans when showMissingFileOrphans=false and context files when showContextFiles=false', () => {
       const ctxFile: ContextFileSummary = {
         path: 'src/ctx.ts',
