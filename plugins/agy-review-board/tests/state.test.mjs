@@ -336,7 +336,7 @@ describe('state.mjs', () => {
     assert.equal(listFilesRecursive(dataDir).filter((f) => f.endsWith('.tmp')).length, 0);
   });
 
-  it('closeOrReclassifyRound closes an open round and reclassifies removed SHAs to one-off or plan', async () => {
+  it('closeOrReclassifyRound closes an open round and records review-followup provenance', async () => {
     const { round } = await store.createReviewRound(targetRepo, branch, {
       conversationId: convId,
       mode: 'quick-fix',
@@ -353,33 +353,10 @@ describe('state.mjs', () => {
     assert.equal(closed.round.postReviewSha, '4000000');
     assert.deepEqual(closed.round.reportedShas, ['2000000', '3000000', '4000000']);
 
-    let state = store.loadBranchState(targetRepo, branch);
+    const state = store.loadBranchState(targetRepo, branch);
     assert.equal(state.provenance['2000000'].kind, 'review-followup');
     assert.equal(state.provenance['3000000'].kind, 'review-followup');
     assert.equal(state.provenance['4000000'].kind, 'review-followup');
-
-    // Reclassify 3000000 -> one-off (deleted from provenance) while keeping 2000000 and 4000000.
-    const recOneOff = await store.closeOrReclassifyRound(targetRepo, branch, round.roundId, {
-      action: 'reclassify',
-      keepShas: ['2000000', '4000000'],
-      reclassifyKind: 'one-off',
-    });
-    assert.deepEqual(recOneOff.round.reportedShas, ['2000000', '4000000']);
-    state = store.loadBranchState(targetRepo, branch);
-    assert.equal(state.provenance['3000000'], undefined);
-    assert.equal(state.provenance['2000000'].kind, 'review-followup');
-
-    // Reclassify 4000000 -> plan (kind becomes 'plan').
-    const recPlan = await store.closeOrReclassifyRound(targetRepo, branch, round.roundId, {
-      action: 'reclassify',
-      keepShas: ['2000000'],
-      reclassifyKind: 'plan',
-    });
-    assert.deepEqual(recPlan.round.reportedShas, ['2000000']);
-    assert.equal(recPlan.round.postReviewSha, '2000000');
-    state = store.loadBranchState(targetRepo, branch);
-    assert.equal(state.provenance['4000000'].kind, 'plan');
-    assert.equal(state.provenance['2000000'].kind, 'review-followup');
   });
 
   it('renders deterministic Markdown grouping general, file-level, and line/range comments', () => {
@@ -804,7 +781,7 @@ describe('state.mjs', () => {
     );
   });
 
-  it('closeOrReclassifyRound closes awaiting_reply rounds and rejects missing/invalid reclassifyKind with EINVAL', async () => {
+  it('closeOrReclassifyRound closes awaiting_reply rounds and rejects unsupported actions', async () => {
     const { round } = await store.createReviewRound(targetRepo, branch, {
       conversationId: convId,
       mode: 'quick-fix',
@@ -845,17 +822,7 @@ describe('state.mjs', () => {
           action: 'reclassify',
           keepShas: [],
         }),
-      (err) => err && err.code === 'EINVAL',
-    );
-
-    await assert.rejects(
-      () =>
-        store.closeOrReclassifyRound(targetRepo, branch, round.roundId, {
-          action: 'reclassify',
-          keepShas: [],
-          reclassifyKind: 'invalid-kind',
-        }),
-      (err) => err && err.code === 'EINVAL',
+      /Unsupported round action: reclassify/,
     );
   });
 

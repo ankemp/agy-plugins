@@ -31,7 +31,6 @@ export type DiffTheme = 'light' | 'dark';
 export type CommentSide = 'additions' | 'deletions';
 export type PlanArtifactName = 'implementation_plan.md' | 'design_spec.md' | 'walkthrough.md';
 export type RoundMode = 'quick-fix' | 'plan' | 'copy';
-export type RoundPoint = 'post' | 'pre';
 
 export interface RepoInfo {
   repoRoot: string;
@@ -40,8 +39,7 @@ export interface RepoInfo {
   headSha: string | null;
 }
 
-export type BaseRefSource =
-  'override' | 'recorded' | 'fork-point' | 'merge-base' | 'empty-tree' | 'round';
+export type BaseRefSource = 'override' | 'recorded' | 'fork-point' | 'merge-base' | 'empty-tree';
 
 export interface AutoBaseInfo {
   baseRef: string;
@@ -299,16 +297,12 @@ export type ReviewSnapshotResponse = ReviewSnapshotUnchangedResponse | ReviewSna
 export interface ReviewSnapshotRequest {
   conversationId?: string | null;
   repoRoot?: string | null;
-  compareRoundId?: string | null;
-  compareRoundPoint?: RoundPoint;
   etag?: string;
 }
 
 export interface ReviewStreamRequest {
   conversationId?: string | null;
   repoRoot?: string | null;
-  compareRoundId?: string | null;
-  compareRoundPoint?: RoundPoint;
   lastEtag?: string;
 }
 
@@ -506,9 +500,8 @@ export interface UpdateReviewRoundRequest {
   repoRoot: string;
   branch: string;
   roundId: string;
-  action: 'close' | 'reclassify';
+  action: 'close';
   keepShas?: string[];
-  reclassifyKind?: 'one-off' | 'plan';
   postReviewSha?: string | null;
 }
 
