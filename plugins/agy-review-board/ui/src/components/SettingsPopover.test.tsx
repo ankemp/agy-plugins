@@ -356,4 +356,137 @@ describe('SettingsPopover', () => {
     });
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
+
+  it('moves initial focus into the dialog on open, skips disabled controls, and falls back to the dialog container', async () => {
+    await act(async () => {
+      root.render(<SettingsPopover {...makeProps()} />);
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Dispatch settings"]',
+    )!;
+    trigger.focus();
+
+    await act(async () => {
+      trigger.click();
+    });
+
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    const refreshBtn = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Refresh models'),
+    )!;
+    expect(dialog.getAttribute('tabindex')).toBe('-1');
+    expect(document.activeElement).toBe(refreshBtn);
+
+    // Close and reopen with modelsLoading=true: skips disabled Refresh models button
+    await act(async () => {
+      trigger.click();
+    });
+    await act(async () => {
+      root.render(<SettingsPopover {...makeProps({ modelsLoading: true })} />);
+    });
+    await act(async () => {
+      trigger.click();
+    });
+
+    const quickFixSelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Quick Fix default model"]',
+    )!;
+    expect(document.activeElement).toBe(quickFixSelect);
+
+    // Close and reopen with both modelsLoading=true and saving=true: falls back to dialog container
+    await act(async () => {
+      trigger.click();
+    });
+    await act(async () => {
+      root.render(<SettingsPopover {...makeProps({ modelsLoading: true, saving: true })} />);
+    });
+    await act(async () => {
+      trigger.click();
+    });
+
+    const disabledDialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(document.activeElement).toBe(disabledDialog);
+  });
+
+  it('keeps popover open during internal focus transitions, closes on Tab-out clearing data-combobox-open, and restores focus on Escape', async () => {
+    const outsideButton = document.createElement('button');
+    outsideButton.type = 'button';
+    outsideButton.textContent = 'Outside control';
+    document.body.appendChild(outsideButton);
+
+    try {
+      await act(async () => {
+        root.render(<SettingsPopover {...makeProps()} />);
+      });
+
+      const trigger = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dispatch settings"]',
+      )!;
+      const wrapper = trigger.parentElement!;
+
+      await act(async () => {
+        trigger.click();
+      });
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(wrapper.getAttribute('data-combobox-open')).toBe('true');
+
+      const quickFixSelect = container.querySelector<HTMLSelectElement>(
+        'select[aria-label="Quick Fix default model"]',
+      )!;
+      const autoAdvance = container.querySelector<HTMLInputElement>(
+        'input[type="checkbox"][aria-label="Auto-advance on Approve/Dismiss"]',
+      )!;
+
+      // Internal focus transitions keep the popover open
+      await act(async () => {
+        quickFixSelect.focus();
+      });
+      expect(document.activeElement).toBe(quickFixSelect);
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(wrapper.getAttribute('data-combobox-open')).toBe('true');
+
+      await act(async () => {
+        autoAdvance.focus();
+      });
+      expect(document.activeElement).toBe(autoAdvance);
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(wrapper.getAttribute('data-combobox-open')).toBe('true');
+
+      // Moving focus back to trigger (still inside rootRef) keeps popover open
+      await act(async () => {
+        trigger.focus();
+      });
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(wrapper.getAttribute('data-combobox-open')).toBe('true');
+
+      // Moving focus to an element outside rootRef (Tab-out) closes popover and clears data-combobox-open
+      await act(async () => {
+        autoAdvance.focus();
+      });
+      await act(async () => {
+        outsideButton.focus();
+      });
+      expect(document.activeElement).toBe(outsideButton);
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      expect(wrapper.getAttribute('data-combobox-open')).toBeNull();
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+      // Reopen and verify Escape restores focus to trigger
+      await act(async () => {
+        trigger.click();
+      });
+      const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+      expect(dialog.contains(document.activeElement)).toBe(true);
+
+      await act(async () => {
+        dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      expect(wrapper.getAttribute('data-combobox-open')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      outsideButton.remove();
+    }
+  });
 });
