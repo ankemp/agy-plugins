@@ -192,6 +192,12 @@
   white-space: nowrap;
 }
 
+.scopeCardActive .scopeBtn:hover .scopeSub,
+.scopeCardActive .scopeBtn:hover .scopeMeta,
+.scopeCardActive .scopeBtn:hover .turnTime {
+  color: var(--ui-fg-2);
+}
+
 .turnPrompt {
   display: -webkit-box;
   -webkit-line-clamp: 2;
