@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { sha256Prefix } from '@agy/plugin-utils';
 import { parsePatchLines } from '../shared/patch-lines.mjs';
-import { createPathGuard } from './env.mjs';
+import { createPathGuard, makePathAccessError } from './env.mjs';
 import { getFilePatchesBatch, readFileBlob } from './git.mjs';
 
 export const MAX_CONTEXT_FILE_BYTES = 1024 * 1024;
@@ -9,12 +9,6 @@ export const BINARY_PROBE_BYTES = 8192;
 const MAX_CONCURRENT_IO = 8;
 
 export { parsePatchLines };
-
-function makePathAccessError(message) {
-  const err = new Error(message);
-  err.code = 'EACCES_PATH';
-  return err;
-}
 
 async function mapWithConcurrency(items, limit, fn) {
   if (items.length === 0) return [];

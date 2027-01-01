@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { sha256Prefix } from '@agy/plugin-utils';
-import { tryRealpath } from './env.mjs';
+import { makeAbortError, tryRealpath } from './env.mjs';
 import { lruGet, lruSet } from './lru.mjs';
 import {
   MAX_TURN_BLOB_BYTES,
@@ -50,16 +50,6 @@ const snapshotNumstatCache = new Map();
 
 let activeGitSlots = 0;
 const gitWaitQueue = [];
-
-function makeAbortError(signal) {
-  if (signal?.reason instanceof Error) {
-    return signal.reason;
-  }
-  const err = new Error('The operation was aborted');
-  err.name = 'AbortError';
-  err.code = 'ABORT_ERR';
-  return err;
-}
 
 function acquireGitSlot(signal) {
   if (signal?.aborted) {

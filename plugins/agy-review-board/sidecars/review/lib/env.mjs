@@ -14,9 +14,31 @@ const V1_LEAF_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MAX_SYMLINK_DEPTH = 40;
 const ALLOWED_SCOPES = new Set(['workspace', 'brain', 'worktree', 'any']);
 
-function makePathAccessError(message) {
+export function makePathAccessError(message) {
   const err = new Error(message);
   err.code = 'EACCES_PATH';
+  return err;
+}
+
+export function fileStatKey(filePath) {
+  try {
+    const stat = fs.statSync(filePath, { bigint: true });
+    return stat.isFile() ? `${stat.mtimeNs}:${stat.size}:${stat.ino}` : null;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return 'missing';
+    }
+    return null;
+  }
+}
+
+export function makeAbortError(signal) {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
   return err;
 }
 
