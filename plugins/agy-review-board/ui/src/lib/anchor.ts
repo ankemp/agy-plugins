@@ -20,6 +20,48 @@ export interface AnnotationLineGroup {
   comments: AnchoredComment[];
 }
 
+const MAX_PATCH_PARSE_CACHE_ENTRIES = 64;
+const MAX_RAW_FILE_PARSE_CACHE_ENTRIES = 32;
+
+interface PatchParseCacheEntry {
+  parsed: ParsedPatchLines;
+  sortedKeys: Partial<Record<CommentSide, number[]>>;
+  reanchorCache: WeakMap<ReviewComment, AnchoredComment | null>;
+}
+
+interface RawFileParseCacheEntry {
+  lineMap: Map<number, string>;
+  keys: number[] | null;
+  reanchorCache: WeakMap<ReviewComment, AnchoredComment | null>;
+}
+
+const patchParseCache = new Map<string, PatchParseCacheEntry>();
+const rawFileParseCache = new Map<string, RawFileParseCacheEntry>();
+
+function getOrCreateLruEntry<T>(
+  cache: Map<string, T>,
+  key: string,
+  maxEntries: number,
+  create: () => T,
+): T {
+  const existing = cache.get(key);
+  if (existing !== undefined) {
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing;
+  }
+
+  const created = create();
+  cache.set(key, created);
+  if (cache.size > maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  return created;
+}
+
 function parseRawFileLines(contents: string): Map<number, string> {
   const lineMap = new Map<number, string>();
   if (!contents) {
@@ -34,6 +76,22 @@ function parseRawFileLines(contents: string): Map<number, string> {
     lineMap.set(i + 1, lines[i]);
   }
   return lineMap;
+}
+
+function getPatchParseCacheEntry(patch: string): PatchParseCacheEntry {
+  return getOrCreateLruEntry(patchParseCache, patch, MAX_PATCH_PARSE_CACHE_ENTRIES, () => ({
+    parsed: parsePatchLines(patch),
+    sortedKeys: {},
+    reanchorCache: new WeakMap(),
+  }));
+}
+
+function getRawFileParseCacheEntry(contents: string): RawFileParseCacheEntry {
+  return getOrCreateLruEntry(rawFileParseCache, contents, MAX_RAW_FILE_PARSE_CACHE_ENTRIES, () => ({
+    lineMap: parseRawFileLines(contents),
+    keys: null,
+    reanchorCache: new WeakMap(),
+  }));
 }
 
 function extractQuoteAndAnchorFromLineMap(
@@ -84,7 +142,10 @@ export function extractQuoteAndAnchor(
   startLine: number,
   endLine: number,
 ): { quote: string; anchor: CommentAnchor } {
-  const parsed = parsePatchLines(patch);
+  if (!patch) {
+    return { quote: '', anchor: { before: [], after: [] } };
+  }
+  const { parsed } = getPatchParseCacheEntry(patch);
   const sideMap = side === 'additions' ? parsed.additions : parsed.deletions;
   return extractQuoteAndAnchorFromLineMap(sideMap, startLine, endLine);
 }
@@ -94,7 +155,11 @@ export function extractRawQuoteAndAnchor(
   startLine: number,
   endLine: number,
 ): { quote: string; anchor: CommentAnchor } {
-  return extractQuoteAndAnchorFromLineMap(parseRawFileLines(contents), startLine, endLine);
+  if (!contents) {
+    return { quote: '', anchor: { before: [], after: [] } };
+  }
+  const { lineMap } = getRawFileParseCacheEntry(contents);
+  return extractQuoteAndAnchorFromLineMap(lineMap, startLine, endLine);
 }
 
 function matchesAt(sideMap: Map<number, string>, startLine: number, quoteLines: string[]): boolean {
@@ -136,12 +201,94 @@ function scoreContext(
   return score;
 }
 
+function resolveCommentAnchor(
+  comment: ReviewComment,
+  side: CommentSide,
+  sideMap: Map<number, string>,
+  getKeys: () => number[],
+): AnchoredComment | null {
+  const quoteLines = comment.quote.split('\n');
+  const origStart = comment.lineNumber;
+  const origEnd = comment.endLineNumber ?? comment.lineNumber;
+
+  if (origEnd - origStart + 1 === quoteLines.length && matchesAt(sideMap, origStart, quoteLines)) {
+    return {
+      ...comment,
+      side,
+      resolvedLineNumber: origStart,
+      resolvedEndLineNumber: origEnd,
+      shifted: false,
+    };
+  }
+
+  const keys = getKeys();
+  const candidates: Array<{ startLine: number; score: number; distance: number }> = [];
+
+  for (const startLine of keys) {
+    if (!matchesAt(sideMap, startLine, quoteLines)) {
+      continue;
+    }
+    const endLine = startLine + quoteLines.length - 1;
+    candidates.push({
+      startLine,
+      score: scoreContext(sideMap, startLine, endLine, comment.anchor),
+      distance: Math.abs(startLine - origStart),
+    });
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  let bestScore = -1;
+  for (const candidate of candidates) {
+    if (candidate.score > bestScore) {
+      bestScore = candidate.score;
+    }
+  }
+
+  const topScored = candidates.filter((c) => c.score === bestScore);
+  if (topScored.length === 1) {
+    const winner = topScored[0];
+    return {
+      ...comment,
+      side,
+      resolvedLineNumber: winner.startLine,
+      resolvedEndLineNumber: winner.startLine + quoteLines.length - 1,
+      shifted: winner.startLine !== origStart,
+    };
+  }
+
+  // Tiebreak strictly by unique closest distance to original line number.
+  let minDistance = Infinity;
+  for (const candidate of topScored) {
+    if (candidate.distance < minDistance) {
+      minDistance = candidate.distance;
+    }
+  }
+
+  const closest = topScored.filter((c) => c.distance === minDistance);
+  if (closest.length === 1) {
+    const winner = closest[0];
+    return {
+      ...comment,
+      side,
+      resolvedLineNumber: winner.startLine,
+      resolvedEndLineNumber: winner.startLine + quoteLines.length - 1,
+      shifted: winner.startLine !== origStart,
+    };
+  }
+
+  return null;
+}
+
 function reanchorAgainstLineMaps(
   comments: ReviewComment[],
+  reanchorCache: WeakMap<ReviewComment, AnchoredComment | null> | null,
   resolveSideMap: (comment: ReviewComment) => {
     side: CommentSide;
     sideMap: Map<number, string>;
-    keys: number[];
+    getKeys: () => number[];
   } | null,
 ): ReanchorResult {
   if (comments.length === 0) {
@@ -168,88 +315,26 @@ function reanchorAgainstLineMaps(
       continue;
     }
 
+    if (reanchorCache?.has(comment)) {
+      const cached = reanchorCache.get(comment) ?? null;
+      if (cached) {
+        anchored.push(cached);
+      } else {
+        orphaned.push(comment);
+      }
+      continue;
+    }
+
     const target = resolveSideMap(comment);
     if (!target) {
       orphaned.push(comment);
       continue;
     }
 
-    const { side, sideMap, keys } = target;
-    const quoteLines = comment.quote.split('\n');
-    const origStart = comment.lineNumber;
-    const origEnd = comment.endLineNumber ?? comment.lineNumber;
-
-    if (
-      origEnd - origStart + 1 === quoteLines.length &&
-      matchesAt(sideMap, origStart, quoteLines)
-    ) {
-      anchored.push({
-        ...comment,
-        side,
-        resolvedLineNumber: origStart,
-        resolvedEndLineNumber: origEnd,
-        shifted: false,
-      });
-      continue;
-    }
-
-    const candidates: Array<{ startLine: number; score: number; distance: number }> = [];
-
-    for (const startLine of keys) {
-      if (!matchesAt(sideMap, startLine, quoteLines)) {
-        continue;
-      }
-      const endLine = startLine + quoteLines.length - 1;
-      candidates.push({
-        startLine,
-        score: scoreContext(sideMap, startLine, endLine, comment.anchor),
-        distance: Math.abs(startLine - origStart),
-      });
-    }
-
-    if (candidates.length === 0) {
-      orphaned.push(comment);
-      continue;
-    }
-
-    let bestScore = -1;
-    for (const candidate of candidates) {
-      if (candidate.score > bestScore) {
-        bestScore = candidate.score;
-      }
-    }
-
-    const topScored = candidates.filter((c) => c.score === bestScore);
-    if (topScored.length === 1) {
-      const winner = topScored[0];
-      anchored.push({
-        ...comment,
-        side,
-        resolvedLineNumber: winner.startLine,
-        resolvedEndLineNumber: winner.startLine + quoteLines.length - 1,
-        shifted: winner.startLine !== origStart,
-      });
-      continue;
-    }
-
-    // Tiebreak strictly by unique closest distance to original line number.
-    let minDistance = Infinity;
-    for (const candidate of topScored) {
-      if (candidate.distance < minDistance) {
-        minDistance = candidate.distance;
-      }
-    }
-
-    const closest = topScored.filter((c) => c.distance === minDistance);
-    if (closest.length === 1) {
-      const winner = closest[0];
-      anchored.push({
-        ...comment,
-        side,
-        resolvedLineNumber: winner.startLine,
-        resolvedEndLineNumber: winner.startLine + quoteLines.length - 1,
-        shifted: winner.startLine !== origStart,
-      });
+    const resolved = resolveCommentAnchor(comment, target.side, target.sideMap, target.getKeys);
+    reanchorCache?.set(comment, resolved);
+    if (resolved) {
+      anchored.push(resolved);
     } else {
       orphaned.push(comment);
     }
@@ -264,18 +349,24 @@ export function reanchorComments(comments: ReviewComment[], patch: string | null
     comments.some(
       (comment) => isTopLevelComment(comment) && comment.filePath !== '' && comment.lineNumber > 0,
     );
-  const parsed = needsPatchParse && patch ? parsePatchLines(patch) : null;
-  const sortedKeysCache: Partial<Record<CommentSide, number[]>> = {};
+  const entry = needsPatchParse && patch ? getPatchParseCacheEntry(patch) : null;
 
-  return reanchorAgainstLineMaps(comments, (comment) => {
-    if (!parsed) return null;
-    const sideMap = comment.side === 'additions' ? parsed.additions : parsed.deletions;
-    let keys = sortedKeysCache[comment.side];
-    if (!keys) {
-      keys = Array.from(sideMap.keys()).sort((a, b) => a - b);
-      sortedKeysCache[comment.side] = keys;
-    }
-    return { side: comment.side, sideMap, keys };
+  return reanchorAgainstLineMaps(comments, entry?.reanchorCache ?? null, (comment) => {
+    if (!entry) return null;
+    const side = comment.side;
+    const sideMap = side === 'additions' ? entry.parsed.additions : entry.parsed.deletions;
+    return {
+      side,
+      sideMap,
+      getKeys: () => {
+        let keys = entry.sortedKeys[side];
+        if (!keys) {
+          keys = Array.from(sideMap.keys()).sort((a, b) => a - b);
+          entry.sortedKeys[side] = keys;
+        }
+        return keys;
+      },
+    };
   });
 }
 
@@ -288,15 +379,20 @@ export function reanchorRawFileComments(
     comments.some(
       (comment) => isTopLevelComment(comment) && comment.filePath !== '' && comment.lineNumber > 0,
     );
-  const lineMap = needsRawParse && contents ? parseRawFileLines(contents) : null;
-  let keys: number[] | null = null;
+  const entry = needsRawParse && contents ? getRawFileParseCacheEntry(contents) : null;
 
-  return reanchorAgainstLineMaps(comments, () => {
-    if (!lineMap) return null;
-    if (!keys) {
-      keys = Array.from(lineMap.keys());
-    }
-    return { side: 'additions', sideMap: lineMap, keys };
+  return reanchorAgainstLineMaps(comments, entry?.reanchorCache ?? null, () => {
+    if (!entry) return null;
+    return {
+      side: 'additions',
+      sideMap: entry.lineMap,
+      getKeys: () => {
+        if (!entry.keys) {
+          entry.keys = Array.from(entry.lineMap.keys());
+        }
+        return entry.keys;
+      },
+    };
   });
 }
 

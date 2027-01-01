@@ -569,3 +569,209 @@ describe('raw file anchoring and reply threading', () => {
     expect(repliesByParentId.get('p2')?.map((c) => c.id)).toEqual(['r-a', 'r-b']);
   });
 });
+
+describe('parse and reanchor LRU caching', () => {
+  it('avoids extra String.prototype.split calls on repeated reanchorComments and extractQuoteAndAnchor calls while returning fresh arrays', () => {
+    const patch = [
+      'diff --git a/src/cached-diff.ts b/src/cached-diff.ts',
+      '--- a/src/cached-diff.ts',
+      '+++ b/src/cached-diff.ts',
+      '@@ -1,5 +1,6 @@',
+      ' const header = 0;',
+      '+const inserted = 1;',
+      ' const exactLine = 2;',
+      '+const shiftedLine = 3;',
+      ' const tail = 4;',
+      ' const footer = 5;',
+    ].join('\n');
+
+    const exact = makeComment({
+      id: 'cache-exact',
+      filePath: 'src/cached-diff.ts',
+      side: 'additions',
+      lineNumber: 3,
+      quote: 'const exactLine = 2;',
+    });
+    const shifted = makeComment({
+      id: 'cache-shifted',
+      filePath: 'src/cached-diff.ts',
+      side: 'additions',
+      lineNumber: 2,
+      quote: 'const shiftedLine = 3;',
+      anchor: { before: ['const exactLine = 2;'], after: ['const tail = 4;'] },
+    });
+    const orphaned = makeComment({
+      id: 'cache-orphaned',
+      filePath: 'src/cached-diff.ts',
+      side: 'additions',
+      lineNumber: 5,
+      quote: 'nonexistent line',
+    });
+    const fileLevel = makeComment({
+      id: 'cache-file-level',
+      filePath: 'src/cached-diff.ts',
+      lineNumber: 0,
+    });
+
+    const first = reanchorComments([exact, shifted, orphaned, fileLevel], patch);
+    expect(first.anchored.map((c) => [c.id, c.resolvedLineNumber, c.shifted])).toEqual([
+      ['cache-exact', 3, false],
+      ['cache-shifted', 4, true],
+    ]);
+    expect(first.fileLevel).toEqual([fileLevel]);
+    expect(first.orphaned).toEqual([orphaned]);
+
+    const splitSpy = vi.spyOn(String.prototype, 'split');
+    try {
+      // Fresh array wrapper with the same immutable comment objects (as buildCommentNavList + FileDiffCard do)
+      const second = reanchorComments([exact, shifted, orphaned, fileLevel], patch);
+      expect(second).toEqual(first);
+      expect(second.anchored).not.toBe(first.anchored);
+      expect(second.fileLevel).not.toBe(first.fileLevel);
+      expect(second.orphaned).not.toBe(first.orphaned);
+
+      // Mutating caller-owned arrays must not corrupt cached entries
+      second.anchored.pop();
+      second.fileLevel.pop();
+      second.orphaned.pop();
+
+      const third = reanchorComments([exact, shifted, orphaned, fileLevel], patch);
+      expect(third).toEqual(first);
+
+      // Quote extraction against the same cached patch also avoids reparsing
+      const extracted = extractQuoteAndAnchor(patch, 'additions', 3, 4);
+      expect(extracted.quote).toBe('const exactLine = 2;\nconst shiftedLine = 3;');
+      expect(extractQuoteAndAnchor('', 'additions', 1, 1)).toEqual({
+        quote: '',
+        anchor: { before: [], after: [] },
+      });
+
+      expect(splitSpy).not.toHaveBeenCalled();
+    } finally {
+      splitSpy.mockRestore();
+    }
+  });
+
+  it('avoids extra String.prototype.split calls on repeated reanchorRawFileComments and extractRawQuoteAndAnchor calls', () => {
+    const contents = [
+      'const rawA = 1;',
+      'const rawB = 2;',
+      'const rawC = 3;',
+      'const rawD = 4;',
+      '',
+    ].join('\n');
+
+    const exact = makeComment({
+      id: 'raw-cache-exact',
+      filePath: 'src/cached-raw.ts',
+      side: 'deletions',
+      lineNumber: 2,
+      quote: 'const rawB = 2;',
+    });
+    const shifted = makeComment({
+      id: 'raw-cache-shifted',
+      filePath: 'src/cached-raw.ts',
+      side: 'additions',
+      lineNumber: 1,
+      quote: 'const rawC = 3;',
+    });
+    const orphaned = makeComment({
+      id: 'raw-cache-orphaned',
+      filePath: 'src/cached-raw.ts',
+      side: 'additions',
+      lineNumber: 4,
+      quote: 'missing raw line',
+    });
+
+    const first = reanchorRawFileComments([exact, shifted, orphaned], contents);
+    expect(first.anchored.map((c) => [c.id, c.side, c.resolvedLineNumber, c.shifted])).toEqual([
+      ['raw-cache-exact', 'additions', 2, false],
+      ['raw-cache-shifted', 'additions', 3, true],
+    ]);
+    expect(first.orphaned).toEqual([orphaned]);
+
+    const splitSpy = vi.spyOn(String.prototype, 'split');
+    try {
+      const second = reanchorRawFileComments([exact, shifted, orphaned], contents);
+      expect(second).toEqual(first);
+      expect(second.anchored).not.toBe(first.anchored);
+      expect(second.orphaned).not.toBe(first.orphaned);
+
+      const extracted = extractRawQuoteAndAnchor(contents, 2, 3);
+      expect(extracted.quote).toBe('const rawB = 2;\nconst rawC = 3;');
+      expect(extractRawQuoteAndAnchor('', 1, 1)).toEqual({
+        quote: '',
+        anchor: { before: [], after: [] },
+      });
+
+      expect(splitSpy).not.toHaveBeenCalled();
+    } finally {
+      splitSpy.mockRestore();
+    }
+  });
+
+  it('evicts the least-recently-used patch and raw file cache entries when exceeding bounded capacity', () => {
+    const makeUniquePatch = (idx: number) => `@@ -1,1 +1,1 @@\n+const lruPatch${idx} = ${idx};`;
+    const patchEntries = Array.from({ length: 65 }, (_, idx) => ({
+      patch: makeUniquePatch(idx),
+      comment: makeComment({
+        id: `lru-p-${idx}`,
+        filePath: `src/lru-${idx}.ts`,
+        lineNumber: 1,
+        quote: `const lruPatch${idx} = ${idx};`,
+      }),
+    }));
+
+    // Fill 64 entries (0..63), then touch entry 0 so entry 1 becomes LRU, then insert entry 64
+    for (let i = 0; i < 64; i += 1) {
+      reanchorComments([patchEntries[i].comment], patchEntries[i].patch);
+    }
+    reanchorComments([patchEntries[0].comment], patchEntries[0].patch);
+    reanchorComments([patchEntries[64].comment], patchEntries[64].patch);
+
+    const patchSplitSpy = vi.spyOn(String.prototype, 'split');
+    try {
+      // Entry 0 was promoted and entry 64 was just inserted -> cache hits (0 splits)
+      reanchorComments([patchEntries[0].comment], patchEntries[0].patch);
+      reanchorComments([patchEntries[64].comment], patchEntries[64].patch);
+      expect(patchSplitSpy).not.toHaveBeenCalled();
+
+      // Entry 1 was evicted -> triggers reparse
+      reanchorComments([patchEntries[1].comment], patchEntries[1].patch);
+      expect(patchSplitSpy).toHaveBeenCalled();
+    } finally {
+      patchSplitSpy.mockRestore();
+    }
+
+    const rawEntries = Array.from({ length: 33 }, (_, idx) => ({
+      contents: `const lruRaw${idx} = ${idx};\n`,
+      comment: makeComment({
+        id: `lru-r-${idx}`,
+        filePath: `src/lru-raw-${idx}.ts`,
+        lineNumber: 1,
+        quote: `const lruRaw${idx} = ${idx};`,
+      }),
+    }));
+
+    // Fill 32 entries (0..31), touch entry 0 so entry 1 becomes LRU, then insert entry 32
+    for (let i = 0; i < 32; i += 1) {
+      reanchorRawFileComments([rawEntries[i].comment], rawEntries[i].contents);
+    }
+    reanchorRawFileComments([rawEntries[0].comment], rawEntries[0].contents);
+    reanchorRawFileComments([rawEntries[32].comment], rawEntries[32].contents);
+
+    const rawSplitSpy = vi.spyOn(String.prototype, 'split');
+    try {
+      // Entry 0 and 32 remain cached -> 0 splits
+      reanchorRawFileComments([rawEntries[0].comment], rawEntries[0].contents);
+      reanchorRawFileComments([rawEntries[32].comment], rawEntries[32].contents);
+      expect(rawSplitSpy).not.toHaveBeenCalled();
+
+      // Entry 1 was evicted -> triggers reparse
+      reanchorRawFileComments([rawEntries[1].comment], rawEntries[1].contents);
+      expect(rawSplitSpy).toHaveBeenCalled();
+    } finally {
+      rawSplitSpy.mockRestore();
+    }
+  });
+});

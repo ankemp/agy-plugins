@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type {
   ContextFileLoadState,
   ContextFileSummary,
@@ -579,6 +579,121 @@ describe('commentNav', () => {
         resolveAutoAdvanceTarget([mkNav('only', { triageStatus: 'proposed' })], 'only'),
       ).toBeNull();
       expect(resolveAutoAdvanceTarget([mkNav('h1'), mkNav('h2')], 'h1')).toBeNull();
+    });
+  });
+
+  describe('incremental buildCommentNavList caching', () => {
+    it('does not re-split already-cached patches or raw context files on repeated calls', () => {
+      const fileA = makeFile({ path: 'src/nav-cached-a.ts', contentHash: 'h-nav-a' });
+      const fileB = makeFile({ path: 'src/nav-cached-b.ts', contentHash: 'h-nav-b' });
+      const ctxFile: ContextFileSummary = {
+        path: 'src/nav-cached-ctx.ts',
+        exists: true,
+        isBinary: false,
+        sizeBytes: 64,
+      };
+
+      const patchA = [
+        'diff --git a/src/nav-cached-a.ts b/src/nav-cached-a.ts',
+        '--- a/src/nav-cached-a.ts',
+        '+++ b/src/nav-cached-a.ts',
+        '@@ -1,2 +1,2 @@',
+        ' const navA1 = 1;',
+        '+const navA2 = 2;',
+      ].join('\n');
+      const patchB = [
+        'diff --git a/src/nav-cached-b.ts b/src/nav-cached-b.ts',
+        '--- a/src/nav-cached-b.ts',
+        '+++ b/src/nav-cached-b.ts',
+        '@@ -1,2 +1,2 @@',
+        ' const navB1 = 1;',
+        '+const navB2 = 2;',
+      ].join('\n');
+      const ctxContents = 'const navCtx1 = 1;\nconst navCtx2 = 2;\n';
+
+      const comments = [
+        makeComment({
+          id: 'nav-a',
+          filePath: 'src/nav-cached-a.ts',
+          lineNumber: 2,
+          quote: 'const navA2 = 2;',
+        }),
+        makeComment({
+          id: 'nav-b',
+          filePath: 'src/nav-cached-b.ts',
+          lineNumber: 2,
+          quote: 'const navB2 = 2;',
+        }),
+        makeComment({
+          id: 'nav-ctx',
+          filePath: 'src/nav-cached-ctx.ts',
+          lineNumber: 2,
+          quote: 'const navCtx2 = 2;',
+        }),
+      ];
+
+      const patchesByKey: Record<string, FileDiffResponse | undefined> = {
+        [getFilePatchKey('base', fileA)]: {
+          path: fileA.path,
+          worktreePath: null,
+          patch: patchA,
+          isBinary: false,
+          truncated: false,
+        },
+        [getFilePatchKey('base', fileB)]: {
+          path: fileB.path,
+          worktreePath: null,
+          patch: patchB,
+          isBinary: false,
+          truncated: false,
+        },
+      };
+      const contextFilesByPath: Record<string, ContextFileLoadState | undefined> = {
+        'src/nav-cached-ctx.ts': {
+          status: 'loaded',
+          data: {
+            path: 'src/nav-cached-ctx.ts',
+            contents: ctxContents,
+            sizeBytes: ctxContents.length,
+            isBinary: false,
+            truncated: false,
+            missing: false,
+          },
+        },
+      };
+
+      const params = {
+        canComment: true,
+        visibleComments: comments,
+        files: [fileA, fileB],
+        allBranchFilePaths: new Set([fileA.path, fileB.path]),
+        contextFiles: [ctxFile],
+        showMissingFileOrphans: true,
+        showContextFiles: true,
+        patchesByKey,
+        contextFilesByPath,
+        baseSha: 'base',
+      };
+
+      const first = buildCommentNavList(params);
+      expect(first.map((item) => [item.comment.id, item.bucket, item.resolvedLine])).toEqual([
+        ['nav-a', 'file-inline', 2],
+        ['nav-b', 'file-inline', 2],
+        ['nav-ctx', 'context-inline', 2],
+      ]);
+
+      const splitSpy = vi.spyOn(String.prototype, 'split');
+      try {
+        const second = buildCommentNavList({
+          ...params,
+          patchesByKey: { ...patchesByKey },
+          contextFilesByPath: { ...contextFilesByPath },
+        });
+        expect(second).toEqual(first);
+        expect(splitSpy).not.toHaveBeenCalled();
+      } finally {
+        splitSpy.mockRestore();
+      }
     });
   });
 });

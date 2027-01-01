@@ -165,6 +165,8 @@ const MAX_CONCURRENT_CONTEXT_FILE_LOADS = DEFAULT_MAX_CONCURRENT_CONTEXT_FILE_LO
 const MAX_CONTEXT_FILE_CACHE_ENTRIES = DEFAULT_MAX_CONTEXT_FILE_CACHE_ENTRIES;
 const HIGHLIGHT_DURATION_MS = 1800;
 const EMPTY_CONTEXT_FILES: ContextFileSummary[] = [];
+const EMPTY_DIFF_FILES: DiffFileSummary[] = [];
+const EMPTY_REVIEW_COMMENTS: ReviewComment[] = [];
 
 function isSameActiveRepoBranch(
   snapshot: ReviewSnapshotDataResponse,
@@ -998,9 +1000,14 @@ export function App() {
     turnFilesRefreshToken,
   ]);
 
+  const snapshotFiles = snapshot?.files;
+  const snapshotWorktrees = snapshot?.worktrees;
   const allBranchFiles = useMemo(
-    () => (snapshot ? [...snapshot.files, ...snapshot.worktrees.flatMap((w) => w.files)] : []),
-    [snapshot],
+    () =>
+      snapshotFiles && snapshotWorktrees
+        ? [...snapshotFiles, ...snapshotWorktrees.flatMap((w) => w.files)]
+        : EMPTY_DIFF_FILES,
+    [snapshotFiles, snapshotWorktrees],
   );
 
   // 2-stage batched eager load for visible non-collapsed diffs within MAX_EAGER_FILES.
@@ -1729,14 +1736,28 @@ export function App() {
   const showContextFiles = pivot === 'all';
   const contextFiles = snapshot?.contextFiles ?? EMPTY_CONTEXT_FILES;
 
-  const allBranchFilePaths = useMemo(
-    () => new Set(allBranchFiles.map((f) => f.path)),
-    [allBranchFiles],
-  );
+  const allBranchFilePathsRef = useRef<Set<string>>(new Set());
+  const allBranchFilePaths = useMemo(() => {
+    const next = new Set(allBranchFiles.map((f) => f.path));
+    const prev = allBranchFilePathsRef.current;
+    if (prev.size === next.size) {
+      let identical = true;
+      for (const path of next) {
+        if (!prev.has(path)) {
+          identical = false;
+          break;
+        }
+      }
+      if (identical) return prev;
+    }
+    allBranchFilePathsRef.current = next;
+    return next;
+  }, [allBranchFiles]);
 
+  const snapshotComments = snapshot?.comments;
   const topLevelComments = useMemo(
-    () => (snapshot ? snapshot.comments.filter(isTopLevelComment) : []),
-    [snapshot],
+    () => (snapshotComments ? snapshotComments.filter(isTopLevelComment) : EMPTY_REVIEW_COMMENTS),
+    [snapshotComments],
   );
 
   const hasTriageable = useMemo(() => hasTriageableComments(topLevelComments), [topLevelComments]);
