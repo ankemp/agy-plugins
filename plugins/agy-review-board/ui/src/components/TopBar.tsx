@@ -22,6 +22,8 @@ export interface TopBarProps {
   pivot: PivotMode;
   availablePivots: PivotMode[];
   onChangePivot: (pivot: PivotMode) => void;
+  pivotTabIdPrefix?: string;
+  pivotPanelId?: string;
   viewStyle: DiffViewStyle;
   onChangeViewStyle: (viewStyle: DiffViewStyle) => void;
   theme: DiffTheme;
@@ -60,6 +62,8 @@ export const TopBar = memo(function TopBar({
   pivot,
   availablePivots,
   onChangePivot,
+  pivotTabIdPrefix,
+  pivotPanelId,
   viewStyle,
   onChangeViewStyle,
   theme,
@@ -77,6 +81,8 @@ export const TopBar = memo(function TopBar({
     ids: availablePivots,
     activeId: pivot,
     onSelect: onChangePivot,
+    idPrefix: pivotTabIdPrefix,
+    panelId: pivotPanelId,
   });
   const activeRepo = repos.find((r) => r.repoRoot === activeRepoRoot) ?? repos[0] ?? null;
 

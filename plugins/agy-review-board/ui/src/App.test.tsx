@@ -4903,7 +4903,9 @@ describe('App SSE diff memoization & stable callbacks', () => {
       await flushMicrotasks();
 
       const getCounter = () =>
-        container.querySelector('[aria-live="polite"]')?.textContent?.trim() ?? '';
+        container
+          .querySelector('button[aria-label="Previous comment (N)"] + span')
+          ?.textContent?.trim() ?? '';
 
       // Press n -> jumps to c-1 (1 / 2)
       await act(async () => {
@@ -4911,6 +4913,9 @@ describe('App SSE diff memoization & stable callbacks', () => {
       });
       await flushMicrotasks();
       expect(getCounter()).toBe('1 / 2');
+      expect(container.querySelector('[aria-live="polite"]')?.textContent?.trim()).toBe(
+        'Comment 1 of 2: General, proposed',
+      );
       expect(
         container.querySelector('[data-comment-id="c-1"]')?.getAttribute('data-highlighted'),
       ).toBe('true');
@@ -5873,6 +5878,63 @@ describe('App SSE diff memoization & stable callbacks', () => {
       } finally {
         buildNavSpy.mockRestore();
       }
+    });
+
+    it('links TopBar pivot tabs to the workspace .app-body tabpanel via aria-controls and aria-labelledby', async () => {
+      const files = [makeFile({ path: 'src/a.ts', contentHash: 'hash-a' })];
+      const snapshot = makeSnapshot({ files });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('/api/review/stream')) {
+          const s = createMockSseStream(init?.signal);
+          s.pushEvent('snapshot', snapshot);
+          return s.response;
+        }
+        if (url.includes('/api/review/file-diffs')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as FileDiffsBatchRequest;
+          return makeBatchDiffResponse(body.files);
+        }
+        if (url === '/api/review/preferences') return jsonResponse(defaultPrefs);
+        if (url === '/api/review/models') return jsonResponse(mockModelsResponse);
+        return jsonResponse({}, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushMicrotasks();
+
+      const pivotTablist = container.querySelector<HTMLElement>(
+        '[role="tablist"][aria-label="Review scope pivot"]',
+      );
+      expect(pivotTablist).not.toBeNull();
+      const pivotTabs = Array.from(
+        pivotTablist!.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+      );
+      expect(pivotTabs.length).toBeGreaterThanOrEqual(2);
+
+      const appBodyPanel = container.querySelector<HTMLElement>('.app-body[role="tabpanel"]');
+      expect(appBodyPanel).not.toBeNull();
+      expect(appBodyPanel?.id).toBeTruthy();
+      expect(appBodyPanel?.getAttribute('aria-labelledby')).toBe(pivotTabs[0].id);
+
+      for (const tab of pivotTabs) {
+        expect(tab.id).toBeTruthy();
+        expect(tab.getAttribute('aria-controls')).toBe(appBodyPanel?.id);
+      }
+
+      // Switching pivot updates aria-labelledby on .app-body.
+      pivotTabs[0].focus();
+      await act(async () => {
+        pivotTabs[0].dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }),
+        );
+      });
+      await flushMicrotasks();
+      expect(appBodyPanel?.getAttribute('aria-labelledby')).toBe(pivotTabs[1].id);
     });
   });
 });

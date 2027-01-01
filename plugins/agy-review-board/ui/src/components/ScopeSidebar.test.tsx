@@ -1084,4 +1084,133 @@ describe('ScopeSidebar Comments tab', () => {
     expect(container.textContent).toContain('ctx-visible.ts');
     expect(fileBtn?.textContent).not.toContain('proposed');
   });
+
+  it('wires sidebar tablist aria-controls/aria-labelledby, exposes sort group role, and navigates comment rows with ArrowDown/ArrowUp/Home/End', async () => {
+    const file = makeFile('src/a.ts');
+    const navComments = [
+      {
+        comment: {
+          id: 'c-1',
+          filePath: 'src/a.ts',
+          lineNumber: 10,
+          side: 'additions' as const,
+          quote: '',
+          anchor: { before: [], after: [] },
+          body: 'First comment',
+          createdAt: '2026-12-31T00:00:00Z',
+          resolved: false,
+          roundId: null,
+          author: 'human' as const,
+        },
+        bucket: 'file-inline' as const,
+        fileKey: 'src/a.ts',
+        filePath: 'src/a.ts',
+        resolvedLine: 10,
+        side: 'additions' as const,
+      },
+      {
+        comment: {
+          id: 'c-2',
+          filePath: 'src/a.ts',
+          lineNumber: 20,
+          side: 'additions' as const,
+          quote: '',
+          anchor: { before: [], after: [] },
+          body: 'Second comment',
+          createdAt: '2026-12-31T00:01:00Z',
+          resolved: false,
+          roundId: null,
+          author: 'human' as const,
+        },
+        bucket: 'file-inline' as const,
+        fileKey: 'src/a.ts',
+        filePath: 'src/a.ts',
+        resolvedLine: 20,
+        side: 'additions' as const,
+      },
+      {
+        comment: {
+          id: 'c-3',
+          filePath: '',
+          lineNumber: 0,
+          side: 'additions' as const,
+          quote: '',
+          anchor: { before: [], after: [] },
+          body: 'General comment',
+          createdAt: '2026-12-31T00:02:00Z',
+          resolved: false,
+          roundId: null,
+          author: 'human' as const,
+        },
+        bucket: 'general' as const,
+        fileKey: null,
+        filePath: '',
+        resolvedLine: null,
+        side: 'additions' as const,
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        <ScopeSidebar
+          {...makeProps([file], {
+            navComments,
+            canComment: true,
+          })}
+        />,
+      );
+    });
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const panel = container.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(tabs).toHaveLength(2);
+    expect(panel).not.toBeNull();
+    expect(panel?.id).toBeTruthy();
+    expect(panel?.getAttribute('aria-labelledby')).toBe(tabs[0].id);
+    for (const tab of tabs) {
+      expect(tab.id).toBeTruthy();
+      expect(tab.getAttribute('aria-controls')).toBe(panel?.id);
+    }
+
+    // Switch to Comments tab via ArrowRight and verify aria-labelledby updates.
+    tabs[0].focus();
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(panel?.getAttribute('aria-labelledby')).toBe(tabs[1].id);
+
+    // Sort controls expose role="group" with aria-label="Sort comments".
+    const sortGroup = container.querySelector<HTMLElement>(
+      '[role="group"][aria-label="Sort comments"]',
+    );
+    expect(sortGroup).not.toBeNull();
+    expect(sortGroup?.querySelectorAll('button')).toHaveLength(2);
+
+    // ArrowDown, ArrowUp, Home, End move focus across comment rows.
+    const rows = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[data-sidebar-comment-id]'),
+    );
+    expect(rows).toHaveLength(3);
+
+    rows[0].focus();
+    await act(async () => {
+      rows[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(rows[1]);
+
+    await act(async () => {
+      rows[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(rows[2]);
+
+    await act(async () => {
+      rows[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(rows[1]);
+
+    await act(async () => {
+      rows[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(rows[0]);
+  });
 });

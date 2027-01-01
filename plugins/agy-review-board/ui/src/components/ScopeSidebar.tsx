@@ -1,12 +1,4 @@
-import {
-  type KeyboardEvent,
-  memo,
-  type ReactNode,
-  useCallback,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { memo, type ReactNode, useMemo, useState } from 'react';
 import {
   getFileSelectionKey,
   type CommentSeverity,
@@ -40,6 +32,7 @@ import {
   isSameScope,
   type ScopedViewResult,
 } from '../lib/scope';
+import { useRovingList } from '../lib/useRovingList';
 import { useRovingTablist } from '../lib/useRovingTablist';
 import commentStyles from './commentPrimitives.module.css';
 import styles from './ScopeSidebar.module.css';
@@ -307,8 +300,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
   const [commentSort, setCommentSort] = useState<SidebarCommentSort>('file');
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [expandedBriefs, setExpandedBriefs] = useState<Set<string>>(() => new Set());
-  const fileBtnRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
-  const { getTabProps } = useRovingTablist<SidebarTab>({
+  const { getTabProps, getTabPanelProps } = useRovingTablist<SidebarTab>({
     ids: SIDEBAR_TAB_IDS,
     activeId: sidebarTab,
     onSelect: setSidebarTab,
@@ -318,6 +310,13 @@ export const ScopeSidebar = memo(function ScopeSidebar({
     () => sortCommentsForSidebar(navComments ?? [], commentSort),
     [commentSort, navComments],
   );
+  const visibleCommentKeys = useMemo(
+    () => sortedNavComments.map((item) => item.comment.id),
+    [sortedNavComments],
+  );
+  const { getItemProps: getCommentItemProps } = useRovingList({
+    keys: visibleCommentKeys,
+  });
   const navCommentsCount = canComment ? (navComments?.length ?? 0) : 0;
 
   const commentStatsByFile = useMemo(() => {
@@ -402,31 +401,9 @@ export const ScopeSidebar = memo(function ScopeSidebar({
     [visibleContextFiles, visibleFileKeys],
   );
 
-  const handleFileRowKeyDown = useCallback(
-    (e: KeyboardEvent<HTMLButtonElement>, fileKey: string) => {
-      if (allVisibleNavKeys.length === 0) return;
-      const idx = allVisibleNavKeys.indexOf(fileKey);
-      if (idx === -1) return;
-
-      let nextIdx = -1;
-      if (e.key === 'ArrowDown') {
-        nextIdx = Math.min(idx + 1, allVisibleNavKeys.length - 1);
-      } else if (e.key === 'ArrowUp') {
-        nextIdx = Math.max(idx - 1, 0);
-      } else if (e.key === 'Home') {
-        nextIdx = 0;
-      } else if (e.key === 'End') {
-        nextIdx = allVisibleNavKeys.length - 1;
-      } else {
-        return;
-      }
-
-      e.preventDefault();
-      const nextKey = allVisibleNavKeys[nextIdx];
-      fileBtnRefs.current.get(nextKey)?.focus();
-    },
-    [allVisibleNavKeys],
-  );
+  const { getItemProps: getFileItemProps } = useRovingList({
+    keys: allVisibleNavKeys,
+  });
 
   const viewedCount = useMemo(
     () =>
@@ -528,18 +505,11 @@ export const ScopeSidebar = memo(function ScopeSidebar({
           ) : null}
           <button
             type="button"
-            ref={(el) => {
-              if (el) {
-                fileBtnRefs.current.set(node.key, el);
-              } else {
-                fileBtnRefs.current.delete(node.key);
-              }
-            }}
             className={styles.fileSelectBtn}
             title={titleParts.join(' ')}
             aria-current={isSelected ? 'true' : undefined}
             onClick={() => onSelectFile(node.key)}
-            onKeyDown={(e) => handleFileRowKeyDown(e, node.key)}
+            {...getFileItemProps(node.key)}
           >
             <span
               className={`${statusBadges.statusBadge} ${statusBadges.statusBadgeSm} ${
@@ -635,11 +605,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
         </button>
       </div>
 
-      <div
-        className={styles.scrollArea}
-        role="tabpanel"
-        aria-label={sidebarTab === 'files' ? 'Files' : 'Comments'}
-      >
+      <div className={styles.scrollArea} {...getTabPanelProps()}>
         {sidebarTab === 'comments' ? (
           <div className={styles.commentsTabPanel}>
             {!canComment ? (
@@ -650,7 +616,8 @@ export const ScopeSidebar = memo(function ScopeSidebar({
               <>
                 <div className={styles.commentSortBar}>
                   <span>Sort</span>
-                  <div className={styles.commentSortGroup}>
+                  {/* biome-ignore lint/a11y/useSemanticElements: compact horizontal sort toggle group */}
+                  <div className={styles.commentSortGroup} role="group" aria-label="Sort comments">
                     <button
                       type="button"
                       className={`${styles.miniBtn} ${
@@ -695,6 +662,7 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                             isActive ? styles.commentNavRowActive : ''
                           }`}
                           onClick={() => onSelectComment?.(c.id)}
+                          {...getCommentItemProps(c.id)}
                         >
                           <div className={styles.commentNavMeta}>
                             <span
@@ -1010,19 +978,12 @@ export const ScopeSidebar = memo(function ScopeSidebar({
                       style={{ paddingLeft: 8 }}
                     >
                       <button
-                        ref={(el) => {
-                          if (el) {
-                            fileBtnRefs.current.set(ctxKey, el);
-                          } else {
-                            fileBtnRefs.current.delete(ctxKey);
-                          }
-                        }}
                         type="button"
                         className={styles.fileSelectBtn}
                         title={cf.path}
                         aria-current={isSelected ? 'true' : undefined}
                         onClick={() => onSelectFile(ctxKey)}
-                        onKeyDown={(e) => handleFileRowKeyDown(e, ctxKey)}
+                        {...getFileItemProps(ctxKey)}
                       >
                         <span className={styles.contextBadge}>ctx</span>
                         <span className={styles.fileName}>{baseName}</span>

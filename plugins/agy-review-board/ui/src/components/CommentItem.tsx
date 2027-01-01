@@ -259,6 +259,7 @@ export function CommentItem({
   return (
     <div
       className={containerClass}
+      tabIndex={-1}
       data-comment-id={comment.id}
       data-highlighted={isHighlighted ? 'true' : undefined}
       data-triage-status={comment.triageStatus ?? undefined}

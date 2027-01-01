@@ -44,6 +44,7 @@ import {
   shouldUseLazyLoading,
   type AutoCollapseReason,
 } from '../lib/autoCollapse';
+import { focusCommentElement } from '../lib/commentJumpA11y';
 import {
   filterNavListByScope,
   filterVisibleTopLevelComments,
@@ -584,8 +585,10 @@ function CommentJumpController({
                   : null;
                 if (liveCommentEl && !hasZeroRenderedHeight(liveCommentEl, liveCardEl)) {
                   centerElement(liveCommentEl);
+                  focusCommentElement(liveCommentEl);
                 } else {
                   centerElement(liveCardEl ?? liveCommentEl);
+                  focusCommentElement(liveCommentEl);
                 }
               };
               if (typeof requestAnimationFrame === 'function') {
@@ -598,11 +601,13 @@ function CommentJumpController({
           );
           if (!handled) {
             centerElement(cardEl ?? commentEl);
+            focusCommentElement(commentEl);
           }
         } else {
           centerElement(
             hasZeroRenderedHeight(commentEl, cardEl) ? (cardEl ?? commentEl) : commentEl,
           );
+          focusCommentElement(commentEl);
         }
         completedSeqRef.current = seq;
         rafIdRef.current = null;
@@ -617,6 +622,7 @@ function CommentJumpController({
       if (item.fileKey) {
         centerElement(document.getElementById(fileCardDomId(item.fileKey)));
       }
+      focusCommentElement(findCommentElement(commentId));
       completedSeqRef.current = seq;
       rafIdRef.current = null;
     };
@@ -1892,6 +1898,14 @@ export function DiffWorkspace({
     return scopedNavItems.findIndex((item) => item.comment.id === activeCommentId);
   }, [activeCommentId, scopedNavItems]);
 
+  const activeNavComment = useMemo(() => {
+    if (currentNavIndex >= 0) {
+      return scopedNavItems[currentNavIndex] ?? null;
+    }
+    if (!activeCommentId) return null;
+    return allNavItems.find((item) => item.comment.id === activeCommentId) ?? null;
+  }, [activeCommentId, allNavItems, currentNavIndex, scopedNavItems]);
+
   const showStepper = canComment && allNavItems.length > 0;
 
   const handleBulkTriage = useCallback(
@@ -2170,6 +2184,7 @@ export function DiffWorkspace({
                     totalCount={allNavItems.length}
                     attentionCount={attentionCount}
                     currentIndex={currentNavIndex}
+                    activeComment={activeNavComment}
                     navScope={navScope}
                     onChangeNavScope={onChangeNavScope ?? NOOP_CHANGE_NAV_SCOPE}
                     onPrev={onPrevComment ?? NOOP_VOID}
@@ -2207,6 +2222,7 @@ export function DiffWorkspace({
                 totalCount={allNavItems.length}
                 attentionCount={attentionCount}
                 currentIndex={currentNavIndex}
+                activeComment={activeNavComment}
                 navScope={navScope}
                 onChangeNavScope={onChangeNavScope ?? NOOP_CHANGE_NAV_SCOPE}
                 onPrev={onPrevComment ?? NOOP_VOID}

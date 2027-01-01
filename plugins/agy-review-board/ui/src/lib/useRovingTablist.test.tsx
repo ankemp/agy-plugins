@@ -8,30 +8,43 @@ import { useRovingTablist } from './useRovingTablist';
 const TAB_IDS = ['one', 'two', 'three'] as const;
 type TabId = (typeof TAB_IDS)[number];
 
-function TablistHarness({ onSelect }: { onSelect: (id: TabId) => void }) {
+function TablistHarness({
+  onSelect,
+  idPrefix,
+  panelId,
+}: {
+  onSelect: (id: TabId) => void;
+  idPrefix?: string;
+  panelId?: string;
+}) {
   const [active, setActive] = useState<TabId>('one');
-  const { getTabProps } = useRovingTablist({
+  const { getTabProps, getTabPanelProps } = useRovingTablist({
     ids: TAB_IDS,
     activeId: active,
     onSelect: (id) => {
       setActive(id);
       onSelect(id);
     },
+    idPrefix,
+    panelId,
   });
 
   return (
-    <div role="tablist" aria-label="Sample tabs">
-      {TAB_IDS.map((id) => (
-        <button
-          key={id}
-          type="button"
-          role="tab"
-          aria-selected={active === id}
-          {...getTabProps(id)}
-        >
-          {id}
-        </button>
-      ))}
+    <div>
+      <div role="tablist" aria-label="Sample tabs">
+        {TAB_IDS.map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={active === id}
+            {...getTabProps(id)}
+          >
+            {id}
+          </button>
+        ))}
+      </div>
+      <div {...getTabPanelProps()}>{active} panel</div>
     </div>
   );
 }
@@ -99,5 +112,30 @@ describe('useRovingTablist', () => {
     expect(document.activeElement).toBe(tabs[0]);
     expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1, -1]);
     expect(onSelect).toHaveBeenLastCalledWith('one');
+  });
+
+  it('links every tab id and aria-controls to its tabpanel id and aria-labelledby', async () => {
+    await act(async () => {
+      root.render(<TablistHarness onSelect={vi.fn()} idPrefix="demo" />);
+    });
+
+    const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const panel = container.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.id).toBe('demo-panel');
+    expect(panel?.getAttribute('aria-labelledby')).toBe('demo-tab-one');
+
+    const tabIds = new Set(tabs.map((t) => t.id));
+    expect(tabIds.size).toBe(3);
+    for (const tab of tabs) {
+      expect(tab.getAttribute('aria-controls')).toBe(panel?.id);
+      expect(document.getElementById(tab.getAttribute('aria-controls')!)).toBe(panel);
+    }
+
+    tabs[0].focus();
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(panel?.getAttribute('aria-labelledby')).toBe('demo-tab-two');
   });
 });

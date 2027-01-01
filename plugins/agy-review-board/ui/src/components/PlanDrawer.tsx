@@ -166,7 +166,7 @@ export function PlanDrawer({
     [availableArtifacts],
   );
 
-  const { getTabProps } = useRovingTablist({
+  const { getTabProps, getTabPanelProps } = useRovingTablist({
     ids: availableArtifactIds,
     activeId: activeArtifact,
     onSelect: onSelectArtifact,
@@ -267,7 +267,7 @@ export function PlanDrawer({
           </div>
         ) : null}
 
-        <div className={styles.body}>
+        <div className={styles.body} {...(availableArtifacts.length > 0 ? getTabPanelProps() : {})}>
           {loading ? (
             <div className={styles.statusMessage} role="status">
               Loading {activeArtifact}…
