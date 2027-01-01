@@ -309,6 +309,9 @@
   background: transparent;
   color: var(--ui-fg-muted);
   flex-shrink: 0;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 
 .expandBtn:hover {
@@ -773,6 +776,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .expandBtn,
   .triageSelect,
   .triageChip {
     transition: none;
