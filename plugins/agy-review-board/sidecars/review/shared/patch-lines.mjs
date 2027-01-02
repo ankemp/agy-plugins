@@ -80,3 +80,66 @@ export function parsePatchLines(patch) {
 
   return { additions, deletions };
 }
+
+/**
+ * Extracts a quoted snippet and up to 2 contiguous lines of before/after context
+ * from a 1-based line map.
+ *
+ * @param {Map<number, string>} lineMap
+ * @param {number} startLine
+ * @param {number} endLine
+ * @param {{ requireCompleteRange?: boolean }} [options]
+ * @returns {{
+ *   quote: string,
+ *   anchor: { before: string[], after: string[] },
+ *   complete: boolean,
+ * }}
+ */
+export function extractQuoteAndAnchorFromLineMap(lineMap, startLine, endLine, options = {}) {
+  const { requireCompleteRange = false } = options ?? {};
+  const lo = Math.min(startLine, endLine);
+  const hi = Math.max(startLine, endLine);
+
+  const quoteLines = [];
+  for (let ln = lo; ln <= hi; ln += 1) {
+    const text = lineMap.get(ln);
+    if (text !== undefined) {
+      quoteLines.push(text);
+    }
+  }
+
+  const complete = quoteLines.length === hi - lo + 1;
+  if (requireCompleteRange && !complete) {
+    return {
+      quote: '',
+      anchor: { before: [], after: [] },
+      complete: false,
+    };
+  }
+
+  const before = [];
+  const prev1 = lineMap.get(lo - 1);
+  if (prev1 !== undefined) {
+    const prev2 = lineMap.get(lo - 2);
+    if (prev2 !== undefined) {
+      before.push(prev2);
+    }
+    before.push(prev1);
+  }
+
+  const after = [];
+  const next1 = lineMap.get(hi + 1);
+  if (next1 !== undefined) {
+    after.push(next1);
+    const next2 = lineMap.get(hi + 2);
+    if (next2 !== undefined) {
+      after.push(next2);
+    }
+  }
+
+  return {
+    quote: quoteLines.join('\n'),
+    anchor: { before, after },
+    complete,
+  };
+}

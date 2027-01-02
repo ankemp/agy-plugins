@@ -1,5 +1,6 @@
 import { isTopLevelComment } from '../../../sidecars/review/shared/comment-rules';
 import {
+  extractQuoteAndAnchorFromLineMap,
   parsePatchLines,
   type ParsedPatchLines,
 } from '../../../sidecars/review/shared/patch-lines';
@@ -94,48 +95,6 @@ function getRawFileParseCacheEntry(contents: string): RawFileParseCacheEntry {
   }));
 }
 
-function extractQuoteAndAnchorFromLineMap(
-  sideMap: Map<number, string>,
-  startLine: number,
-  endLine: number,
-): { quote: string; anchor: CommentAnchor } {
-  const lo = Math.min(startLine, endLine);
-  const hi = Math.max(startLine, endLine);
-
-  const quoteLines: string[] = [];
-  for (let ln = lo; ln <= hi; ln += 1) {
-    const text = sideMap.get(ln);
-    if (text !== undefined) {
-      quoteLines.push(text);
-    }
-  }
-
-  const before: string[] = [];
-  const prev1 = sideMap.get(lo - 1);
-  if (prev1 !== undefined) {
-    const prev2 = sideMap.get(lo - 2);
-    if (prev2 !== undefined) {
-      before.push(prev2);
-    }
-    before.push(prev1);
-  }
-
-  const after: string[] = [];
-  const next1 = sideMap.get(hi + 1);
-  if (next1 !== undefined) {
-    after.push(next1);
-    const next2 = sideMap.get(hi + 2);
-    if (next2 !== undefined) {
-      after.push(next2);
-    }
-  }
-
-  return {
-    quote: quoteLines.join('\n'),
-    anchor: { before, after },
-  };
-}
-
 export function extractQuoteAndAnchor(
   patch: string,
   side: CommentSide,
@@ -147,7 +106,8 @@ export function extractQuoteAndAnchor(
   }
   const { parsed } = getPatchParseCacheEntry(patch);
   const sideMap = side === 'additions' ? parsed.additions : parsed.deletions;
-  return extractQuoteAndAnchorFromLineMap(sideMap, startLine, endLine);
+  const { quote, anchor } = extractQuoteAndAnchorFromLineMap(sideMap, startLine, endLine);
+  return { quote, anchor };
 }
 
 export function extractRawQuoteAndAnchor(
@@ -159,7 +119,8 @@ export function extractRawQuoteAndAnchor(
     return { quote: '', anchor: { before: [], after: [] } };
   }
   const { lineMap } = getRawFileParseCacheEntry(contents);
-  return extractQuoteAndAnchorFromLineMap(lineMap, startLine, endLine);
+  const { quote, anchor } = extractQuoteAndAnchorFromLineMap(lineMap, startLine, endLine);
+  return { quote, anchor };
 }
 
 function matchesAt(sideMap: Map<number, string>, startLine: number, quoteLines: string[]): boolean {

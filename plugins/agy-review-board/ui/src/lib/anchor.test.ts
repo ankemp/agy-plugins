@@ -131,6 +131,39 @@ describe('extractQuoteAndAnchor', () => {
       },
     });
   });
+
+  it('normalizes reversed startLine/endLine bounds and stops context at missing lo-1 or hi+1 lines', () => {
+    const reversed = extractQuoteAndAnchor(SAMPLE_PATCH, 'additions', 5, 4);
+    expect(reversed).toEqual({
+      quote: 'const b = 2;\nconst updated = 30;',
+      anchor: {
+        before: ['const inserted1 = 10;', 'const inserted2 = 20;'],
+        after: ['const c = 4;', 'const d = 5;'],
+      },
+    });
+
+    const gappedHunks = [
+      '@@ -1,2 +1,2 @@',
+      ' line 1',
+      '+line 2',
+      '@@ -4,2 +4,2 @@',
+      ' line 4',
+      '+line 5',
+      '@@ -7,2 +7,2 @@',
+      ' line 7',
+      '+line 8',
+    ].join('\n');
+
+    // Line 3 (lo - 1) and line 6 (hi + 1) are missing even though line 2 (lo - 2) and line 7 (hi + 2) exist.
+    const gapped = extractQuoteAndAnchor(gappedHunks, 'additions', 5, 4);
+    expect(gapped).toEqual({
+      quote: 'line 4\nline 5',
+      anchor: {
+        before: [],
+        after: [],
+      },
+    });
+  });
 });
 
 describe('reanchorComments', () => {
