@@ -397,11 +397,11 @@ function CommentJumpController({
   useEffect(
     () => () => {
       activeSeqRef.current = null;
-      if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
       }
       rafIdRef.current = null;
-      if (finishRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      if (finishRafIdRef.current !== null) {
         cancelAnimationFrame(finishRafIdRef.current);
       }
       finishRafIdRef.current = null;
@@ -412,13 +412,13 @@ function CommentJumpController({
 
   useEffect(() => {
     const cancelPendingRaf = () => {
-      if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
       }
       rafIdRef.current = null;
     };
     const cancelPendingFinish = () => {
-      if (finishRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      if (finishRafIdRef.current !== null) {
         cancelAnimationFrame(finishRafIdRef.current);
       }
       finishRafIdRef.current = null;
@@ -591,12 +591,8 @@ function CommentJumpController({
                   focusCommentElement(liveCommentEl);
                 }
               };
-              if (typeof requestAnimationFrame === 'function') {
-                cancelPendingFinish();
-                finishRafIdRef.current = requestAnimationFrame(finishCenter);
-              } else {
-                finishCenter();
-              }
+              cancelPendingFinish();
+              finishRafIdRef.current = requestAnimationFrame(finishCenter);
             },
           );
           if (!handled) {
@@ -614,7 +610,7 @@ function CommentJumpController({
         return;
       }
 
-      if (attempts < MAX_JUMP_RAF_ATTEMPTS && typeof requestAnimationFrame === 'function') {
+      if (attempts < MAX_JUMP_RAF_ATTEMPTS) {
         rafIdRef.current = requestAnimationFrame(tryScroll);
         return;
       }
@@ -627,11 +623,7 @@ function CommentJumpController({
       rafIdRef.current = null;
     };
 
-    if (typeof requestAnimationFrame === 'function') {
-      rafIdRef.current = requestAnimationFrame(tryScroll);
-    } else {
-      tryScroll();
-    }
+    rafIdRef.current = requestAnimationFrame(tryScroll);
 
     return cancelPendingRaf;
   }, [
@@ -1517,7 +1509,7 @@ export function DiffWorkspace({
   const pendingPatchBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const pendingImageBatchRef = useRef<Map<string, DiffFileSummary>>(new Map());
   const pendingContextBatchRef = useRef<Set<string>>(new Set());
-  const flushTimerRef = useRef<{ kind: 'raf' | 'timeout'; id: number } | null>(null);
+  const flushTimerRef = useRef<number | null>(null);
 
   const getObserveChannel = useCallback((kind: 'patch' | 'image') => {
     if (kind === 'image') {
@@ -1559,11 +1551,7 @@ export function DiffWorkspace({
   if (prevScopeKeyRef.current !== scopeKey) {
     prevScopeKeyRef.current = scopeKey;
     if (flushTimerRef.current !== null) {
-      if (flushTimerRef.current.kind === 'raf' && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(flushTimerRef.current.id);
-      } else {
-        window.clearTimeout(flushTimerRef.current.id);
-      }
+      cancelAnimationFrame(flushTimerRef.current);
       flushTimerRef.current = null;
     }
     for (const kind of ['patch', 'image'] as const) {
@@ -1662,13 +1650,7 @@ export function DiffWorkspace({
 
   const scheduleFlush = useCallback(() => {
     if (flushTimerRef.current !== null) return;
-    if (typeof requestAnimationFrame === 'function') {
-      const id = requestAnimationFrame(flushPendingBatch);
-      flushTimerRef.current = { kind: 'raf', id };
-    } else {
-      const id = window.setTimeout(flushPendingBatch, 16);
-      flushTimerRef.current = { kind: 'timeout', id };
-    }
+    flushTimerRef.current = requestAnimationFrame(flushPendingBatch);
   }, [flushPendingBatch]);
 
   useEffect(() => {
@@ -1755,11 +1737,7 @@ export function DiffWorkspace({
       observer.disconnect();
       observerRef.current = null;
       if (flushTimerRef.current !== null) {
-        if (flushTimerRef.current.kind === 'raf' && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(flushTimerRef.current.id);
-        } else {
-          window.clearTimeout(flushTimerRef.current.id);
-        }
+        cancelAnimationFrame(flushTimerRef.current);
         flushTimerRef.current = null;
       }
       for (const kind of ['patch', 'image'] as const) {
