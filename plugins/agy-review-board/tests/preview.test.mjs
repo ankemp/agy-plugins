@@ -73,13 +73,47 @@ test('startPreview seeds git repo and review state, serves launcher and SPA, and
       'expected at least 1 repo from /api/context',
     );
 
-    const summaryRes = await fetch(`${baseUrl}/api/launcher/summary`, {
+    const summaryCtrl = new AbortController();
+    const summaryRes = await fetch(`${baseUrl}/api/launcher/stream`, {
       method: 'POST',
       headers: authHeaders,
       body: JSON.stringify({}),
+      signal: summaryCtrl.signal,
     });
     assert.equal(summaryRes.status, 200);
-    const summary = await summaryRes.json();
+    assert.match(summaryRes.headers.get('content-type') || '', /text\/event-stream/i);
+    const reader = summaryRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = '';
+    let summaryEvent = null;
+    try {
+      while (!summaryEvent) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        let sepIdx = sseBuffer.indexOf('\n\n');
+        while (sepIdx !== -1) {
+          const block = sseBuffer.slice(0, sepIdx);
+          sseBuffer = sseBuffer.slice(sepIdx + 2);
+          sepIdx = sseBuffer.indexOf('\n\n');
+          if (!block.trim() || block.trim().startsWith(':')) continue;
+          let event = 'message';
+          const dataLines = [];
+          for (const line of block.split(/\r?\n/)) {
+            if (line.startsWith(':')) continue;
+            if (line.startsWith('event:')) event = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+          }
+          summaryEvent = { event, data: JSON.parse(dataLines.join('\n')) };
+          break;
+        }
+      }
+    } finally {
+      summaryCtrl.abort();
+      await reader.cancel().catch(() => {});
+    }
+    assert.equal(summaryEvent?.event, 'summary', 'expected initial SSE summary event');
+    const summary = summaryEvent.data;
     assert.ok(
       Array.isArray(summary.repos) && summary.repos.length >= 1,
       'expected at least 1 repo',

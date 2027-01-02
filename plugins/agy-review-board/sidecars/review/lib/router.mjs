@@ -2025,16 +2025,7 @@ export function createReviewRouter({
     return { ok: true, conversationId, repos };
   });
 
-  // 2. POST /api/launcher/summary (bypasses gitLayerCache to preserve direct freshness)
-  registerPost('/api/launcher/summary', async (data, reqCtx) => {
-    const { payload } = await buildLauncherSummary(data, {
-      signal: reqCtx.signal,
-      useGitCache: false,
-    });
-    return payload;
-  });
-
-  // 3. POST /api/launcher/open-url
+  // 2. POST /api/launcher/open-url
   registerPost('/api/launcher/open-url', async (data) => {
     const conversationId = normalizeOptionalConversationId(env, data.conversationId);
     let repoParam = null;
@@ -2185,60 +2176,6 @@ export function createReviewRouter({
 
     return { validatedItems, diffs };
   }
-
-  // 5. POST /api/review/file-diff
-  registerPost('/api/review/file-diff', async (data, reqCtx) => {
-    const conversationId = normalizeOptionalConversationId(env, data.conversationId);
-    const realRepoRoot = assertRegisteredRepo(data.repoRoot, conversationId);
-    if (hasTurnId(data)) {
-      rejectTurnWorktreePath(data);
-    }
-    const validated = await resolveValidatedFileDiffItem(realRepoRoot, conversationId, data);
-
-    if (hasTurnId(data)) {
-      const turnCtx = await resolveTurnContext(realRepoRoot, data, { modeField: 'turnMode' });
-      const patchRes = await git.getSnapshotFilePatch(
-        realRepoRoot,
-        dataDir,
-        turnCtx.beforeState,
-        turnCtx.afterState,
-        validated.filePath,
-        { signal: reqCtx.signal },
-      );
-      return {
-        path: patchRes.path,
-        worktreePath: null,
-        patch: patchRes.patch,
-        isBinary: patchRes.isBinary,
-        truncated: patchRes.truncated,
-        ...(patchRes.notice ? { notice: patchRes.notice } : {}),
-      };
-    }
-
-    const { baseSha, headRef, includeUncommitted } = parseDiffOptions(data);
-
-    const patchRes = await git.getFilePatch(
-      validated.targetRoot,
-      baseSha,
-      headRef,
-      validated.filePath,
-      {
-        includeUncommitted,
-        signal: reqCtx.signal,
-        ...(validated.oldPath !== undefined ? { oldPath: validated.oldPath } : {}),
-        ...(validated.status !== undefined ? { status: validated.status } : {}),
-        ...(validated.cacheKey !== undefined ? { cacheKey: validated.cacheKey } : {}),
-      },
-    );
-
-    return {
-      path: patchRes.path,
-      worktreePath: validated.verifiedWorktreePath,
-      patch: patchRes.patch,
-      isBinary: patchRes.isBinary,
-      truncated: patchRes.truncated,
-    };
-  });
 
   // 5a. POST /api/review/file-blob (raw binary image response)
   registerRawPost('/api/review/file-blob', async (data, reqCtx) => {
@@ -3365,5 +3302,12 @@ export function createReviewRouter({
     inFlight.clear();
   }
 
-  return { staticRoutes, resolveStaticRoute, postRoutes, streamRoutes, close };
+  return {
+    staticRoutes,
+    resolveStaticRoute,
+    postRoutes,
+    streamRoutes,
+    buildLauncherSummary,
+    close,
+  };
 }
