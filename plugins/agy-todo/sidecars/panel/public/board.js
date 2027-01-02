@@ -12,7 +12,7 @@
       root.window.AGYTodoBoard = api;
     }
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, (root) => {
+})(globalThis, (root) => {
   const EDGE_SCROLL_ZONE_PX = 40;
   const EDGE_SCROLL_STEP_PX = 14;
   let modalIdSeq = 0;

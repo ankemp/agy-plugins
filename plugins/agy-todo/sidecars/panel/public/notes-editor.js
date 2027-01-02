@@ -12,7 +12,7 @@
       root.window.AGYNotesEditor = api;
     }
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, (root) => {
+})(globalThis, (root) => {
   let cachedCommonJsCm = null;
 
   const INLINE_CONTAINER_TYPES = {
@@ -47,11 +47,7 @@
     if (root?.window?.AGYCodeMirror && typeof root.window.AGYCodeMirror.syntaxTree === 'function') {
       return root.window.AGYCodeMirror;
     }
-    if (
-      typeof globalThis !== 'undefined' &&
-      globalThis.AGYCodeMirror &&
-      typeof globalThis.AGYCodeMirror.syntaxTree === 'function'
-    ) {
+    if (globalThis.AGYCodeMirror && typeof globalThis.AGYCodeMirror.syntaxTree === 'function') {
       return globalThis.AGYCodeMirror;
     }
     if (cachedCommonJsCm) {
