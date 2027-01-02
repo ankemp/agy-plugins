@@ -2853,6 +2853,97 @@ describe('git.mjs', () => {
       fs.rmSync(path.join(snapRepo, 'mix-bin.png'), { force: true });
       assert.ok(gitBefore.length > 0);
     });
+
+    it('getSnapshotDiffSummary and getSnapshotFilePatchesBatch preserve output and temp cleanup on abort', async () => {
+      const tmpBefore = listSnapTmpDirs();
+
+      fs.writeFileSync(path.join(snapRepo, 'stage-mod.txt'), 'a\nb\n', 'utf8');
+      fs.writeFileSync(path.join(snapRepo, 'stage-del.txt'), 'gone1\ngone2\n', 'utf8');
+      gitSync(snapRepo, ['add', 'stage-mod.txt', 'stage-del.txt']);
+      gitSync(snapRepo, ['commit', '-m', 'stage helper base']);
+      const beforeState = (await captureRepoState(snapRepo, snapDataDir)).state;
+
+      fs.writeFileSync(path.join(snapRepo, 'stage-mod.txt'), 'a\nb-edited\nc\n', 'utf8');
+      fs.rmSync(path.join(snapRepo, 'stage-del.txt'));
+      fs.writeFileSync(path.join(snapRepo, 'stage-add.txt'), 'new1\nnew2\n', 'utf8');
+      const afterState = (await captureRepoState(snapRepo, snapDataDir)).state;
+
+      try {
+        const abortedCtrl = new AbortController();
+        abortedCtrl.abort();
+
+        await assert.rejects(
+          () =>
+            getSnapshotDiffSummary(snapRepo, snapDataDir, beforeState, afterState, {
+              signal: abortedCtrl.signal,
+            }),
+          (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+        );
+        assert.deepEqual(listSnapTmpDirs(), tmpBefore);
+
+        await assert.rejects(
+          () =>
+            getSnapshotFilePatchesBatch(
+              snapRepo,
+              snapDataDir,
+              beforeState,
+              afterState,
+              [
+                { key: 'mod', filePath: 'stage-mod.txt' },
+                { key: 'del', filePath: 'stage-del.txt' },
+                { key: 'add', filePath: 'stage-add.txt' },
+              ],
+              { signal: abortedCtrl.signal },
+            ),
+          (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+        );
+        assert.deepEqual(listSnapTmpDirs(), tmpBefore);
+
+        const summary = await getSnapshotDiffSummary(
+          snapRepo,
+          snapDataDir,
+          beforeState,
+          afterState,
+        );
+        const modEntry = summary.files.find((f) => f.path === 'stage-mod.txt');
+        const delEntry = summary.files.find((f) => f.path === 'stage-del.txt');
+        const addEntry = summary.files.find((f) => f.path === 'stage-add.txt');
+        assert.deepEqual(
+          { additions: modEntry?.additions, deletions: modEntry?.deletions },
+          { additions: 2, deletions: 1 },
+        );
+        assert.deepEqual(
+          { additions: delEntry?.additions, deletions: delEntry?.deletions },
+          { additions: 0, deletions: 2 },
+        );
+        assert.deepEqual(
+          { additions: addEntry?.additions, deletions: addEntry?.deletions },
+          { additions: 2, deletions: 0 },
+        );
+        assert.deepEqual(listSnapTmpDirs(), tmpBefore);
+
+        const patches = await getSnapshotFilePatchesBatch(
+          snapRepo,
+          snapDataDir,
+          beforeState,
+          afterState,
+          [
+            { key: 'mod', filePath: 'stage-mod.txt' },
+            { key: 'del', filePath: 'stage-del.txt' },
+            { key: 'add', filePath: 'stage-add.txt' },
+          ],
+        );
+        assert.ok(patches.mod.patch.includes('+b-edited'));
+        assert.ok(patches.del.patch.includes('+++ /dev/null'));
+        assert.ok(patches.del.patch.includes('-gone1'));
+        assert.ok(patches.add.patch.includes('--- /dev/null'));
+        assert.ok(patches.add.patch.includes('+new1'));
+        assert.deepEqual(listSnapTmpDirs(), tmpBefore);
+      } finally {
+        gitSync(snapRepo, ['checkout', '--', 'stage-mod.txt', 'stage-del.txt']);
+        fs.rmSync(path.join(snapRepo, 'stage-add.txt'), { force: true });
+      }
+    });
   });
 
   describe('color.ui / color.diff suppression', () => {
