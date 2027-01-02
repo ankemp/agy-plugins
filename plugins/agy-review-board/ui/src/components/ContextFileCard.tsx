@@ -6,9 +6,9 @@ import {
   type SelectedLineRange,
 } from '@pierre/diffs/react';
 import type {
+  AddCommentInput,
   AnchoredComment,
   CommentAnchor,
-  CommentSide,
   ContextFileLoadState,
   ContextFileSummary,
   DiffTheme,
@@ -34,16 +34,6 @@ import styles from './ContextFileCard.module.css';
 
 export type { ContextFileLoadState } from '../api/types';
 
-export interface ContextAddCommentInput {
-  filePath: string;
-  side: CommentSide;
-  lineNumber: number;
-  endLineNumber?: number;
-  quote: string;
-  anchor: CommentAnchor;
-  body: string;
-}
-
 export interface ContextFileCardProps {
   domId: string;
   summary: ContextFileSummary;
@@ -63,7 +53,7 @@ export interface ContextFileCardProps {
   highlightedCommentId?: string | null;
   forceExpandSeq?: number;
   forceExpandOrphansSeq?: number;
-  onAddComment: (input: ContextAddCommentInput) => Promise<void> | void;
+  onAddComment: (input: AddCommentInput) => Promise<void> | void;
   onUpdateComment: (
     id: string,
     patch: { body?: string; resolved?: boolean },

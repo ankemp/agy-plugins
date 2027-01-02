@@ -11,6 +11,7 @@ import {
 import {
   getFilePatchKey,
   getFileSelectionKey,
+  type AddCommentInput,
   type CommentAnchor,
   type CommentSeverity,
   type CommentSide,
@@ -101,16 +102,6 @@ export interface ActiveTurnInfo {
   fileCount?: number;
   totalAdditions?: number;
   totalDeletions?: number;
-}
-
-export interface AddCommentInput {
-  filePath: string;
-  side: CommentSide;
-  lineNumber: number;
-  endLineNumber?: number;
-  quote: string;
-  anchor: CommentAnchor;
-  body: string;
 }
 
 export interface DiffWorkspaceProps {
