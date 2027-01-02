@@ -10,8 +10,6 @@ import {
   type ReviewSnapshotDataResponse,
 } from '../api/types';
 import {
-  getSelectedPatchKey,
-  isPatchKeyActiveInSnapshot,
   pruneCacheByKey,
   usePrioritizedFetchQueue,
   type FetchBatchParams,
@@ -724,18 +722,8 @@ function makeWorktree(
   };
 }
 
-describe('snapshot key index helpers', () => {
-  it('handles null snapshots and null selectedFileKey', () => {
-    const file = makeFile({ path: 'src/a.ts' });
-    const snapshot = makeSnapshot([file]);
-
-    expect(isPatchKeyActiveInSnapshot(null, getFilePatchKey('base-sha-1', file))).toBe(false);
-    expect(getSelectedPatchKey(null, getFileSelectionKey(file))).toBeNull();
-    expect(getSelectedPatchKey(snapshot, null)).toBeNull();
-    expect(getSelectedPatchKey(snapshot, '')).toBeNull();
-  });
-
-  it('indexes main repo and worktree files with inherited and explicit worktreePath', () => {
+describe('pruneCacheByKey and snapshot key indexing', () => {
+  it('indexes worktree files with explicit worktreePath overrides and protects them when selected', () => {
     const mainFile = makeFile({ path: 'src/main.ts', contentHash: 'h-main' });
     const inheritedWtFile = makeFile({ path: 'src/wt.ts', contentHash: 'h-wt-1' });
     const explicitWtFile = makeFile({
@@ -754,63 +742,84 @@ describe('snapshot key index helpers', () => {
       worktreePath: '/wt/worker-a',
     });
     const explicitWtPatchKey = getFilePatchKey('base-sha-1', explicitWtFile);
+    const wrongInheritedOverrideKey = getFilePatchKey('base-sha-1', {
+      ...explicitWtFile,
+      worktreePath: '/wt/worker-a',
+    });
+    const wrongMainOverrideKey = getFilePatchKey('base-sha-1', {
+      ...explicitWtFile,
+      worktreePath: undefined,
+    });
+    const wrongMainInheritedKey = getFilePatchKey('base-sha-1', inheritedWtFile);
+    const wrongBaseShaKey = getFilePatchKey('other-sha', mainFile);
 
-    expect(isPatchKeyActiveInSnapshot(snapshot, mainPatchKey)).toBe(true);
-    expect(isPatchKeyActiveInSnapshot(snapshot, inheritedWtPatchKey)).toBe(true);
-    expect(isPatchKeyActiveInSnapshot(snapshot, explicitWtPatchKey)).toBe(true);
-    // Inherited file should not match as a main-repo file or under a different baseSha.
-    expect(
-      isPatchKeyActiveInSnapshot(snapshot, getFilePatchKey('base-sha-1', inheritedWtFile)),
-    ).toBe(false);
-    expect(isPatchKeyActiveInSnapshot(snapshot, getFilePatchKey('other-sha', mainFile))).toBe(
-      false,
+    const onEvict = vi.fn();
+    const pruned = pruneCacheByKey(
+      {
+        [explicitWtPatchKey]: 'explicit',
+        [inheritedWtPatchKey]: 'inherited',
+        [mainPatchKey]: 'main',
+        [wrongInheritedOverrideKey]: 'wrong-inherited-override',
+        [wrongMainOverrideKey]: 'wrong-main-override',
+        [wrongMainInheritedKey]: 'wrong-main-inherited',
+        [wrongBaseShaKey]: 'wrong-base-sha',
+      },
+      snapshot,
+      null,
+      10,
+      onEvict,
     );
 
-    expect(getSelectedPatchKey(snapshot, getFileSelectionKey(mainFile))).toBe(mainPatchKey);
-    expect(
-      getSelectedPatchKey(
-        snapshot,
-        getFileSelectionKey({ path: inheritedWtFile.path, worktreePath: '/wt/worker-a' }),
-      ),
-    ).toBe(inheritedWtPatchKey);
-    expect(getSelectedPatchKey(snapshot, getFileSelectionKey(explicitWtFile))).toBe(
-      explicitWtPatchKey,
+    expect(pruned).toEqual({
+      [explicitWtPatchKey]: 'explicit',
+      [inheritedWtPatchKey]: 'inherited',
+      [mainPatchKey]: 'main',
+    });
+    expect(onEvict).toHaveBeenCalledTimes(4);
+    expect(onEvict).toHaveBeenCalledWith('wrong-inherited-override');
+    expect(onEvict).toHaveBeenCalledWith('wrong-main-override');
+    expect(onEvict).toHaveBeenCalledWith('wrong-main-inherited');
+    expect(onEvict).toHaveBeenCalledWith('wrong-base-sha');
+
+    // Selecting the explicit-override file protects its oldest cache entry under LRU eviction.
+    const onEvictSelected = vi.fn();
+    const trimmed = pruneCacheByKey(
+      pruned,
+      snapshot,
+      getFileSelectionKey(explicitWtFile),
+      2,
+      onEvictSelected,
     );
-    expect(getSelectedPatchKey(snapshot, 'repo:src/missing.ts')).toBeNull();
+    expect(trimmed).toEqual({
+      [explicitWtPatchKey]: 'explicit',
+      [mainPatchKey]: 'main',
+    });
+    expect(onEvictSelected).toHaveBeenCalledTimes(1);
+    expect(onEvictSelected).toHaveBeenCalledWith('inherited');
   });
 
-  it('preserves first-match behavior in getSelectedPatchKey when duplicate selection keys exist', () => {
+  it('keeps both patch keys active and protects the first match when duplicate selection keys exist', () => {
     const first = makeFile({ path: 'src/dup.ts', contentHash: 'first-hash' });
     const second = makeFile({ path: 'src/dup.ts', contentHash: 'second-hash' });
     const snapshot = makeSnapshot([first, second], 'base-sha-1');
 
-    expect(getSelectedPatchKey(snapshot, getFileSelectionKey(first))).toBe(
-      getFilePatchKey('base-sha-1', first),
-    );
-    expect(isPatchKeyActiveInSnapshot(snapshot, getFilePatchKey('base-sha-1', first))).toBe(true);
-    expect(isPatchKeyActiveInSnapshot(snapshot, getFilePatchKey('base-sha-1', second))).toBe(true);
-  });
+    const firstKey = getFilePatchKey('base-sha-1', first);
+    const secondKey = getFilePatchKey('base-sha-1', second);
+    const cache: Record<string, string | undefined> = {
+      [firstKey]: 'first',
+      [secondKey]: 'second',
+    };
 
-  it('recomputes lookups independently for replaced snapshot objects', () => {
-    const f1 = makeFile({ path: 'src/a.ts', contentHash: 'v1' });
-    const f1Updated = makeFile({ path: 'src/a.ts', contentHash: 'v2' });
-    const wtFile = makeFile({ path: 'src/b.ts', contentHash: 'wt-v1' });
+    // Both patch keys remain active when within maxEntries.
+    expect(pruneCacheByKey(cache, snapshot, null, 10)).toBe(cache);
 
-    const snap1 = makeSnapshot([f1], 'base-1', [makeWorktree('/wt/1', [wtFile])]);
-    const snap2 = makeSnapshot([f1Updated], 'base-2');
-
-    const k1 = getFilePatchKey('base-1', f1);
-    const kWt = getFilePatchKey('base-1', { ...wtFile, worktreePath: '/wt/1' });
-    const k2 = getFilePatchKey('base-2', f1Updated);
-
-    expect(isPatchKeyActiveInSnapshot(snap1, k1)).toBe(true);
-    expect(isPatchKeyActiveInSnapshot(snap1, kWt)).toBe(true);
-    expect(getSelectedPatchKey(snap1, getFileSelectionKey(f1))).toBe(k1);
-
-    expect(isPatchKeyActiveInSnapshot(snap2, k1)).toBe(false);
-    expect(isPatchKeyActiveInSnapshot(snap2, kWt)).toBe(false);
-    expect(isPatchKeyActiveInSnapshot(snap2, k2)).toBe(true);
-    expect(getSelectedPatchKey(snap2, getFileSelectionKey(f1Updated))).toBe(k2);
+    // When trimming to maxEntries=1 with the shared selection key selected,
+    // the first matching patch key (oldest entry) is protected while the second is evicted.
+    const onEvict = vi.fn();
+    const trimmed = pruneCacheByKey(cache, snapshot, getFileSelectionKey(first), 1, onEvict);
+    expect(trimmed).toEqual({ [firstKey]: 'first' });
+    expect(onEvict).toHaveBeenCalledTimes(1);
+    expect(onEvict).toHaveBeenCalledWith('second');
   });
 
   it('prunes inactive keys, preserves referential stability when unchanged, and protects selected worktree files', () => {
@@ -864,7 +873,6 @@ describe('snapshot key index helpers', () => {
     const unscopedKey = getFilePatchKey('base-sha-1', file);
 
     expect(keyA).not.toBe(keyB);
-    expect(isPatchKeyActiveInSnapshot(snapshot, unscopedKey)).toBe(true);
 
     const patchKeyScopeRef: { current: typeof scopeA | typeof scopeB | undefined } = {
       current: scopeA,
@@ -927,7 +935,17 @@ describe('snapshot key index helpers', () => {
         harness.getResult().prune(snapshot);
       });
       expect(harness.getResult().cacheByKey[keyB]).toBeUndefined();
-      expect(isPatchKeyActiveInSnapshot(snapshot, unscopedKey)).toBe(true);
+
+      await act(async () => {
+        harness.getResult().request([file]);
+        await Promise.resolve();
+      });
+      expect(harness.getResult().cacheByKey[unscopedKey]).toBe(`patch:${unscopedKey}`);
+
+      act(() => {
+        harness.getResult().prune(snapshot);
+      });
+      expect(harness.getResult().cacheByKey[unscopedKey]).toBe(`patch:${unscopedKey}`);
     } finally {
       harness.unmount();
       harnessContainer.remove();

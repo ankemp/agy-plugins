@@ -98,22 +98,6 @@ function resolveActiveKeyIndex(
   return getScopedSnapshotKeyIndex(snapshot, scope);
 }
 
-export function getSelectedPatchKey(
-  snapshot: ReviewSnapshotDataResponse | null,
-  selectedFileKey: string | null,
-): string | null {
-  if (!snapshot || !selectedFileKey) return null;
-  return getSnapshotKeyIndex(snapshot).selectionToPatchKey.get(selectedFileKey) ?? null;
-}
-
-export function isPatchKeyActiveInSnapshot(
-  snapshot: ReviewSnapshotDataResponse | null,
-  patchKey: string,
-): boolean {
-  if (!snapshot) return false;
-  return getSnapshotKeyIndex(snapshot).activePatchKeys.has(patchKey);
-}
-
 function trimCacheLru<T>(
   entries: Record<string, T | undefined>,
   maxEntries: number,
