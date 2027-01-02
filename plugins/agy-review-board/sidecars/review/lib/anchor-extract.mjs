@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { sha256Prefix } from '@agy/plugin-utils';
+import { mapPool, sha256Prefix } from '@agy/plugin-utils';
 import { parsePatchLines } from '../shared/patch-lines.mjs';
 import { createPathGuard, makePathAccessError } from './env.mjs';
 import { getFilePatchesBatch, readFileBlob } from './git.mjs';
@@ -9,23 +9,6 @@ export const BINARY_PROBE_BYTES = 8192;
 const MAX_CONCURRENT_IO = 8;
 
 export { parsePatchLines };
-
-async function mapWithConcurrency(items, limit, fn) {
-  if (items.length === 0) return [];
-  const results = new Array(items.length);
-  let nextIdx = 0;
-  const workerCount = Math.min(limit, items.length);
-  const workers = Array.from({ length: workerCount }, async () => {
-    while (true) {
-      const idx = nextIdx;
-      nextIdx += 1;
-      if (idx >= items.length) return;
-      results[idx] = await fn(items[idx], idx);
-    }
-  });
-  await Promise.all(workers);
-  return results;
-}
 
 export function hasBinaryBytes(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) return false;
@@ -433,19 +416,15 @@ export async function extractAnchorsForFindings({
   }
   if (outsideBlobTargets.size > 0) {
     initialTasks.push(
-      mapWithConcurrency(
-        Array.from(outsideBlobTargets.values()),
-        MAX_CONCURRENT_IO,
-        async (target) => {
-          const res = await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
-            side: 'new',
-            status: undefined,
-            includeUncommitted: true,
-            maxBytes: MAX_CONTEXT_FILE_BYTES,
-          });
-          blobCache.set(target.key, prepareBlobEntry(res));
-        },
-      ),
+      mapPool(Array.from(outsideBlobTargets.values()), MAX_CONCURRENT_IO, async (target) => {
+        const res = await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
+          side: 'new',
+          status: undefined,
+          includeUncommitted: true,
+          maxBytes: MAX_CONTEXT_FILE_BYTES,
+        });
+        blobCache.set(target.key, prepareBlobEntry(res));
+      }),
     );
   }
   if (initialTasks.length > 0) {
@@ -498,26 +477,22 @@ export async function extractAnchorsForFindings({
 
   // Pass 4: Read distinct missing fallback blobs with bounded concurrency.
   if (fallbackBlobTargets.size > 0) {
-    await mapWithConcurrency(
-      Array.from(fallbackBlobTargets.values()),
-      MAX_CONCURRENT_IO,
-      async (target) => {
-        const res = target.isDeletionFallback
-          ? await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
-              side: 'old',
-              oldPath: target.diffEntry?.oldPath ?? null,
-              status: target.diffEntry?.status,
-              maxBytes: MAX_CONTEXT_FILE_BYTES,
-            })
-          : await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
-              side: 'new',
-              status: target.diffEntry?.status,
-              includeUncommitted: true,
-              maxBytes: MAX_CONTEXT_FILE_BYTES,
-            });
-        blobCache.set(target.key, prepareBlobEntry(res));
-      },
-    );
+    await mapPool(Array.from(fallbackBlobTargets.values()), MAX_CONCURRENT_IO, async (target) => {
+      const res = target.isDeletionFallback
+        ? await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
+            side: 'old',
+            oldPath: target.diffEntry?.oldPath ?? null,
+            status: target.diffEntry?.status,
+            maxBytes: MAX_CONTEXT_FILE_BYTES,
+          })
+        : await readFileBlob(repoRoot, baseSha, 'HEAD', target.filePath, {
+            side: 'new',
+            status: target.diffEntry?.status,
+            includeUncommitted: true,
+            maxBytes: MAX_CONTEXT_FILE_BYTES,
+          });
+      blobCache.set(target.key, prepareBlobEntry(res));
+    });
   }
 
   // Pass 5: Apply blob extractions and build final results in original finding order.

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   isWithinRoot,
+  mapPool,
   sha256Prefix,
   tryRealpath,
   withFileLock,
@@ -46,23 +47,6 @@ const GIT_READONLY_ENV = {
   ...process.env,
   GIT_OPTIONAL_LOCKS: '0',
 };
-
-async function mapWithConcurrency(items, limit, fn) {
-  if (items.length === 0) return [];
-  const results = new Array(items.length);
-  let nextIdx = 0;
-  const workerCount = Math.min(limit, items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
-        const idx = nextIdx;
-        nextIdx += 1;
-        results[idx] = await fn(items[idx], idx);
-      }
-    }),
-  );
-  return results;
-}
 
 function runGit(cwd, args, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS, signal } = {}) {
   if (signal?.aborted) {
@@ -478,7 +462,7 @@ export async function captureRepoState(repoRoot, dataDir = null, opts = {}) {
   const candidatePaths = [...new Set([...dirtyPaths, ...untrackedPaths])];
   const overlays = {};
 
-  await mapWithConcurrency(candidatePaths, CAPTURE_IO_CONCURRENCY, async (relPath) => {
+  await mapPool(candidatePaths, CAPTURE_IO_CONCURRENCY, async (relPath) => {
     if (signal?.aborted) {
       throw makeAbortError(signal);
     }

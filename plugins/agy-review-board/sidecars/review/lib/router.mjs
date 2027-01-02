@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { isWithinRoot, writeJsonAtomic } from '@agy/plugin-utils';
+import { isWithinRoot, mapWithConcurrency, writeJsonAtomic } from '@agy/plugin-utils';
 import { MIME_TYPES, getMimeType, initSseStream } from '@agy/sidecar-server';
 
 import {
@@ -473,23 +473,6 @@ const MAX_CONVERSATION_CONTEXTS = 20;
 const MAX_WORKTREE_CACHE_ENTRIES = 32;
 const MAX_WORKTREE_CHANGES_CACHE_ENTRIES = 64;
 const MAX_PROVENANCE_CACHE_ENTRIES = 64;
-
-async function mapWithConcurrency(items, limit, fn) {
-  if (items.length === 0) return [];
-  const results = new Array(items.length);
-  let nextIdx = 0;
-  const workerCount = Math.min(limit, items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
-        const idx = nextIdx;
-        nextIdx += 1;
-        results[idx] = await fn(items[idx], idx);
-      }
-    }),
-  );
-  return results;
-}
 
 function coalesceInFlight(map, key, fn, callerSignal) {
   if (callerSignal?.aborted) {
