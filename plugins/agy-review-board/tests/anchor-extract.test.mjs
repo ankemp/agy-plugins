@@ -12,6 +12,7 @@ import {
   extractQuoteFromUnifiedPatch,
 } from '../sidecars/review/lib/anchor-extract.mjs';
 import { createPathGuard } from '../sidecars/review/lib/env.mjs';
+import { extractQuoteAndAnchorFromLineMap } from '../sidecars/review/shared/patch-lines.mjs';
 
 function initGitRepo(repoDir) {
   execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
@@ -479,6 +480,40 @@ describe('anchor-extract.mjs', () => {
     assert.equal(gapped.found, false);
     assert.equal(gapped.quote, '');
     assert.deepEqual(gapped.anchor, { before: [], after: [] });
+  });
+
+  it('extractQuoteAndAnchorFromLineMap handles reversed bounds, contiguity breaks, and requireCompleteRange', () => {
+    const lineMap = new Map([
+      [1, 'line 1'],
+      // line 2 intentionally missing to test lo - 1 contiguity break when lo = 3
+      [3, 'line 3'],
+      [4, 'line 4'],
+      // line 5 intentionally missing to test hi + 1 contiguity break when hi = 4
+      [6, 'line 6'],
+    ]);
+
+    const reversed = extractQuoteAndAnchorFromLineMap(lineMap, 4, 3);
+    assert.deepEqual(reversed, {
+      quote: 'line 3\nline 4',
+      anchor: { before: [], after: [] },
+      complete: true,
+    });
+
+    const partialAllowed = extractQuoteAndAnchorFromLineMap(lineMap, 6, 3);
+    assert.deepEqual(partialAllowed, {
+      quote: 'line 3\nline 4\nline 6',
+      anchor: { before: [], after: [] },
+      complete: false,
+    });
+
+    const partialRejected = extractQuoteAndAnchorFromLineMap(lineMap, 6, 3, {
+      requireCompleteRange: true,
+    });
+    assert.deepEqual(partialRejected, {
+      quote: '',
+      anchor: { before: [], after: [] },
+      complete: false,
+    });
   });
 
   it('batches multi-file findings across diff hunk hits, base-blob fallbacks, renames, outside-diff files, and repeated files with exact order and warnings', async () => {

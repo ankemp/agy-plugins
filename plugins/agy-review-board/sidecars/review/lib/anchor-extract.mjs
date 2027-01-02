@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { sha256Prefix } from '@agy/plugin-utils';
-import { parsePatchLines } from '../shared/patch-lines.mjs';
+import { extractQuoteAndAnchorFromLineMap, parsePatchLines } from '../shared/patch-lines.mjs';
 import { createPathGuard, makePathAccessError } from './env.mjs';
 import { getFilePatchesBatch, readFileBlob } from './git.mjs';
 
@@ -166,51 +166,16 @@ function extractQuoteFromParsedPatch(parsed, side, startLine, endLine) {
   const rawEnd = Number.isInteger(endLine) && endLine > 0 ? endLine : startLine;
   const lo = Math.min(startLine, rawEnd);
   const hi = Math.max(startLine, rawEnd);
-
-  const quoteLines = [];
-  for (let ln = lo; ln <= hi; ln += 1) {
-    const text = sideMap.get(ln);
-    if (text !== undefined) {
-      quoteLines.push(text);
-    }
-  }
-
-  if (quoteLines.length !== hi - lo + 1) {
-    return {
-      lineNumber: lo,
-      ...(hi > lo ? { endLineNumber: hi } : {}),
-      quote: '',
-      anchor: { before: [], after: [] },
-      found: false,
-    };
-  }
-
-  const before = [];
-  const prev1 = sideMap.get(lo - 1);
-  if (prev1 !== undefined) {
-    const prev2 = sideMap.get(lo - 2);
-    if (prev2 !== undefined) {
-      before.push(prev2);
-    }
-    before.push(prev1);
-  }
-
-  const after = [];
-  const next1 = sideMap.get(hi + 1);
-  if (next1 !== undefined) {
-    after.push(next1);
-    const next2 = sideMap.get(hi + 2);
-    if (next2 !== undefined) {
-      after.push(next2);
-    }
-  }
+  const { quote, anchor, complete } = extractQuoteAndAnchorFromLineMap(sideMap, lo, hi, {
+    requireCompleteRange: true,
+  });
 
   return {
     lineNumber: lo,
     ...(hi > lo ? { endLineNumber: hi } : {}),
-    quote: quoteLines.join('\n'),
-    anchor: { before, after },
-    found: true,
+    quote,
+    anchor,
+    found: complete,
   };
 }
 
