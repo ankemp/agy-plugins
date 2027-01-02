@@ -427,6 +427,8 @@ export interface AddCommentRequest {
   body: string;
 }
 
+export type AddCommentInput = Omit<AddCommentRequest, 'repoRoot' | 'branch'>;
+
 export interface AddCommentResponse {
   comment: ReviewComment;
 }

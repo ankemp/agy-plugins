@@ -1,5 +1,11 @@
 import { useCallback, useMemo, useRef, type ReactElement, type ReactNode } from 'react';
-import type { CommentAnchor, CommentSide, ReviewComment, TriageAction } from '../api/types';
+import type {
+  AddCommentInput,
+  CommentAnchor,
+  CommentSide,
+  ReviewComment,
+  TriageAction,
+} from '../api/types';
 import {
   formatLineSpan,
   isActiveUnresolvedComment,
@@ -71,16 +77,6 @@ export function useRepliesByParentId(
   }, [fileReplies, fallbackRepliesByParentId]);
 }
 
-export interface AddFileCommentInput {
-  filePath: string;
-  side: CommentSide;
-  lineNumber: number;
-  endLineNumber?: number;
-  quote: string;
-  anchor: CommentAnchor;
-  body: string;
-}
-
 export interface InlineDraftComment {
   side?: CommentSide;
   startLine: number;
@@ -103,7 +99,7 @@ export interface UseFileAnnotationRendererOptions {
   keyPrefix?: string;
   showSideInComposerLabel?: boolean;
   onClearDraft: () => void;
-  onAddComment: (input: AddFileCommentInput) => Promise<void> | void;
+  onAddComment: (input: AddCommentInput) => Promise<void> | void;
   onUpdateComment: (
     id: string,
     patch: { body?: string; resolved?: boolean },
@@ -300,7 +296,7 @@ export interface FileCommentsStripProps {
   highlightedCommentId: string | null;
   showComposer: boolean;
   onCloseComposer: () => void;
-  onAddComment: (input: AddFileCommentInput) => Promise<void> | void;
+  onAddComment: (input: AddCommentInput) => Promise<void> | void;
   onUpdateComment: (
     id: string,
     patch: { body?: string; resolved?: boolean },

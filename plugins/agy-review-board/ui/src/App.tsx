@@ -36,6 +36,7 @@ import {
 } from './api/client';
 import {
   getFileSelectionKey,
+  type AddCommentInput,
   type CommentSeverity,
   type CommentTriageStatus,
   type ContextFileSummary,
@@ -69,11 +70,7 @@ import {
   createSseReconnectLoop,
   type SseReconnectLoop,
 } from '../../sidecars/review/shared/sse-client';
-import {
-  DiffWorkspace,
-  type ActiveTurnInfo,
-  type AddCommentInput,
-} from './components/DiffWorkspace';
+import { DiffWorkspace, type ActiveTurnInfo } from './components/DiffWorkspace';
 import { ScopeSidebar, type TurnCachedStats } from './components/ScopeSidebar';
 import { SettingsPopover } from './components/SettingsPopover';
 import { TopBar } from './components/TopBar';
