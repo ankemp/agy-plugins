@@ -8,7 +8,7 @@
   } else {
     root.AGYTodoHelpers = factory(root);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, (root) => {
+})(globalThis, (root) => {
   'use strict';
 
   const boardSchema = root && root.AGYTodoBoardSchema;
@@ -491,13 +491,10 @@
     const chunks = [];
     for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
       const slice = bytes.subarray(i, i + CHUNK_SIZE);
-      chunks.push(String.fromCharCode.apply(null, slice));
+      chunks.push(String.fromCharCode(...slice));
     }
     const binary = chunks.join('');
-    if (typeof btoa === 'function') {
-      return btoa(binary);
-    }
-    return Buffer.from(bytes).toString('base64');
+    return btoa(binary);
   }
 
   /**
