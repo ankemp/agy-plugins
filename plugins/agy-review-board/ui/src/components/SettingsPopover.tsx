@@ -10,6 +10,8 @@ import type {
   UpdatePreferencesRequest,
 } from '../api/types';
 import { getErrorMessage } from '../lib/format';
+import { getFocusableElements } from '../lib/useDialogFocusTrap';
+import { usePopoverDismiss } from '../lib/usePopoverDismiss';
 import controls from './controls.module.css';
 import {
   ChatTargetToggle,
@@ -25,33 +27,6 @@ const ACTION_CONFIG: ReadonlyArray<{ key: ActionKey; label: string }> = [
   { key: 'quickFix', label: 'Quick Fix' },
   { key: 'plan', label: 'Plan Follow-up (/plan)' },
 ];
-
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'area[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  'iframe',
-  'object',
-  'embed',
-  '[contenteditable]:not([contenteditable="false"])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
-function getFirstFocusableElement(container: HTMLElement): HTMLElement | null {
-  for (const el of container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)) {
-    if (el.hidden || el.closest('[hidden]')) continue;
-    if (el.getAttribute('aria-hidden') === 'true') continue;
-    if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) continue;
-    if (el.tabIndex < 0) continue;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') continue;
-    return el;
-  }
-  return null;
-}
 
 export interface SettingsPopoverProps {
   preferences: ReviewPreferences;
@@ -125,7 +100,7 @@ export function SettingsPopover({
     if (!open) return;
     const dialog = dialogRef.current;
     if (!dialog || dialog.contains(document.activeElement)) return;
-    const firstFocusable = getFirstFocusableElement(dialog);
+    const firstFocusable = getFocusableElements(dialog)[0];
     if (firstFocusable) {
       firstFocusable.focus();
     } else {
@@ -133,42 +108,13 @@ export function SettingsPopover({
     }
   }, [open]);
 
-  // Close on click outside, focus leaving rootRef, or Escape (capture phase handles focus lost to document.body).
-  useEffect(() => {
-    if (!open) return;
-    const root = rootRef.current;
-    const onMouseDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onFocusOut = (e: FocusEvent) => {
-      const nextTarget = e.relatedTarget;
-      if (nextTarget instanceof Node && rootRef.current && !rootRef.current.contains(nextTarget)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      e.stopPropagation();
-      const active = document.activeElement;
-      const shouldRestoreFocus =
-        active === document.body || Boolean(rootRef.current?.contains(active));
-      setOpen(false);
-      if (shouldRestoreFocus) {
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    root?.addEventListener('focusout', onFocusOut);
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('mousedown', onMouseDown);
-      root?.removeEventListener('focusout', onFocusOut);
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [open]);
+  usePopoverDismiss({
+    open,
+    rootRef,
+    triggerRef,
+    onClose: () => setOpen(false),
+    closeOnFocusOut: true,
+  });
 
   const commitPatch = async (patch: UpdatePreferencesRequest): Promise<boolean> => {
     setSaveError(null);

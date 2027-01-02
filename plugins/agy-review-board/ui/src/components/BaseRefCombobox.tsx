@@ -15,6 +15,7 @@ import {
   type BaseRefSource,
 } from '../api/types';
 import { getErrorMessage } from '../lib/format';
+import { usePopoverDismiss } from '../lib/usePopoverDismiss';
 import styles from './BaseRefCombobox.module.css';
 
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
@@ -350,33 +351,12 @@ export function BaseRefCombobox({
     }
   }, [open]);
 
-  // Close on click outside or Escape (capture phase handles focus lost to document.body)
-  useEffect(() => {
-    if (!open) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      e.stopPropagation();
-      const active = document.activeElement;
-      const shouldRestoreFocus =
-        active === document.body || Boolean(rootRef.current?.contains(active));
-      setOpen(false);
-      if (shouldRestoreFocus) {
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [open]);
+  usePopoverDismiss({
+    open,
+    rootRef,
+    triggerRef,
+    onClose: () => setOpen(false),
+  });
 
   // Scroll active option into view
   useEffect(() => {
