@@ -3281,6 +3281,16 @@ async function resolveStateSidesBatch(
   return resolved;
 }
 
+const NO_INDEX_SNAPSHOT_TMP_PREFIX = 'agy-snap-diff-';
+const NO_INDEX_DIFF_BASE_ARGS = [
+  '-c',
+  'core.quotepath=false',
+  'diff',
+  '--no-index',
+  '--no-ext-diff',
+  '--no-renames',
+];
+
 async function runNoIndexSnapshotDiff(
   repoRoot,
   beforeSide,
@@ -3289,7 +3299,7 @@ async function runNoIndexSnapshotDiff(
   { maxBuffer, signal } = {},
 ) {
   if (signal?.aborted) throw makeAbortError(signal);
-  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agy-snap-diff-'));
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), NO_INDEX_SNAPSHOT_TMP_PREFIX));
   try {
     const oldArg = beforeSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'old');
     const newArg = afterSide.kind === 'missing' ? '/dev/null' : path.join(tmpDir, 'new');
@@ -3302,18 +3312,7 @@ async function runNoIndexSnapshotDiff(
     try {
       const res = await runGit(
         repoRoot,
-        [
-          '-c',
-          'core.quotepath=false',
-          'diff',
-          '--no-index',
-          '--no-ext-diff',
-          '--no-renames',
-          ...diffArgs,
-          '--',
-          oldArg,
-          newArg,
-        ],
+        [...NO_INDEX_DIFF_BASE_ARGS, ...diffArgs, '--', oldArg, newArg],
         gitOpts,
       );
       return { stdout: res.stdout, truncated: false };
@@ -3331,12 +3330,10 @@ async function runNoIndexSnapshotDiff(
   }
 }
 
-async function runNoIndexSnapshotNumstatBatch(pairs, { signal } = {}) {
-  const statsByKey = new Map();
-  if (pairs.length === 0) return statsByKey;
+async function withStagedNoIndexSnapshotBatch(pairs, { signal } = {}, runInTempDir) {
   if (signal?.aborted) throw makeAbortError(signal);
 
-  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agy-snap-diff-'));
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), NO_INDEX_SNAPSHOT_TMP_PREFIX));
   try {
     const oldDir = path.join(tmpDir, 'old');
     const newDir = path.join(tmpDir, 'new');
@@ -3354,23 +3351,22 @@ async function runNoIndexSnapshotNumstatBatch(pairs, { signal } = {}) {
       if (writes.length > 0) await Promise.all(writes);
     });
 
+    return await runInTempDir(tmpDir);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function runNoIndexSnapshotNumstatBatch(pairs, { signal } = {}) {
+  const statsByKey = new Map();
+  if (pairs.length === 0) return statsByKey;
+
+  return withStagedNoIndexSnapshotBatch(pairs, { signal }, async (tmpDir) => {
     let stdout = '';
     try {
       const res = await runGit(
         tmpDir,
-        [
-          '-c',
-          'core.quotepath=false',
-          'diff',
-          '--no-index',
-          '--no-ext-diff',
-          '--no-renames',
-          '--numstat',
-          '-z',
-          '--',
-          'old',
-          'new',
-        ],
+        [...NO_INDEX_DIFF_BASE_ARGS, '--numstat', '-z', '--', 'old', 'new'],
         { signal },
       );
       stdout = res.stdout;
@@ -3390,55 +3386,26 @@ async function runNoIndexSnapshotNumstatBatch(pairs, { signal } = {}) {
       }
     }
     return statsByKey;
-  } finally {
-    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-  }
+  });
 }
 
 async function runNoIndexSnapshotPatchBatch(pairs, { maxPatchBytes, signal } = {}) {
   const resultsByKey = new Map();
   if (pairs.length === 0) return resultsByKey;
-  if (signal?.aborted) throw makeAbortError(signal);
 
-  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agy-snap-diff-'));
-  try {
-    const oldDir = path.join(tmpDir, 'old');
-    const newDir = path.join(tmpDir, 'new');
-    await Promise.all([fs.promises.mkdir(oldDir), fs.promises.mkdir(newDir)]);
-
+  return withStagedNoIndexSnapshotBatch(pairs, { signal }, async (tmpDir) => {
     const itemByHeader = new Map();
-    await mapWithConcurrency(pairs, MAX_CONCURRENT_GIT, async (pair, idx) => {
-      if (signal?.aborted) throw makeAbortError(signal);
-      const writes = [];
-      if (pair.beforeSide.kind === 'buffer') {
-        writes.push(fs.promises.writeFile(path.join(oldDir, String(idx)), pair.beforeSide.buffer));
-      }
-      if (pair.afterSide.kind === 'buffer') {
-        writes.push(fs.promises.writeFile(path.join(newDir, String(idx)), pair.afterSide.buffer));
-      }
-      if (writes.length > 0) await Promise.all(writes);
-
+    for (let idx = 0; idx < pairs.length; idx += 1) {
+      const pair = pairs[idx];
       const batchItem = { key: pair.key, filePath: pair.filePath };
       itemByHeader.set(`diff --git a/old/${idx} b/new/${idx}`, [batchItem]);
       itemByHeader.set(`diff --git a/new/${idx} b/new/${idx}`, [batchItem]);
       itemByHeader.set(`diff --git a/old/${idx} b/old/${idx}`, [batchItem]);
-    });
+    }
 
     const matched = await runGitDiffBatch(
       tmpDir,
-      [
-        '-c',
-        'core.quotepath=false',
-        'diff',
-        '--no-index',
-        '--no-ext-diff',
-        '--no-renames',
-        '--src-prefix=a/',
-        '--dst-prefix=b/',
-        '--',
-        'old',
-        'new',
-      ],
+      [...NO_INDEX_DIFF_BASE_ARGS, '--src-prefix=a/', '--dst-prefix=b/', '--', 'old', 'new'],
       {
         itemByHeader,
         maxPatchBytes,
@@ -3456,9 +3423,7 @@ async function runNoIndexSnapshotPatchBatch(pairs, { maxPatchBytes, signal } = {
       );
     }
     return resultsByKey;
-  } finally {
-    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-  }
+  });
 }
 
 /**
