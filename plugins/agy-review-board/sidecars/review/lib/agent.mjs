@@ -287,19 +287,26 @@ export function createAgentClient({
     return resolved;
   }
 
-  async function sendReviewMessage(
-    conversationId,
-    { mode, roundId, roundMdPath, commentCount, repoRoot, branch, model = null },
-  ) {
-    if (typeof conversationId !== 'string' || conversationId.trim().length === 0) {
-      throw new Error('conversationId is required to send review message');
-    }
+  async function dispatchReviewCommand({
+    mode,
+    roundId,
+    roundMdPath,
+    commentCount,
+    repoRoot,
+    branch,
+    model = null,
+    projectConversationId = null,
+    buildSubArgs,
+    fallbackError,
+  }) {
     if (mode !== 'quick-fix' && mode !== 'plan') {
       throw new Error(`Unsupported review message mode: ${String(mode)}`);
     }
 
     const normalizedModel = normalizeModelId(model);
-    const projectId = await getProjectId(conversationId);
+    const projectId = projectConversationId
+      ? await getProjectId(projectConversationId)
+      : normalizedFallback;
     const prompt = buildReviewPrompt({
       mode,
       roundId,
@@ -308,9 +315,7 @@ export function createAgentClient({
       repoRoot,
       branch,
     });
-    const subArgs = normalizedModel
-      ? ['send-message', '--as-user', `--model=${normalizedModel}`, conversationId, prompt]
-      : ['send-message', conversationId, prompt];
+    const subArgs = buildSubArgs({ normalizedModel, prompt });
     const { file, args } = buildAgentApiInvocation(subArgs, baseEnv);
     const childEnv = {
       ...baseEnv,
@@ -325,13 +330,40 @@ export function createAgentClient({
         encoding: 'utf8',
       });
     } catch (err) {
-      throw extractAgentApiError(err, prompt, 'send-message failed');
+      throw extractAgentApiError(err, prompt, fallbackError);
     }
 
     const parsed = parseJsonObject(result?.stdout);
     if (parsed?.error) {
       throw new Error(String(parsed.error));
     }
+
+    return { projectId, parsed };
+  }
+
+  async function sendReviewMessage(
+    conversationId,
+    { mode, roundId, roundMdPath, commentCount, repoRoot, branch, model = null },
+  ) {
+    if (typeof conversationId !== 'string' || conversationId.trim().length === 0) {
+      throw new Error('conversationId is required to send review message');
+    }
+
+    const { projectId } = await dispatchReviewCommand({
+      mode,
+      roundId,
+      roundMdPath,
+      commentCount,
+      repoRoot,
+      branch,
+      model,
+      projectConversationId: conversationId,
+      buildSubArgs: ({ normalizedModel, prompt }) =>
+        normalizedModel
+          ? ['send-message', '--as-user', `--model=${normalizedModel}`, conversationId, prompt]
+          : ['send-message', conversationId, prompt],
+      fallbackError: 'send-message failed',
+    });
 
     return { ok: true, projectId };
   }
@@ -346,50 +378,26 @@ export function createAgentClient({
     model = null,
     sourceConversationId = null,
   }) {
-    if (mode !== 'quick-fix' && mode !== 'plan') {
-      throw new Error(`Unsupported review message mode: ${String(mode)}`);
-    }
-
-    const normalizedModel = normalizeModelId(model);
-    const projectId = sourceConversationId
-      ? await getProjectId(sourceConversationId)
-      : normalizedFallback;
-    const prompt = buildReviewPrompt({
+    const { projectId, parsed } = await dispatchReviewCommand({
       mode,
       roundId,
       roundMdPath,
       commentCount,
       repoRoot,
       branch,
+      model,
+      projectConversationId: sourceConversationId,
+      buildSubArgs: ({ normalizedModel, prompt }) => {
+        const title = buildConversationTitle(roundId, branch);
+        const subArgs = ['new-conversation'];
+        if (normalizedModel) {
+          subArgs.push(`--model=${normalizedModel}`);
+        }
+        subArgs.push(`--title=${title}`, prompt);
+        return subArgs;
+      },
+      fallbackError: 'new-conversation failed',
     });
-    const title = buildConversationTitle(roundId, branch);
-    const subArgs = ['new-conversation'];
-    if (normalizedModel) {
-      subArgs.push(`--model=${normalizedModel}`);
-    }
-    subArgs.push(`--title=${title}`, prompt);
-
-    const { file, args } = buildAgentApiInvocation(subArgs, baseEnv);
-    const childEnv = {
-      ...baseEnv,
-      ...(projectId ? { ANTIGRAVITY_PROJECT_ID: projectId } : {}),
-    };
-
-    let result;
-    try {
-      result = await execFileImpl(file, args, {
-        env: childEnv,
-        timeout: SEND_TIMEOUT_MS,
-        encoding: 'utf8',
-      });
-    } catch (err) {
-      throw extractAgentApiError(err, prompt, 'new-conversation failed');
-    }
-
-    const parsed = parseJsonObject(result?.stdout);
-    if (parsed?.error) {
-      throw new Error(String(parsed.error));
-    }
 
     return {
       ok: true,

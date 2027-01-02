@@ -428,6 +428,31 @@ describe('agent.mjs', () => {
       );
       assert.equal(called, false);
     });
+
+    it('falls back to send-message failed when command throws an empty error message', async () => {
+      const client = createAgentClient({
+        env: {},
+        execFileImpl: async (_file, args) => {
+          if (args[0] === 'get-conversation-metadata') {
+            return { stdout: JSON.stringify({ response: {} }), stderr: '' };
+          }
+          throw new Error('');
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          client.sendReviewMessage('conv-empty-err', {
+            mode: 'quick-fix',
+            roundId: 'round-1',
+            roundMdPath: '/tmp/round-1.md',
+            commentCount: 1,
+            repoRoot: '/tmp/repo',
+            branch: 'main',
+          }),
+        (err) => err.message === 'send-message failed',
+      );
+    });
   });
 
   describe('parseAgyModelsOutput', () => {
@@ -754,6 +779,81 @@ describe('agent.mjs', () => {
           assert.doesNotMatch(err.message, /\/data\/round-1\.md/);
           return true;
         },
+      );
+    });
+
+    it('rejects invalid mode before resolving projectId or spawning subprocess', async () => {
+      let called = false;
+      const client = createAgentClient({
+        env: {},
+        execFileImpl: async () => {
+          called = true;
+          return { stdout: '{}', stderr: '' };
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          client.startReviewConversation({
+            mode: 'invalid-mode',
+            roundId: 'round-1',
+            roundMdPath: '/data/round-1.md',
+            commentCount: 1,
+            repoRoot: '/repo',
+            branch: 'main',
+            sourceConversationId: 'conv-origin',
+          }),
+        /Unsupported review message mode: invalid-mode/,
+      );
+      assert.equal(called, false);
+    });
+
+    it('rejects invalid model ID with INVALID_PREFERENCE before spawning subprocess', async () => {
+      let called = false;
+      const client = createAgentClient({
+        env: {},
+        execFileImpl: async () => {
+          called = true;
+          return { stdout: '{}', stderr: '' };
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          client.startReviewConversation({
+            mode: 'quick-fix',
+            roundId: 'round-1',
+            roundMdPath: '/data/round-1.md',
+            commentCount: 1,
+            repoRoot: '/repo',
+            branch: 'main',
+            model: '--bad',
+            sourceConversationId: 'conv-origin',
+          }),
+        (err) => err.code === 'INVALID_PREFERENCE',
+      );
+      assert.equal(called, false);
+    });
+
+    it('falls back to new-conversation failed when command throws an empty error message', async () => {
+      const client = createAgentClient({
+        env: {},
+        execFileImpl: async () => {
+          throw new Error('');
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          client.startReviewConversation({
+            mode: 'quick-fix',
+            roundId: 'round-1',
+            roundMdPath: '/data/round-1.md',
+            commentCount: 1,
+            repoRoot: '/repo',
+            branch: 'main',
+          }),
+        (err) => err.message === 'new-conversation failed',
       );
     });
   });
