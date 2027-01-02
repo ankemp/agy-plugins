@@ -2,7 +2,7 @@ import { createReadStream, promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeBufferAtomicAsync, writeJsonAtomicAsync } from '@agy/plugin-utils';
+import { mapPool, writeBufferAtomicAsync, writeJsonAtomicAsync } from '@agy/plugin-utils';
 
 import { createKeyedQueue, quarantineCorruptFile, resolveDataDir } from './store-utils.mjs';
 import { NotFoundError, ValidationError, resolveProjectAsync, withFileLock } from './store.mjs';
@@ -390,26 +390,16 @@ export function createFileStore(options = {}) {
 
     const candidates = entries.filter((entry) => !entry.name.includes('.tmp.'));
     const files = [];
-    let nextIdx = 0;
 
-    async function worker() {
-      while (nextIdx < candidates.length) {
-        const entry = candidates[nextIdx];
-        nextIdx += 1;
-        const candidate = join(scopeInfo.directory, entry.name);
-        try {
-          const { stat } = await assertContainedPathAsync(scopeInfo.directory, candidate, realDir);
-          files.push(buildFileEntry(entry.name, candidate, stat, scopeInfo.scope));
-        } catch {
-          // Ignore non-regular or escaped entries when listing.
-        }
+    await mapPool(candidates, LIST_CONCURRENCY, async (entry) => {
+      const candidate = join(scopeInfo.directory, entry.name);
+      try {
+        const { stat } = await assertContainedPathAsync(scopeInfo.directory, candidate, realDir);
+        files.push(buildFileEntry(entry.name, candidate, stat, scopeInfo.scope));
+      } catch {
+        // Ignore non-regular or escaped entries when listing.
       }
-    }
-
-    const workerCount = Math.min(LIST_CONCURRENCY, candidates.length);
-    if (workerCount > 0) {
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    }
+    });
 
     files.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name));
     return files;
