@@ -86,6 +86,101 @@ async function postJson(baseUrl, route, body, token) {
   return { status: res.status, headers: res.headers, text, json };
 }
 
+function readSseEvents(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const queue = [];
+
+  const parseBlocks = () => {
+    let sepIdx = buffer.indexOf('\n\n');
+    while (sepIdx !== -1) {
+      const block = buffer.slice(0, sepIdx);
+      buffer = buffer.slice(sepIdx + 2);
+      sepIdx = buffer.indexOf('\n\n');
+      if (!block.trim() || block.trim().startsWith(':')) continue;
+      let event = 'message';
+      let id = null;
+      const dataLines = [];
+      for (const line of block.split(/\r?\n/)) {
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('id:')) id = line.slice(3).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+      }
+      const rawData = dataLines.join('\n');
+      let data = rawData;
+      try {
+        data = JSON.parse(rawData);
+      } catch {
+        // leave raw string
+      }
+      queue.push({ event, id, data });
+    }
+  };
+
+  return {
+    async next(timeoutMs = 5000) {
+      if (queue.length > 0) return queue.shift();
+      const deadline = Date.now() + timeoutMs;
+      while (queue.length === 0) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`);
+        }
+        const readPromise = reader.read();
+        let timer;
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`)),
+            remaining,
+          );
+        });
+        let chunk;
+        try {
+          chunk = await Promise.race([readPromise, timeoutPromise]);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (chunk.done) return null;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        parseBlocks();
+      }
+      return queue.shift();
+    },
+    async close() {
+      await reader.cancel().catch(() => {});
+    },
+  };
+}
+
+async function readLauncherStreamEvent(baseUrl, body, token) {
+  const ctrl = new AbortController();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token !== undefined) {
+    headers['X-Sidecar-Token'] = token;
+  }
+  const res = await fetch(`${baseUrl}/api/launcher/stream`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: ctrl.signal,
+  });
+  if (res.status !== 200) {
+    const text = await res.text();
+    ctrl.abort();
+    return { status: res.status, event: null, data: null, text };
+  }
+  const reader = readSseEvents(res);
+  try {
+    const evt = await reader.next();
+    return { status: res.status, event: evt?.event ?? null, data: evt?.data ?? null };
+  } finally {
+    ctrl.abort();
+    await reader.close();
+  }
+}
+
 describe('review router and standalone server', () => {
   const tmpRoots = [];
   const UI_TOKEN = 'test-ui-token-12345';
@@ -304,14 +399,14 @@ describe('review router and standalone server', () => {
   });
 
   test('enforces X-Sidecar-Token (401) and rejects GET on POST API routes (405)', async () => {
-    const missingTokenSummary = await postJson(baseUrl, '/api/launcher/summary', {
+    const missingTokenSummary = await postJson(baseUrl, '/api/launcher/stream', {
       conversationId: CONV_ID,
     });
     assert.equal(missingTokenSummary.status, 401);
 
     const wrongTokenSummary = await postJson(
       baseUrl,
-      '/api/launcher/summary',
+      '/api/launcher/stream',
       { conversationId: CONV_ID },
       'wrong',
     );
@@ -332,6 +427,24 @@ describe('review router and standalone server', () => {
 
     const getRes = await fetch(`${baseUrl}/api/review/snapshot`);
     assert.equal(getRes.status, 405);
+  });
+
+  test('returns 404 for removed legacy routes /api/review/file-diff and /api/launcher/summary', async () => {
+    const removedDiff = await postJson(
+      baseUrl,
+      '/api/review/file-diff',
+      { conversationId: CONV_ID, repoRoot: realRepoDir, filePath: 'plan-file.txt' },
+      UI_TOKEN,
+    );
+    assert.equal(removedDiff.status, 404);
+
+    const removedSummary = await postJson(
+      baseUrl,
+      '/api/launcher/summary',
+      { conversationId: CONV_ID, repoRoot: realRepoDir },
+      UI_TOKEN,
+    );
+    assert.equal(removedSummary.status, 404);
   });
 
   test('fails closed when uiToken is missing or empty in createStandaloneServer and attachRouterHttpHandler', async () => {
@@ -414,28 +527,27 @@ describe('review router and standalone server', () => {
     assert.equal(ctxRes.json.repos[0].repoRoot, realRepoDir);
     assert.equal(ctxRes.json.repos[0].branch, 'feat/review');
 
-    const sumRes = await postJson(
+    const sumRes = await readLauncherStreamEvent(
       baseUrl,
-      '/api/launcher/summary',
       { conversationId: CONV_ID, repoRoot: realRepoDir },
       UI_TOKEN,
     );
     assert.equal(sumRes.status, 200);
-    assert.equal(sumRes.json.unchanged, false);
-    assert.equal(typeof sumRes.json.etag, 'string');
-    assert.equal(sumRes.json.changedFileCount, 2);
-    assert.equal(sumRes.json.swarmSummary.active, true);
-    assert.equal(sumRes.json.swarmSummary.activeWave, 'wave-1');
+    assert.equal(sumRes.event, 'summary');
+    assert.equal(sumRes.data.unchanged, false);
+    assert.equal(typeof sumRes.data.etag, 'string');
+    assert.equal(sumRes.data.changedFileCount, 2);
+    assert.equal(sumRes.data.swarmSummary.active, true);
+    assert.equal(sumRes.data.swarmSummary.activeWave, 'wave-1');
 
-    const sumUnchanged = await postJson(
+    const sumUnchanged = await readLauncherStreamEvent(
       baseUrl,
-      '/api/launcher/summary',
-      { conversationId: CONV_ID, repoRoot: realRepoDir, etag: sumRes.json.etag },
+      { conversationId: CONV_ID, repoRoot: realRepoDir, lastEtag: sumRes.data.etag },
       UI_TOKEN,
     );
     assert.equal(sumUnchanged.status, 200);
-    assert.equal(sumUnchanged.json.unchanged, true);
-    assert.equal(sumUnchanged.json.etag, sumRes.json.etag);
+    assert.equal(sumUnchanged.event, 'unchanged');
+    assert.equal(sumUnchanged.data.etag, sumRes.data.etag);
 
     const openRes = await postJson(
       baseUrl,
@@ -509,36 +621,44 @@ describe('review router and standalone server', () => {
     fs.unlinkSync(path.join(realRepoDir, 'dirty.txt'));
   });
 
-  test('rejects path traversal and unregistered repos on /api/review/file-diff with 403', async () => {
+  test('rejects path traversal and unregistered repos on /api/review/file-diffs with 403', async () => {
     const trav = await postJson(
       baseUrl,
-      '/api/review/file-diff',
-      { conversationId: CONV_ID, repoRoot: realRepoDir, filePath: '../../etc/passwd' },
+      '/api/review/file-diffs',
+      {
+        conversationId: CONV_ID,
+        repoRoot: realRepoDir,
+        files: [{ filePath: '../../etc/passwd' }],
+      },
       UI_TOKEN,
     );
     assert.equal(trav.status, 403);
 
     const unreg = await postJson(
       baseUrl,
-      '/api/review/file-diff',
-      { conversationId: CONV_ID, repoRoot: outsideDir, filePath: 'secret.txt' },
+      '/api/review/file-diffs',
+      {
+        conversationId: CONV_ID,
+        repoRoot: outsideDir,
+        files: [{ filePath: 'secret.txt' }],
+      },
       UI_TOKEN,
     );
     assert.equal(unreg.status, 403);
 
     const okDiff = await postJson(
       baseUrl,
-      '/api/review/file-diff',
+      '/api/review/file-diffs',
       {
         conversationId: CONV_ID,
         repoRoot: realRepoDir,
-        filePath: 'plan-file.txt',
         baseSha: shas.baseSha,
+        files: [{ key: 'plan-file.txt', filePath: 'plan-file.txt' }],
       },
       UI_TOKEN,
     );
     assert.equal(okDiff.status, 200);
-    assert.match(okDiff.json.patch, /\+from plan/);
+    assert.match(okDiff.json.diffs['plan-file.txt'].patch, /\+from plan/);
   });
 
   test('plan-artifact, base-ref, viewed, and comment CRUD endpoints work', async () => {
@@ -853,11 +973,12 @@ describe('review router and standalone server', () => {
       uiToken: UI_TOKEN,
       dataDir: persistDataDir,
     });
-    const sumResp = await router2.postRoutes.get('/api/launcher/summary')({
+    const sumRes = await router2.buildLauncherSummary({
       conversationId: CONV_ID,
       repoRoot: realRepoDir,
     });
-    assert.equal(sumResp.status, 200);
+    assert.equal(sumRes.payload.unchanged, false);
+    assert.equal(sumRes.activeRepo?.repoRoot, realRepoDir);
     const snapResp = await router2.postRoutes.get('/api/review/snapshot')({
       conversationId: CONV_ID,
       repoRoot: realRepoDir,
@@ -964,14 +1085,12 @@ describe('review router and standalone server', () => {
       workspaceUris: [`file://${realTempRepo}`],
     });
 
-    const sum1 = JSON.parse(
-      (
-        await router.postRoutes.get('/api/launcher/summary')({
-          conversationId: etagConvId,
-          repoRoot: realTempRepo,
-        })
-      ).body,
-    );
+    const sum1 = (
+      await router.buildLauncherSummary({
+        conversationId: etagConvId,
+        repoRoot: realTempRepo,
+      })
+    ).payload;
     const snap1 = JSON.parse(
       (
         await router.postRoutes.get('/api/review/snapshot')({
@@ -983,15 +1102,13 @@ describe('review router and standalone server', () => {
 
     // Same-SHA branch switch
     runGitSync(realTempRepo, ['checkout', '-b', 'feat/new']);
-    const sum2 = JSON.parse(
-      (
-        await router.postRoutes.get('/api/launcher/summary')({
-          conversationId: etagConvId,
-          repoRoot: realTempRepo,
-          etag: sum1.etag,
-        })
-      ).body,
-    );
+    const sum2 = (
+      await router.buildLauncherSummary({
+        conversationId: etagConvId,
+        repoRoot: realTempRepo,
+        etag: sum1.etag,
+      })
+    ).payload;
     assert.equal(sum2.unchanged, false);
     assert.notEqual(sum2.etag, sum1.etag);
 
@@ -1373,7 +1490,7 @@ describe('review router and standalone server', () => {
     }
   });
 
-  test('6. POST /api/review/file-diff forwards oldPath for renames, rejects unsafe oldPath and non-share worktrees', async () => {
+  test('6. POST /api/review/file-diffs forwards oldPath for renames, rejects unsafe oldPath and non-share worktrees', async () => {
     const wtRepo = makeTempDir('agy-router-wt-repo-');
     const wtOutside = makeTempDir('agy-router-wt-outside-');
     const wtAppData = makeTempDir('agy-router-wt-appdata-');
@@ -1439,50 +1556,46 @@ describe('review router and standalone server', () => {
     });
 
     // Rename diff with oldPath produces rename headers
-    const renameResp = await router.postRoutes.get('/api/review/file-diff')({
+    const renameResp = await router.postRoutes.get('/api/review/file-diffs')({
       conversationId: wtConvId,
       repoRoot: realWtRepo,
-      filePath: 'new-name.txt',
-      oldPath: 'old-name.txt',
       baseSha,
+      files: [{ key: 'new-name.txt', filePath: 'new-name.txt', oldPath: 'old-name.txt' }],
     });
     assert.equal(renameResp.status, 200);
     const renameJson = JSON.parse(renameResp.body);
-    assert.match(renameJson.patch, /rename from old-name\.txt/);
-    assert.match(renameJson.patch, /rename to new-name\.txt/);
+    assert.match(renameJson.diffs['new-name.txt'].patch, /rename from old-name\.txt/);
+    assert.match(renameJson.diffs['new-name.txt'].patch, /rename to new-name\.txt/);
 
     // Reject absolute oldPath with 403
-    const absOldResp = await router.postRoutes.get('/api/review/file-diff')({
+    const absOldResp = await router.postRoutes.get('/api/review/file-diffs')({
       conversationId: wtConvId,
       repoRoot: realWtRepo,
-      filePath: 'new-name.txt',
-      oldPath: '/etc/passwd',
       baseSha,
+      files: [{ filePath: 'new-name.txt', oldPath: '/etc/passwd' }],
     });
     assert.equal(absOldResp.status, 403);
 
     // Reject escaping oldPath with 403
-    const escOldResp = await router.postRoutes.get('/api/review/file-diff')({
+    const escOldResp = await router.postRoutes.get('/api/review/file-diffs')({
       conversationId: wtConvId,
       repoRoot: realWtRepo,
-      filePath: 'new-name.txt',
-      oldPath: '../../etc/passwd',
       baseSha,
+      files: [{ filePath: 'new-name.txt', oldPath: '../../etc/passwd' }],
     });
     assert.equal(escOldResp.status, 403);
 
     // Reject valid git worktree that is workspace_mode: 'branch' (not active 'share')
-    const nonShareWtResp = await router.postRoutes.get('/api/review/file-diff')({
+    const nonShareWtResp = await router.postRoutes.get('/api/review/file-diffs')({
       conversationId: wtConvId,
       repoRoot: realWtRepo,
-      filePath: 'new-name.txt',
-      worktreePath: wtPath,
       baseSha,
+      files: [{ filePath: 'new-name.txt', worktreePath: wtPath }],
     });
     assert.equal(nonShareWtResp.status, 403);
   });
 
-  test('7. /api/launcher/summary merges Swarm base provenance and filters unresolved short SHAs in multi-repo workspaces', async () => {
+  test('7. buildLauncherSummary merges Swarm base provenance and filters unresolved short SHAs in multi-repo workspaces', async () => {
     const repoA = makeTempDir('agy-router-repoA-');
     const repoB = makeTempDir('agy-router-repoB-');
     const mrAppData = makeTempDir('agy-router-mr-appdata-');
@@ -1539,14 +1652,12 @@ describe('review router and standalone server', () => {
     });
 
     // Summary for repoA merges base=planSha so only 1 file (oneoff.txt) changed relative to planSha.
-    const sumA = JSON.parse(
-      (
-        await router.postRoutes.get('/api/launcher/summary')({
-          conversationId: mrConvId,
-          repoRoot: realRepoA,
-        })
-      ).body,
-    );
+    const sumA = (
+      await router.buildLauncherSummary({
+        conversationId: mrConvId,
+        repoRoot: realRepoA,
+      })
+    ).payload;
     assert.equal(sumA.changedFileCount, 1);
 
     // Snapshot for repoB must NOT persist repoA's unresolved short SHAs into repoB's branch-state.json.
@@ -1619,14 +1730,12 @@ describe('review router and standalone server', () => {
     assert.equal(roundA.roundId, 'round-1');
 
     // repoB summary must NOT match repoB's completed round-1 via repoA's open-rounds.json entry.
-    const sumB = JSON.parse(
-      (
-        await router.postRoutes.get('/api/launcher/summary')({
-          conversationId: rrConvId,
-          repoRoot: realRB,
-        })
-      ).body,
-    );
+    const sumB = (
+      await router.buildLauncherSummary({
+        conversationId: rrConvId,
+        repoRoot: realRB,
+      })
+    ).payload;
     assert.equal(sumB.openRound, null);
 
     // Transition repoA round-1 to awaiting_reply via pending result file.
@@ -1645,14 +1754,12 @@ describe('review router and standalone server', () => {
       }),
       'utf8',
     );
-    const sumA = JSON.parse(
-      (
-        await router.postRoutes.get('/api/launcher/summary')({
-          conversationId: rrConvId,
-          repoRoot: realRA,
-        })
-      ).body,
-    );
+    const sumA = (
+      await router.buildLauncherSummary({
+        conversationId: rrConvId,
+        repoRoot: realRA,
+      })
+    ).payload;
     assert.ok(sumA.openRound);
     assert.equal(sumA.openRound.status, 'awaiting_reply');
   });
@@ -1841,13 +1948,12 @@ describe('review router and standalone server', () => {
       workspaceUris: [`file://${realTmpRepo}`],
     });
 
-    const summaryHandler = router.postRoutes.get('/api/launcher/summary');
-    const [sum1Resp, sum2Resp] = await Promise.all([
-      summaryHandler({ conversationId: coalConvId, repoRoot: realTmpRepo }),
-      summaryHandler({ conversationId: coalConvId, repoRoot: realTmpRepo }),
+    const [sum1Res, sum2Res] = await Promise.all([
+      router.buildLauncherSummary({ conversationId: coalConvId, repoRoot: realTmpRepo }),
+      router.buildLauncherSummary({ conversationId: coalConvId, repoRoot: realTmpRepo }),
     ]);
-    assert.equal(sum1Resp.status, 200);
-    assert.equal(sum2Resp.status, 200);
+    assert.equal(sum1Res.payload.unchanged, false);
+    assert.equal(sum2Res.payload.unchanged, false);
     assert.equal(diffSummaryCalls, 1);
 
     diffSummaryCalls = 0;
@@ -1869,7 +1975,7 @@ describe('review router and standalone server', () => {
     assert.equal(listCommitsCalls, 1);
   });
 
-  test('12. /api/launcher/summary uses lean git options and still invalidates ETag on dirty edits and branch switches', async () => {
+  test('12. buildLauncherSummary uses lean git options and still invalidates ETag on dirty edits and branch switches', async () => {
     const tmpRepo = makeTempDir('agy-router-lean-repo-');
     const tmpAppData = makeTempDir('agy-router-lean-appdata-');
     const tmpData = makeTempDir('agy-router-lean-data-');
@@ -1911,38 +2017,33 @@ describe('review router and standalone server', () => {
       workspaceUris: [`file://${realTmpRepo}`],
     });
 
-    const summaryHandler = router.postRoutes.get('/api/launcher/summary');
-    const sum1 = JSON.parse(
-      (await summaryHandler({ conversationId: leanConvId, repoRoot: realTmpRepo })).body,
-    );
+    const sum1 = (
+      await router.buildLauncherSummary({ conversationId: leanConvId, repoRoot: realTmpRepo })
+    ).payload;
     assert.equal(sum1.unchanged, false);
     assert.equal(recordedResolveOpts.at(-1)?.includeAvailableRefs, false);
     assert.equal(recordedDiffOpts.at(-1)?.includeNumstat, false);
     assert.equal(recordedDiffOpts.at(-1)?.skipContentHash, true);
 
     fs.writeFileSync(path.join(realTmpRepo, 'dirty-lean.txt'), 'v1\n', 'utf8');
-    const sumDirty = JSON.parse(
-      (
-        await summaryHandler({
-          conversationId: leanConvId,
-          repoRoot: realTmpRepo,
-          etag: sum1.etag,
-        })
-      ).body,
-    );
+    const sumDirty = (
+      await router.buildLauncherSummary({
+        conversationId: leanConvId,
+        repoRoot: realTmpRepo,
+        etag: sum1.etag,
+      })
+    ).payload;
     assert.equal(sumDirty.unchanged, false);
     assert.notEqual(sumDirty.etag, sum1.etag);
 
     runGitSync(realTmpRepo, ['checkout', '-b', 'feat/lean-switch']);
-    const sumBranch = JSON.parse(
-      (
-        await summaryHandler({
-          conversationId: leanConvId,
-          repoRoot: realTmpRepo,
-          etag: sumDirty.etag,
-        })
-      ).body,
-    );
+    const sumBranch = (
+      await router.buildLauncherSummary({
+        conversationId: leanConvId,
+        repoRoot: realTmpRepo,
+        etag: sumDirty.etag,
+      })
+    ).payload;
     assert.equal(sumBranch.unchanged, false);
     assert.notEqual(sumBranch.etag, sumDirty.etag);
   });
@@ -2002,10 +2103,9 @@ describe('review router and standalone server', () => {
       workspaceUris: [`file://${realTmpRepo}`],
     });
 
-    const summaryHandler = router.postRoutes.get('/api/launcher/summary');
     const snapHandler = router.postRoutes.get('/api/review/snapshot');
-    await summaryHandler({ conversationId: provConvId, repoRoot: realTmpRepo });
-    await summaryHandler({ conversationId: provConvId, repoRoot: realTmpRepo });
+    await router.buildLauncherSummary({ conversationId: provConvId, repoRoot: realTmpRepo });
+    await router.buildLauncherSummary({ conversationId: provConvId, repoRoot: realTmpRepo });
     await snapHandler({ conversationId: provConvId, repoRoot: realTmpRepo });
     await snapHandler({ conversationId: provConvId, repoRoot: realTmpRepo });
     assert.equal(resolveShaCalls, 1);
@@ -2077,7 +2177,7 @@ describe('review router and standalone server', () => {
     assert.equal(localState.getOpenRoundForConversation(unbornConvId)?.unbornHead, true);
   });
 
-  test('15. POST /api/review/file-diff forwards valid status and coerces invalid status to undefined', async () => {
+  test('15. POST /api/review/file-diffs forwards valid status and coerces invalid status to undefined', async () => {
     const tmpRepo = makeTempDir('agy-router-status-repo-');
     const tmpAppData = makeTempDir('agy-router-status-appdata-');
     const tmpData = makeTempDir('agy-router-status-data-');
@@ -2087,12 +2187,12 @@ describe('review router and standalone server', () => {
     fs.writeFileSync(path.join(realTmpRepo, 'untracked-status.txt'), 'hello\n', 'utf8');
     const statusConvId = 'bbbbbbbb-2222-3333-4444-555555555555';
 
-    const recordedPatchOpts = [];
+    const recordedBatchItems = [];
     const wrappedGit = {
       ...git,
-      async getFilePatch(repoRoot, baseSha, headRef, filePath, opts) {
-        recordedPatchOpts.push(opts);
-        return git.getFilePatch(repoRoot, baseSha, headRef, filePath, opts);
+      async getFilePatchesBatch(repoRoot, baseSha, headRef, items, opts) {
+        recordedBatchItems.push(items);
+        return git.getFilePatchesBatch(repoRoot, baseSha, headRef, items, opts);
       },
     };
 
@@ -2115,105 +2215,34 @@ describe('review router and standalone server', () => {
       workspaceUris: [`file://${realTmpRepo}`],
     });
 
-    const diffHandler = router.postRoutes.get('/api/review/file-diff');
-    const resU = await diffHandler({
+    const diffsHandler = router.postRoutes.get('/api/review/file-diffs');
+    const resU = await diffsHandler({
       conversationId: statusConvId,
       repoRoot: realTmpRepo,
-      filePath: 'untracked-status.txt',
       baseSha: repoShas.baseSha,
-      status: 'U',
+      files: [{ key: 'u', filePath: 'untracked-status.txt', status: 'U' }],
     });
     assert.equal(resU.status, 200);
-    assert.equal(recordedPatchOpts.at(-1)?.status, 'U');
+    assert.equal(recordedBatchItems.at(-1)?.[0]?.status, 'U');
 
-    const resM = await diffHandler({
+    const resM = await diffsHandler({
       conversationId: statusConvId,
       repoRoot: realTmpRepo,
-      filePath: 'plan-file.txt',
       baseSha: repoShas.baseSha,
-      status: 'M',
+      files: [{ key: 'm', filePath: 'plan-file.txt', status: 'M' }],
     });
     assert.equal(resM.status, 200);
-    assert.equal(recordedPatchOpts.at(-1)?.status, 'M');
+    assert.equal(recordedBatchItems.at(-1)?.[0]?.status, 'M');
 
-    const resBad = await diffHandler({
+    const resBad = await diffsHandler({
       conversationId: statusConvId,
       repoRoot: realTmpRepo,
-      filePath: 'untracked-status.txt',
       baseSha: repoShas.baseSha,
-      status: 'INVALID',
+      files: [{ key: 'bad', filePath: 'untracked-status.txt', status: 'INVALID' }],
     });
     assert.equal(resBad.status, 200);
-    assert.equal(recordedPatchOpts.at(-1)?.status, undefined);
+    assert.equal(recordedBatchItems.at(-1)?.[0]?.status, undefined);
   });
-
-  function readSseEvents(response) {
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const queue = [];
-
-    const parseBlocks = () => {
-      let sepIdx = buffer.indexOf('\n\n');
-      while (sepIdx !== -1) {
-        const block = buffer.slice(0, sepIdx);
-        buffer = buffer.slice(sepIdx + 2);
-        sepIdx = buffer.indexOf('\n\n');
-        if (!block.trim() || block.trim().startsWith(':')) continue;
-        let event = 'message';
-        let id = null;
-        const dataLines = [];
-        for (const line of block.split(/\r?\n/)) {
-          if (line.startsWith(':')) continue;
-          if (line.startsWith('event:')) event = line.slice(6).trim();
-          else if (line.startsWith('id:')) id = line.slice(3).trim();
-          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
-        }
-        const rawData = dataLines.join('\n');
-        let data = rawData;
-        try {
-          data = JSON.parse(rawData);
-        } catch {
-          // leave raw string
-        }
-        queue.push({ event, id, data });
-      }
-    };
-
-    return {
-      async next(timeoutMs = 5000) {
-        if (queue.length > 0) return queue.shift();
-        const deadline = Date.now() + timeoutMs;
-        while (queue.length === 0) {
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) {
-            throw new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`);
-          }
-          const readPromise = reader.read();
-          let timer;
-          const timeoutPromise = new Promise((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`)),
-              remaining,
-            );
-          });
-          let chunk;
-          try {
-            chunk = await Promise.race([readPromise, timeoutPromise]);
-          } finally {
-            clearTimeout(timer);
-          }
-          if (chunk.done) return null;
-          buffer += decoder.decode(chunk.value, { stream: true });
-          parseBlocks();
-        }
-        return queue.shift();
-      },
-      async close() {
-        await reader.cancel().catch(() => {});
-      },
-    };
-  }
 
   test('16. startup dist snapshot serves original bytes after dist overwrite/delete and skips >10 MB & new files', () => {
     const snapDist = makeTempDir('agy-router-snapdist-');
@@ -3290,18 +3319,15 @@ describe('review router and standalone server', () => {
       const lEvt1 = await lReader1.next();
       assert.equal(lEvt1.event, 'summary');
 
-      // Compare against a fresh uncached direct POST /api/launcher/summary (always lean mode).
-      const directSum = await postJson(
-        srvUrl,
-        '/api/launcher/summary',
+      // Compare against a fresh uncached direct buildLauncherSummary (always lean mode).
+      const directSum = await router.buildLauncherSummary(
         { conversationId: eConvId, repoRoot: realTmpRepo },
-        UI_TOKEN,
+        { useGitCache: false },
       );
-      assert.equal(directSum.status, 200);
       assert.equal(
         lEvt1.data.etag,
-        directSum.json.etag,
-        'cached launcher SSE ETag must match lean direct launcher summary ETag even after full review snapshot',
+        directSum.payload.etag,
+        'cached launcher SSE ETag must match lean uncached launcher summary ETag even after full review snapshot',
       );
 
       lCtrl1.abort();
@@ -3792,17 +3818,14 @@ describe('review router and standalone server', () => {
         directSnap.json.etag,
         'state-only review SSE ETag must match direct full snapshot ETag',
       );
-      const directSum = await postJson(
-        srvUrl,
-        '/api/launcher/summary',
+      const directSum = await router.buildLauncherSummary(
         { conversationId: sConvId, repoRoot: realTmpRepo },
-        UI_TOKEN,
+        { useGitCache: false },
       );
-      assert.equal(directSum.status, 200);
       assert.equal(
         sumDeleted.data.etag,
-        directSum.json.etag,
-        'state-only launcher SSE ETag must match direct full summary ETag',
+        directSum.payload.etag,
+        'state-only launcher SSE ETag must match uncached full summary ETag',
       );
 
       // 5) POST /api/review/base-ref MUST trigger full git recompute and update baseRefInfo/commits/files.
@@ -5637,12 +5660,12 @@ describe('image blob route, magic-byte sniffing, and LFS detection', () => {
     });
     assert.equal(blobTraversal.status, 403);
 
-    const diffTraversal = await postRaw('/api/review/file-diff', {
+    const diffTraversal = await postRaw('/api/review/file-diffs', {
       conversationId: multiConvId,
       repoRoot: realRepoA,
       baseSha: repoABaseSha,
       includeUncommitted: true,
-      filePath: `../${path.basename(realRepoB)}/secret.txt`,
+      files: [{ filePath: `../${path.basename(realRepoB)}/secret.txt` }],
     });
     assert.equal(diffTraversal.status, 403);
   });
@@ -6614,7 +6637,7 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
     }
   });
 
-  test('Task 6: file-diff, file-diffs, and file-blob serve historical turn patches and untracked PNG blobs with baseSha: null', async () => {
+  test('Task 6: file-diffs and file-blob serve historical turn patches and untracked PNG blobs with baseSha: null', async () => {
     const turnDataDir = makeTempDir('agy-router-turnblob-data-');
     const turnRepoDir = makeTempDir('agy-router-turnblob-repo-');
     tmpRoots.push(turnDataDir, turnRepoDir);
@@ -6673,24 +6696,24 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
         UI_TOKEN,
       );
 
-      // Single file-diff without explicit branch
-      const singleDiff = await postJson(
+      // Batch file-diffs without explicit branch
+      const implicitBranchDiff = await postJson(
         url,
-        '/api/review/file-diff',
+        '/api/review/file-diffs',
         {
           conversationId: CONV_ID,
           repoRoot: realTurnRepo,
-          filePath: 'notes.txt',
           baseSha: null,
           turnId: 'turn-1',
           turnMode: 'turn',
+          files: [{ key: 'notes', filePath: 'notes.txt' }],
         },
         UI_TOKEN,
       );
-      assert.equal(singleDiff.status, 200);
-      assert.match(singleDiff.json.patch, /-v1/);
-      assert.match(singleDiff.json.patch, /\+v2/);
-      assert.equal(singleDiff.json.worktreePath, null);
+      assert.equal(implicitBranchDiff.status, 200);
+      assert.match(implicitBranchDiff.json.diffs.notes.patch, /-v1/);
+      assert.match(implicitBranchDiff.json.diffs.notes.patch, /\+v2/);
+      assert.equal(implicitBranchDiff.json.diffs.notes.worktreePath, null);
 
       // Batch file-diffs with explicit branch
       const batchDiff = await postJson(
@@ -6748,22 +6771,6 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
       assert.deepEqual(Buffer.from(await newBlobRes.arrayBuffer()), pngV2);
 
       // Reject non-empty worktreePath with HTTP 400 on all turn-scoped endpoints
-      const wtSingleRes = await postJson(
-        url,
-        '/api/review/file-diff',
-        {
-          conversationId: CONV_ID,
-          repoRoot: realTurnRepo,
-          filePath: 'notes.txt',
-          worktreePath: '/tmp/some-worktree',
-          baseSha: null,
-          turnId: 'turn-1',
-          turnMode: 'turn',
-        },
-        UI_TOKEN,
-      );
-      assert.equal(wtSingleRes.status, 400);
-
       const wtBatchRes = await postJson(
         url,
         '/api/review/file-diffs',
@@ -7005,10 +7012,11 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
 
     try {
       // Check !activeRepo fallbacks before registering any workspace
-      const noRepoSummaryRes = await postJson(url, '/api/launcher/summary', {}, UI_TOKEN);
+      const noRepoSummaryRes = await readLauncherStreamEvent(url, {}, UI_TOKEN);
       assert.equal(noRepoSummaryRes.status, 200);
-      assert.equal(noRepoSummaryRes.json.unresolvedCommentCount, 0);
-      assert.equal(noRepoSummaryRes.json.proposedCommentCount, 0);
+      assert.equal(noRepoSummaryRes.event, 'summary');
+      assert.equal(noRepoSummaryRes.data.unresolvedCommentCount, 0);
+      assert.equal(noRepoSummaryRes.data.proposedCommentCount, 0);
 
       const noRepoSnapshotRes = await postJson(url, '/api/review/snapshot', {}, UI_TOKEN);
       assert.equal(noRepoSnapshotRes.status, 200);
@@ -7079,15 +7087,15 @@ describe('Task 6: per-turn endpoints and stateDir SSE sync', () => {
       });
 
       // Launcher summary counts exclude proposed/dismissed/replies from unresolvedCommentCount
-      const summaryRes = await postJson(
+      const summaryRes = await readLauncherStreamEvent(
         url,
-        '/api/launcher/summary',
         { conversationId: CONV_ID, repoRoot: realTRepo },
         UI_TOKEN,
       );
       assert.equal(summaryRes.status, 200);
-      assert.equal(summaryRes.json.unresolvedCommentCount, 1);
-      assert.equal(summaryRes.json.proposedCommentCount, 5);
+      assert.equal(summaryRes.event, 'summary');
+      assert.equal(summaryRes.data.unresolvedCommentCount, 1);
+      assert.equal(summaryRes.data.proposedCommentCount, 5);
 
       // Snapshot includes contextFiles for unique non-diff commented files
       const snapRes = await postJson(
